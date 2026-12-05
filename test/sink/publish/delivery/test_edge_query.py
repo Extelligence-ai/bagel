@@ -305,3 +305,89 @@ def test_one_slow_answer_never_blocks_the_others(robot: tuple[Path, Path]) -> No
 def test_non_string_deadline_is_dropped_not_raised() -> None:
     bad = {**request(), "deadline": 12345}
     assert edge_query.valid_request(bad) is False
+
+
+SLOW_WHERE = "fruit = 'blueberry' AND (SELECT sum(range) FROM range(20000000000)) > 0"
+
+
+def test_slow_evaluation_is_interrupted_and_never_blocks_the_batch(
+    robot: tuple[Path, Path],
+) -> None:
+    import time as _time
+
+    root, sources = robot
+    config = json.loads(sources.read_text())
+    config["queries"]["slow_pick"] = {**QUERIES["blueberry_pick"], "where": SLOW_WHERE}
+    sources.write_text(json.dumps(config))
+    slow, fast = request("slow_pick", deadline_s=3), request(deadline_s=3)
+    slow["query_id"], fast["query_id"] = "q_aaaaaaaaaaaa", "q_bbbbbbbbbbbb"
+    gateway = Gateway([slow, fast])
+    started = _time.monotonic()
+    assert edge_query.QueryLoop(gateway, root, sources).poll_once() == 2
+    assert _time.monotonic() - started < 4.5  # bounded by the 3 s deadline
+    answers = {a["query_id"]: a for a in gateway.answers}
+    assert (
+        answers["q_bbbbbbbbbbbb"]["status"] == "answered"
+        and answers["q_bbbbbbbbbbbb"]["count"] == 4
+    )
+    assert answers["q_aaaaaaaaaaaa"]["status"] == "error"
+    assert answers["q_aaaaaaaaaaaa"]["errors"] == ["evaluation timed out"]
+
+
+def test_only_needed_columns_are_scanned(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "rec" / "p.parquet",
+        f"({T0}, 'blueberry', true, repeat('x', 100000), 1)",
+        "timestamp, fruit, success, payload, unused",
+    )
+    entry = {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}
+    scan = edge_query.Scan([tmp_path / "rec" / "p.parquet"], entry)
+    assert scan.columns == ["timestamp", "fruit", "success"]  # payload/unused never read
+    assert scan.relation().columns == ["timestamp", "fruit", "success", scan.source_column]
+    quoted = {**entry, "where": '"fruit" = \'blueberry\' AND "success"', "evidence": None}
+    assert edge_query.needed_columns(["timestamp", "fruit", "success", "payload"], quoted) == [
+        "timestamp",
+        "fruit",
+        "success",
+    ]
+
+
+def test_type_change_in_an_unused_column_does_not_break_the_count(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "rec" / "a.parquet",
+        f"({T0}, 'blueberry', true, 1)",
+        "timestamp, fruit, success, extra",
+    )
+    _write(
+        tmp_path / "rec" / "b.parquet",
+        f"({T0 + 1}, 'blueberry', true, 'text')",
+        "timestamp, fruit, success, extra",
+    )
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    body = edge_query.evaluate(request("b"), tmp_path, queries)
+    assert body["status"] == "answered" and body["count"] == 2
+
+
+@pytest.mark.parametrize("name", ["star*.parquet", "q?.parquet", "b]x.parquet"])
+def test_every_glob_character_is_read_literally(tmp_path: Path, name: str) -> None:
+    rows = ", ".join(f"({T0 + i}, 'blueberry', true)" for i in range(10))
+    _write(tmp_path / "rec" / "a.parquet", rows, "timestamp, fruit, success")
+    _write(tmp_path / "rec" / name, f"({T0}, 'blueberry', true)", "timestamp, fruit, success")
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    assert edge_query.evaluate(request("b"), tmp_path, queries)["count"] == 11
+
+
+def test_counts_are_exact_over_many_record_batches(tmp_path: Path) -> None:
+    """More rows than one stream batch: every row must reach the sandboxed count."""
+    for i in range(3):
+        out = tmp_path / "rec" / f"f{i}.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        duckdb.sql(
+            f"COPY (SELECT range::DOUBLE + {i * 1e6} AS timestamp, "
+            "CASE WHEN range % 2 = 0 THEN 'blueberry' ELSE 'kiwi' END AS fruit, true AS success "
+            f"FROM range(100000)) TO '{out}' (FORMAT parquet)"
+        )
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    body = edge_query.evaluate(request("b", aggregation="windows"), tmp_path, queries)
+    assert body["count"] == 150000 and len(body["windows"]) == 50
+    assert body["coverage"]["to"] == _iso(2e6 + 99999)

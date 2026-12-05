@@ -54,6 +54,8 @@ MAX_TEXT = 300  # contract limit for window source / evidence / error strings
 MAX_BODY_BYTES = 32 * 1024 - 512  # the gateway refuses bodies over 32 KiB (413)
 MAX_DEADLINE_SECONDS = 30.0
 TRANSPORT_TIMEOUT = 10.0
+EVAL_MEMORY_LIMIT = "512MB"  # per evaluation; DuckDB spills or fails rather than growing
+POST_MARGIN_SECONDS = 1.0  # evaluation stops this long before the deadline to post
 SOURCE_COLUMN = "__bagel_edge_source__"
 
 
@@ -204,32 +206,67 @@ def evaluate(request: Json, root: Path | str, queries: Json) -> Json:
         return _answer(request, "error", errors=[f"evaluation failed: {type(exc).__name__}"])
 
 
-def _table(files: list[Path]) -> tuple[Any, str]:
-    """Read exactly these resolved files, with no glob re-expansion of their names.
+_GLOB_CHARS = re.compile(r"([\[\]*?])")
+_IDENT_TOKEN = re.compile(r'"((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_]*)')
 
-    Names such as `[ab].parquet` are read as-is. Each row is tagged with its file
-    in a column no data column uses, so a data column such as `filename` is fine.
+
+def _literal_path(path: Path) -> str:
+    """Escape glob metacharacters so DuckDB reads exactly this file (`[ab].parquet`)."""
+    return _GLOB_CHARS.sub(r"[\1]", str(path))
+
+
+def needed_columns(columns: list[str], entry: Json) -> list[str]:
+    """Return the data columns a query can touch.
+
+    These are the time field, the evidence column and every column the `where`
+    clause names. Anything else is never read, whatever its size or type.
     """
-    import pyarrow as pa
-    import pyarrow.csv as pa_csv
-    import pyarrow.parquet as pq
-
-    tables = [pq.read_table(p) if p.suffix == ".parquet" else pa_csv.read_csv(p) for p in files]
-    names = {n for t in tables for n in t.column_names}
-    column = SOURCE_COLUMN
-    while column in names:
-        column += "_"
-    tagged = [
-        t.append_column(column, pa.array([str(p)] * t.num_rows, type=pa.string()))
-        for t, p in zip(tables, files, strict=True)
-    ]
-    return pa.concat_tables(tagged, promote_options="permissive"), column
+    tokens = set()
+    for quoted, bare in _IDENT_TOKEN.findall(entry["where"]):
+        tokens.add((quoted.replace('""', '"') if quoted else bare).lower())
+    wanted = {
+        entry["time_field"].lower(),
+        *([entry["evidence"].lower()] if entry["evidence"] else []),
+    }
+    return [c for c in columns if c.lower() in wanted or c.lower() in tokens]
 
 
-def _relation(table: Any) -> duckdb.DuckDBPyRelation:  # noqa: ANN401
-    from bagel_mcp import query as q
+class Scan:
+    """A streaming DuckDB scan of an explicit, resolved file list.
 
-    return q.from_arrow(table)
+    Files are passed as a list of escaped literal paths (never re-globbed), with
+    union_by_name so per-file schema drift in unused columns is harmless. Only the
+    needed columns are projected before rows stream into the sandbox, and each row
+    carries its file in a column name no data column uses.
+    """
+
+    def __init__(self, files: list[Path], entry: Json) -> None:
+        """Resolve the projection once from the files' combined schema."""
+        from bagel_mcp import query as q
+
+        self.paths = [_literal_path(p) for p in files]
+        self.reader = "read_parquet" if all(p.suffix == ".parquet" for p in files) else "read_csv"
+        schema = q.connection().sql(
+            f"SELECT * FROM {self.reader}($paths, union_by_name=true) LIMIT 0",  # noqa: S608
+            params={"paths": self.paths},
+        )
+        columns = list(schema.columns)
+        self.source_column = SOURCE_COLUMN
+        while self.source_column in columns:
+            self.source_column += "_"
+        self.columns = needed_columns(columns, entry)
+
+    def relation(self) -> duckdb.DuckDBPyRelation:
+        """Return a fresh relation (each sandboxed statement consumes one)."""
+        from bagel_mcp import query as q
+
+        projected = ", ".join('"' + c.replace('"', '""') + '"' for c in self.columns)
+        source = self.source_column
+        return q.connection().sql(
+            f'SELECT {projected}{", " if projected else ""}"{source}" FROM '  # noqa: S608
+            f"{self.reader}($paths, union_by_name=true, filename='{source}')",
+            params={"paths": self.paths},
+        )
 
 
 def _count(  # noqa: PLR0913
@@ -256,9 +293,14 @@ def _count(  # noqa: PLR0913
     match = " AND ".join([f"({entry['where']})", *bounds])
     span_sql = f"SELECT CAST(min({field}) AS DOUBLE), CAST(max({field}) AS DOUBLE) FROM data"  # noqa: S608
     count_sql = f"SELECT count(*) FROM data WHERE {match}"  # noqa: S608
-    table, source_column = _table(files)
-    span = q.sql(_relation(table), "data", span_sql).fetchone()
-    count = q.sql(_relation(table), "data", count_sql).fetchone()[0]
+    scan = Scan(files, entry)
+    source_column = scan.source_column
+    # Hold each source relation until its result is fetched: a garbage-collected
+    # relation silently truncates the stream feeding the sandbox (wrong counts).
+    source = scan.relation()
+    span = q.sql(source, "data", span_sql).fetchone()
+    source = scan.relation()
+    count = q.sql(source, "data", count_sql).fetchone()[0]
     coverage = {
         "from": _iso(span[0]),
         "to": _iso(span[1]),
@@ -275,7 +317,8 @@ def _count(  # noqa: PLR0913
             f'SELECT {field}, "{source_column}"{evidence} FROM data '  # noqa: S608
             f"WHERE {match} AND {field} IS NOT NULL ORDER BY 1 LIMIT {limit}"
         )
-        rows = q.sql(_relation(table), "data", rows_sql).fetchall()
+        source = scan.relation()
+        rows = q.sql(source, "data", rows_sql).fetchall()
         for ts, filename, ev in rows:
             source = Path(filename).resolve()
             windows.append(
@@ -312,6 +355,37 @@ class Channel(Protocol):
         self, method: str, route: str, body: Json | None = None, timeout: float = TRANSPORT_TIMEOUT
     ) -> Json:
         """Exchange one bounded control request."""
+
+
+def evaluate_bounded(request: Json, root: Path | str, queries: Json, budget: float) -> Json:
+    """Run `evaluate` with a time budget.
+
+    Past the budget, DuckDB is interrupted and the answer is `error: evaluation
+    timed out`, so one slow query never holds up the batch.
+    """
+    holder: dict[str, Any] = {}
+
+    def run() -> None:
+        from bagel_mcp import query as q
+
+        # This thread's own connections: interrupting them stops only this query.
+        holder["connections"] = (q.connection(), q.sandbox())
+        try:  # bound the scan's memory on the robot (the sandbox's config is locked)
+            q.connection().execute(f"SET memory_limit = '{EVAL_MEMORY_LIMIT}'")
+        except Exception as exc:
+            log.warning("Edge query memory limit not applied: %s", type(exc).__name__)
+        holder["body"] = evaluate(request, root, queries)
+
+    worker = threading.Thread(target=run, name="edge-evaluate", daemon=True)
+    worker.start()
+    worker.join(max(0.0, budget))
+    if worker.is_alive():
+        for connection in holder.get("connections", ()):
+            connection.interrupt()
+        worker.join(1.0)
+        log.warning("Edge query evaluation timed out after %.1f s", max(0.0, budget))
+        return _answer(request, "error", errors=["evaluation timed out"])
+    return holder.get("body") or _answer(request, "error", errors=["evaluation failed"])
 
 
 def local_deadline(request: Json, received: float) -> float:
@@ -368,7 +442,10 @@ class QueryLoop:
         return done
 
     def _answer_one(self, request: Json, queries: Json, deadline: float) -> bool:
-        return self._post(fit(evaluate(request, self.root, queries)), deadline)
+        remaining = deadline - time.monotonic()
+        budget = remaining - min(POST_MARGIN_SECONDS, remaining / 4)  # leave time to post
+        body = evaluate_bounded(request, self.root, queries, budget)
+        return self._post(fit(body), deadline)
 
     def _post(self, body: Json, deadline: float) -> bool:
         """Post until accepted or refused, each attempt bounded by the time left."""
