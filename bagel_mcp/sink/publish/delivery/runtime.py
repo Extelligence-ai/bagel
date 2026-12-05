@@ -31,6 +31,8 @@ class Worker:
         """Initialize local state and the collaborators owned by this instance."""
         self.job = job
         self._cache_cleaned = False
+        self._discarded = False
+        self.quota: int | None = None
         # Every incarnation gets its own root, including same-target recovery.
         release = hashlib.sha256(
             json.dumps(
@@ -99,6 +101,11 @@ class Worker:
                     "Bagel preparation or activation failed: " + event.get("error", "unknown")
                 )
             if event.get("type") == kind and event.get("digest") == self.job["digest"]:
+                if kind == "ready":
+                    quota = event.get("quota_bytes")
+                    if type(quota) is not int or quota < 1:
+                        raise RuntimeFailureError("Prepared worker did not report a valid quota.")
+                    self.quota = quota
                 return
         raise RuntimeFailureError(
             "Bagel did not acknowledge " + kind + " within the activation deadline."
@@ -139,6 +146,8 @@ class Worker:
 
     def discard_prepared(self) -> None:
         """Remove a failed, stopped preparation only when it contains no capture data."""
+        if self._discarded:
+            return
         self.stop()
         if self.process.poll() is None:
             return
@@ -160,6 +169,7 @@ class Worker:
             (self.root / "job.json").unlink()
             (self.root / "worker.lock").unlink(missing_ok=True)
             self.root.rmdir()
+            self._discarded = True
         except (OSError, ValueError):
             logging.warning("Failed preparation retained for local reconciliation.")
 
@@ -243,14 +253,14 @@ class BagelRuntime:
             worker.discard_prepared()
             raise
 
-    def check_storage(self) -> None:
+    def check_storage(self, quota: int | None) -> None:
         """Recheck actual occupied bytes after retiring the predecessor cache."""
         from bagel_mcp.sink.publish.delivery.worker import artifact_bytes
 
         try:
-            config = json.loads(Path(self.sources).read_text())
-            quota = int(config.get("artifact_quota_bytes", 512 * 1024 * 1024))
-            if quota < 1 or artifact_bytes(Path(self.root)) >= quota:
+            if type(quota) is not int or quota < 1:
+                raise RuntimeFailureError("Prepared worker did not report a valid quota.")
+            if artifact_bytes(Path(self.root)) >= quota:
                 raise RuntimeFailureError("Capture storage quota reached after predecessor stop.")
         except (OSError, ValueError, TypeError) as exc:
             raise RuntimeFailureError(
@@ -262,7 +272,7 @@ class BagelRuntime:
         old_job = self.worker.job if self.worker else None
         self.stop()
         try:
-            self.check_storage()
+            self.check_storage(prepared.quota)
             prepared.activate()
             self.worker = prepared
         except Exception:
@@ -271,7 +281,7 @@ class BagelRuntime:
                 previous = None
                 try:
                     previous = self.prepare(old_job)
-                    self.check_storage()
+                    self.check_storage(previous.quota)
                     previous.activate()
                     self.worker = previous
                 except Exception:

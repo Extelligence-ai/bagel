@@ -199,6 +199,7 @@ def test_failed_activation_restores_previous_worker_and_cleans_failed_restore(
     class Worker:
         def __init__(self, name: str, fail: bool = False) -> None:
             self.job, self.fail, self.stopped = {"digest": name}, fail, False
+            self.quota = 512 * 1024 * 1024
 
         def stop(self) -> None:
             self.stopped = True
@@ -627,6 +628,7 @@ def test_failed_cache_removal_blocks_replacement_and_preserves_data(
     clip.parent.mkdir()
     clip.write_bytes(b"retain capture")
     candidate = runtime.Worker(Channel().job, releases, sources)
+    candidate.quota = 4096
     activate = Mock()
     monkeypatch.setattr(candidate, "activate", activate)
     monkeypatch.setattr(runtime.shutil, "rmtree", Mock(side_effect=OSError("removal denied")))
@@ -649,3 +651,59 @@ def test_activation_quota_failure_reports_deployment_failed(tmp_path: Path) -> N
     assert channel.reports[-1]["status"] == "failed"
     assert "quota" in str(channel.reports[-1])
     assert runtime.prepared_stopped
+
+
+@pytest.mark.parametrize("retained,edited,allowed", [(1024, 8192, False), (4096, 512, True)])
+def test_activation_uses_worker_ready_quota_despite_config_edit(
+    tmp_path: Path, retained: int, edited: int, allowed: bool
+) -> None:
+    import json
+    import queue
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery.runtime import BagelRuntime, Worker
+
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    (releases / "retained-clip").write_bytes(b"x" * 2048)
+    sources = tmp_path / "sources.json"
+    sources.write_text(json.dumps({"artifact_quota_bytes": edited}))
+    prepared = object.__new__(Worker)
+    prepared.job = Channel().job
+    prepared.process = Mock()
+    prepared.process.poll.return_value = None
+    prepared.events = queue.Queue()
+    prepared.events.put(
+        {"type": "ready", "digest": prepared.job["digest"], "quota_bytes": retained}
+    )
+    prepared.wait("ready")
+    assert prepared.quota == retained
+    prepared.activate = Mock()
+    prepared.discard_prepared = Mock()
+    runtime = BagelRuntime(releases, sources)
+    if allowed:
+        runtime.activate(prepared)
+        prepared.activate.assert_called_once()
+    else:
+        with pytest.raises(RuntimeFailureError, match="quota reached"):
+            runtime.activate(prepared)
+        prepared.activate.assert_not_called()
+        prepared.discard_prepared.assert_called_once()
+
+
+def test_repeated_discard_is_quiet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import io
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+    process.poll.return_value = 1
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: process)
+    worker = runtime.Worker(Channel().job, tmp_path, tmp_path / "sources")
+    worker.discard_prepared()
+    worker.discard_prepared()
+    assert not worker.root.exists()
+    assert "retained" not in caplog.text

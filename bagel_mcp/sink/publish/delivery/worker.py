@@ -191,7 +191,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                     pipeline._produced.clear()
 
         pipeline.run_at = capture
-        emit({"type": "ready", "digest": job["digest"]})
+        emit({"type": "ready", "digest": job["digest"], "quota_bytes": quota})
         if sys.stdin.readline().strip() != "activate":
             return
         # Subscribe the cadence topic last so all capture buffers exist first.
