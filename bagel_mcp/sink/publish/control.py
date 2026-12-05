@@ -297,7 +297,14 @@ def unenroll_identity() -> dict:
                 startup.set_fleet_service(None)
         deleted = identity.delete_identity(pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY))
         streams_removed = _persist_streams(None)
-        return {"deleted": deleted, "streams_removed": streams_removed, "service": "stopped"}
+        return {
+            "deleted": deleted,
+            "streams_removed": streams_removed,
+            "service": "stopped",
+            "applications": "Existing application containers and rollback data are retained. "
+            "Fleet application reconciliation requires a valid enrolled identity; "
+            "stop applications through the local operator if required.",
+        }
 
 
 def stream_topics(channels: list[dict] | None, events: list[dict] | None) -> dict:

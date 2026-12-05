@@ -114,3 +114,31 @@ Application control uses the same enrolled identity on
 `/v1/applications/next`, `/v1/applications/inventory`, and
 `/v1/applications/report`. The installer is a separate opt-in companion with
 operator-owned configuration; capture definitions cannot install software.
+
+
+### Capture ownership and retained storage
+
+Completed pipeline file outputs are stamped with the installation active before
+writing, and their byte checksum. Metadata lives beside the delivery directory
+in `capture-ownership`, outside `ARTIFACT_DIRECTORY`, and must be persisted with
+the delivery state. Uploads never infer an owner for old unstamped files,
+directory artifacts, or installations without an installation ID. Such files,
+changed files, and captures from another enrollment remain local (quarantined
+from upload); task logs report the count. No capture is deleted by quarantine.
+Run IDs must remain stable for retries; receipts distinguish installations so a
+new enrollment may reuse a run name without inheriting old data.
+
+Each capture target has a separate release directory, even when specifications
+match. Execution evidence supplies `release_id` for resolving artifact paths.
+The artifact quota counts retained output files across targets, excluding source
+buffers, caches and receipt metadata. It intentionally stops capture when retained
+outputs reach the cap. Confirming an upload does not delete local evidence:
+operators must archive retained data and adjust capacity before resuming; there
+is no automatic broad deletion of old release directories.
+
+Unenrollment stops capture/telemetry and removes device credentials, but retains
+running application containers and rollback data. The tool reports this policy
+explicitly. The application worker cannot admit or recover work without current
+identity authorization; local operators remain responsible for stopping retained
+applications when needed. A replacement installation never automatically adopts
+or deletes the former installation's containers.

@@ -329,3 +329,23 @@ def test_malformed_admission_time_cannot_activate(tmp_path: Path, expires: str |
     agent.tick()
     assert channel.reports[-1]["status"] == "failed"
     assert not engine.containers
+
+
+def test_inventory_outage_for_one_app_does_not_block_other_recovery(tmp_path: Path) -> None:
+    agent, channel, _ = provision(tmp_path)
+    channel.jobs = []
+    agent.config["applications"]["second"] = agent.config["applications"]["inspection"]
+    request = channel.request
+    seen = []
+
+    def outage(method: str, route: str, body: dict | None = None) -> dict:
+        if route == "inventory":
+            seen.append(body["application"])
+            if body["application"] == "inspection":
+                raise httpx.ConnectError("inventory unavailable")
+        return request(method, route, body)
+
+    channel.request = outage
+    agent.tick()
+    assert seen == ["inspection", "second"]
+    assert set(agent.runtimes) == {"inspection", "second"}

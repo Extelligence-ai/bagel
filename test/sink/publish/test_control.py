@@ -582,6 +582,7 @@ class TestUnenrollIdentity:
         assert pub.close_calls >= 1
         assert startup.fleet_service() is None
         assert result["service"] == "stopped"
+        assert "application containers and rollback data are retained" in result["applications"]
 
     def test_delete_identity_is_the_only_deletion_path(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
