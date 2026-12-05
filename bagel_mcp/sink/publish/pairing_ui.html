@@ -5,7 +5,7 @@
 <body><main><small>BAGEL · CONTROLLER SETUP</small><h1>Connect your controller</h1>
 <p id="intro">Start from your robot’s fleet page and choose Open Bagel setup.</p>
 <p id="destination"></p><section id="review" hidden><h2>Check before connecting</h2><p id="pairing"></p>
-<p>Connecting sends this controller’s public key to whoever created this link. They can then approve it into their workspace. If you did not just create this link on your own robot’s page, close this tab.</p></section>
+<p>Connecting sends the fleet service above, and whoever created this link, this controller’s public key and certificate request, its Bagel controller ID, hostname, operating system and CPU architecture, Bagel version and build, whether it runs in a container and, on Linux outside a container, the hardware manufacturer and serial number. Its private key never leaves this controller. Whoever created the link can then approve it into their workspace. If you did not just create this link on your own robot’s page, close this tab.</p></section>
 <p id="notice" role="note"></p><p id="workspace"></p><button id="connect" hidden>Connect this Bagel</button>
 <p id="status" role="status" aria-live="polite"></p><p id="error" role="alert"></p>
 <section id="identity" hidden><h2>Confirm in your fleet page</h2><p>Compare this fingerprint with the one on your robot’s fleet page, then confirm there.</p><code id="fingerprint"></code><p id="controller"></p></section>

@@ -83,3 +83,35 @@ def test_fleet_supplied_workspace_labels_are_shown() -> None:
         },
     )
     assert report["view"]["workspace"]["text"] == "Workspace: Acme Robotics · Robot: rover-7"
+
+
+def test_stalled_attempt_offers_bound_retry_without_a_reload() -> None:
+    stalled = {"status": "error", "pairing_id": PAIRING_ID}
+    report = page("#code=" + CODE, stalled, ["connect", "tick"])
+    assert report["view"]["resume"]["hidden"] is False
+    assert report["view"]["connect"]["hidden"] is True
+    retried = page("#code=" + CODE, stalled, ["connect", "tick", "resume"])
+    assert starts(retried) == [{"code": CODE}, {"resume": True, "pairing_id": PAIRING_ID}]
+
+
+def test_new_code_while_another_attempt_is_stalled_keeps_connect() -> None:
+    report = page("#code=" + CODE, {"status": "paused", "pairing_id": OTHER_ID})
+    assert report["view"]["resume"]["hidden"] is True
+    assert report["view"]["connect"]["hidden"] is False
+
+
+def test_consent_text_names_everything_sent_to_the_fleet() -> None:
+    text = SCRIPT.with_name("pairing_ui.html").read_text()
+    for item in (
+        "public key",
+        "certificate request",
+        "controller ID",
+        "hostname",
+        "operating system",
+        "CPU architecture",
+        "Bagel version and build",
+        "container",
+        "hardware manufacturer and serial number",
+        "private key never leaves",
+    ):
+        assert item in text, item

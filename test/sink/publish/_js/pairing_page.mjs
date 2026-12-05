@@ -9,13 +9,14 @@ const elements = {};
 const el = id => (elements[id] ??= {id, hidden: ["connect", "resume", "restart", "review", "identity"].includes(id), textContent: "", disabled: false, onclick: null});
 const requests = [];
 let replaced = null;
+let pending = null; // the next scheduled status poll
 const status = JSON.parse(statusJson);
 const context = {
   document: {getElementById: el, querySelector: () => ({content: "csrf"})},
   location: {hash, pathname: "/fleet/connect"},
   history: {replaceState: (_s, _t, url) => { replaced = url; }},
   URLSearchParams,
-  setTimeout: () => 0,
+  setTimeout: callback => { pending = callback; return 0; },
   fetch: async (url, options = {}) => {
     requests.push({url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null});
     const body = url.endsWith("/status") ? status : {...status, status: "connecting"};
@@ -27,7 +28,8 @@ vm.runInNewContext(fs.readFileSync(script, "utf8"), context);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 await flush();
 for (const action of JSON.parse(actionsJson)) {
-  if (action !== "tick" && el(action).onclick) el(action).onclick();
+  if (action === "tick") { if (pending) pending(); }
+  else if (el(action).onclick) el(action).onclick();
   await flush();
 }
 const view = Object.fromEntries(Object.entries(elements).map(([id, e]) => [id, {hidden: e.hidden, text: e.textContent}]));

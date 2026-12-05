@@ -50,8 +50,12 @@ function show(s) {
   el("fingerprint").textContent = other ? "" : (s.public_key_sha256 || "");
   el("controller").textContent = !other && s.controller_id ? "Controller: " + s.controller_id : "";
   const stalled = ["paused", "error"].includes(s.status);
-  el("resume").hidden = !(stalled && pairingId && !handoff);
+  // A stalled attempt is retried in place, always bound to this page's pairing ID.
+  // A new #code for another attempt keeps Connect instead.
+  const same = s.pairing_id === pairingId;
+  el("resume").hidden = !(stalled && pairingId && (same || !handoff));
   el("restart").hidden = !(stalled && !pairingId);
+  if (stalled && same) el("connect").hidden = true;
   if (!["ready", "paused", "error"].includes(s.status)) el("connect").hidden = el("review").hidden = true;
   if (s.status === "connected") {
     handoff = null;

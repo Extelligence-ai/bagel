@@ -56,6 +56,13 @@ clicked. It replaces the code in the address bar with `#pairing_id=`, so a
 reload keeps resuming only that attempt; without a pairing ID it offers no
 Retry and asks the user to start again from the robot's page.
 
+Known limitation: after installing the certificate, both the CLI and the
+browser flow reload streaming through `pairing.activate()`, which always calls
+the local SSE endpoint at `http://127.0.0.1:MCP_SERVER_PORT/sse`. A server
+started with `--port` or a streamable-http-only transport still gets its
+identity, but `streams_reloaded` is false and the page asks for attention;
+restart the Bagel server to load the new identity.
+
 The worker keeps going when the tab closes, and a pending attempt resumes on
 server restart. An already enrolled controller cannot be overwritten. Remote
 claiming is not implemented.
