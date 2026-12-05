@@ -841,6 +841,42 @@ class TestEnrollmentReviewFixes:
         assert (directory / identity_mod.ENROLL_LOCK_NAME).exists()
         assert not identity_mod.is_enrolled(directory)
 
+    def test_delete_discovers_files_under_the_lock_not_before_it(
+        self, fake_server: str, tmp_path: object
+    ) -> None:
+        """Codex review: a delete that snapshots a half-written commit (only
+        robot.key) and then waits for the lock must not delete just that key,
+        leaving identity.yaml pointing at a missing file."""
+        source = tmp_path / "source"
+        identity_mod.enroll(VALID_TOKEN, fake_server, source)
+        directory = tmp_path / "identity"
+        directory.mkdir()
+        outcome: dict[str, object] = {}
+        entered = threading.Event()
+        real_lock = identity_mod.enrollment_lock
+
+        def _signalling_lock(target: object) -> object:
+            entered.set()
+            return real_lock(target)
+
+        def _deleter() -> None:
+            outcome["deleted"] = identity_mod.delete_identity(directory)
+
+        with real_lock(directory), pytest.MonkeyPatch.context() as mp:
+            # An enrolment commit in progress: only the key is written so far.
+            (directory / "robot.key").write_bytes((source / "robot.key").read_bytes())
+            mp.setattr(identity_mod, "enrollment_lock", _signalling_lock)
+            deleter = threading.Thread(target=_deleter)
+            deleter.start()
+            assert entered.wait(10)
+            deleter.join(timeout=0.3)
+            assert deleter.is_alive()
+            for name in ("robot.crt", "ca.crt", "identity.yaml"):
+                (directory / name).write_bytes((source / name).read_bytes())
+        deleter.join(timeout=10)
+        assert outcome["deleted"] == sorted(["robot.key", "robot.crt", "ca.crt", "identity.yaml"])
+        assert sorted(x.name for x in directory.iterdir()) == [identity_mod.ENROLL_LOCK_NAME]
+
     def test_enroll_lock_timeout_is_an_enrollment_error(
         self, fake_server: str, tmp_path: object, monkeypatch: pytest.MonkeyPatch
     ) -> None:

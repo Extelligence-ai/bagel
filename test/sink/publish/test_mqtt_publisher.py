@@ -474,7 +474,44 @@ class TestBrokerAcks:
             p.wait_for_retained_heartbeat(timeout_s=0.05)
         abandoned_mid = client._mid
         p._on_subscribe(client, None, abandoned_mid, [1], None)
-        assert abandoned_mid not in p._suback_reasons
+        assert abandoned_mid not in p._acks[client].suback
+
+    def test_reconnect_mid_publish_does_not_lose_a_puback_rejection(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        """Ack state is per client: a connect() that replaces the client after
+        the old PUBACK callback ran must not turn a rejection into success."""
+        p = _publisher()
+        p.connect()
+        old_client = fake["client"]
+        old_client.puback_reason = 0x87
+
+        class _ReconnectingInfo(FakeMsgInfo):
+            def wait_for_publish(self, timeout: float | None = None) -> None:
+                p.connect()  # e.g. a router reconnect on another thread
+
+        old_client.next_info = _ReconnectingInfo()
+        with pytest.raises(PublishError, match="rejected"):
+            p.publish_channels({"v": 1})
+        assert fake["client"] is not old_client
+
+    def test_missing_puback_reason_fails_closed(self, fake: dict[str, FakeFleetPaho]) -> None:
+        p = _publisher()
+        p.connect()
+        fake["client"].on_publish = None  # no reason recorded for the mid
+        with pytest.raises(PublishError, match="no PUBACK reason"):
+            p.publish_event({"v": 1})
+
+    def test_timed_out_publish_does_not_leave_its_reason_behind(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        client.next_info = FakeMsgInfo(rc=4)
+        with pytest.raises(PublishError):
+            p.publish_channels({"v": 1})
+        assert p._acks[client].puback == {}
 
 
 class TestClose:

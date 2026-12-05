@@ -47,7 +47,8 @@ without requiring a fresh enrollment.
 ``delete_identity()`` is the ONLY deletion path ``unenroll`` uses: it removes
 the pointer set from a parsable identity.yaml plus anything on disk matching
 this module's own renewal-orphan naming patterns, all resolved-containment
-checked against the target directory first -- see its own docstring.
+checked against the target directory first -- see its own docstring. It
+leaves the ``.enroll.lock`` commit-lock file (and so the directory) in place.
 """
 
 import dataclasses
@@ -95,6 +96,16 @@ _RENEWAL_MIN_INTERVAL_S = 86400
 # yet" (the flag is off) rather than "the request failed" -- expected, quiet.
 _RENEWAL_NOT_OFFERED_STATUSES = (404, 501)
 
+# Short-held lock serialising the "not yet enrolled? then commit" step of
+# every enrolment path (token ``enroll()`` and the pairing CLI's
+# ``pairing.install``), so two enrolments into one empty directory cannot
+# interleave their writes and leave identity.yaml pointing at a cert and key
+# from different requests. Lives inside the identity directory so it is
+# shared by every process that mounts the identity volume.
+# ``delete_identity`` takes it too and never unlinks the file.
+ENROLL_LOCK_NAME = ".enroll.lock"
+_ENROLL_LOCK_TIMEOUT_S = 30.0
+
 # delete_identity()'s pattern-glob sweep: the historical fixed names plus
 # every versioned basename _commit_renewed_files can ever produce
 # (``robot-<version>.key``/``.crt``, ``ca-<version>.crt``) -- this is how a
@@ -103,15 +114,6 @@ _RENEWAL_NOT_OFFERED_STATUSES = (404, 501)
 # though identity.yaml's pointer set no longer names it. Non-recursive
 # (``Path.glob``, not ``rglob``) -- this module never nests files under
 # subdirectories of the identity directory.
-# Short-held lock serialising the "not yet enrolled? then commit" step of
-# every enrolment path (token ``enroll()`` and the pairing CLI's
-# ``pairing.install``), so two enrolments into one empty directory cannot
-# interleave their writes and leave identity.yaml pointing at a cert and key
-# from different requests. Lives inside the identity directory so it is
-# shared by every process that mounts the identity volume.
-ENROLL_LOCK_NAME = ".enroll.lock"
-_ENROLL_LOCK_TIMEOUT_S = 30.0
-
 _DELETE_GLOB_PATTERNS = (
     "robot.key",
     "robot.crt",
@@ -635,7 +637,10 @@ def delete_identity(directory: pathlib.Path) -> list[str]:
        exists), is unlinked (``missing_ok=True``); then ``directory.rmdir()``
        is attempted, best-effort (``OSError`` -- e.g. "not empty", because a
        skipped symlink or an unrelated file is still in there, or the
-       directory never existed at all -- is swallowed).
+       directory never existed at all -- is swallowed). Steps 1-4 run under
+       ``enrollment_lock``, whose ``.enroll.lock`` file is never removed, so
+       once anything has enrolled in ``directory`` the directory itself
+       stays behind (holding only that lock file) after a delete.
 
     Never uses ``shutil.rmtree``: only paths derived from steps 2 and 3
     above are ever touched.
@@ -655,22 +660,21 @@ def delete_identity(directory: pathlib.Path) -> list[str]:
     """
     directory = pathlib.Path(directory).resolve()
     identity_path = directory / "identity.yaml"
-    identity_yaml_exists = identity_path.is_file()
 
     to_delete: dict[str, pathlib.Path] = {}
-    if identity_yaml_exists:
-        to_delete.update(_delete_identity_pointer_set(directory))
-    to_delete.update(_delete_identity_pattern_set(directory))
-    if identity_yaml_exists:
-        to_delete["identity.yaml"] = identity_path
-
-    if to_delete:
-        # Under the enrolment lock, so a delete never interleaves with an
-        # enrolment commit. The lock file itself is left in place: unlinking
-        # a lock another process may hold would let a third process lock a
-        # fresh inode and break mutual exclusion. The rmdir below therefore
-        # leaves the directory behind once anything has ever enrolled there.
+    if directory.is_dir():
+        # Discover AND unlink under the enrolment lock, so a delete never acts
+        # on a file list taken while an enrolment commit was half written.
+        # The lock file itself is left in place: unlinking a lock another
+        # process may hold would let a third process lock a fresh inode and
+        # break mutual exclusion.
         with enrollment_lock(directory):
+            identity_yaml_exists = identity_path.is_file()
+            if identity_yaml_exists:
+                to_delete.update(_delete_identity_pointer_set(directory))
+            to_delete.update(_delete_identity_pattern_set(directory))
+            if identity_yaml_exists:
+                to_delete["identity.yaml"] = identity_path
             for path in to_delete.values():
                 path.unlink(missing_ok=True)
     try:

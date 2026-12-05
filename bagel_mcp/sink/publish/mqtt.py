@@ -34,6 +34,9 @@ _TRUNCATED_PAYLOAD_MAX_BYTES = 200
 # How long a selftest-side subscribe waits for the broker's SUBACK.
 _SUBACK_TIMEOUT_S = 5.0
 
+# Sentinel for "no PUBACK reason recorded for this mid".
+_MISSING_REASON = object()
+
 # MQTT reason codes at or above this value are failures.
 _REASON_FAILURE_MIN = 0x80
 
@@ -90,6 +93,31 @@ def _parse_heartbeat_payload(raw: bytes) -> dict:
     if not isinstance(parsed, dict):
         raise PublishError(f"heartbeat topic: retained payload is not a JSON object: {truncated!r}")
     return parsed
+
+
+class _AckState:
+    """PUBACK/SUBACK bookkeeping for ONE paho client (never shared across reconnects).
+
+    Keyed per client so a `connect()` that replaces the client cannot clear
+    or confuse the acknowledgements an in-flight call on the old client is
+    still waiting to read.
+
+    - `puback`: PUBACK reason by mid, written by on_publish. paho calls
+      on_publish BEFORE it marks the message info published and always
+      overwrites the slot for a mid, so a reader that looks only after
+      `is_published()` sees the reason for its own message.
+    - `suback`: SUBACK reason lists by mid, written by on_subscribe under
+      `cond`. A mid whose wait timed out is parked in `abandoned` so its late
+      SUBACK is dropped, not left for a future subscribe that reuses the mid.
+    """
+
+    def __init__(self) -> None:
+        """Start with no recorded acknowledgements."""
+        self.lock = threading.Lock()
+        self.puback: dict[int, object] = {}
+        self.cond = threading.Condition()
+        self.suback: dict[int, list[object]] = {}
+        self.abandoned: set[int] = set()
 
 
 class LiveSessionWatch:
@@ -283,18 +311,9 @@ class MqttPublisher(Publisher):
         # (see _on_disconnect docstring) doesn't count as a reconnect event.
         self._closing = False
         self.reconnects = 0
-        # PUBACK reason codes by mid, written by the paho on_publish callback.
-        # paho calls on_publish BEFORE it marks the message info published,
-        # and always overwrites the slot for a mid, so a reader that looks
-        # only after `is_published()` sees the reason for its own message.
-        self._puback_reasons: dict[int, object] = {}
-        # SUBACK reason codes by mid, written by the on_subscribe callback and
-        # popped by `_subscribe_acked`. A mid whose wait timed out is parked
-        # in `_abandoned_sub_mids` so its late SUBACK is dropped, not left
-        # for a future subscribe that reuses the mid.
-        self._suback_cond = threading.Condition()
-        self._suback_reasons: dict[int, list[object]] = {}
-        self._abandoned_sub_mids: set[int] = set()
+        # Ack bookkeeping per paho client (see `_AckState`); weak keys so a
+        # replaced client's state goes with it.
+        self._acks: weakref.WeakKeyDictionary[object, _AckState] = weakref.WeakKeyDictionary()
         self._finalizer = weakref.finalize(self, _finalize, None)
 
     def set_tls(
@@ -391,10 +410,7 @@ class MqttPublisher(Publisher):
         client.on_disconnect = self._on_disconnect
         client.on_publish = self._on_publish
         client.on_subscribe = self._on_subscribe
-        self._puback_reasons.clear()
-        with self._suback_cond:
-            self._suback_reasons.clear()
-            self._abandoned_sub_mids.clear()
+        self._acks[client] = _AckState()
         client.connect(self._host, self._port, self._keepalive_s)
         client.loop_start()
         self._client = client
@@ -444,7 +460,10 @@ class MqttPublisher(Publisher):
         properties: object = None,
     ) -> None:
         """Paho VERSION2 on_publish hook: record the PUBACK reason for `mid`."""
-        self._puback_reasons[mid] = reason_code
+        acks = self._acks.get(client)
+        if acks is not None:
+            with acks.lock:
+                acks.puback[mid] = reason_code
 
     def _on_subscribe(
         self,
@@ -455,12 +474,15 @@ class MqttPublisher(Publisher):
         properties: object = None,
     ) -> None:
         """Paho VERSION2 on_subscribe hook: record the SUBACK reasons for `mid`."""
-        with self._suback_cond:
-            if mid in self._abandoned_sub_mids:
-                self._abandoned_sub_mids.discard(mid)
+        acks = self._acks.get(client)
+        if acks is None:
+            return
+        with acks.cond:
+            if mid in acks.abandoned:
+                acks.abandoned.discard(mid)
                 return
-            self._suback_reasons[mid] = list(reason_codes)  # type: ignore[call-overload]
-            self._suback_cond.notify_all()
+            acks.suback[mid] = list(reason_codes)  # type: ignore[call-overload]
+            acks.cond.notify_all()
 
     def _subscribe_acked(self, topics: tuple[str, ...], options: object) -> None:
         """Subscribe `topics` in ONE SUBSCRIBE packet and wait for a successful SUBACK.
@@ -479,21 +501,21 @@ class MqttPublisher(Publisher):
 
         """
         topic = ", ".join(topics)
-        with self._suback_cond:
+        client = self._client
+        acks = self._acks[client]
+        with acks.cond:
             # Held across subscribe() so the loop thread's on_subscribe cannot
             # run before a reused mid is cleared from the abandoned set.
-            rc, mid = self._client.subscribe(  # type: ignore[attr-defined]
+            rc, mid = client.subscribe(  # type: ignore[attr-defined]
                 [(name, options) for name in topics]
             )
             if rc != 0 or mid is None:
                 raise PublishError(f"{topic}: subscribe failed (rc={rc})")
-            self._abandoned_sub_mids.discard(mid)
-            acked = self._suback_cond.wait_for(
-                lambda: mid in self._suback_reasons, timeout=_SUBACK_TIMEOUT_S
-            )
-            reasons = self._suback_reasons.pop(mid, None)
+            acks.abandoned.discard(mid)
+            acked = acks.cond.wait_for(lambda: mid in acks.suback, timeout=_SUBACK_TIMEOUT_S)
+            reasons = acks.suback.pop(mid, None)
             if not acked:
-                self._abandoned_sub_mids.add(mid)
+                acks.abandoned.add(mid)
         if not acked:
             raise PublishError(f"{topic}: no SUBACK within {_SUBACK_TIMEOUT_S}s")
         if (
@@ -519,21 +541,31 @@ class MqttPublisher(Publisher):
         `retain=True`) requested -- see `__init__`'s `retain_messages`
         docstring for why the selftest needs this.
         """
-        if self._client is None:
+        client = self._client
+        if client is None:
             raise PublishError("publisher is not connected")
+        acks = self._acks[client]
         topic = wire_topic(self._tenant, self._robot, kind)
         effective_retain = retain and self._retain_messages
-        info = self._client.publish(topic, _dump(payload), qos=1, retain=effective_retain)
+        info = client.publish(topic, _dump(payload), qos=1, retain=effective_retain)
         try:
-            info.wait_for_publish(timeout=timeout_s)
-        except Exception as exc:
-            self._puback_reasons.pop(getattr(info, "mid", None), None)
-            raise PublishError(f"{topic}: not acknowledged within {timeout_s}s: {exc}") from exc
-        if info.rc != 0 or not info.is_published():
-            raise PublishError(f"{topic}: publish failed (rc={info.rc})")
-        # A completed QoS 1 publish only means a PUBACK arrived; under MQTT 5
-        # the PUBACK can carry a failure reason (e.g. 0x87 not authorized).
-        reason = self._puback_reasons.pop(info.mid, 0)
+            try:
+                info.wait_for_publish(timeout=timeout_s)
+            except Exception as exc:
+                raise PublishError(f"{topic}: not acknowledged within {timeout_s}s: {exc}") from exc
+            if info.rc != 0 or not info.is_published():
+                raise PublishError(f"{topic}: publish failed (rc={info.rc})")
+            # A completed QoS 1 publish only means a PUBACK arrived; under
+            # MQTT 5 the PUBACK can carry a failure reason (e.g. 0x87 not
+            # authorized). paho always records the reason before marking the
+            # message published, so a missing entry is unexpected: fail closed.
+            with acks.lock:
+                reason = acks.puback.get(info.mid, _MISSING_REASON)
+        finally:
+            with acks.lock:
+                acks.puback.pop(getattr(info, "mid", None), None)
+        if reason is _MISSING_REASON:
+            raise PublishError(f"{topic}: no PUBACK reason recorded")
         if _reason_failed(reason):
             raise PublishError(f"{topic}: broker rejected publish ({reason})")
 
