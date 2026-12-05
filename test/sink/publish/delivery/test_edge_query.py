@@ -343,7 +343,15 @@ def test_only_needed_columns_are_scanned(tmp_path: Path) -> None:
     entry = {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}
     scan = edge_query.Scan([tmp_path / "rec" / "p.parquet"], entry)
     assert scan.columns == ["timestamp", "fruit", "success"]  # payload/unused never read
-    assert scan.relation().columns == ["timestamp", "fruit", "success", scan.source_column]
+    assert scan.relation().columns == ["timestamp", "fruit", "success"]
+    assert scan.relation(source=True).columns == [
+        "timestamp",
+        "fruit",
+        "success",
+        scan.source_column,
+    ]
+    assert scan.relation([scan.time_column]).columns == ["timestamp"]  # the span streams one column
+    assert scan.filter_columns == ["timestamp", "fruit", "success"]
     quoted = {**entry, "where": '"fruit" = \'blueberry\' AND "success"', "evidence": None}
     assert edge_query.needed_columns(["timestamp", "fruit", "success", "payload"], quoted) == [
         "timestamp",
@@ -391,3 +399,46 @@ def test_counts_are_exact_over_many_record_batches(tmp_path: Path) -> None:
     body = edge_query.evaluate(request("b", aggregation="windows"), tmp_path, queries)
     assert body["count"] == 150000 and len(body["windows"]) == 50
     assert body["coverage"]["to"] == _iso(2e6 + 99999)
+
+
+def test_scan_is_lazy_sql_with_an_inline_literal_file_list(tmp_path: Path) -> None:
+    """No bound parameters: a parameterised relation executes and materialises at
+    build time; the inline list keeps the scan lazy (it streams when consumed)."""
+    path = tmp_path / "rec" / "[a] b.parquet"
+    _write(path, f"({T0}, 'blueberry', true)", "timestamp, fruit, success")
+    entry = {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}
+    scan = edge_query.Scan([path], entry)
+    assert "$" not in scan.sql and "[[]a[]] b.parquet" in scan.sql
+    assert edge_query._sql_list(["it's"]) == "['it''s']"  # quotes are doubled, never injected
+    first, second = scan.relation(), scan.relation()
+    assert first.aggregate("count(*)").fetchone() == second.aggregate("count(*)").fetchone() == (1,)
+
+
+def test_cancel_between_statements_when_no_statement_is_running(
+    robot: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The budget ends while no DuckDB statement runs (here: a slow file listing);
+    an interrupt alone would be lost and the slow query would then run in full."""
+    import threading
+    import time as _time
+
+    root, sources = robot
+    queries = {"slow": {**QUERIES["blueberry_pick"], "where": SLOW_WHERE}}
+    real_glob = Path.glob
+
+    def slow_glob(self: Path, pattern: str):  # noqa: ANN202
+        _time.sleep(1.0)
+        return real_glob(self, pattern)
+
+    monkeypatch.setattr(Path, "glob", slow_glob)
+    started = _time.monotonic()
+    body = edge_query.evaluate_bounded(request("slow"), root, queries, budget=0.3)
+    assert body["errors"] == ["evaluation timed out"] and _time.monotonic() - started < 1.5
+    _time.sleep(1.5)  # the listing finishes; the cancel flag must stop the slow query
+    assert not any(t.name == "edge-evaluate" for t in threading.enumerate())
+
+
+def test_no_budget_left_means_no_evaluation(robot: tuple[Path, Path]) -> None:
+    root, sources = robot
+    body = edge_query.evaluate_bounded(request(), root, edge_query.load_queries(sources), budget=0)
+    assert body["status"] == "error" and body["errors"] == ["evaluation timed out"]

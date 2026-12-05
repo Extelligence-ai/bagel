@@ -55,7 +55,9 @@ MAX_BODY_BYTES = 32 * 1024 - 512  # the gateway refuses bodies over 32 KiB (413)
 MAX_DEADLINE_SECONDS = 30.0
 TRANSPORT_TIMEOUT = 10.0
 EVAL_MEMORY_LIMIT = "512MB"  # per evaluation; DuckDB spills or fails rather than growing
-POST_MARGIN_SECONDS = 1.0  # evaluation stops this long before the deadline to post
+POST_MARGIN_SECONDS = 1.0
+INTERRUPT_GRACE_SECONDS = 0.5  # keep re-interrupting a timed-out evaluation this long
+INTERRUPT_REPEAT_SECONDS = 0.02  # evaluation stops this long before the deadline to post
 SOURCE_COLUMN = "__bagel_edge_source__"
 
 
@@ -177,7 +179,9 @@ def _iso(epoch: float | None) -> str | None:
     return None if epoch is None else datetime.fromtimestamp(float(epoch), timezone.utc).isoformat()
 
 
-def evaluate(request: Json, root: Path | str, queries: Json) -> Json:
+def evaluate(
+    request: Json, root: Path | str, queries: Json, cancel: threading.Event | None = None
+) -> Json:
     """Answer one validated request from local recordings. Never raises."""
     try:
         query = request["query"]
@@ -196,11 +200,14 @@ def evaluate(request: Json, root: Path | str, queries: Json) -> Json:
         files = sorted(
             p for p in root.glob(entry["files"]) if p.is_file() and p.resolve().is_relative_to(root)
         )
+        _check(cancel)
         if not files:
             return _answer(request, "no_data")
         complete = len(files) <= MAX_FILES
         files = files[-MAX_FILES:]
-        return _count(request, query, entry, files, root, since, until, complete)
+        return _count(request, query, entry, files, root, since, until, complete, cancel)
+    except Cancelled:
+        return _answer(request, "error", errors=["evaluation timed out"])
     except Exception as exc:
         log.warning("Edge query evaluation failed: %s", type(exc).__name__)
         return _answer(request, "error", errors=[f"evaluation failed: {type(exc).__name__}"])
@@ -231,42 +238,74 @@ def needed_columns(columns: list[str], entry: Json) -> list[str]:
     return [c for c in columns if c.lower() in wanted or c.lower() in tokens]
 
 
-class Scan:
-    """A streaming DuckDB scan of an explicit, resolved file list.
+def _sql_list(paths: list[str]) -> str:
+    """Return a SQL list literal of quoted strings (single quotes doubled)."""
+    return "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in paths) + "]"
 
-    Files are passed as a list of escaped literal paths (never re-globbed), with
-    union_by_name so per-file schema drift in unused columns is harmless. Only the
-    needed columns are projected before rows stream into the sandbox, and each row
-    carries its file in a column name no data column uses.
+
+class Scan:
+    """A lazy, streaming DuckDB scan of an explicit, resolved file list.
+
+    Files are an inline SQL list of glob-escaped literal paths (never re-globbed),
+    read with union_by_name so per-file schema drift in unused columns is harmless.
+    The list is inlined rather than bound as a parameter: a parameterised query is
+    executed (and its whole result materialised) as soon as the relation is built,
+    while this relation stays lazy and streams batch by batch into the sandbox.
+    Only the needed columns are projected, and each row carries its file in a
+    column name no data column uses. The SQL is built once per evaluation; each
+    statement gets its own lazy relation over it, because a DuckDB relation's
+    result can be streamed only once (1.3) and a lazy relation costs only a bind,
+    never a scan or a materialisation.
     """
 
     def __init__(self, files: list[Path], entry: Json) -> None:
         """Resolve the projection once from the files' combined schema."""
         from bagel_mcp import query as q
 
-        self.paths = [_literal_path(p) for p in files]
-        self.reader = "read_parquet" if all(p.suffix == ".parquet" for p in files) else "read_csv"
-        schema = q.connection().sql(
-            f"SELECT * FROM {self.reader}($paths, union_by_name=true) LIMIT 0",  # noqa: S608
-            params={"paths": self.paths},
+        listing = _sql_list([_literal_path(p) for p in files])
+        reader = "read_parquet" if all(p.suffix == ".parquet" for p in files) else "read_csv"
+        connection = q.connection()
+        columns = list(
+            connection.sql(f"SELECT * FROM {reader}({listing}, union_by_name=true) LIMIT 0").columns  # noqa: S608
         )
-        columns = list(schema.columns)
         self.source_column = SOURCE_COLUMN
         while self.source_column in columns:
             self.source_column += "_"
         self.columns = needed_columns(columns, entry)
+        self.time_column = next(
+            (c for c in columns if c.lower() == entry["time_field"].lower()), entry["time_field"]
+        )
+        # Columns the count needs: the time field and the columns `where` names.
+        self.filter_columns = needed_columns(columns, {**entry, "evidence": None})
+        self.sql = (
+            f"SELECT * FROM {reader}({listing}, union_by_name=true, "  # noqa: S608
+            f"filename='{self.source_column}')"
+        )
 
-    def relation(self) -> duckdb.DuckDBPyRelation:
-        """Return a fresh relation (each sandboxed statement consumes one)."""
+    def relation(
+        self, columns: list[str] | None = None, *, source: bool = False
+    ) -> duckdb.DuckDBPyRelation:
+        """Return a fresh lazy relation of just `columns` (plus the file tag if asked).
+
+        Nothing runs until the relation is streamed; each statement streams only
+        what it needs (the per-row file tag only for windows).
+        """
         from bagel_mcp import query as q
 
-        projected = ", ".join('"' + c.replace('"', '""') + '"' for c in self.columns)
-        source = self.source_column
-        return q.connection().sql(
-            f'SELECT {projected}{", " if projected else ""}"{source}" FROM '  # noqa: S608
-            f"{self.reader}($paths, union_by_name=true, filename='{source}')",
-            params={"paths": self.paths},
-        )
+        wanted = list(self.columns if columns is None else columns)
+        if source:
+            wanted.append(self.source_column)
+        projected = ", ".join('"' + c.replace('"', '""') + '"' for c in wanted) or "1 AS _"
+        return q.connection().sql(f"SELECT {projected} FROM ({self.sql})")  # noqa: S608
+
+
+class Cancelled(Exception):  # noqa: N818 -- a control signal, not an error report
+    """The evaluation's time budget ran out."""
+
+
+def _check(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise Cancelled
 
 
 def _count(  # noqa: PLR0913
@@ -278,6 +317,7 @@ def _count(  # noqa: PLR0913
     since: datetime | None,
     until: datetime | None,
     complete: bool,
+    cancel: threading.Event | None = None,
 ) -> Json:
     from bagel_mcp import query as q
 
@@ -297,9 +337,12 @@ def _count(  # noqa: PLR0913
     source_column = scan.source_column
     # Hold each source relation until its result is fetched: a garbage-collected
     # relation silently truncates the stream feeding the sandbox (wrong counts).
-    source = scan.relation()
+    _check(cancel)
+    # Each relation is held until fetched: a collected relation truncates the stream.
+    source = scan.relation([scan.time_column])
     span = q.sql(source, "data", span_sql).fetchone()
-    source = scan.relation()
+    _check(cancel)
+    source = scan.relation(scan.filter_columns)
     count = q.sql(source, "data", count_sql).fetchone()[0]
     coverage = {
         "from": _iso(span[0]),
@@ -317,7 +360,8 @@ def _count(  # noqa: PLR0913
             f'SELECT {field}, "{source_column}"{evidence} FROM data '  # noqa: S608
             f"WHERE {match} AND {field} IS NOT NULL ORDER BY 1 LIMIT {limit}"
         )
-        source = scan.relation()
+        _check(cancel)
+        source = scan.relation(source=True)
         rows = q.sql(source, "data", rows_sql).fetchall()
         for ts, filename, ev in rows:
             source = Path(filename).resolve()
@@ -360,10 +404,16 @@ class Channel(Protocol):
 def evaluate_bounded(request: Json, root: Path | str, queries: Json, budget: float) -> Json:
     """Run `evaluate` with a time budget.
 
-    Past the budget, DuckDB is interrupted and the answer is `error: evaluation
-    timed out`, so one slow query never holds up the batch.
+    Past the budget the evaluation is cancelled and the answer is `error:
+    evaluation timed out`, so one slow query never holds up the batch. A cancel
+    flag stops it between statements, and its DuckDB connections are interrupted
+    repeatedly for a short grace period: an interrupt sent while no statement is
+    running is otherwise lost, and the next statement would run to completion.
     """
+    if budget <= 0:
+        return _answer(request, "error", errors=["evaluation timed out"])
     holder: dict[str, Any] = {}
+    cancel = threading.Event()
 
     def run() -> None:
         from bagel_mcp import query as q
@@ -374,16 +424,19 @@ def evaluate_bounded(request: Json, root: Path | str, queries: Json, budget: flo
             q.connection().execute(f"SET memory_limit = '{EVAL_MEMORY_LIMIT}'")
         except Exception as exc:
             log.warning("Edge query memory limit not applied: %s", type(exc).__name__)
-        holder["body"] = evaluate(request, root, queries)
+        holder["body"] = evaluate(request, root, queries, cancel)
 
     worker = threading.Thread(target=run, name="edge-evaluate", daemon=True)
     worker.start()
-    worker.join(max(0.0, budget))
+    worker.join(budget)
     if worker.is_alive():
-        for connection in holder.get("connections", ()):
-            connection.interrupt()
-        worker.join(1.0)
-        log.warning("Edge query evaluation timed out after %.1f s", max(0.0, budget))
+        cancel.set()
+        stop = time.monotonic() + INTERRUPT_GRACE_SECONDS
+        while worker.is_alive() and time.monotonic() < stop:
+            for connection in holder.get("connections", ()):
+                connection.interrupt()
+            worker.join(INTERRUPT_REPEAT_SECONDS)
+        log.warning("Edge query evaluation timed out after %.1f s", budget)
         return _answer(request, "error", errors=["evaluation timed out"])
     return holder.get("body") or _answer(request, "error", errors=["evaluation failed"])
 
