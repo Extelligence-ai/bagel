@@ -35,6 +35,19 @@ def artifact_bytes(releases: Path) -> int:
     return total
 
 
+def storage_limits(config: dict, topic_count: int) -> tuple[int, int]:
+    """Validate the same live buffer allocation used by capture accounting.
+
+    Each topic rotates between current and overflow JSONL files. This reserves
+    their configured capacity, not an upper bound on serialized output size.
+    """
+    buffer = int(config.get("buffer_bytes_per_topic", 16 * 1024 * 1024))
+    quota = int(config.get("artifact_quota_bytes", 512 * 1024 * 1024))
+    if not 1 <= buffer <= 128 * 1024 * 1024 or quota <= 2 * buffer * topic_count:
+        raise ValueError("Capture quota must exceed both live buffer segments for all topics.")
+    return buffer, quota
+
+
 def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation lifecycle
     """Run the opt-in fleet capture process."""
     parent = os.getppid()
@@ -66,13 +79,10 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
     # Per-process settings prevent different revisions sharing source buffers.
     settings.CACHE_DIRECTORY = str(directory / "cache")
     settings.ARTIFACT_DIRECTORY = str(directory / "artifacts")
-    settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES = int(
-        config.get("buffer_bytes_per_topic", 16 * 1024 * 1024)
-    )
+    settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES, quota = storage_limits(config, len(spec["topics"]))
     settings.SINK_TOTAL_BUFFER_BYTES = settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES * 8
-    quota = int(config.get("artifact_quota_bytes", 512 * 1024 * 1024))
-    if quota < 1 or not 1 <= settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES <= 128 * 1024 * 1024:
-        raise ValueError("Invalid local storage limits.")
+    if artifact_bytes(directory.parent) >= quota:
+        raise ValueError("Retained release storage already reaches the capture quota.")
     sink = module.provide(
         "bagel_mcp.sink." + source["sink"],
         {"host": source["host"], "port": source["port"], **source.get("args", {})},

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 
@@ -27,9 +29,16 @@ class Worker:
         """Initialize local state and the collaborators owned by this instance."""
         self.job = job
         self._cache_cleaned = False
-        release = hashlib.sha256((job["digest"] + ":" + job["target_id"]).encode()).hexdigest()
+        # Every incarnation gets its own root, including same-target recovery.
+        release = hashlib.sha256(
+            json.dumps(
+                [job["target_id"], job.get("credential_generation"), uuid.uuid4().hex]
+            ).encode()
+        ).hexdigest()
         self.root = Path(root) / release
         self.root.mkdir(parents=True, exist_ok=True)
+        self._lease = (self.root / "worker.lock").open("a")
+        fcntl.flock(self._lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         manifest = self.root / "job.json"
         manifest.write_text(json.dumps(job))
         self.events = queue.Queue(maxsize=100)
@@ -44,6 +53,7 @@ class Worker:
                 str(sources),
                 str(self.root),
             ],
+            pass_fds=(self._lease.fileno(),),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -113,6 +123,9 @@ class Worker:
                 pass
             except (OSError, ValueError):
                 logging.warning("Stopped capture cache retained after cleanup failure.")
+            finally:
+                if getattr(self, "_lease", None):
+                    self._lease.close()
 
 
 class BagelRuntime:
@@ -122,6 +135,7 @@ class BagelRuntime:
         """Initialize local state and the collaborators owned by this instance."""
         self.root, self.sources = root, sources
         self.worker = None
+        self.reclaim_caches()
 
     @property
     def digest(self) -> str | None:
@@ -159,8 +173,31 @@ class BagelRuntime:
             "current_digest": self.digest,
         }
 
+    def reclaim_caches(self) -> None:
+        """Reclaim only journaled caches whose owner and child released their lease."""
+        for manifest in Path(self.root).glob("*/job.json"):
+            root = manifest.parent
+            cache, lease = root / "cache", root / "worker.lock"
+            if root.is_symlink() or cache.is_symlink() or not lease.is_file() or lease.is_symlink():
+                continue  # Legacy roots without a lease require operator reconciliation.
+            try:
+                job = json.loads(manifest.read_text())
+                if not job.get("target_id") or not job.get("digest"):
+                    continue
+                with lease.open("r+") as handle:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    shutil.rmtree(cache)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                logging.warning("Orphan capture cache retained after cleanup failure.")
+
     def prepare(self, job: dict) -> Worker:
         """Build an isolated worker without activating subscriptions."""
+        self.reclaim_caches()
         worker = Worker(job, self.root, self.sources)
         try:
             worker.wait("ready")

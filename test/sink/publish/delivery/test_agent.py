@@ -471,3 +471,45 @@ def test_stopped_worker_reclaims_only_own_cache_once(tmp_path: Path) -> None:
     (tmp_path / "cache/new").write_bytes(b"new worker")
     worker.stop()
     assert (tmp_path / "cache/new").exists()
+
+
+def test_recovery_roots_and_orphan_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    def spawn(*args: object, **kwargs: object) -> Mock:
+        process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+        process.poll.return_value = 0
+        return process
+
+    monkeypatch.setattr(runtime.subprocess, "Popen", spawn)
+    job = Channel().job
+    first = runtime.Worker(job, tmp_path, tmp_path / "sources.json")
+    second = runtime.Worker(job, tmp_path, tmp_path / "sources.json")
+    assert first.root != second.root
+    for worker in (first, second):
+        (worker.root / "cache").mkdir()
+        (worker.root / "cache/data").write_bytes(b"owned")
+    supervisor = runtime.BagelRuntime(tmp_path, tmp_path / "sources.json")
+    assert (second.root / "cache/data").exists()  # Locked, even if mocked process is dead.
+    first.stop()
+    assert (second.root / "cache/data").exists()
+    second._lease.close()  # Simulate supervisor/child crash releasing the kernel lease.
+    supervisor.reclaim_caches()
+    assert not (second.root / "cache").exists()
+    assert (second.root / "job.json").exists()
+
+
+def test_storage_admission_accounts_for_both_buffer_segments() -> None:
+    from bagel_mcp.sink.publish.delivery.worker import storage_limits
+
+    with pytest.raises(ValueError, match="both live buffer"):
+        storage_limits({"buffer_bytes_per_topic": 128 * 1024**2}, 8)
+    with pytest.raises(ValueError, match="both live buffer"):
+        storage_limits({"buffer_bytes_per_topic": 1024, "artifact_quota_bytes": 4096}, 2)
+    assert storage_limits({"buffer_bytes_per_topic": 1024, "artifact_quota_bytes": 4097}, 2) == (
+        1024,
+        4097,
+    )

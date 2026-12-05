@@ -144,3 +144,22 @@ explicitly. The application worker cannot admit or recover work without current
 identity authorization; local operators remain responsible for stopping retained
 applications when needed. A replacement installation never automatically adopts
 or deletes the former installation's containers.
+
+### Managed storage accounting
+
+Every worker incarnation has a separate release directory keyed by target,
+credential generation and a unique instance identifier. A terminated worker
+removes only its own transient cache, preserving artifacts, upload receipts and
+job metadata. The supervisor reclaims orphan caches only after acquiring their
+persisted worker lease; live workers inherit that lease. Legacy release roots
+without leases remain retained for operator reconciliation and still count as
+occupied storage.
+
+Preparation and capture both count actual files throughout managed releases.
+Configuration must allow more than two configured JSONL buffer segments per
+selected topic, and preparation rejects storage already at quota. This is a
+capture refusal threshold, not a filesystem hard quota or a promise that every
+accepted configuration can capture: a single message may exceed a segment,
+serialized outputs can expand, and other workloads consume disk. Failed captures
+remain visible in execution reports. Do not discard retained artifacts or
+exclude legacy caches to make admission appear successful.
