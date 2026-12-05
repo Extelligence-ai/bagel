@@ -394,27 +394,41 @@ class TestSourceClockReset:
         assert engine.offer("imu", 3.0, {"accel_x": -12.0}) == []
         assert engine.counters()["suppressed"] == 1
 
-    def test_reset_on_a_sparse_topic_confirms_and_fires(self) -> None:
-        """Review round 2: a 0.1 Hz topic never has two samples within the
-        ring horizon of each other; the reset must still be confirmed."""
-        rule = _rule(pre_seconds=1.0, post_seconds=2.0)
+    def test_widely_spaced_delayed_packets_do_not_flush_a_pending_capture(self) -> None:
+        """Round-2 review: two far-behind packets 100 s apart are not reset
+        evidence (they are not within the ring horizon of each other); the
+        pending capture completes on the live clock."""
+        rule = _rule(pre_seconds=1.0, post_seconds=5.0)
         engine = _engine([rule])
+        engine.offer("imu", 999.0, {"accel_x": -1.0})
+        assert engine.offer("imu", 1000.0, {"accel_x": -12.0}) == []
+        assert engine.offer("imu", 1001.0, {"accel_x": -12.0}) == []
+        assert engine.offer("imu", 100.0, {"accel_x": -1.0}) == []
+        assert engine.offer("imu", 200.0, {"accel_x": -1.0}) == []
+        firings = engine.offer("imu", 1005.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.t_end) for f in firings] == [(1000.0, 1005.0)]
+        assert [t for t, _ in firings[0].window] == [999.0, 1000.0, 1001.0, 1005.0]
+
+    def test_out_of_order_sample_after_a_reset_keeps_the_first_edge(self) -> None:
+        """Round-2 review: the first post-reset sample (true) must not be
+        replaced by an older out-of-order successor (false)."""
+        engine = _engine([_rule()])
         engine.offer("imu", 1000.0, {"accel_x": -1.0})
         firings: list[events.Firing] = []
-        for t, accel in [(0.0, -1.0), (10.0, -12.0), (20.0, -1.0)]:
+        for t, accel in [(1.1, -12.0), (1.0, -1.0), (2.0, -1.0)]:
             firings.extend(engine.offer("imu", t, {"accel_x": accel}))
-        assert [(f.t_event, f.t_end) for f in firings] == [(10.0, 12.0)]
+        assert [f.t_event for f in firings] == [1.1]
 
-    def test_still_true_predicate_does_not_refire_across_a_reset(self) -> None:
-        """Review round 2: two delayed packets look like a reset; a predicate
-        that stayed true must not produce a second, false rising edge."""
-        rule = _rule()
-        engine = _engine([rule])
+    def test_still_true_predicate_fires_once_in_the_new_run(self) -> None:
+        """Round-2 review (P3): after a genuine reset, a condition already true
+        at the start of the new run is that run's own edge."""
+        engine = _engine([_rule()])
         assert len(engine.offer("imu", 1000.0, {"accel_x": -12.0})) == 1
         engine.offer("imu", 1001.0, {"accel_x": -12.0})
-        assert engine.offer("imu", 101.0, {"accel_x": -12.0}) == []
-        assert engine.offer("imu", 102.0, {"accel_x": -12.0}) == []
-        assert engine.counters()["fired"] == 1
+        firings: list[events.Firing] = []
+        for t in (0.0, 1.0, 2.0):
+            firings.extend(engine.offer("imu", t, {"accel_x": -12.0}))
+        assert [f.t_event for f in firings] == [0.0]
 
     def test_single_straggler_does_not_reset_the_topic(self) -> None:
         """Review round 1: one very late packet on a live topic is not a
@@ -640,6 +654,25 @@ class TestRingCapBeforeSlice:
         firings = engine.offer("blob", 1.0, {"accel_x": -12.0, "note": "x" * 1000})
         assert len(firings) == 1
         assert firings[0].window == []
+
+
+class TestRingCapProtectsPendingCaptures:
+    def test_out_of_window_sample_does_not_evict_a_pending_capture(self) -> None:
+        """Round-2 review: with a one-sample ring, the releasing sample (out
+        of the window) must not evict the edge the pending capture needs."""
+        rule = _rule(post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"imu": IMU_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=1,
+            ring_max_bytes=10_000_000,
+        )
+        assert engine.offer("imu", 10.0, {"accel_x": -12.0}) == []
+        firings = engine.offer("imu", 20.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.t_end) for f in firings] == [(10.0, 12.0)]
+        assert [t for t, _ in firings[0].window] == [10.0]
+        assert len(engine._rings["imu"]) == 1  # caps apply again after release
 
 
 class TestPredicateRuntimeError:
@@ -1088,6 +1121,57 @@ class TestEmitterStopAndFailures:
         assert store.stats()["files"] == 1
         emitter._final_flush()
         assert store.stats()["files"] == 0
+
+    def test_suppression_is_attributed_to_the_first_event_released_after_it(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Round-2 review: with A, B and C all held, a suppression after C's
+        release must not be reported on C; it goes to the next event."""
+        rule = _rule()
+        emitter, _queue, spool = _emitter(tmp_path, [rule], max_per_minute=1)
+        engine = emitter._engine
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+
+        def feed(*samples: tuple[float, float]) -> None:
+            for t, accel in samples:
+                for firing in engine.offer("imu", t, {"accel_x": accel}):
+                    emitter._emit(firing)
+
+        feed((1.0, -12.0), (2.0, -1.0), (3.0, -12.0), (4.0, -1.0))  # A, suppressed@3
+        feed((65.0, -12.0), (66.0, -1.0))  # B
+        feed((127.0, -12.0), (128.0, -1.0), (129.0, -12.0), (130.0, -1.0))  # C, suppressed@129
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()
+        feed((200.0, -12.0), (201.0, -1.0))  # D
+        payloads = [p for _, p in _events_lane(spool)]
+        assert [p["t_start"] for p in payloads] == [1.0, 65.0, 127.0, 200.0]
+        assert [p["summary"].get("suppressed", 0) for p in payloads] == [0, 1, 0, 1]
+
+    def test_artifact_unlink_failure_on_overflow_does_not_kill_the_emitter(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Round-2 review: removing an overflowed event's artifact can fail
+        (read-only remount); the emitter must log and carry on."""
+        store = ArtifactStore(tmp_path / "artifacts", max_bytes=10 * 1024 * 1024)
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(artifact="mcap")], artifact_store=store)
+        monkeypatch.setattr(events, "MAX_UNSPOOLED_FIRINGS", 1)
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+
+        real_unlink = pathlib.Path.unlink
+
+        def readonly_unlink(self: pathlib.Path, missing_ok: bool = False) -> None:
+            if self.suffix == ".mcap" and not self.name.startswith("."):  # stored artifacts only
+                raise OSError(30, "Read-only file system")
+            real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(pathlib.Path, "unlink", readonly_unlink)
+        for t, accel in [(1.0, -12.0), (2.0, -1.0), (3.0, -12.0)]:
+            for firing in emitter._engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)  # the 2nd overflows the 1-slot queue
+        assert len(emitter._unspooled) == 1
+        assert emitter._unspooled[0].firing.t_event == 3.0
+        assert store.stats()["files"] == 2  # the overflowed artifact could not be removed
 
     def test_unbuildable_event_is_dropped_not_retried_forever(self, tmp_path: pathlib.Path) -> None:
         """Review round 1: only spool write errors are retried; a payload

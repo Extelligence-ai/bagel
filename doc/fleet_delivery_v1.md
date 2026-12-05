@@ -99,15 +99,18 @@ production install/recovery path remain open.
 
 - **Delayed packets versus a source clock reset.** When a topic's timestamps
   fall more than the ring horizon (the largest `pre_seconds + post_seconds`
-  among its rules, plus 5 s) behind the newest sample, the event engine waits
-  for the next sample. If that sample is also far behind and does not run
-  backward, the engine treats it as a clock reset: pending events flush with
-  the data buffered so far and the topic restarts on the new clock. Two or
-  more delayed packets in a row (for example a backlog flushed after a link
-  drop) look identical, because samples carry only their source timestamp,
-  not their arrival time. They also end pending captures early. A single
-  late packet is dropped without side effects, and a predicate that stays
-  true does not fire again across the restart.
+  among its rules, plus 5 s) behind the newest sample, the event engine holds
+  that sample. A later far-behind sample within the ring horizon of a held one
+  confirms a clock reset: pending events flush with the data buffered so far,
+  the topic restarts on the new clock, and a condition already true there
+  fires once as the new run's own edge. A sample back on the old clock means
+  the held ones were stragglers, and they are dropped. Samples carry only
+  their source timestamp, not their arrival time, so two delayed packets close
+  together (for example a backlog flushed after a link drop) still read as a
+  reset and end pending captures early. A topic whose samples are further
+  apart than its ring horizon cannot confirm a reset; it stays on the old
+  clock until its timestamps catch up. Arrival timestamps would separate
+  these cases.
 - **Selftest versus a resuming live service.** The selftest refuses to start
   while a live session is connected, watches for one throughout the run, and
   checks the watch immediately before publishing its fixture schema. A live

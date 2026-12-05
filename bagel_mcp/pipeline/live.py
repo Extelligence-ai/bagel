@@ -74,6 +74,11 @@ class LiveEventTrigger:
             ready.append(self._pending.popleft())
         return ready
 
+    @property
+    def pending(self) -> tuple[float, ...]:
+        """Event timestamps still waiting on their forward window, oldest first."""
+        return tuple(self._pending)
+
     def flush(self) -> list[float]:
         """Return and clear all events still waiting on their forward window (stream end)."""
         ready = list(self._pending)
