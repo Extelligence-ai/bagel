@@ -243,6 +243,7 @@ def test_pipeline_retry_keeps_original_owner_after_repairing(
     monkeypatch.setattr(httpx.Client, "post", post)
     path = tmp_path / "capture.mcap"
     path.write_bytes(b"tenant-a capture")
+    monkeypatch.setattr(fleet.settings, "ARTIFACT_DIRECTORY", str(tmp_path / "artifacts"))
     task = UploadFilesToFleet(str(path), "run-a", "simulation")
     cert_path.write_bytes(_build_ca_and_robot_cert("tenant-a/robot-a", key.public_key())[0])
     with pytest.raises(RuntimeError, match="network unavailable"):
@@ -250,6 +251,15 @@ def test_pipeline_retry_keeps_original_owner_after_repairing(
     current.tenant, current.robot_id = "tenant-b", "robot-b"
     cert_path.write_bytes(_build_ca_and_robot_cert("tenant-b/robot-b", key.public_key())[0])
     with pytest.raises(ValueError, match="another enrollment"):
-        task.execute(0, None)
+        UploadFilesToFleet(str(path), "run-a", "simulation").execute(0, None)
     assert post.call_count == 1
     assert path.read_bytes() == b"tenant-a capture"
+
+
+def test_unpaired_upload_task_construction_does_not_load_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load = Mock(side_effect=ValueError("not paired"))
+    monkeypatch.setattr("bagel_mcp.pipeline.tasks.upload.fleet.load_identity", load)
+    UploadFilesToFleet("clip.mcap", "unpaired-run", "simulation")
+    load.assert_not_called()
