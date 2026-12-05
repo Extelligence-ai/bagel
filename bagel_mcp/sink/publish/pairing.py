@@ -176,18 +176,31 @@ def install(directory: pathlib.Path, pending: dict, response: dict) -> None:
     x509.load_pem_x509_certificate(response["ca_pem"].encode())
     if response.get("renew_url"):
         identity._validate_enroll_url(response["renew_url"])
-    if identity.is_enrolled(directory):
-        raise ValueError("Controller is already enrolled; refusing to replace its identity")
-    _durable_write(directory / "robot.key", pending["private_key_pem"].encode(), mode=0o600)
-    _durable_write(directory / "robot.crt", response["cert_pem"].encode())
-    _durable_write(directory / "ca.crt", response["ca_pem"].encode())
+    installation_id = response.get("installation_id")
+    if installation_id is not None and not identity.valid_installation_id(installation_id):
+        raise ValueError("Issued identity has an invalid installation ID")
     document = {key: response[key] for key in ("tenant", "robot_id", "broker_url", "expires_at")}
     document.update(
         enroll_url=pending["url"], key_file="robot.key", cert_file="robot.crt", ca_file="ca.crt"
     )
     if response.get("renew_url"):
         document["renew_url"] = response["renew_url"]
-    _durable_write(directory / "identity.yaml", yaml.safe_dump(document).encode())
+    if installation_id is not None:
+        document["installation_id"] = installation_id
+    # Same commit lock as first-boot token enrolment (identity.enroll): the
+    # CLI's own .pairing.lock does not cover that path, so without this both
+    # could pass the enrolled check and interleave writes to the same files.
+    try:
+        with identity.enrollment_lock(directory):
+            if identity.is_enrolled(directory):
+                raise ValueError("Controller is already enrolled; refusing to replace its identity")
+            _durable_write(directory / "robot.key", pending["private_key_pem"].encode(), mode=0o600)
+            _durable_write(directory / "robot.crt", response["cert_pem"].encode())
+            _durable_write(directory / "ca.crt", response["ca_pem"].encode())
+            _durable_write(directory / "identity.yaml", yaml.safe_dump(document).encode())
+    except identity.LockTimeout as exc:
+        # Nothing written; the pending key is kept, so --resume retries safely.
+        raise ValueError(identity.ENROLL_BUSY_REASON) from exc
     (directory / "pairing-pending.json").unlink(missing_ok=True)
 
 
@@ -206,13 +219,84 @@ async def activate() -> bool:
         return False
 
 
-def main() -> int:  # noqa: C901 -- explicit CLI lifecycle and recovery branches
-    """Run from the same environment and identity volume as the Bagel server."""
+PAIRING_ID_INVALID = "Invalid --pairing-id: expected pair_ followed by 32 lowercase hex characters."
+PAIRING_ID_NO_PENDING = (
+    "No saved pairing attempt for pairing ID {pairing_id}. Nothing was installed. "
+    "Start pairing again from this asset's page."
+)
+PAIRING_ID_MISMATCH = (
+    "The saved pairing attempt is not for pairing ID {pairing_id}. Nothing was installed. "
+    "Start pairing again from this asset's page."
+)
+
+
+class PairingIdMismatchError(ValueError):
+    """``--resume --pairing-id`` named a different attempt than pairing-pending.json holds."""
+
+
+def load_pending(directory: pathlib.Path, pairing_id: str | None = None) -> dict:
+    """Load pairing-pending.json for ``--resume``, optionally pinned to ``pairing_id``.
+
+    Another asset's attempt can replace pairing-pending.json in the same
+    identity directory; resuming it blindly would install that asset's
+    certificate. With ``pairing_id`` this refuses unless the saved attempt
+    is for exactly that pairing, before any network call or write.
+
+    Raises:
+        PairingIdMismatchError: ``pairing_id`` is malformed, no attempt is
+            saved, or the saved attempt is for another pairing ID. The
+            message is operator-facing and safe to print.
+
+    """
+    pending_path = directory / "pairing-pending.json"
+    if pairing_id is not None and not re.fullmatch(r"pair_[a-f0-9]{32}", pairing_id):
+        raise PairingIdMismatchError(PAIRING_ID_INVALID)
+    if pairing_id is not None and not pending_path.exists():
+        raise PairingIdMismatchError(PAIRING_ID_NO_PENDING.format(pairing_id=pairing_id))
+    pending = json.loads(pending_path.read_text())
+    if pairing_id is not None and pending.get("request", {}).get("pairing_id") != pairing_id:
+        raise PairingIdMismatchError(PAIRING_ID_MISMATCH.format(pairing_id=pairing_id))
+    return pending
+
+
+def resume_command(pairing_id: str | None) -> str:
+    """Return the resume flags to advise: pinned to ``pairing_id`` when it is known.
+
+    A bare ``--resume`` resumes whatever pairing-pending.json holds, which
+    another asset's attempt may have replaced; naming the pairing ID makes
+    the resume refuse that (see ``load_pending``).
+    """
+    if pairing_id and re.fullmatch(r"pair_[a-f0-9]{32}", pairing_id):
+        return "--resume --pairing-id " + pairing_id
+    return "--resume"
+
+
+def _parse_args() -> argparse.Namespace:
+    """Parse and validate the CLI arguments (usage errors exit via argparse)."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url")
     parser.add_argument("--code")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--pairing-id",
+        help="with --resume: only resume the saved attempt for this pairing ID",
+    )
     args = parser.parse_args()
+    resume = args.resume and not args.code and not args.url
+    fresh = bool(args.url and args.code and not args.resume)
+    if not (resume or fresh):
+        parser.error("use --url and --code, or --resume")
+    if args.pairing_id is not None and not args.resume:
+        parser.error("--pairing-id is only valid with --resume")
+    return args
+
+
+def main() -> int:  # noqa: C901 -- explicit CLI lifecycle and recovery branches
+    """Run from the same environment and identity volume as the Bagel server."""
+    args = _parse_args()
+    # Set only once an attempt is actually saved (loaded or prepared), so
+    # recovery advice never names an attempt that does not exist.
+    pairing_id: str | None = None
     require_fleet()
     directory = pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -225,12 +309,15 @@ def main() -> int:  # noqa: C901 -- explicit CLI lifecycle and recovery branches
                     "Use the fleet controller replacement workflow to change it."
                 )
                 return 1
-            if args.resume and not args.code and not args.url:
-                pending = json.loads((directory / "pairing-pending.json").read_text())
-            elif args.url and args.code and not args.resume:
-                pending = prepare(directory, args.url, args.code)
+            if args.resume:
+                try:
+                    pending = load_pending(directory, args.pairing_id)
+                except PairingIdMismatchError as exc:
+                    print(str(exc))
+                    return 1
             else:
-                parser.error("use --url and --code, or --resume")
+                pending = prepare(directory, args.url, args.code)
+            pairing_id = pending["request"]["pairing_id"]
             print("Controller ID: " + pending["request"]["discovery"]["controller_id"], flush=True)
             print("Public key SHA-256: " + pending["public_key_sha256"], flush=True)
             print(
@@ -256,16 +343,21 @@ def main() -> int:  # noqa: C901 -- explicit CLI lifecycle and recovery branches
                 if response.get("status") != "awaiting_confirmation":
                     raise ValueError("Unexpected pairing status")
                 time.sleep(3)
-            print("Still pending. Run this module with --resume to retry using the same key.")
+            print(
+                f"Still pending. Run this module with {resume_command(pairing_id)} "
+                "to retry using the same key."
+            )
             return 1
     except KeyboardInterrupt:
-        print("Pairing interrupted. Use --resume to continue with the saved key.")
+        print(
+            f"Pairing interrupted. Use {resume_command(pairing_id)} to continue with the saved key."
+        )
         return 1
     except Exception:
         # Do not echo argparse input, key material, tokens, or remote response bodies.
         print(
             "Pairing could not finish. Check the asset page; "
-            "use --resume after a network interruption."
+            f"use {resume_command(pairing_id)} after a network interruption."
         )
         return 1
 

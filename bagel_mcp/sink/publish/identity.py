@@ -47,23 +47,29 @@ without requiring a fresh enrollment.
 ``delete_identity()`` is the ONLY deletion path ``unenroll`` uses: it removes
 the pointer set from a parsable identity.yaml plus anything on disk matching
 this module's own renewal-orphan naming patterns, all resolved-containment
-checked against the target directory first -- see its own docstring.
+checked against the target directory first -- see its own docstring. It
+leaves the ``.enroll.lock`` commit-lock file (and so the directory) in place.
 """
 
 import dataclasses
 import datetime
+import hashlib
 import json
 import logging
 import os
 import pathlib
+import re
 import ssl
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
 import yaml
+from filelock import FileLock
+from filelock import Timeout as LockTimeout
 
 from bagel_mcp.settings import settings
 from bagel_mcp.sink.publish import EnrollmentError, FleetNotEnrolledError
@@ -78,11 +84,47 @@ _REQUIRED_RESPONSE_FIELDS = (
     "expires_at",
 )
 
+# Optional, server-assigned installation id: a stable owner id that survives
+# certificate renewal. Validated on the way in (enrol/pairing) and on load.
+_INSTALLATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+def valid_installation_id(value: object) -> bool:
+    """Return whether ``value`` is a well-formed installation id string."""
+    return isinstance(value, str) and _INSTALLATION_ID_RE.fullmatch(value) is not None
+
+
 _RENEWAL_WINDOW_S = 30 * 86400
 _RENEWAL_MIN_INTERVAL_S = 86400
 # Statuses the cloud uses to mean "renewal isn't offered on this deployment
 # yet" (the flag is off) rather than "the request failed" -- expected, quiet.
 _RENEWAL_NOT_OFFERED_STATUSES = (404, 501)
+
+# Short-held lock serialising the "not yet enrolled? then commit" step of
+# every enrolment path (token ``enroll()`` and the pairing CLI's
+# ``pairing.install``), so two enrolments into one empty directory cannot
+# interleave their writes and leave identity.yaml pointing at a cert and key
+# from different requests. Lives inside the identity directory so it is
+# shared by every process that mounts the identity volume.
+# ``delete_identity`` takes it too and never unlinks the file.
+ENROLL_LOCK_NAME = ".enroll.lock"
+# Long enough to outlast another enrolment's POST (30 s urlopen timeout).
+_ENROLL_LOCK_TIMEOUT_S = 90.0
+# The renewal path runs on the heartbeat thread: wait only briefly for the
+# lock and defer to the next tick rather than stall heartbeats.
+_RENEWAL_LOCK_TIMEOUT_S = 2.0
+# Identity directories whose last renewal was deferred because the lock was
+# busy (see ``renewal_deferred``), and per-directory deferral state (back-off
+# and any already-issued certificate awaiting commit). Guarded by
+# ``_DEFERRED_LOCK``.
+_DEFERRED_RENEWALS: set[str] = set()
+_RENEWAL_DEFERRALS: dict[str, "_Deferral"] = {}
+_DEFERRED_LOCK = threading.Lock()
+# Repeated deferrals back off exponentially (monotonic seconds) so a lock
+# that stays busy costs at most one attempt per back-off step.
+_DEFER_BASE_S = 30.0
+_DEFER_MAX_S = 3600.0
+ENROLL_BUSY_REASON = "identity directory busy: another enrolment, renewal or unenrol is running"
 
 # delete_identity()'s pattern-glob sweep: the historical fixed names plus
 # every versioned basename _commit_renewed_files can ever produce
@@ -170,6 +212,13 @@ class Identity:
     POST roughly every restart. Defaults to ``None`` so every existing
     construction of this dataclass keeps working unchanged.
     """
+    installation_id: str | None = None
+    """Server-assigned installation id, stable across renewals; ``None`` if absent.
+
+    Written by enrolment and pairing when the server sends one, carried
+    forward unchanged by every renewal (never taken from a renew response),
+    and ``None`` for a legacy identity or an invalid stored value.
+    """
 
     @property
     def robot(self) -> str:
@@ -209,6 +258,21 @@ def _atomic_write(target: pathlib.Path, data: bytes, *, mode: int | None = None)
         tmp.unlink(missing_ok=True)
 
 
+def enrollment_lock(directory: pathlib.Path, timeout: float | None = None) -> object:
+    """Return the identity directory's enrolment commit lock (see ``ENROLL_LOCK_NAME``).
+
+    Creates ``directory`` (mode 0700) if needed. Callers hold it across the
+    ``is_enrolled`` re-check and every identity write, so the first
+    enrolment to commit wins and any other refuses instead of overwriting.
+    """
+    directory = pathlib.Path(directory)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return FileLock(
+        str(directory / ENROLL_LOCK_NAME),
+        timeout=_ENROLL_LOCK_TIMEOUT_S if timeout is None else timeout,
+    )
+
+
 def generate_key_and_csr(common_name: str = "robot") -> tuple[bytes, bytes]:
     """Generate an EC (SECP256R1) private key and a CSR for it.
 
@@ -237,6 +301,25 @@ def generate_key_and_csr(common_name: str = "robot") -> tuple[bytes, bytes]:
     return private_key_pem, csr_pem
 
 
+def _validate_enroll_payload(status: int, payload: dict, private_key_pem: bytes) -> None:
+    """Reject a 200 enrol response that must not be committed (see ``enroll()``)."""
+    missing = [field for field in _REQUIRED_RESPONSE_FIELDS if field not in payload]
+    if missing:
+        raise EnrollmentError(status, f"malformed response: missing {missing}")
+
+    # A certificate issued for some other CSR would commit a complete-looking
+    # identity (is_enrolled accepts it, so retries stop) that can never pass
+    # mTLS. Reject it before anything touches disk.
+    cert_pem = payload["cert_pem"]
+    if not isinstance(cert_pem, str) or not _cert_matches_key(cert_pem, private_key_pem):
+        raise EnrollmentError(
+            status, "malformed response: certificate does not match the generated key"
+        )
+    installation_id = payload.get("installation_id")
+    if installation_id is not None and not valid_installation_id(installation_id):
+        raise EnrollmentError(status, "malformed response: invalid installation_id")
+
+
 def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
     """Enroll this robot: keygen, POST the CSR, store the returned identity.
 
@@ -262,11 +345,32 @@ def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
             ``enroll_url`` that fails the scheme gate (status 0, reason
             "insecure enroll_url" -- see ``_url_passes_scheme_gate``: a
             nonlocal ``http://`` URL without ``FLEET_DEV_INSECURE`` would
-            send the one-time token in cleartext).
+            send the one-time token in cleartext). Also a 200 whose
+            ``cert_pem`` does not match the generated key, and status 0
+            "already enrolled" when the directory is already enrolled
+            (checked under ``enrollment_lock`` before the token is sent;
+            nothing is overwritten), or status 0 "identity directory busy"
+            when that lock is not acquired in time.
 
     """
     _validate_enroll_url(enroll_url)
+    directory = pathlib.Path(directory)
+    try:
+        # Held across the POST: the enrolled check, the one-time token's use
+        # and the commit are one step, so a concurrent enrolment (first-boot
+        # token or the pairing CLI) makes this refuse BEFORE the token is
+        # sent rather than burning it on a response that cannot be committed.
+        with enrollment_lock(directory):
+            if is_enrolled(directory):
+                raise EnrollmentError(0, "already enrolled; run unenroll_fleet_identity first")
+            payload, private_key_pem = _request_enrollment(token, enroll_url)
+            return _commit_enrollment(directory, enroll_url, payload, private_key_pem)
+    except LockTimeout as exc:
+        raise EnrollmentError(0, ENROLL_BUSY_REASON) from exc
 
+
+def _request_enrollment(token: str, enroll_url: str) -> tuple[dict, bytes]:
+    """Keygen, POST the CSR with the token, and return the validated (payload, key PEM)."""
     private_key_pem, csr_pem = generate_key_and_csr()
 
     body = json.dumps({"token": token, "csr_pem": csr_pem.decode()}).encode()
@@ -307,11 +411,14 @@ def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
     if not isinstance(payload, dict):
         raise EnrollmentError(status, "malformed response: not a JSON object")
 
-    missing = [field for field in _REQUIRED_RESPONSE_FIELDS if field not in payload]
-    if missing:
-        raise EnrollmentError(status, f"malformed response: missing {missing}")
+    _validate_enroll_payload(status, payload, private_key_pem)
+    return payload, private_key_pem
 
-    directory = pathlib.Path(directory)
+
+def _commit_enrollment(
+    directory: pathlib.Path, enroll_url: str, payload: dict, private_key_pem: bytes
+) -> Identity:
+    """Write ``enroll()``'s key, certs and identity.yaml; caller holds ``enrollment_lock``."""
     key_path = directory / "robot.key"
     cert_path = directory / "robot.crt"
     ca_path = directory / "ca.crt"
@@ -347,6 +454,9 @@ def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
     }
     if renew_url is not None:
         doc["renew_url"] = renew_url
+    installation_id = payload.get("installation_id")
+    if installation_id is not None:
+        doc["installation_id"] = installation_id
     _atomic_write(identity_path, yaml.safe_dump(doc).encode())
 
     return Identity(
@@ -359,6 +469,7 @@ def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
         cert_path=cert_path,
         ca_path=ca_path,
         renew_url=renew_url,
+        installation_id=installation_id,
     )
 
 
@@ -419,9 +530,13 @@ def load_identity(directory: pathlib.Path) -> Identity:
     identity_path = directory / "identity.yaml"
 
     try:
-        text = identity_path.read_text()
+        text = identity_path.read_text(encoding="utf-8")
     except OSError as exc:
         raise FleetNotEnrolledError(f"no identity at {directory}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        # Corrupt bytes are "not enrolled", like unparsable YAML -- never a
+        # raw decode error escaping is_enrolled() and aborting startup.
+        raise FleetNotEnrolledError(f"corrupt identity.yaml at {identity_path}: {exc}") from exc
 
     try:
         data = yaml.safe_load(text)
@@ -476,6 +591,9 @@ def load_identity(directory: pathlib.Path) -> Identity:
     for path in (key_path, cert_path, ca_path):
         if not path.is_file():
             raise FleetNotEnrolledError(f"missing identity file: {path}")
+    installation_id = data.get("installation_id")
+    if not valid_installation_id(installation_id):
+        installation_id = None  # legacy or invalid: callers treat ownership as unknown
 
     return Identity(
         tenant=tenant,
@@ -488,6 +606,7 @@ def load_identity(directory: pathlib.Path) -> Identity:
         ca_path=ca_path,
         renew_url=renew_url,
         last_renewal_attempt_at=last_renewal_attempt_at,
+        installation_id=installation_id,
     )
 
 
@@ -542,7 +661,10 @@ def delete_identity(directory: pathlib.Path) -> list[str]:
        exists), is unlinked (``missing_ok=True``); then ``directory.rmdir()``
        is attempted, best-effort (``OSError`` -- e.g. "not empty", because a
        skipped symlink or an unrelated file is still in there, or the
-       directory never existed at all -- is swallowed).
+       directory never existed at all -- is swallowed). Steps 1-4 run under
+       ``enrollment_lock``, whose ``.enroll.lock`` file is never removed, so
+       once anything has enrolled in ``directory`` the directory itself
+       stays behind (holding only that lock file) after a delete.
 
     Never uses ``shutil.rmtree``: only paths derived from steps 2 and 3
     above are ever touched.
@@ -558,21 +680,39 @@ def delete_identity(directory: pathlib.Path) -> list[str]:
     Raises:
         ValueError: a pointer field in a parsable identity.yaml resolves
             outside ``directory``. Nothing is deleted when this is raised.
+        ValueError: ``ENROLL_BUSY_REASON`` when the enrolment lock is not
+            acquired in time (an enrolment, renewal or another unenrol is
+            running). Nothing is deleted when this is raised.
 
     """
     directory = pathlib.Path(directory).resolve()
     identity_path = directory / "identity.yaml"
-    identity_yaml_exists = identity_path.is_file()
 
     to_delete: dict[str, pathlib.Path] = {}
-    if identity_yaml_exists:
-        to_delete.update(_delete_identity_pointer_set(directory))
-    to_delete.update(_delete_identity_pattern_set(directory))
-    if identity_yaml_exists:
-        to_delete["identity.yaml"] = identity_path
-
-    for path in to_delete.values():
-        path.unlink(missing_ok=True)
+    if directory.is_dir():
+        # Discover AND unlink under the enrolment lock, so a delete never acts
+        # on a file list taken while an enrolment commit was half written.
+        # The lock file itself is left in place: unlinking a lock another
+        # process may hold would let a third process lock a fresh inode and
+        # break mutual exclusion.
+        try:
+            lock = enrollment_lock(directory)
+            lock.acquire()
+        except LockTimeout as exc:
+            raise ValueError(ENROLL_BUSY_REASON) from exc
+        try:
+            identity_yaml_exists = identity_path.is_file()
+            if identity_yaml_exists:
+                to_delete.update(_delete_identity_pointer_set(directory))
+            to_delete.update(_delete_identity_pattern_set(directory))
+            if identity_yaml_exists:
+                to_delete["identity.yaml"] = identity_path
+            for path in to_delete.values():
+                path.unlink(missing_ok=True)
+            # A pending renewal's private key must not outlive the identity.
+            _forget_renewal_state(directory)
+        finally:
+            lock.release()
     try:
         directory.rmdir()
     except OSError:
@@ -598,6 +738,8 @@ def _delete_identity_pointer_set(directory: pathlib.Path) -> dict[str, pathlib.P
     for path in (identity.key_path, identity.cert_path, identity.ca_path):
         if not path.resolve().is_relative_to(directory):
             raise ValueError(f"identity file escapes {directory}: {path}")
+        if path.resolve() == (directory / ENROLL_LOCK_NAME).resolve():
+            continue  # a hand-edited pointer must never unlink the held lock
         found[path.name] = path
     return found
 
@@ -718,26 +860,163 @@ def _write_identity_yaml(  # noqa: PLR0913 -- one field per identity.yaml key; s
     }
     if renew_url is not None:
         doc["renew_url"] = renew_url
+    # Carried forward from the CURRENT identity, never from a renew response:
+    # the installation id is the stable owner id across certificate rotation.
+    if identity.installation_id is not None:
+        doc["installation_id"] = identity.installation_id
     _atomic_write(directory / "identity.yaml", yaml.safe_dump(doc).encode())
 
 
-def _record_renewal_attempt(identity: Identity, attempt_at: float) -> None:
+def _record_renewal_attempt(identity: Identity, attempt_at: float, baseline: tuple | None) -> None:
     """Persist ``last_renewal_attempt_at``; pointer and ``expires_at`` unchanged (a failed attempt).
 
     Passes ``identity``'s CURRENT file basenames straight through -- a
     failed attempt never moves the pointer, so this can't be the thing that
     turns a matched pair into a mismatched one (see ``renew()``'s
     docstring).
+
+    Runs under ``enrollment_lock`` and writes nothing unless the on-disk
+    identity still matches ``baseline`` (see ``_is_current_identity``), so it
+    can never resurrect or overwrite an identity removed or replaced
+    meanwhile. A busy lock skips the record (logged); the next tick retries.
     """
-    _write_identity_yaml(
-        identity,
-        expires_at=identity.expires_at,
-        last_renewal_attempt_at=attempt_at,
-        key_file=identity.key_path.name,
-        cert_file=identity.cert_path.name,
-        ca_file=identity.ca_path.name,
-        renew_url=identity.renew_url,
-    )
+    try:
+        lock = enrollment_lock(identity.key_path.parent, timeout=_RENEWAL_LOCK_TIMEOUT_S)
+        lock.acquire()
+    except LockTimeout:
+        logging.getLogger(__name__).info("Renewal attempt not recorded: identity directory busy")
+        _mark_renewal_deferred(identity)
+        return
+    try:
+        if not _is_current_identity(identity, baseline):
+            return
+        _write_identity_yaml(
+            identity,
+            expires_at=identity.expires_at,
+            last_renewal_attempt_at=attempt_at,
+            key_file=identity.key_path.name,
+            cert_file=identity.cert_path.name,
+            ca_file=identity.ca_path.name,
+            renew_url=identity.renew_url,
+        )
+    finally:
+        lock.release()
+
+
+@dataclasses.dataclass
+class _Deferral:
+    """Back-off and pending-commit state for one identity directory's renewal."""
+
+    count: int = 0
+    next_try_at: float = 0.0  # time.monotonic()
+    # (baseline fingerprint, new key PEM, validated renew payload) for a
+    # certificate the server already issued but the commit was deferred.
+    pending: tuple | None = None
+
+
+def _mark_renewal_deferred(identity: Identity, pending: tuple | None = None) -> None:
+    """Flag a busy-lock deferral, step the back-off, and keep any issued cert pending."""
+    key = str(identity.key_path.parent)
+    with _DEFERRED_LOCK:
+        _DEFERRED_RENEWALS.add(key)
+        state = _RENEWAL_DEFERRALS.setdefault(key, _Deferral())
+        state.count += 1
+        delay = min(_DEFER_BASE_S * 2 ** (state.count - 1), _DEFER_MAX_S)
+        state.next_try_at = time.monotonic() + delay
+        if pending is not None:
+            state.pending = pending
+
+
+def _clear_renewal_deferral(key: str) -> None:
+    with _DEFERRED_LOCK:
+        _RENEWAL_DEFERRALS.pop(key, None)
+
+
+def _forget_renewal_state(directory: pathlib.Path) -> None:
+    """Drop in-memory renewal state (back-off and any pending key/cert) for ``directory``."""
+    target = pathlib.Path(directory).resolve()
+    with _DEFERRED_LOCK:
+        for key in [k for k in _RENEWAL_DEFERRALS if pathlib.Path(k).resolve() == target]:
+            del _RENEWAL_DEFERRALS[key]
+        for key in [k for k in _DEFERRED_RENEWALS if pathlib.Path(k).resolve() == target]:
+            _DEFERRED_RENEWALS.discard(key)
+
+
+def _deferral_flagged(key: str) -> bool:
+    with _DEFERRED_LOCK:
+        return key in _DEFERRED_RENEWALS
+
+
+def renewal_deferred(identity: Identity) -> bool:
+    """Return (and clear) whether the last ``renew(identity)`` was deferred on a busy lock.
+
+    ``renew()`` returns ``None`` both for a failed attempt and for one it
+    deferred because ``.enroll.lock`` was busy (an enrolment, unenrol or
+    pairing commit was running). Only a failure should start the daily
+    back-off; a deferral should be retried on the next heartbeat tick.
+    """
+    key = str(identity.key_path.parent)
+    with _DEFERRED_LOCK:
+        if key in _DEFERRED_RENEWALS:
+            _DEFERRED_RENEWALS.discard(key)
+            return True
+        return False
+
+
+def _identity_fingerprint(identity: Identity) -> tuple | None:
+    """Return (key path, cert path, cert SHA-256, installation_id) for ``identity``, or None.
+
+    Taken from the files ``identity`` points at when a renewal starts. A
+    re-enrolment writes the same ``robot.key``/``robot.crt`` paths, so the
+    pointer alone cannot tell the identities apart; the certificate bytes
+    and installation id can.
+    """
+    try:
+        cert_digest = hashlib.sha256(identity.cert_path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    return (identity.key_path, identity.cert_path, cert_digest, identity.installation_id)
+
+
+def _is_current_identity(identity: Identity, baseline: tuple | None) -> bool:
+    """Return whether the identity on disk is still the one ``baseline`` captured."""
+    if baseline is None:
+        return False
+    try:
+        on_disk = load_identity(identity.key_path.parent)
+    except FleetNotEnrolledError:
+        return False
+    return _identity_fingerprint(on_disk) == baseline
+
+
+def _commit_renewed_files_locked(
+    identity: Identity, new_key_pem: bytes, payload: dict, now: float, baseline: tuple | None
+) -> Identity | None:
+    """``_commit_renewed_files`` under ``enrollment_lock``; ``None`` if superseded.
+
+    Serialises the renewal commit with ``delete_identity`` (and any other
+    enrolment commit): if the identity was deleted or replaced while the
+    renew request was in flight, nothing is written.
+    """
+    try:
+        lock = enrollment_lock(identity.key_path.parent, timeout=_RENEWAL_LOCK_TIMEOUT_S)
+        lock.acquire()
+    except LockTimeout:
+        logging.getLogger(__name__).info(
+            "Renewal commit deferred: identity directory busy; the issued certificate is kept "
+            "and committed on a later tick if the identity is unchanged"
+        )
+        _mark_renewal_deferred(identity, pending=(baseline, new_key_pem, payload))
+        return None
+    try:
+        if not _is_current_identity(identity, baseline):
+            logging.getLogger(__name__).warning(
+                "Renewal response discarded: the identity changed or was removed meanwhile"
+            )
+            return None
+        return _commit_renewed_files(identity, new_key_pem, payload, now)
+    finally:
+        lock.release()
 
 
 def _commit_renewed_files(
@@ -845,22 +1124,33 @@ def _cert_matches_key(cert_pem: str, key_pem: bytes) -> bool:
     """
     from cryptography import x509
     from cryptography.exceptions import UnsupportedAlgorithm
-    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        PublicFormat,
+        load_pem_private_key,
+    )
+
+    def _spki(public_key: object) -> bytes:
+        return public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)  # type: ignore[attr-defined]
 
     try:
         cert = x509.load_pem_x509_certificate(cert_pem.encode())
         private_key = load_pem_private_key(key_pem, password=None)
-        cert_public_numbers = cert.public_key().public_numbers()
-        key_public_numbers = private_key.public_key().public_numbers()
+        # SPKI bytes, not public_numbers(): Ed25519/X25519 keys have no
+        # public_numbers(), and must read as a mismatch, not raise.
+        return _spki(cert.public_key()) == _spki(private_key.public_key())
     except (ValueError, TypeError, UnsupportedAlgorithm):
         return False
-    return cert_public_numbers == key_public_numbers
 
 
 def _renew_inner(  # noqa: PLR0911 -- one early return per distinct failure branch, each logged/recorded differently
-    identity: Identity, now: float, logger: logging.Logger
+    identity: Identity, now: float, logger: logging.Logger, baseline: tuple | None
 ) -> Identity | None:
-    """Attempt the actual renewal; ``renew()`` wraps this in a catch-all safety net."""
+    """Attempt the actual renewal; ``renew()`` wraps this in a catch-all safety net.
+
+    ``baseline`` is ``_identity_fingerprint(identity)`` taken when the
+    renewal started; every write checks the on-disk identity still matches it.
+    """
     # renew_url, when the enroll response carried one, else fall back to
     # enroll_url (today's behavior) -- see the module docstring: enroll and
     # renew commonly live on different hosts (enroll: path-routed HTTPS;
@@ -869,7 +1159,7 @@ def _renew_inner(  # noqa: PLR0911 -- one early return per distinct failure bran
     target_base = identity.renew_url or identity.enroll_url
     if not target_base.startswith(("https://", "http://")):
         logger.warning("renewal skipped: renew target is not http(s): %s", target_base)
-        _record_renewal_attempt(identity, now)
+        _record_renewal_attempt(identity, now, baseline)
         return None
     # Same scheme gate as enroll() (Codex review), applied here at USE time
     # since the renew target is read from stored/on-disk state rather than
@@ -880,7 +1170,7 @@ def _renew_inner(  # noqa: PLR0911 -- one early return per distinct failure bran
     # None returned.
     if not _url_passes_scheme_gate(target_base):
         logger.warning("renewal skipped: insecure renew target: %s", target_base)
-        _record_renewal_attempt(identity, now)
+        _record_renewal_attempt(identity, now, baseline)
         return None
 
     new_key_pem, new_csr_pem = generate_key_and_csr(common_name=identity.robot_id)
@@ -908,27 +1198,27 @@ def _renew_inner(  # noqa: PLR0911 -- one early return per distinct failure bran
             logger.info("renewal not offered by server yet (status %d): %s", status, snippet)
         else:
             logger.warning("renewal request failed (status %d): %s", status, snippet)
-        _record_renewal_attempt(identity, now)
+        _record_renewal_attempt(identity, now, baseline)
         return None
     except urllib.error.URLError as exc:
         logger.warning("renewal request failed: %s", exc.reason)
-        _record_renewal_attempt(identity, now)
+        _record_renewal_attempt(identity, now, baseline)
         return None
 
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         logger.warning("renewal response malformed: %s", exc)
-        _record_renewal_attempt(identity, now)
+        _record_renewal_attempt(identity, now, baseline)
         return None
     if not isinstance(payload, dict):
         logger.warning("renewal response malformed: not a JSON object")
-        _record_renewal_attempt(identity, now)
+        _record_renewal_attempt(identity, now, baseline)
         return None
     missing = [field for field in ("cert_pem", "expires_at") if field not in payload]
     if missing:
         logger.warning("renewal response missing fields: %s", missing)
-        _record_renewal_attempt(identity, now)
+        _record_renewal_attempt(identity, now, baseline)
         return None
 
     # The server is trusted to sign whatever CSR it was handed, but never
@@ -941,10 +1231,10 @@ def _renew_inner(  # noqa: PLR0911 -- one early return per distinct failure bran
     # no commit, old identity untouched, next daily attempt retries.
     if not _cert_matches_key(payload["cert_pem"], new_key_pem):
         logger.warning("renewal response cert_pem does not match this renewal's private key")
-        _record_renewal_attempt(identity, now)
+        _record_renewal_attempt(identity, now, baseline)
         return None
 
-    return _commit_renewed_files(identity, new_key_pem, payload, now)
+    return _commit_renewed_files_locked(identity, new_key_pem, payload, now, baseline)
 
 
 def renew(identity: Identity) -> Identity | None:
@@ -1007,12 +1297,37 @@ def renew(identity: Identity) -> Identity | None:
     """
     logger = logging.getLogger(__name__)
     now = time.time()
+    baseline: tuple | None = None
+    renewal_deferred(identity)  # clear a stale flag from an earlier call
+    key = str(identity.key_path.parent)
+    with _DEFERRED_LOCK:
+        state = _RENEWAL_DEFERRALS.get(key)
+        if state is not None and time.monotonic() < state.next_try_at:
+            # Still backing off after a busy-lock deferral: no POST, no lock.
+            _DEFERRED_RENEWALS.add(key)
+            return None
     try:
-        return _renew_inner(identity, now, logger)
+        baseline = _identity_fingerprint(identity)
+        result = None
+        if state is not None and state.pending is not None and state.pending[0] == baseline:
+            # A certificate the server already issued, held back by a busy
+            # lock: commit it now (no new POST) if the identity is unchanged.
+            _, new_key_pem, payload = state.pending
+            result = _commit_renewed_files_locked(identity, new_key_pem, payload, now, baseline)
+        else:
+            if state is not None:
+                # Drop a pending cert for a changed identity, but keep the
+                # back-off count so repeated deferrals keep doubling.
+                with _DEFERRED_LOCK:
+                    state.pending = None
+            result = _renew_inner(identity, now, logger, baseline)
+        if not _deferral_flagged(key):
+            _clear_renewal_deferral(key)
+        return result
     except Exception as exc:  # renew() must never raise -- see docstring
         logger.warning("renewal failed unexpectedly: %s", exc, exc_info=True)
         try:
-            _record_renewal_attempt(identity, now)
+            _record_renewal_attempt(identity, now, baseline)
         except Exception:  # best-effort; must not mask the original failure
             logger.warning("failed to record renewal attempt after unexpected error", exc_info=True)
         return None
@@ -1053,9 +1368,9 @@ def maybe_enroll_on_first_boot() -> None:
     if not token or not url:
         return
     directory = settings.FLEET_IDENTITY_DIRECTORY
-    if is_enrolled(directory):
-        return
     try:
+        if is_enrolled(directory):
+            return
         result = enroll(token, url, pathlib.Path(directory))
     except Exception as exc:
         logger.error("First-boot fleet enrollment failed: %s", exc)
