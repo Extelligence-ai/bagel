@@ -34,4 +34,4 @@ Defined in `bagel_mcp/settings.py`; set via the container environment or `.env`.
 | `FLEET_DEV_INSECURE` | false | Dev-only escape hatch: allows an unencrypted `mqtt://` fleet broker when the host resolves to loopback/private. Production stays `mqtts://` with an enrolled identity |
 | `FLEET_ENROLL_TOKEN` | unset | One-time enrollment token for first-boot fleet enrollment. Consumed at first boot, never persisted |
 | `FLEET_ENROLL_URL` | unset | Enrollment server base URL, paired with `FLEET_ENROLL_TOKEN`, used for first-boot enrollment and identity renewal |
-| `BAGEL_FLEET` (build arg) | true | Compose build arg; `false` omits the MQTT client from the iot/ros2 images entirely |
+| `BAGEL_FLEET` (build arg) | true | Compose build arg; `false` omits the `fleet` extra. The ros2 images then have no MQTT client and the fleet gate refuses with `FleetNotInstalledError`; the iot image keeps its MQTT client (iot extra) and `cryptography` (upload extra), so fleet stays available there. Use `FLEET_ENABLED=0` to switch fleet off at runtime |

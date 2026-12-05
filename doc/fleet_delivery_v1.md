@@ -95,6 +95,32 @@ This is local development work, not a published version or production rollout.
 Capture contents still remain local; ROS2 hardware acceptance and a supported
 production install/recovery path remain open.
 
+## Known limitations
+
+- **Delayed packets versus a source clock reset.** When a topic's timestamps
+  fall more than the ring horizon (the largest `pre_seconds + post_seconds`
+  among its rules, plus 5 s) behind the newest sample, the event engine waits
+  for the next sample. If that sample is also far behind and does not run
+  backward, the engine treats it as a clock reset: pending events flush with
+  the data buffered so far and the topic restarts on the new clock. Two or
+  more delayed packets in a row (for example a backlog flushed after a link
+  drop) look identical, because samples carry only their source timestamp,
+  not their arrival time. They also end pending captures early. A single
+  late packet is dropped without side effects, and a predicate that stays
+  true does not fire again across the restart.
+- **Selftest versus a resuming live service.** The selftest refuses to start
+  while a live session is connected, watches for one throughout the run, and
+  checks the watch immediately before publishing its fixture schema. A live
+  service that publishes in the moment between that check and the publish can
+  still have its schema replaced until it republishes. Closing this gap over
+  MQTT would need the live service to cooperate. Pause the fleet service
+  before running the selftest.
+- **Spool partial writes.** A spool append that raises after part of its line
+  reached disk is not rolled back. The event emitter retries a failed append
+  for an event that has not been delivered, as the router and heartbeat paths
+  do, so a write that failed partway can leave a torn line before the retried
+  record. Only a torn final line is tolerated on recovery.
+
 ## Package layout and transport
 
 The receiver lives in `bagel_mcp.sink.publish.delivery`; start its supervisor
