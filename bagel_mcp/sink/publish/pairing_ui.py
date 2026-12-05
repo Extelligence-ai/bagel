@@ -26,7 +26,7 @@ from bagel_mcp.sink.publish import (
 
 log = logging.getLogger(__name__)
 # Fleet-supplied, non-secret labels shown so the user can spot a link for
-# someone else's workspace. Matcha may add these to `awaiting_confirmation`;
+# someone else's workspace. The fleet service may add these to `awaiting_confirmation`;
 # `tenant`/`asset_id` arrive with `issued`.
 DISPLAY_FIELDS = ("workspace_name", "asset_name", "tenant", "asset_id")
 
