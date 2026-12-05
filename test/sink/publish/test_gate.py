@@ -39,9 +39,9 @@ def test_missing_paho_raises_typed_error(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_missing_cryptography_raises_typed_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """PR #326 review: an iot image built with BAGEL_FLEET=false has paho
-    (from the iot extra) but not cryptography, which identity, pairing and
-    uploads need. The gate must close there, not only when paho is absent."""
+    """PR #326 review: a pip install with only the iot extra has paho but
+    not cryptography, which identity, pairing and uploads need. The gate
+    must close there, not only when paho is absent."""
     monkeypatch.setattr(settings, "FLEET_ENABLED", True)
     real_import = builtins.__import__
 

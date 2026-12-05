@@ -50,9 +50,10 @@ def require_fleet() -> None:
     """Check the kill switch, then that the whole ``fleet`` extra is importable.
 
     Both halves of the extra are checked, not just the MQTT client: the iot
-    extra also ships ``paho``, so an iot image built with ``BAGEL_FLEET=false``
-    has paho but not ``cryptography``, which identity, pairing and uploads
-    need. Checking paho alone opened the gate there and failed later.
+    extra also ships ``paho``, so a pip install with only the iot extra has
+    paho but not ``cryptography``, which identity, pairing and uploads need.
+    Checking paho alone opened the gate there and failed later. (The Docker
+    images all install the upload extra, which brings cryptography.)
 
     Raises:
         FleetDisabledError: if ``settings.FLEET_ENABLED`` is false.

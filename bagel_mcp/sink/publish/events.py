@@ -26,6 +26,7 @@ at module scope. Never `paho`/`cryptography` here -- see
 
 import json
 import logging
+import pathlib
 import threading
 import time
 import uuid
@@ -117,9 +118,14 @@ class _UnspooledFiring:
     firing: Firing  # window already dropped: the artifact was written, only the count is needed
     samples: int
     event_id: str
-    artifact_uri: str | None
+    artifact_path: pathlib.Path | None
     artifact_error: str | None
     failed: bool = False
+
+    def drop_artifact(self) -> None:
+        """Remove the stored artifact of an event that will never be delivered."""
+        if self.artifact_path is not None:
+            self.artifact_path.unlink(missing_ok=True)
 
 
 class _RuleState:
@@ -207,12 +213,15 @@ class EventEngine:
         Clamping a reset would freeze the trigger's time at the old maximum
         until the source caught back up, stalling every later edge on the
         topic. So such a sample is held, not evaluated: if the NEXT sample
-        is also far behind and close to it, the clock really reset -- the
-        topic restarts in the new time base (pending edges flush against the
-        old ring first, then the ring and triggers start fresh,
+        is also far behind and does not run backward from it (however far
+        apart they are, so sparse topics confirm too), the clock reset --
+        the topic restarts in the new time base (pending edges flush against
+        the old ring first, then the ring and triggers start fresh,
         `_reset_topic`) and both samples are replayed into it. Otherwise the
         held sample was a straggler older than every window and is dropped,
-        leaving pending edges and predicate state untouched.
+        leaving pending edges and predicate state untouched. Two consecutive
+        delayed packets look exactly like a reset; the carried-over predicate
+        state at least keeps a predicate that stayed true from re-firing.
 
         Time-based ring pruning runs AFTER the rules have released and
         sliced their windows: on a sparse topic the releasing sample can
@@ -229,7 +238,7 @@ class EventEngine:
             if candidate is not None:
                 logger.debug("events: dropped a straggler on '%s' at t=%s", topic, candidate[0])
             return self._offer_sample(topic, t, msg)
-        if candidate is None or abs(t - candidate[0]) > retain:
+        if candidate is None or t < candidate[0]:
             self._reset_candidates[topic] = (t, msg)
             return []
         firings = self._reset_topic(topic, last_seen - candidate[0])
@@ -307,9 +316,12 @@ class EventEngine:
         for rule in self._rules_by_topic[topic]:
             firings.extend(self._flush_rule(rule))
             state = self._states[rule.name]
+            previous_hit = state.trigger._previous_hit
             state.trigger = live.LiveEventTrigger(
                 forward_seconds=rule.post_seconds, debounce_seconds=rule.debounce_seconds
             )
+            # A predicate that is still true is not a new rising edge.
+            state.trigger._previous_hit = previous_hit
             state.fired_at = deque(at - regression for at in state.fired_at)
         self._rings[topic].clear()
         self._ring_bytes[topic] = 0
@@ -335,22 +347,26 @@ class EventEngine:
         ring = self._rings[topic]
         ring.append((t, msg, approx_bytes))
         self._ring_bytes[topic] += approx_bytes
+        # Size caps apply before any window is sliced; only the time-based
+        # prune waits until after release (see `offer`).
+        self._prune_ring_size(topic)
 
     def _prune_ring(self, topic: str, latest_t: float) -> None:
         ring = self._rings[topic]
         retain = self._retain_seconds[topic]
         cutoff = latest_t - retain
-
-        def _pop_oldest() -> None:
+        while ring and ring[0][0] < cutoff:
             _, _, sample_bytes = ring.popleft()
             self._ring_bytes[topic] -= sample_bytes
+        self._prune_ring_size(topic)
 
-        while ring and ring[0][0] < cutoff:
-            _pop_oldest()
-        while len(ring) > self._ring_max_samples:
-            _pop_oldest()
-        while ring and self._ring_bytes[topic] > self._ring_max_bytes:
-            _pop_oldest()
+    def _prune_ring_size(self, topic: str) -> None:
+        ring = self._rings[topic]
+        while ring and (
+            len(ring) > self._ring_max_samples or self._ring_bytes[topic] > self._ring_max_bytes
+        ):
+            _, _, sample_bytes = ring.popleft()
+            self._ring_bytes[topic] -= sample_bytes
 
     def _safe_evaluate(self, rule: EventRule, state: _RuleState, topic: str, msg: dict) -> bool:
         struct = self._structs[topic]
@@ -578,7 +594,7 @@ class EventEmitter(threading.Thread):
         exception -- becomes `summary.artifact_error`, never a dropped event.
         """
         event_id = str(uuid.uuid4())
-        uri: str | None = None
+        artifact_path: pathlib.Path | None = None
         artifact_error: str | None = None
         rule = firing.rule
         if rule.artifact == "mcap" and self._artifact_store is not None:
@@ -594,9 +610,9 @@ class EventEmitter(threading.Thread):
                 if path is None:
                     artifact_error = "artifact byte budget exceeded"
                 else:
-                    uri = path.as_uri()
+                    artifact_path = path
         held = _UnspooledFiring(
-            replace(firing, window=[]), len(firing.window), event_id, uri, artifact_error
+            replace(firing, window=[]), len(firing.window), event_id, artifact_path, artifact_error
         )
         if self._unspooled and self._unspooled[0].failed:
             # Queued behind a failing append: it is stalled too, so count it.
@@ -605,6 +621,7 @@ class EventEmitter(threading.Thread):
         self._unspooled.append(held)
         if len(self._unspooled) > MAX_UNSPOOLED_FIRINGS:
             dropped = self._unspooled.popleft()
+            dropped.drop_artifact()
             logger.error(
                 "events[%s]: dropping an unspooled event after %d pending append retries",
                 dropped.firing.rule.name,
@@ -623,23 +640,36 @@ class EventEmitter(threading.Thread):
         exception (a payload that can never be built) drops that one event,
         as before, so it cannot block every later one.
 
-        The suppressed count is read when the envelope is appended, not when
-        the Firing was released: two Firings of one rule held across an
-        outage would otherwise both report, and both ack, the same count.
+        The suppressed count reported is the one seen at release, capped by
+        what is still unacknowledged when the envelope is appended: two
+        Firings of one rule held across an outage would otherwise both
+        report, and both ack, the same suppressed edges.
+
+        An artifact evicted while its event was held is reported as an
+        `artifact_error` instead of a URI that no longer resolves.
         """
         while self._unspooled:
             item = self._unspooled[0]
             rule_name = item.firing.rule.name
-            suppressed = self._engine.suppressed_pending(rule_name)
+            suppressed = min(item.firing.suppressed, self._engine.suppressed_pending(rule_name))
             firing = replace(item.firing, suppressed=suppressed)
+            uri: str | None = None
+            artifact_error = item.artifact_error
+            if item.artifact_path is not None:
+                if item.artifact_path.exists():
+                    uri = item.artifact_path.as_uri()
+                else:
+                    artifact_error = "artifact evicted before the event was delivered"
             success = self._append_to_events_lane(
-                lambda seq, item=item, firing=firing: build_event_payload(
-                    firing,
-                    seq=seq,
-                    event_id=item.event_id,
-                    artifact_uri=item.artifact_uri,
-                    artifact_error=item.artifact_error,
-                    samples=item.samples,
+                lambda seq, item=item, firing=firing, uri=uri, error=artifact_error: (
+                    build_event_payload(
+                        firing,
+                        seq=seq,
+                        event_id=item.event_id,
+                        artifact_uri=uri,
+                        artifact_error=error,
+                        samples=item.samples,
+                    )
                 ),
                 count_failure=not item.failed,
             )
@@ -652,6 +682,7 @@ class EventEmitter(threading.Thread):
                 # actually been delivered (Codex review).
                 self._engine.ack_suppressed(rule_name, suppressed)
             else:
+                item.drop_artifact()
                 logger.error("events[%s]: dropping an event that cannot be spooled", rule_name)
 
     def _emit_health(self, now: float) -> None:
@@ -799,6 +830,9 @@ class EventEmitter(threading.Thread):
                 logger.warning(
                     "events: %d event(s) could not be spooled before stop", len(self._unspooled)
                 )
+                for item in self._unspooled:
+                    item.drop_artifact()
+                self._unspooled.clear()
         except Exception as exc:
             logger.error("EventEmitter final flush failed", exc_info=True)
             self._last_error = repr(exc)

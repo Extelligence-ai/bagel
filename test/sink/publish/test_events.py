@@ -394,6 +394,28 @@ class TestSourceClockReset:
         assert engine.offer("imu", 3.0, {"accel_x": -12.0}) == []
         assert engine.counters()["suppressed"] == 1
 
+    def test_reset_on_a_sparse_topic_confirms_and_fires(self) -> None:
+        """Review round 2: a 0.1 Hz topic never has two samples within the
+        ring horizon of each other; the reset must still be confirmed."""
+        rule = _rule(pre_seconds=1.0, post_seconds=2.0)
+        engine = _engine([rule])
+        engine.offer("imu", 1000.0, {"accel_x": -1.0})
+        firings: list[events.Firing] = []
+        for t, accel in [(0.0, -1.0), (10.0, -12.0), (20.0, -1.0)]:
+            firings.extend(engine.offer("imu", t, {"accel_x": accel}))
+        assert [(f.t_event, f.t_end) for f in firings] == [(10.0, 12.0)]
+
+    def test_still_true_predicate_does_not_refire_across_a_reset(self) -> None:
+        """Review round 2: two delayed packets look like a reset; a predicate
+        that stayed true must not produce a second, false rising edge."""
+        rule = _rule()
+        engine = _engine([rule])
+        assert len(engine.offer("imu", 1000.0, {"accel_x": -12.0})) == 1
+        engine.offer("imu", 1001.0, {"accel_x": -12.0})
+        assert engine.offer("imu", 101.0, {"accel_x": -12.0}) == []
+        assert engine.offer("imu", 102.0, {"accel_x": -12.0}) == []
+        assert engine.counters()["fired"] == 1
+
     def test_single_straggler_does_not_reset_the_topic(self) -> None:
         """Review round 1: one very late packet on a live topic is not a
         clock reset. It must not flush pending edges, clear the ring, or
@@ -601,6 +623,23 @@ class TestRingBounds:
         window_times = [t for t, _ in firings[0].window]
         assert 1.0 not in window_times
         assert len(window_times) < 6  # never errors, just holds fewer samples than requested
+
+
+class TestRingCapBeforeSlice:
+    def test_oversized_sample_is_evicted_before_an_immediate_firing_slices_it(self) -> None:
+        """Review round 2: the byte cap must bound the capture even for a
+        firing released by the oversized sample itself."""
+        rule = _rule(topic="blob", predicate="blob['accel_x'] < -10")
+        engine = events.EventEngine(
+            [rule],
+            {"blob": BLOB_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=1000,
+            ring_max_bytes=200,
+        )
+        firings = engine.offer("blob", 1.0, {"accel_x": -12.0, "note": "x" * 1000})
+        assert len(firings) == 1
+        assert firings[0].window == []
 
 
 class TestPredicateRuntimeError:
@@ -997,7 +1036,8 @@ class TestEmitterStopAndFailures:
         emitter._retry_unspooled()
         payloads = [p for _, p in _events_lane(spool)]
         assert [p["t_start"] for p in payloads] == [1.0, 65.0]
-        assert [p["summary"].get("suppressed", 0) for p in payloads] == [1, 0]
+        # Each suppressed edge is reported once, on the event released after it.
+        assert [p["summary"].get("suppressed", 0) for p in payloads] == [0, 1]
         assert engine.suppressed_pending(rule.name) == 0
 
     def test_held_firing_keeps_only_its_sample_count_not_the_window(
@@ -1015,6 +1055,39 @@ class TestEmitterStopAndFailures:
         spool.append_next = real_append_next
         emitter._retry_unspooled()
         assert _events_lane(spool)[0][1]["summary"]["samples"] == 2
+
+    def test_artifact_evicted_while_held_is_reported_as_an_error(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Review round 2: the envelope must not advertise an MCAP the store
+        evicted while the event waited on the spool."""
+        store = ArtifactStore(tmp_path / "artifacts", max_bytes=10 * 1024 * 1024)
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(artifact="mcap")], artifact_store=store)
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        for firing in emitter._engine.offer("imu", 1.0, {"accel_x": -12.0}):
+            emitter._emit(firing)
+        held = emitter._unspooled[0]
+        assert held.artifact_path is not None and held.artifact_path.exists()
+        held.artifact_path.unlink()  # evicted by later writes
+
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()
+        payload = _events_lane(spool)[0][1]
+        assert "artifact" not in payload
+        assert payload["summary"]["artifact_error"] == (
+            "artifact evicted before the event was delivered"
+        )
+
+    def test_events_lost_at_stop_drop_their_artifacts(self, tmp_path: pathlib.Path) -> None:
+        store = ArtifactStore(tmp_path / "artifacts", max_bytes=10 * 1024 * 1024)
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(artifact="mcap")], artifact_store=store)
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        for firing in emitter._engine.offer("imu", 1.0, {"accel_x": -12.0}):
+            emitter._emit(firing)
+        assert store.stats()["files"] == 1
+        emitter._final_flush()
+        assert store.stats()["files"] == 0
 
     def test_unbuildable_event_is_dropped_not_retried_forever(self, tmp_path: pathlib.Path) -> None:
         """Review round 1: only spool write errors are retried; a payload

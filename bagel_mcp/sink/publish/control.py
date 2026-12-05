@@ -70,8 +70,8 @@ _control_lock = threading.Lock()
 def _fleet_installed() -> bool:
     """Whether the optional `fleet` extra (paho-mqtt and cryptography) is importable.
 
-    Mirrors `require_fleet()`: paho alone is not enough, since the iot extra
-    ships it without cryptography.
+    Mirrors `require_fleet()`: paho alone is not enough, since a pip install
+    with only the iot extra has it without cryptography.
 
     Uses `find_spec`, not an actual import: `fleet_status()` must answer
     without ever eagerly importing paho (unlike `require_fleet()`, which
