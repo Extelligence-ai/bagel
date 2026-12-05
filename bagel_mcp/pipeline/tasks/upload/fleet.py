@@ -48,23 +48,29 @@ class UploadFilesToFleet(base.UploadFilesTask):
                 )
             ):
                 continue
-            owner = capture_metadata.recorded_owner(path)
-            if owner is None or owner != current:
-                quarantined += 1
-                continue
-            # Receipt identity separates reused run names across installations.
-            receipt_key = hashlib.sha256(
-                json.dumps([owner, self._provenance["run_id"]], sort_keys=True).encode()
-            ).hexdigest()
-            root = capture_metadata.directory() / "runs"
-            root.mkdir(parents=True, exist_ok=True)
-            with (root / (receipt_key + ".lock")).open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                atomic(
-                    root / (receipt_key + ".json"),
-                    {"owner": owner, "run_id": self._provenance["run_id"]},
+            with path.open("rb") as source:
+                owner = capture_metadata.recorded_owner(path, source)
+                if owner is None or owner != current:
+                    quarantined += 1
+                    continue
+                # Receipt identity separates reused run names across installations.
+                receipt_key = hashlib.sha256(
+                    json.dumps([owner, self._provenance["run_id"]], sort_keys=True).encode()
+                ).hexdigest()
+                root = capture_metadata.directory() / "runs"
+                root.mkdir(parents=True, exist_ok=True)
+                with (root / (receipt_key + ".lock")).open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    receipt = root / (receipt_key + ".json")
+                    expected = {"owner": owner, "run_id": self._provenance["run_id"]}
+                    if receipt.exists():
+                        if json.loads(receipt.read_text()) != expected:
+                            raise ValueError("Upload run receipt ownership mismatch.")
+                    else:
+                        atomic(receipt, expected)
+                UploadClient(self._identity_directory, owner).upload(
+                    path, manifest_for(path, key, self._provenance, source), source=source
                 )
-                self._upload_file(UploadClient(self._identity_directory, owner), path, key)
             uploaded += 1
         self.quarantined = quarantined
         logging.info(

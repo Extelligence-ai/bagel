@@ -361,3 +361,55 @@ def test_pipeline_stamps_identity_from_before_capture_write(
     task.execute(0, None)
     assert task.quarantined == 1
     send.assert_not_called()
+
+
+def test_path_replacement_after_verification_cannot_change_uploaded_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity = SimpleNamespace(tenant="a", robot_id="r", installation_id="i")
+    monkeypatch.setattr(capture_metadata, "load_identity", lambda _: identity)
+    path = tmp_path / "capture.mcap"
+    path.write_bytes(b"tenant-a capture")
+    capture_metadata.stamp(path, capture_metadata.current_owner())
+    sent = []
+
+    def request(self: object, operation: str, payload: dict) -> dict:
+        if operation == "presigned":
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"tenant-b replacement")
+            replacement.replace(path)
+            return {
+                "confirmed": False,
+                "url": "https://storage.example/file",
+                "headers": {},
+                "upload_id": "one",
+            }
+        return {"confirmed": True}
+
+    def put(self: object, url: str, **kwargs: object) -> httpx.Response:
+        sent.append(kwargs["content"].read())
+        return httpx.Response(200)
+
+    monkeypatch.setattr(uploads.UploadClient, "request", request)
+    monkeypatch.setattr(httpx.Client, "put", put)
+    UploadFilesToFleet(str(path), "run", "simulation").execute(0, None)
+    assert sent == [b"tenant-a capture"]
+    assert path.read_bytes() == b"tenant-b replacement"
+
+
+def test_metadata_write_failure_keeps_local_output_and_quarantines_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity = SimpleNamespace(tenant="a", robot_id="r", installation_id="i")
+    monkeypatch.setattr(capture_metadata, "load_identity", lambda _: identity)
+    monkeypatch.setattr(capture_metadata, "_atomic_write", Mock(side_effect=OSError("read only")))
+    path = tmp_path / "local.mcap"
+    path.write_bytes(b"local output")
+    capture_metadata.stamp_outputs([path], capture_metadata.current_owner())
+    task = UploadFilesToFleet(str(path), "run", "simulation")
+    send = Mock()
+    monkeypatch.setattr(uploads.UploadClient, "upload", send)
+    task.execute(0, None)
+    assert task.quarantined == 1
+    assert path.read_bytes() == b"local output"
+    send.assert_not_called()

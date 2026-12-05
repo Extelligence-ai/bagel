@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import logging
 from pathlib import Path
+from typing import BinaryIO
 
 from bagel_mcp.settings import settings
 from bagel_mcp.sink.publish import FleetNotEnrolledError
@@ -33,12 +35,16 @@ def current_owner() -> dict | None:
     }
 
 
-def fingerprint(path: Path) -> str:
+def fingerprint(path: Path, source: BinaryIO | None = None) -> str:
     """Bind the metadata to the actual recorded bytes."""
+    if source is None:
+        with path.open("rb") as opened:
+            return fingerprint(path, opened)
+    source.seek(0)
     digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
+    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(chunk)
+    source.seek(0)
     return digest.hexdigest()
 
 
@@ -59,11 +65,11 @@ def stamp(path: Path, owner: dict | None) -> None:
     )
 
 
-def recorded_owner(path: Path) -> dict | None:
+def recorded_owner(path: Path, source: BinaryIO | None = None) -> dict | None:
     """Unstamped, changed or unknown captures remain local for reconciliation."""
     try:
         record = json.loads(metadata_path(path).read_text())
-        if record["sha256"] != fingerprint(path):
+        if record["sha256"] != fingerprint(path, source):
             return None
         owner = record["owner"]
         if not isinstance(owner, dict) or not all(
@@ -78,5 +84,11 @@ def recorded_owner(path: Path) -> dict | None:
 def stamp_outputs(paths: list[Path], owner: dict | None) -> None:
     """Stamp completed output files; unknown ownership invalidates any prior stamp."""
     for path in paths:
-        if owner is not None or metadata_path(Path(path)).exists():
-            stamp(Path(path), owner)
+        try:
+            if owner is not None or metadata_path(Path(path)).exists():
+                stamp(Path(path), owner)
+        except (OSError, ValueError):
+            logging.warning(
+                "Capture ownership metadata unavailable; "
+                "output retained locally for reconciliation."
+            )
