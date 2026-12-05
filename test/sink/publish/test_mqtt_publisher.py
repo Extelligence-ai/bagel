@@ -1,5 +1,6 @@
 """MqttPublisher unit tests over a fake paho client (no broker)."""
 
+import collections
 import importlib
 import json
 import sys
@@ -494,6 +495,44 @@ class TestBrokerAcks:
         with pytest.raises(PublishError, match="rejected"):
             p.publish_channels({"v": 1})
         assert fake["client"] is not old_client
+
+    def test_reused_mid_keeps_each_publishs_own_puback_reason(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        """A stalled reader must still get its own reason when the 16-bit mid
+        was reused (and acked) by a later publish before it looked."""
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        p._on_publish(client, None, 7, 0x87, None)  # stalled publish A: rejected
+        p._on_publish(client, None, 7, 0, None)  # later publish B, same mid: ok
+        published = FakeMsgInfo()
+        published.mid = 7
+        assert p._take_puback(p._acks[client], published) == 0x87
+        assert p._take_puback(p._acks[client], published) == 0
+        assert p._acks[client].puback == {}
+
+    def test_late_puback_after_a_timeout_is_dropped(self, fake: dict[str, FakeFleetPaho]) -> None:
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        client.next_info = FakeMsgInfo(published=False, raise_on_wait=TimeoutError("slow"))
+        with pytest.raises(PublishError, match="not acknowledged"):
+            p.publish_channels({"v": 1})
+        mid = client.next_info.mid
+        assert mid in p._acks[client].puback_abandoned
+        p._on_publish(client, None, mid, 0x87, None)  # the late PUBACK
+        assert p._acks[client].puback == {}
+        assert mid not in p._acks[client].puback_abandoned
+
+    def test_stale_suback_for_a_reused_mid_is_ignored(self, fake: dict[str, FakeFleetPaho]) -> None:
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        next_mid = client._mid + 1
+        p._acks[client].suback[next_mid] = collections.deque([[0x87]])  # old answer
+        assert p.wait_for_retained_heartbeat(timeout_s=0.05) is None
+        assert next_mid not in p._acks[client].suback
 
     def test_missing_puback_reason_fails_closed(self, fake: dict[str, FakeFleetPaho]) -> None:
         p = _publisher()

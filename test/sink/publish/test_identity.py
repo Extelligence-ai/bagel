@@ -385,7 +385,10 @@ class TestEnrollErrors:
         with pytest.raises(EnrollmentError) as excinfo:
             identity_mod.enroll(UNKNOWN_TOKEN, fake_server, directory)
         assert excinfo.value.status == 401
-        assert not directory.exists() or not any(directory.iterdir())
+        # Only the enrolment lock (taken before the POST) may exist.
+        assert not directory.exists() or [x.name for x in directory.iterdir()] == [
+            identity_mod.ENROLL_LOCK_NAME
+        ]
 
     def test_used_token_raises_410_with_no_files_written(
         self, fake_server: str, tmp_path: object
@@ -394,7 +397,10 @@ class TestEnrollErrors:
         with pytest.raises(EnrollmentError) as excinfo:
             identity_mod.enroll(USED_TOKEN, fake_server, directory)
         assert excinfo.value.status == 410
-        assert not directory.exists() or not any(directory.iterdir())
+        # Only the enrolment lock (taken before the POST) may exist.
+        assert not directory.exists() or [x.name for x in directory.iterdir()] == [
+            identity_mod.ENROLL_LOCK_NAME
+        ]
 
     def test_server_error_raises_with_status(self, fake_server: str, tmp_path: object) -> None:
         with pytest.raises(EnrollmentError) as excinfo:
@@ -912,6 +918,153 @@ class TestEnrollmentReviewFixes:
             Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
         )
         assert identity_mod._cert_matches_key(cert_pem.decode(), key_pem) is False
+
+
+class TestFinalReviewLocking:
+    """PR #329 final review: lock before the token POST, renewal vs delete, busy errors."""
+
+    def test_already_enrolled_refuses_before_sending_the_token(
+        self, fake_server: str, tmp_path: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        directory = tmp_path / "identity"
+        identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+        sent: list[str] = []
+        real_request = identity_mod._request_enrollment
+
+        def _recording(token: str, url: str) -> object:
+            sent.append(token)
+            return real_request(token, url)
+
+        monkeypatch.setattr(identity_mod, "_request_enrollment", _recording)
+        with pytest.raises(EnrollmentError, match="already enrolled"):
+            identity_mod.enroll("second-token", fake_server, directory)
+        assert sent == []
+
+    def test_race_loser_never_sends_its_token(
+        self, fake_server: str, tmp_path: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The lock is held across the POST, so a concurrent winner makes the
+        loser refuse before its one-time token leaves the robot."""
+        source = tmp_path / "source"
+        identity_mod.enroll(VALID_TOKEN, fake_server, source)
+        directory = tmp_path / "identity"
+        sent: list[str] = []
+        real_request = identity_mod._request_enrollment
+        monkeypatch.setattr(
+            identity_mod,
+            "_request_enrollment",
+            lambda token, url: (sent.append(token), real_request(token, url))[1],
+        )
+        entered = threading.Event()
+        real_lock = identity_mod.enrollment_lock
+        outcome: dict[str, object] = {}
+
+        def _signalling_lock(target: object) -> object:
+            entered.set()
+            return real_lock(target)
+
+        def _racer() -> None:
+            try:
+                identity_mod.enroll("loser-token", fake_server, directory)
+            except EnrollmentError as exc:
+                outcome["error"] = exc
+
+        with real_lock(directory), pytest.MonkeyPatch.context() as mp:
+            mp.setattr(identity_mod, "enrollment_lock", _signalling_lock)
+            racer = threading.Thread(target=_racer)
+            racer.start()
+            assert entered.wait(10)
+            racer.join(timeout=0.3)
+            assert racer.is_alive()
+            for name in ("robot.key", "robot.crt", "ca.crt", "identity.yaml"):
+                (directory / name).write_bytes((source / name).read_bytes())
+        racer.join(timeout=10)
+        assert "already enrolled" in str(outcome["error"])
+        assert sent == []
+
+    def test_renewal_after_delete_does_not_resurrect_the_identity(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    ) -> None:
+        identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-ok")
+        directory = identity.key_path.parent
+        identity_mod.delete_identity(directory)
+        assert identity_mod.renew(identity) is None
+        assert not (directory / "identity.yaml").exists()
+        assert not list(directory.glob("robot-*"))
+
+    def test_failed_renewal_after_delete_records_nothing(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    ) -> None:
+        identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-500")
+        directory = identity.key_path.parent
+        identity_mod.delete_identity(directory)
+        assert identity_mod.renew(identity) is None
+        assert not (directory / "identity.yaml").exists()
+
+    def test_renewal_commit_waits_for_a_running_delete(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    ) -> None:
+        """The renewal commit takes the same lock as delete_identity: while
+        a delete holds it the commit cannot run, and afterwards it sees the
+        identity is gone and writes nothing."""
+        identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-ok")
+        directory = identity.key_path.parent
+        outcome: dict[str, object] = {}
+        entered = threading.Event()
+        real_lock = identity_mod.enrollment_lock
+
+        def _signalling_lock(target: object) -> object:
+            entered.set()
+            return real_lock(target)
+
+        def _renewer() -> None:
+            outcome["result"] = identity_mod.renew(identity)
+
+        with real_lock(directory), pytest.MonkeyPatch.context() as mp:
+            mp.setattr(identity_mod, "enrollment_lock", _signalling_lock)
+            renewer = threading.Thread(target=_renewer)
+            renewer.start()
+            assert entered.wait(10)
+            renewer.join(timeout=0.3)
+            assert renewer.is_alive()  # commit blocked behind the "delete"
+            for name in ("identity.yaml", identity.key_path.name, identity.cert_path.name):
+                (directory / name).unlink()
+        renewer.join(timeout=10)
+        assert outcome["result"] is None
+        assert not (directory / "identity.yaml").exists()
+
+    def test_delete_identity_busy_lock_is_a_clear_error(
+        self, fake_server: str, tmp_path: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        directory = tmp_path / "identity"
+        identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+        monkeypatch.setattr(identity_mod, "_ENROLL_LOCK_TIMEOUT_S", 0.05)
+        outcome: dict[str, object] = {}
+
+        def _deleter() -> None:
+            try:
+                identity_mod.delete_identity(directory)
+            except ValueError as exc:
+                outcome["error"] = exc
+
+        with identity_mod.enrollment_lock(directory):
+            deleter = threading.Thread(target=_deleter)
+            deleter.start()
+            deleter.join(timeout=10)
+        assert "busy" in str(outcome["error"])
+        assert identity_mod.is_enrolled(directory)  # nothing deleted
+
+    def test_pointer_at_the_lock_file_never_deletes_it(
+        self, fake_server: str, tmp_path: object
+    ) -> None:
+        directory = tmp_path / "identity"
+        identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+        doc = yaml.safe_load((directory / "identity.yaml").read_text())
+        doc["ca_file"] = identity_mod.ENROLL_LOCK_NAME
+        (directory / "identity.yaml").write_text(yaml.safe_dump(doc))
+        deleted = identity_mod.delete_identity(directory)
+        assert identity_mod.ENROLL_LOCK_NAME not in deleted
+        assert (directory / identity_mod.ENROLL_LOCK_NAME).exists()
 
 
 class TestInstallationId:

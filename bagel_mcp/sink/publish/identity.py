@@ -66,6 +66,8 @@ import urllib.request
 from urllib.parse import urlparse
 
 import yaml
+from filelock import FileLock
+from filelock import Timeout as LockTimeout
 
 from bagel_mcp.settings import settings
 from bagel_mcp.sink.publish import EnrollmentError, FleetNotEnrolledError
@@ -104,7 +106,9 @@ _RENEWAL_NOT_OFFERED_STATUSES = (404, 501)
 # shared by every process that mounts the identity volume.
 # ``delete_identity`` takes it too and never unlinks the file.
 ENROLL_LOCK_NAME = ".enroll.lock"
-_ENROLL_LOCK_TIMEOUT_S = 30.0
+# Long enough to outlast another enrolment's POST (30 s urlopen timeout).
+_ENROLL_LOCK_TIMEOUT_S = 90.0
+ENROLL_BUSY_REASON = "identity directory busy: another enrolment, renewal or unenrol is running"
 
 # delete_identity()'s pattern-glob sweep: the historical fixed names plus
 # every versioned basename _commit_renewed_files can ever produce
@@ -245,8 +249,6 @@ def enrollment_lock(directory: pathlib.Path) -> object:
     ``is_enrolled`` re-check and every identity write, so the first
     enrolment to commit wins and any other refuses instead of overwriting.
     """
-    from filelock import FileLock
-
     directory = pathlib.Path(directory)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     return FileLock(str(directory / ENROLL_LOCK_NAME), timeout=_ENROLL_LOCK_TIMEOUT_S)
@@ -326,12 +328,31 @@ def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
             nonlocal ``http://`` URL without ``FLEET_DEV_INSECURE`` would
             send the one-time token in cleartext). Also a 200 whose
             ``cert_pem`` does not match the generated key, and status 0
-            "already enrolled" when another enrolment committed first
-            (checked under ``enrollment_lock``; nothing is overwritten).
+            "already enrolled" when the directory is already enrolled
+            (checked under ``enrollment_lock`` before the token is sent;
+            nothing is overwritten), or status 0 "identity directory busy"
+            when that lock is not acquired in time.
 
     """
     _validate_enroll_url(enroll_url)
+    directory = pathlib.Path(directory)
+    try:
+        # Held across the POST: the enrolled check, the one-time token's use
+        # and the commit are one step, so a concurrent enrolment (first-boot
+        # token or the pairing CLI) makes this refuse BEFORE the token is
+        # sent rather than burning it on a response that cannot be committed.
+        with enrollment_lock(directory):
+            if is_enrolled(directory):
+                raise EnrollmentError(0, "already enrolled; run unenroll_fleet_identity first")
+            payload, private_key_pem = _request_enrollment(token, enroll_url)
+            return _commit_enrollment(directory, enroll_url, payload, private_key_pem)
+    except LockTimeout as exc:
+        raise EnrollmentError(0, ENROLL_BUSY_REASON) from exc
 
+
+def _request_enrollment(token: str, enroll_url: str) -> tuple[dict, bytes]:
+    """Keygen, POST the CSR with the token, and return the validated (payload, key PEM)."""
+    private_key_pem, csr_pem = generate_key_and_csr()
     private_key_pem, csr_pem = generate_key_and_csr()
 
     body = json.dumps({"token": token, "csr_pem": csr_pem.decode()}).encode()
@@ -373,22 +394,7 @@ def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
         raise EnrollmentError(status, "malformed response: not a JSON object")
 
     _validate_enroll_payload(status, payload, private_key_pem)
-
-    from filelock import Timeout
-
-    directory = pathlib.Path(directory)
-    try:
-        with enrollment_lock(directory):
-            # Re-checked under the lock: another enrolment (first-boot token or
-            # the pairing CLI) may have committed while this one was in flight.
-            if is_enrolled(directory):
-                logging.getLogger(__name__).warning(
-                    "Enrolment response discarded: another enrolment committed first"
-                )
-                raise EnrollmentError(0, "already enrolled; run unenroll_fleet_identity first")
-            return _commit_enrollment(directory, enroll_url, payload, private_key_pem)
-    except Timeout as exc:
-        raise EnrollmentError(0, "identity directory busy: enrolment lock not acquired") from exc
+    return payload, private_key_pem
 
 
 def _commit_enrollment(
@@ -656,6 +662,9 @@ def delete_identity(directory: pathlib.Path) -> list[str]:
     Raises:
         ValueError: a pointer field in a parsable identity.yaml resolves
             outside ``directory``. Nothing is deleted when this is raised.
+        ValueError: ``ENROLL_BUSY_REASON`` when the enrolment lock is not
+            acquired in time (an enrolment, renewal or another unenrol is
+            running). Nothing is deleted when this is raised.
 
     """
     directory = pathlib.Path(directory).resolve()
@@ -668,7 +677,12 @@ def delete_identity(directory: pathlib.Path) -> list[str]:
         # The lock file itself is left in place: unlinking a lock another
         # process may hold would let a third process lock a fresh inode and
         # break mutual exclusion.
-        with enrollment_lock(directory):
+        try:
+            lock = enrollment_lock(directory)
+            lock.acquire()
+        except LockTimeout as exc:
+            raise ValueError(ENROLL_BUSY_REASON) from exc
+        try:
             identity_yaml_exists = identity_path.is_file()
             if identity_yaml_exists:
                 to_delete.update(_delete_identity_pointer_set(directory))
@@ -677,6 +691,8 @@ def delete_identity(directory: pathlib.Path) -> list[str]:
                 to_delete["identity.yaml"] = identity_path
             for path in to_delete.values():
                 path.unlink(missing_ok=True)
+        finally:
+            lock.release()
     try:
         directory.rmdir()
     except OSError:
@@ -702,6 +718,8 @@ def _delete_identity_pointer_set(directory: pathlib.Path) -> dict[str, pathlib.P
     for path in (identity.key_path, identity.cert_path, identity.ca_path):
         if not path.resolve().is_relative_to(directory):
             raise ValueError(f"identity file escapes {directory}: {path}")
+        if path.resolve() == (directory / ENROLL_LOCK_NAME).resolve():
+            continue  # a hand-edited pointer must never unlink the held lock
         found[path.name] = path
     return found
 
@@ -836,16 +854,50 @@ def _record_renewal_attempt(identity: Identity, attempt_at: float) -> None:
     failed attempt never moves the pointer, so this can't be the thing that
     turns a matched pair into a mismatched one (see ``renew()``'s
     docstring).
+
+    Runs under ``enrollment_lock`` and writes nothing unless ``identity`` is
+    still the identity on disk, so it can never resurrect an identity that
+    ``delete_identity`` removed meanwhile.
     """
-    _write_identity_yaml(
-        identity,
-        expires_at=identity.expires_at,
-        last_renewal_attempt_at=attempt_at,
-        key_file=identity.key_path.name,
-        cert_file=identity.cert_path.name,
-        ca_file=identity.ca_path.name,
-        renew_url=identity.renew_url,
-    )
+    with enrollment_lock(identity.key_path.parent):
+        if not _is_current_identity(identity):
+            return
+        _write_identity_yaml(
+            identity,
+            expires_at=identity.expires_at,
+            last_renewal_attempt_at=attempt_at,
+            key_file=identity.key_path.name,
+            cert_file=identity.cert_path.name,
+            ca_file=identity.ca_path.name,
+            renew_url=identity.renew_url,
+        )
+
+
+def _is_current_identity(identity: Identity) -> bool:
+    """Return whether ``identity``'s key/cert pointer is still what identity.yaml names."""
+    try:
+        on_disk = load_identity(identity.key_path.parent)
+    except FleetNotEnrolledError:
+        return False
+    return (on_disk.key_path, on_disk.cert_path) == (identity.key_path, identity.cert_path)
+
+
+def _commit_renewed_files_locked(
+    identity: Identity, new_key_pem: bytes, payload: dict, now: float
+) -> Identity | None:
+    """``_commit_renewed_files`` under ``enrollment_lock``; ``None`` if superseded.
+
+    Serialises the renewal commit with ``delete_identity`` (and any other
+    enrolment commit): if the identity was deleted or replaced while the
+    renew request was in flight, nothing is written.
+    """
+    with enrollment_lock(identity.key_path.parent):
+        if not _is_current_identity(identity):
+            logging.getLogger(__name__).warning(
+                "Renewal response discarded: the identity changed or was removed meanwhile"
+            )
+            return None
+        return _commit_renewed_files(identity, new_key_pem, payload, now)
 
 
 def _commit_renewed_files(
@@ -1059,7 +1111,7 @@ def _renew_inner(  # noqa: PLR0911 -- one early return per distinct failure bran
         _record_renewal_attempt(identity, now)
         return None
 
-    return _commit_renewed_files(identity, new_key_pem, payload, now)
+    return _commit_renewed_files_locked(identity, new_key_pem, payload, now)
 
 
 def renew(identity: Identity) -> Identity | None:

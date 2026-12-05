@@ -139,6 +139,31 @@ def test_install_refuses_when_token_enrolment_commits_first(tmp_path: Path) -> N
     assert (tmp_path / "robot.crt").read_bytes() == (other / "robot.crt").read_bytes()
 
 
+def test_install_busy_lock_is_a_clear_error_and_keeps_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    issued = response(pending)
+    monkeypatch.setattr(identity, "_ENROLL_LOCK_TIMEOUT_S", 0.05)
+    outcome: dict[str, BaseException] = {}
+
+    def _installer() -> None:
+        try:
+            pairing.install(tmp_path, pending, issued)
+        except ValueError as exc:
+            outcome["error"] = exc
+
+    with identity.enrollment_lock(tmp_path):
+        installer = threading.Thread(target=_installer)
+        installer.start()
+        installer.join(timeout=10)
+    assert "busy" in str(outcome["error"])
+    assert not identity.is_enrolled(tmp_path)
+    assert (tmp_path / "pairing-pending.json").exists()
+
+
 def test_module_cli_help_does_not_create_identity(tmp_path: Path) -> None:
     identity_dir = tmp_path / "identity"
     result = subprocess.run(  # noqa: S603 -- fixed interpreter/module/arguments
