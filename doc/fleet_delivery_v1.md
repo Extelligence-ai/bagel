@@ -70,12 +70,16 @@ The normal Dockerfiles copy the delivery package with the rest of `src` and star
 it through `server.py` when configured. For development with a cached fleet
 platform image, `docker/Dockerfile.fleet-review` copies this branch's source and
 refuses to build unless both `pyproject.toml` and `uv.lock` exactly match the
-platform image. It never combines files from a different source branch. Only pass a commit
-reference for a clean checkout; uncommitted review builds omit that reference.
-The review image clears inherited platform-image provenance.
+platform image. It removes the platform image's `bagel_mcp` and `doc` trees before
+copying, so it never combines files from a different source branch. `BAGEL_BASE`
+is required and must name the cached platform image, never the review tag this
+build produces. Only pass a commit reference for a clean checkout; uncommitted
+review builds omit that reference. The review image clears inherited
+platform-image provenance.
 
 ```sh
 docker build --platform linux/amd64 -f docker/Dockerfile.fleet-review \
+  --build-arg BAGEL_BASE="$BAGEL_PLATFORM_IMAGE" \
   --build-arg BAGEL_VCS_REF="$(git rev-parse HEAD)" \
   -t bagel-fleet-delivery:review .
 ```

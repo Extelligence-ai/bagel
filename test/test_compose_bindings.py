@@ -165,3 +165,22 @@ def test_no_dockerfile_copies_env_file() -> None:
             if COPY_ENV_PATTERN.match(line):
                 offenders.append(f"{dockerfile}:{lineno}: {line.strip()}")
     assert not offenders, f"Dockerfile(s) copy .env into the image: {offenders}"
+
+
+def test_fleet_settings_only_on_services_whose_image_installs_the_fleet_extra() -> None:
+    """PR #326 review: services built without a BAGEL_FLEET build arg never
+    install the fleet extra, so compose must not switch fleet on, forward
+    enrollment settings, or bind-mount (and on Linux, root-create) the
+    identity directory for them."""
+    offenders = []
+    for name, service in _services().items():
+        build = service.get("build")
+        args = (build.get("args") or {}) if isinstance(build, dict) else {}
+        if "BAGEL_FLEET" in args:
+            continue
+        env = service.get("environment", {}) or {}
+        fleet_env = sorted(key for key in env if key.startswith("FLEET_"))
+        identity_mounts = [v for v in service.get("volumes", []) if ".bagel/identity" in str(v)]
+        if fleet_env or identity_mounts:
+            offenders.append(f"{name}: {fleet_env} {identity_mounts}")
+    assert not offenders, f"fleet settings on images without the fleet extra: {offenders}"

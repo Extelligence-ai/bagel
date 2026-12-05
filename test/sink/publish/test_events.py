@@ -284,6 +284,24 @@ class TestEdgeAndWindows:
         assert [t for t, _ in firing.window] == [3.0, 5.0]
 
 
+class TestSparseTopicWindow:
+    def test_late_releasing_sample_does_not_prune_the_pre_window(self) -> None:
+        """PR #326 review (events.py:169): on a 0.1 Hz topic the releasing
+        sample arrives ~10 s after the edge, beyond the ring's retention
+        horizon measured from it. Pruning must not run before the window
+        is sliced, or the pre-window samples vanish from the capture."""
+        rule = _rule(pre_seconds=5.0, post_seconds=2.0)
+        engine = _engine([rule])
+        firings: list[events.Firing] = []
+        for t, accel in [(100.0, -1.0), (104.0, -1.0), (105.0, -12.0), (115.0, -1.0)]:
+            firings.extend(engine.offer("imu", t, {"accel_x": accel}))
+
+        assert len(firings) == 1
+        assert firings[0].t_event == 105.0
+        assert firings[0].t_end == 107.0
+        assert [t for t, _ in firings[0].window] == [100.0, 104.0, 105.0]
+
+
 class TestRegressingTimestamps:
     """Codex review (P1, events.py:173): a source clock is not guaranteed
     monotonic (e.g. simulated time can reset across a log boundary).
@@ -328,6 +346,50 @@ class TestRegressingTimestamps:
         # A regressing sample that is NOT a hit must fire nothing.
         firings = engine.offer("imu", 9.0, {"accel_x": -1.0})
         assert firings == []
+
+
+class TestSourceClockReset:
+    def test_edges_after_a_large_clock_reset_fire_in_the_new_time_base(self) -> None:
+        """PR #326 review (events.py:171): a replay/sim restart moves source
+        time back by far more than jitter. Clamping to the old high-water
+        mark froze the trigger, so a later edge never released until the
+        source caught back up. The topic restarts in the new time base."""
+        rule = _rule(pre_seconds=1.0, post_seconds=2.0)
+        engine = _engine([rule])
+        firings: list[events.Firing] = []
+        for t, accel in [(1000.0, -1.0), (1001.0, -1.0)]:
+            firings.extend(engine.offer("imu", t, {"accel_x": accel}))
+        # Source clock resets to ~0.
+        for t, accel in [(0.0, -1.0), (1.0, -12.0), (2.0, -12.0), (3.0, -1.0)]:
+            firings.extend(engine.offer("imu", t, {"accel_x": accel}))
+
+        assert len(firings) == 1
+        assert firings[0].t_event == 1.0
+        assert firings[0].t_end == 3.0
+        assert [t for t, _ in firings[0].window] == [0.0, 1.0, 2.0, 3.0]
+
+    def test_pending_edge_is_flushed_against_the_old_ring_on_reset(self) -> None:
+        rule = _rule(pre_seconds=1.0, post_seconds=5.0)
+        engine = _engine([rule])
+        assert engine.offer("imu", 999.0, {"accel_x": -1.0}) == []
+        assert engine.offer("imu", 1000.0, {"accel_x": -12.0}) == []  # pending
+        assert engine.offer("imu", 1001.0, {"accel_x": -12.0}) == []
+
+        firings = engine.offer("imu", 0.0, {"accel_x": -1.0})  # reset
+        assert len(firings) == 1
+        assert firings[0].t_event == 1000.0
+        assert firings[0].t_end == 1001.0
+        assert [t for t, _ in firings[0].window] == [999.0, 1000.0, 1001.0]
+
+    def test_suppression_window_carries_across_the_reset(self) -> None:
+        rule = _rule()
+        engine = _engine([rule], max_per_minute=1)
+        assert len(engine.offer("imu", 1000.0, {"accel_x": -12.0})) == 1
+        engine.offer("imu", 1001.0, {"accel_x": -1.0})
+        # Reset by 1000 s: an edge 2 s after the previous one (in continuous
+        # terms) is still inside the rolling minute and is suppressed.
+        assert engine.offer("imu", 3.0, {"accel_x": -12.0}) == []
+        assert engine.counters()["suppressed"] == 1
 
 
 class TestDebounce:
@@ -557,7 +619,10 @@ class TestPredicateRuntimeError:
 
 
 class TestFlush:
-    def test_pending_post_window_fires_on_flush_with_now_as_t_end(self) -> None:
+    def test_pending_post_window_fires_on_flush_with_source_time_t_end(self) -> None:
+        """PR #326 review (P3): flush's `t_end` stays in the source time base
+        -- the newest buffered sample, capped at the rule's boundary -- never
+        the wall clock, which for a sim/replay source is a different base."""
         rule = _rule(post_seconds=5.0)
         engine = events.EventEngine(
             [rule],
@@ -567,11 +632,13 @@ class TestFlush:
             ring_max_bytes=10_000_000,
         )
         assert engine.offer("imu", 1.0, {"accel_x": -12.0}) == []  # edge, but not released yet
+        assert engine.offer("imu", 3.0, {"accel_x": -12.0}) == []
 
-        firings = engine.flush(20.0)
+        firings = engine.flush()
         assert len(firings) == 1
         assert firings[0].t_event == 1.0
-        assert firings[0].t_end == 20.0
+        assert firings[0].t_end == 3.0
+        assert [t for t, _ in firings[0].window] == [1.0, 3.0]
 
     def test_flush_still_applies_suppression_gate(self) -> None:
         rule = _rule(post_seconds=5.0)
@@ -583,7 +650,7 @@ class TestFlush:
             ring_max_bytes=10_000_000,
         )
         engine.offer("imu", 1.0, {"accel_x": -12.0})
-        firings = engine.flush(20.0)
+        firings = engine.flush()
         assert firings == []
         assert engine.counters()["suppressed"] == 1
 
@@ -857,6 +924,39 @@ class TestEmitterStopAndFailures:
             monkeypatch.undo()
             emitter.stop()
 
+    def test_event_whose_append_fails_is_retried_until_the_spool_accepts_it(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PR #326 review (events.py:458): a transient spool failure must
+        not lose the event -- a predicate that stays true never produces a
+        replacement edge. The firing is held and retried, counted once."""
+        emitter, queue, spool = _emitter(tmp_path, [_rule()])
+        real_append_next = spool.append_next
+        state = {"fail": True, "attempts": 0}
+
+        def flaky(lane: str, build: object) -> object:
+            if state["fail"]:
+                state["attempts"] += 1
+                raise SpoolFullError("disk full")
+            return real_append_next(lane, build)
+
+        monkeypatch.setattr(spool, "append_next", flaky)
+        emitter.start()
+        try:
+            queue.put(("imu", 1.0, {"accel_x": -12.0}))
+            queue.put(("imu", 2.0, {"accel_x": -12.0}))  # still true: no new edge
+            assert _wait_until(lambda: state["attempts"] >= 3)  # retried on later ticks
+            assert emitter.status_counters()["spool_failures"] == 1
+            assert _events_lane(spool) == []
+
+            state["fail"] = False
+            assert _wait_until(lambda: len(_events_lane(spool)) == 1)
+        finally:
+            monkeypatch.undo()
+            emitter.stop()
+
+        assert _events_lane(spool)[0][1]["t_start"] == 1.0
+
     def test_fatal_tick_error_is_visible_via_alive_and_last_error(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -927,16 +1027,22 @@ class TestEmitterSuppressedCountSurvivesAppendFailure:
             queue.put(("imu", 66.0, {"accel_x": -1.0}))
             assert _wait_until(lambda: emitter.status_counters()["spool_failures"] == 1)
 
-            queue.put(("imu", 127.0, {"accel_x": -12.0}))  # Firing C: must still carry it
+            # Firing B is retried on the next tick (PR #326 review) and
+            # delivered with the count it carried, which is then cleared.
+            assert _wait_until(lambda: len(_events_lane(spool)) == 2)
+
+            queue.put(("imu", 127.0, {"accel_x": -12.0}))  # Firing C
             queue.put(("imu", 128.0, {"accel_x": -1.0}))
-            assert _wait_until(lambda: len(_events_lane(spool)) == 2)  # A and C only
+            assert _wait_until(lambda: len(_events_lane(spool)) == 3)
         finally:
             monkeypatch.undo()
             emitter.stop()
 
         payloads = [p for _, p in _events_lane(spool)]
+        assert [p["t_start"] for p in payloads] == [1.0, 65.0, 127.0]
         assert payloads[0]["summary"].get("suppressed", 0) == 0  # Firing A
-        assert payloads[1]["summary"]["suppressed"] == 1  # Firing C carries B's lost count
+        assert payloads[1]["summary"]["suppressed"] == 1  # Firing B, retried
+        assert payloads[2]["summary"].get("suppressed", 0) == 0  # Firing C
 
 
 class TestEmitterJoinTimeout:
@@ -997,6 +1103,50 @@ class TestEmitterHealthSchedule:
         assert first["t_end"] == 1000.0
         assert second["t_start"] == first["t_end"]  # reports describe an interval
         assert second["t_end"] == 4601.0
+
+    def test_forward_wall_clock_jump_sends_one_report_not_a_backlog(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PR #326 review: an RTC-less robot boots near 1970 and NTP later
+        jumps the clock forward by decades. The schedule must re-anchor on
+        the new time instead of emitting every missed interval back to back."""
+        monkeypatch.setattr(settings, "BAGEL_BUILD_ID", None)
+        monkeypatch.setattr(settings, "BAGEL_VCS_REF", None)
+        clock = _Clock(10.0)
+        emitter, _queue, spool = _emitter(
+            tmp_path, [], structs={}, health_settle_s=0.0, health_interval_s=100.0, now=clock
+        )
+        emitter.start()
+        try:
+            assert _wait_until(lambda: len(_events_lane(spool)) == 1)
+            clock.t = 1_800_000_000.0
+            assert _wait_until(lambda: len(_events_lane(spool)) == 2)
+            time.sleep(0.5)  # several more ticks at the same wall time
+            assert len(_events_lane(spool)) == 2
+            assert emitter.status_counters()["health"]["next_report_at"] == 1_800_000_100.0
+        finally:
+            emitter.stop()
+
+    def test_backward_wall_clock_jump_does_not_postpone_reports(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "BAGEL_BUILD_ID", None)
+        monkeypatch.setattr(settings, "BAGEL_VCS_REF", None)
+        clock = _Clock(1_800_000_000.0)
+        emitter, _queue, spool = _emitter(
+            tmp_path, [], structs={}, health_settle_s=0.0, health_interval_s=100.0, now=clock
+        )
+        emitter.start()
+        try:
+            assert _wait_until(lambda: len(_events_lane(spool)) == 1)
+            clock.t = 10.0  # clock stepped back by decades
+            assert _wait_until(
+                lambda: emitter.status_counters()["health"]["next_report_at"] == 110.0
+            )
+            clock.t = 111.0
+            assert _wait_until(lambda: len(_events_lane(spool)) == 2)
+        finally:
+            emitter.stop()
 
     def test_summary_carries_build_when_provenance_set(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
