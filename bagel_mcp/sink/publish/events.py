@@ -24,6 +24,7 @@ at module scope. Never `paho`/`cryptography` here -- see
 `test_events_module_does_not_import_paho_or_cryptography_eagerly`.
 """
 
+import bisect
 import json
 import logging
 import pathlib
@@ -52,8 +53,9 @@ HEALTH_SOURCE_TOPIC = "internal:health"
 SUPPRESSION_WINDOW_SECONDS = 60.0
 RING_SLACK_SECONDS = 5.0
 # Firings whose events-lane append failed are held in memory and retried on
-# later ticks; past this many the oldest is dropped (logged at ERROR) so a
-# long disk-full outage cannot grow memory without bound.
+# later ticks. After each batch's append attempt, anything beyond this many is
+# dropped oldest first (logged at ERROR), so a long disk-full outage cannot grow
+# memory without bound; one batch may exceed it until that attempt has run.
 MAX_UNSPOOLED_FIRINGS = 1000
 # Far-behind samples held per topic while a source clock reset is unconfirmed.
 MAX_HELD_RESET_SAMPLES = 32
@@ -145,6 +147,69 @@ class _UnspooledFiring:
             )
 
 
+_MARKS_COMPACT_AFTER = 64  # released edges kept before trimming the mirror list
+
+
+class _PendingMarks:
+    """Truncation marks for a rule's pending edges, oldest first.
+
+    Mirrors the trigger's pending edge timestamps (always in time order: the
+    trigger is fed non-decreasing time) and keeps marks as merged intervals
+    of edge ids. Marking every edge whose window holds a dropped sample is a
+    bisection plus an interval merge, and releasing an edge is amortized
+    O(1), so a stalled clock with many pending edges is not quadratic. Two
+    pending edges with the same timestamp keep separate marks.
+    """
+
+    __slots__ = ("_base", "_head", "_intervals", "_times")
+
+    def __init__(self, times: list[float] | None = None) -> None:
+        self._times: list[float] = list(times or [])
+        self._head = 0  # index in _times of the oldest pending edge
+        self._base = 0  # edge id of _times[0]
+        self._intervals: list[list[int]] = []  # sorted, disjoint [first, last] ids
+
+    def __len__(self) -> int:
+        return len(self._times) - self._head
+
+    def add(self, t_event: float, count: int) -> None:
+        """Record `count` new pending edges at `t_event`."""
+        self._times.extend([t_event] * count)
+
+    def mark(self, earliest: float, latest: float) -> None:
+        """Mark every pending edge with `earliest <= t_event <= latest`."""
+        lo = bisect.bisect_left(self._times, earliest, self._head)
+        hi = bisect.bisect_right(self._times, latest, self._head) - 1
+        if lo > hi:
+            return
+        new = [lo + self._base, hi + self._base]
+        intervals = self._intervals
+        i = bisect.bisect_left(intervals, new[0], key=lambda iv: iv[0])
+        if i > 0 and intervals[i - 1][1] >= new[0] - 1:
+            i -= 1
+        j = i
+        while j < len(intervals) and intervals[j][0] <= new[1] + 1:
+            new = [min(new[0], intervals[j][0]), max(new[1], intervals[j][1])]
+            j += 1
+        intervals[i:j] = [new]
+
+    def take(self, count: int) -> list[bool]:
+        """Release the `count` oldest edges and return their marks."""
+        flags: list[bool] = []
+        intervals = self._intervals
+        for offset in range(count):
+            edge = self._base + self._head + offset
+            while intervals and intervals[0][1] < edge:
+                del intervals[0]
+            flags.append(bool(intervals) and intervals[0][0] <= edge)
+        self._head += count
+        if self._head > _MARKS_COMPACT_AFTER and 2 * self._head > len(self._times):
+            del self._times[: self._head]
+            self._base += self._head
+            self._head = 0
+        return flags
+
+
 class _RuleState:
     """Per-rule mutable state: the trigger, the suppression clock, and counters."""
 
@@ -166,10 +231,9 @@ class _RuleState:
         # Part of suppressed_since_last already carried by a released, not yet
         # acknowledged Firing: each suppressed edge belongs to exactly one.
         self.claimed = 0
-        # One flag per edge in `trigger.pending`, same order: whether the size
-        # caps dropped a sample from that edge's window. Positional, so two
-        # pending edges with the same timestamp keep separate marks.
-        self.pending_truncated: deque[bool] = deque()
+        # Whether the size caps dropped a sample from each pending edge's
+        # window, kept one to one with `trigger.pending`.
+        self.pending_truncated = _PendingMarks()
         self.predicate_errors = 0
 
 
@@ -301,13 +365,14 @@ class EventEngine:
         for rule in self._rules_by_topic[topic]:
             state = self._states[rule.name]
             hit = self._safe_evaluate(rule, state, topic, msg)
-            before = len(state.trigger.pending)
+            before = state.trigger.pending_count
             ready = state.trigger.feed(feed_t, hit)
             # feed() appends any new edge, then releases from the front.
-            added = len(state.trigger.pending) + len(ready) - before
-            state.pending_truncated.extend([False] * added)
-            flags = [state.pending_truncated.popleft() for _ in ready]
-            for t_event, marked in zip(ready, flags, strict=True):
+            added = state.trigger.pending_count + len(ready) - before
+            if added:
+                state.pending_truncated.add(feed_t, added)
+            flags = self._take_flags(rule, state, ready)
+            for t_event, marked in zip(ready, flags, strict=True):  # take() returns len(ready)
                 # The sample that RELEASES a pending event -- the first one
                 # `feed()` sees at or after `t_event + post_seconds` -- can
                 # arrive well after that boundary on a sparse/irregular
@@ -341,9 +406,9 @@ class EventEngine:
         state = self._states[rule.name]
         last_seen = self._last_seen_t.get(rule.topic)
         firings: list[Firing] = []
-        flags = list(state.pending_truncated)
-        state.pending_truncated.clear()
-        for t_event, marked in zip(state.trigger.flush(), flags, strict=True):
+        ready = state.trigger.flush()
+        flags = self._take_flags(rule, state, ready)
+        for t_event, marked in zip(ready, flags, strict=True):  # take() returns len(ready)
             t_end = t_event + rule.post_seconds
             if last_seen is not None:
                 t_end = max(t_event, min(t_end, last_seen))
@@ -351,6 +416,26 @@ class EventEngine:
             if firing is not None:
                 firings.append(firing)
         return firings
+
+    def _take_flags(self, rule: EventRule, state: _RuleState, ready: list[float]) -> list[bool]:
+        """Release the marks of the edges the trigger just released (`ready`).
+
+        The marks mirror the trigger's pending edges one to one. If that
+        invariant ever breaks, log it and rebuild them unmarked rather than
+        raise on the hot path: a missed `window_truncated` is better than a
+        dead event engine.
+        """
+        marks = state.pending_truncated
+        expected = state.trigger.pending_count + len(ready)
+        if len(marks) != expected:
+            logger.error(
+                "events[%s]: %d truncation marks for %d pending edges; resetting them",
+                rule.name,
+                len(marks),
+                expected,
+            )
+            marks = state.pending_truncated = _PendingMarks([*ready, *state.trigger.pending])
+        return marks.take(len(ready))
 
     def _reset_topic(self, topic: str, regression: float) -> list[Firing]:
         """Restart a topic after its source clock jumped back by `regression` seconds.
@@ -375,6 +460,7 @@ class EventEngine:
             state.trigger = live.LiveEventTrigger(
                 forward_seconds=rule.post_seconds, debounce_seconds=rule.debounce_seconds
             )
+            state.pending_truncated = _PendingMarks()
             state.fired_at = deque(at - regression for at in state.fired_at)
         self._rings[topic].clear()
         self._ring_bytes[topic] = 0
@@ -427,10 +513,12 @@ class EventEngine:
         caps), so an out-of-window sample cannot evict a pending capture.
         """
         ring = self._rings[topic]
+        # Pending edges are in time order, so each rule's oldest one has the
+        # earliest window start.
         starts = [
-            t_event - rule.pre_seconds
+            oldest - rule.pre_seconds
             for rule in self._rules_by_topic[topic]
-            for t_event in self._states[rule.name].trigger.pending
+            if (oldest := self._states[rule.name].trigger.oldest_pending) is not None
         ]
         protect_from = min(starts) if starts else None
         while ring and (
@@ -456,10 +544,10 @@ class EventEngine:
         previous = self._size_evicted_max_t.get(topic)
         self._size_evicted_max_t[topic] = t if previous is None else max(previous, t)
         for rule in self._rules_by_topic[topic]:
-            state = self._states[rule.name]
-            for i, t_event in enumerate(state.trigger.pending):
-                if t_event - rule.pre_seconds <= t <= t_event + rule.post_seconds:
-                    state.pending_truncated[i] = True
+            # Edges whose window [t_event - pre, t_event + post] contains t.
+            self._states[rule.name].pending_truncated.mark(
+                t - rule.post_seconds, t + rule.pre_seconds
+            )
 
     def _safe_evaluate(self, rule: EventRule, state: _RuleState, topic: str, msg: dict) -> bool:
         struct = self._structs[topic]
@@ -727,7 +815,7 @@ class EventEmitter(threading.Thread):
             dropped = self._unspooled.popleft()
             self._discard(dropped)
             logger.error(
-                "events[%s]: dropping an unspooled event after %d pending append retries",
+                "events[%s]: dropping the oldest unspooled event: more than %d are held",
                 dropped.firing.rule.name,
                 MAX_UNSPOOLED_FIRINGS,
             )

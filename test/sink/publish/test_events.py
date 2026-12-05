@@ -834,6 +834,50 @@ class TestRingCapProtectsPendingCaptures:
         assert "window_truncated" not in payload["summary"]
 
 
+class TestPendingMarks:
+    def test_marks_follow_edges_and_merge(self) -> None:
+        marks = events._PendingMarks()
+        marks.add(10.0, 2)  # two edges at the same timestamp
+        marks.add(20.0, 1)
+        marks.add(30.0, 1)
+        marks.mark(19.0, 21.0)
+        marks.mark(9.0, 11.0)
+        assert len(marks) == 4
+        assert marks.take(2) == [True, True]
+        assert marks.take(2) == [True, False]
+        assert len(marks) == 0
+
+    def test_stalled_clock_marking_is_not_quadratic(self) -> None:
+        """Round-6 review: with every pending edge at one stalled timestamp,
+        each eviction used to walk all of them."""
+        marks = events._PendingMarks()
+        start = time.perf_counter()
+        for _ in range(50_000):
+            marks.add(10.0, 1)
+            marks.mark(8.0, 12.0)
+        assert marks.take(50_000) == [True] * 50_000
+        assert time.perf_counter() - start < 2.0
+
+    def test_compaction_keeps_ids_aligned(self) -> None:
+        marks = events._PendingMarks()
+        for i in range(300):
+            marks.add(float(i), 1)
+        marks.mark(250.0, 250.0)
+        assert marks.take(200) == [False] * 200  # compacts the mirror list
+        assert marks.take(100) == [False] * 50 + [True] + [False] * 49
+
+    def test_broken_invariant_is_logged_and_reset_not_raised(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        rule = _rule(post_seconds=2.0)
+        engine = _engine([rule])
+        engine.offer("imu", 10.0, {"accel_x": -12.0})
+        engine._states[rule.name].pending_truncated = events._PendingMarks()  # desynced
+        firings = engine.offer("imu", 13.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.truncated) for f in firings] == [(10.0, False)]
+        assert "truncation marks" in caplog.text
+
+
 class TestPredicateRuntimeError:
     def test_error_on_one_sample_does_not_break_later_samples(
         self, monkeypatch: pytest.MonkeyPatch

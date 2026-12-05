@@ -123,9 +123,10 @@ production install/recovery path remain open.
   stalls. A single sample larger than twice the byte cap is never buffered.
   When the caps drop a sample inside a pending event's window, that event
   reports `window_truncated: true`. Samples dropped before the edge occurred
-  are tracked only by the newest dropped timestamp, so a pre-window loss is
-  flagged only while no later drop has happened; an event without the flag
-  can still miss pre-window samples.
+  are tracked only by the newest dropped timestamp: the flag is set only if
+  that timestamp falls inside the window when the event is released, so a
+  later drop outside the window hides an earlier pre-window loss. An event
+  without the flag can still miss pre-window samples.
 - **Selftest versus a resuming live service.** The selftest refuses to start
   while a live session is connected, watches for one throughout the run, and
   checks the watch immediately before publishing its fixture schema. A live
