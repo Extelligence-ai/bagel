@@ -31,6 +31,29 @@ def _dump(payload: dict) -> str:
 
 _TRUNCATED_PAYLOAD_MAX_BYTES = 200
 
+# How long a selftest-side subscribe waits for the broker's SUBACK.
+_SUBACK_TIMEOUT_S = 5.0
+
+# MQTT reason codes at or above this value are failures.
+_REASON_FAILURE_MIN = 0x80
+
+
+def _reason_failed(code: object) -> bool:
+    """Return whether an MQTT reason code (paho `ReasonCode` or int) is a failure.
+
+    MQTT 5 reason codes of 0x80 and above are failures (e.g. 0x87 "Not
+    authorized" on a PUBACK or SUBACK). paho's `ReasonCode` exposes
+    `is_failure`; a plain int (a test double, or a v3 granted-QoS byte where
+    0x80 is the failure value) is compared directly.
+    """
+    is_failure = getattr(code, "is_failure", None)
+    if isinstance(is_failure, bool):
+        return is_failure
+    try:
+        return int(code) >= _REASON_FAILURE_MIN  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        return False
+
 
 def _parse_heartbeat_payload(raw: bytes) -> dict:
     """Parse a heartbeat-topic payload; fail CLOSED on anything but a JSON object.
@@ -260,6 +283,18 @@ class MqttPublisher(Publisher):
         # (see _on_disconnect docstring) doesn't count as a reconnect event.
         self._closing = False
         self.reconnects = 0
+        # PUBACK reason codes by mid, written by the paho on_publish callback.
+        # paho calls on_publish BEFORE it marks the message info published,
+        # and always overwrites the slot for a mid, so a reader that looks
+        # only after `is_published()` sees the reason for its own message.
+        self._puback_reasons: dict[int, object] = {}
+        # SUBACK reason codes by mid, written by the on_subscribe callback and
+        # popped by `_subscribe_acked`. A mid whose wait timed out is parked
+        # in `_abandoned_sub_mids` so its late SUBACK is dropped, not left
+        # for a future subscribe that reuses the mid.
+        self._suback_cond = threading.Condition()
+        self._suback_reasons: dict[int, list[object]] = {}
+        self._abandoned_sub_mids: set[int] = set()
         self._finalizer = weakref.finalize(self, _finalize, None)
 
     def set_tls(
@@ -354,6 +389,12 @@ class MqttPublisher(Publisher):
         if self._username is not None:
             client.username_pw_set(self._username, self._password)
         client.on_disconnect = self._on_disconnect
+        client.on_publish = self._on_publish
+        client.on_subscribe = self._on_subscribe
+        self._puback_reasons.clear()
+        with self._suback_cond:
+            self._suback_reasons.clear()
+            self._abandoned_sub_mids.clear()
         client.connect(self._host, self._port, self._keepalive_s)
         client.loop_start()
         self._client = client
@@ -394,6 +435,60 @@ class MqttPublisher(Publisher):
         except Exception:
             logging.debug("on_disconnect handler failed", exc_info=True)
 
+    def _on_publish(
+        self,
+        client: object,
+        userdata: object,
+        mid: int,
+        reason_code: object = 0,
+        properties: object = None,
+    ) -> None:
+        """Paho VERSION2 on_publish hook: record the PUBACK reason for `mid`."""
+        self._puback_reasons[mid] = reason_code
+
+    def _on_subscribe(
+        self,
+        client: object,
+        userdata: object,
+        mid: int,
+        reason_codes: object = (),
+        properties: object = None,
+    ) -> None:
+        """Paho VERSION2 on_subscribe hook: record the SUBACK reasons for `mid`."""
+        with self._suback_cond:
+            if mid in self._abandoned_sub_mids:
+                self._abandoned_sub_mids.discard(mid)
+                return
+            self._suback_reasons[mid] = list(reason_codes)  # type: ignore[call-overload]
+            self._suback_cond.notify_all()
+
+    def _subscribe_acked(self, topic: str, options: object) -> None:
+        """Subscribe `topic` and wait for a successful SUBACK.
+
+        Raises:
+            PublishError: paho refused the subscribe locally, no SUBACK
+                arrived within `_SUBACK_TIMEOUT_S`, or the broker's SUBACK
+                carries a failure reason (e.g. an ACL denial). A probe whose
+                subscription the broker refused would otherwise read as "no
+                live session" and let the selftest publish into the robot's
+                live namespace.
+
+        """
+        rc, mid = self._client.subscribe(topic, options=options)  # type: ignore[attr-defined]
+        if rc != 0 or mid is None:
+            raise PublishError(f"{topic}: subscribe failed (rc={rc})")
+        with self._suback_cond:
+            acked = self._suback_cond.wait_for(
+                lambda: mid in self._suback_reasons, timeout=_SUBACK_TIMEOUT_S
+            )
+            reasons = self._suback_reasons.pop(mid, None)
+            if not acked:
+                self._abandoned_sub_mids.add(mid)
+        if not acked:
+            raise PublishError(f"{topic}: no SUBACK within {_SUBACK_TIMEOUT_S}s")
+        if not reasons or any(_reason_failed(code) for code in reasons):
+            raise PublishError(f"{topic}: broker refused subscription ({reasons})")
+
     @property
     def connected(self) -> bool:
         """Return whether the underlying paho client reports itself connected."""
@@ -421,6 +516,11 @@ class MqttPublisher(Publisher):
             raise PublishError(f"{topic}: not acknowledged within {timeout_s}s: {exc}") from exc
         if info.rc != 0 or not info.is_published():
             raise PublishError(f"{topic}: publish failed (rc={info.rc})")
+        # A completed QoS 1 publish only means a PUBACK arrived; under MQTT 5
+        # the PUBACK can carry a failure reason (e.g. 0x87 not authorized).
+        reason = self._puback_reasons.pop(info.mid, 0)
+        if _reason_failed(reason):
+            raise PublishError(f"{topic}: broker rejected publish ({reason})")
 
     def wait_for_retained_heartbeat(self, timeout_s: float = 1.5) -> dict | None:
         """Subscribe to this robot's own heartbeat topic; return a RETAINED payload, if any.
@@ -451,7 +551,9 @@ class MqttPublisher(Publisher):
             robot/broker with nothing retained yet).
 
         Raises:
-            PublishError: not connected, or a retained payload DID arrive
+            PublishError: not connected, the broker did not grant the
+                subscription (no SUBACK, or a SUBACK failure reason; fail
+                closed, since a refused probe sees nothing), or a retained payload DID arrive
                 but failed to parse as a JSON object -- garbage bytes or
                 valid-but-non-object JSON (e.g. a bare array) on the
                 robot's own heartbeat topic (Codex round 3 follow-up, PR
@@ -479,8 +581,8 @@ class MqttPublisher(Publisher):
 
         previous_on_message = self._client.on_message
         self._client.on_message = _on_retained_message
-        self._client.subscribe(topic, options=_paho().SubscribeOptions(qos=1, noLocal=True))
         try:
+            self._subscribe_acked(topic, _paho().SubscribeOptions(qos=1, noLocal=True))
             done.wait(timeout=timeout_s)
         finally:
             self._client.unsubscribe(topic)
@@ -551,7 +653,10 @@ class MqttPublisher(Publisher):
           what "a NEW publish from another session" means.
 
         Raises:
-            PublishError: not connected.
+            PublishError: not connected, or the broker did not grant either
+                subscription (no SUBACK, or a SUBACK failure reason). The
+                watch is stopped before raising: an unarmed watch would
+                never fire.
 
         """
         if self._client is None:
@@ -575,8 +680,13 @@ class MqttPublisher(Publisher):
 
         self._client.on_message = _on_message
         options = _paho().SubscribeOptions(qos=1, noLocal=True, retainHandling=2)
-        self._client.subscribe(heartbeat_topic, options=options)
-        self._client.subscribe(schema_topic, options=options)
+        try:
+            self._subscribe_acked(heartbeat_topic, options)
+            self._subscribe_acked(schema_topic, options)
+        except PublishError:
+            # An unarmed watch would never fire; fail closed and undo.
+            watch.stop()
+            raise
         return watch
 
     def disconnect_without_publishing(self) -> None:

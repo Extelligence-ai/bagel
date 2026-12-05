@@ -92,6 +92,15 @@ _RENEWAL_NOT_OFFERED_STATUSES = (404, 501)
 # though identity.yaml's pointer set no longer names it. Non-recursive
 # (``Path.glob``, not ``rglob``) -- this module never nests files under
 # subdirectories of the identity directory.
+# Short-held lock serialising the "not yet enrolled? then commit" step of
+# every enrolment path (token ``enroll()`` and the pairing CLI's
+# ``pairing.install``), so two enrolments into one empty directory cannot
+# interleave their writes and leave identity.yaml pointing at a cert and key
+# from different requests. Lives inside the identity directory so it is
+# shared by every process that mounts the identity volume.
+ENROLL_LOCK_NAME = ".enroll.lock"
+_ENROLL_LOCK_TIMEOUT_S = 30.0
+
 _DELETE_GLOB_PATTERNS = (
     "robot.key",
     "robot.crt",
@@ -209,6 +218,20 @@ def _atomic_write(target: pathlib.Path, data: bytes, *, mode: int | None = None)
         tmp.unlink(missing_ok=True)
 
 
+def enrollment_lock(directory: pathlib.Path) -> object:
+    """Return the identity directory's enrolment commit lock (see ``ENROLL_LOCK_NAME``).
+
+    Creates ``directory`` (mode 0700) if needed. Callers hold it across the
+    ``is_enrolled`` re-check and every identity write, so the first
+    enrolment to commit wins and any other refuses instead of overwriting.
+    """
+    from filelock import FileLock
+
+    directory = pathlib.Path(directory)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return FileLock(str(directory / ENROLL_LOCK_NAME), timeout=_ENROLL_LOCK_TIMEOUT_S)
+
+
 def generate_key_and_csr(common_name: str = "robot") -> tuple[bytes, bytes]:
     """Generate an EC (SECP256R1) private key and a CSR for it.
 
@@ -262,7 +285,10 @@ def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
             ``enroll_url`` that fails the scheme gate (status 0, reason
             "insecure enroll_url" -- see ``_url_passes_scheme_gate``: a
             nonlocal ``http://`` URL without ``FLEET_DEV_INSECURE`` would
-            send the one-time token in cleartext).
+            send the one-time token in cleartext). Also a 200 whose
+            ``cert_pem`` does not match the generated key, and status 0
+            "already enrolled" when another enrolment committed first
+            (checked under ``enrollment_lock``; nothing is overwritten).
 
     """
     _validate_enroll_url(enroll_url)
@@ -311,7 +337,28 @@ def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
     if missing:
         raise EnrollmentError(status, f"malformed response: missing {missing}")
 
+    # A certificate issued for some other CSR would commit a complete-looking
+    # identity (is_enrolled accepts it, so retries stop) that can never pass
+    # mTLS. Reject it before anything touches disk.
+    cert_pem = payload["cert_pem"]
+    if not isinstance(cert_pem, str) or not _cert_matches_key(cert_pem, private_key_pem):
+        raise EnrollmentError(
+            status, "malformed response: certificate does not match the generated key"
+        )
+
     directory = pathlib.Path(directory)
+    with enrollment_lock(directory):
+        # Re-checked under the lock: another enrolment (first-boot token or
+        # the pairing CLI) may have committed while this one was in flight.
+        if is_enrolled(directory):
+            raise EnrollmentError(0, "already enrolled; run unenroll_fleet_identity first")
+        return _commit_enrollment(directory, enroll_url, payload, private_key_pem)
+
+
+def _commit_enrollment(
+    directory: pathlib.Path, enroll_url: str, payload: dict, private_key_pem: bytes
+) -> Identity:
+    """Write ``enroll()``'s key, certs and identity.yaml; caller holds ``enrollment_lock``."""
     key_path = directory / "robot.key"
     cert_path = directory / "robot.crt"
     ca_path = directory / "ca.crt"
@@ -419,9 +466,13 @@ def load_identity(directory: pathlib.Path) -> Identity:
     identity_path = directory / "identity.yaml"
 
     try:
-        text = identity_path.read_text()
+        text = identity_path.read_text(encoding="utf-8")
     except OSError as exc:
         raise FleetNotEnrolledError(f"no identity at {directory}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        # Corrupt bytes are "not enrolled", like unparsable YAML -- never a
+        # raw decode error escaping is_enrolled() and aborting startup.
+        raise FleetNotEnrolledError(f"corrupt identity.yaml at {identity_path}: {exc}") from exc
 
     try:
         data = yaml.safe_load(text)
@@ -573,6 +624,10 @@ def delete_identity(directory: pathlib.Path) -> list[str]:
 
     for path in to_delete.values():
         path.unlink(missing_ok=True)
+    # The enrolment lock file is bookkeeping, not identity material: remove
+    # it (a symlink is unlinked, never followed) so the directory can go too.
+    if directory.is_dir():
+        (directory / ENROLL_LOCK_NAME).unlink(missing_ok=True)
     try:
         directory.rmdir()
     except OSError:
@@ -1053,9 +1108,9 @@ def maybe_enroll_on_first_boot() -> None:
     if not token or not url:
         return
     directory = settings.FLEET_IDENTITY_DIRECTORY
-    if is_enrolled(directory):
-        return
     try:
+        if is_enrolled(directory):
+            return
         result = enroll(token, url, pathlib.Path(directory))
     except Exception as exc:
         logger.error("First-boot fleet enrollment failed: %s", exc)

@@ -77,6 +77,39 @@ def test_wrong_certificate_does_not_commit_identity(tmp_path: Path) -> None:
     assert json.loads((tmp_path / "pairing-pending.json").read_text()) == pending
 
 
+def test_install_refuses_when_token_enrolment_commits_first(tmp_path: Path) -> None:
+    """PR #326 review: the pairing CLI lock does not cover first-boot token
+    enrolment, so install must re-check under the shared enrolment lock."""
+    import threading
+    import time
+
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    issued = response(pending)
+    other = tmp_path / "other"
+    other.mkdir()
+    winner_pending = pairing.prepare(other, "https://fleet.example", CODE)
+    pairing.install(other, winner_pending, response(winner_pending))
+    outcome: dict[str, BaseException] = {}
+
+    def _racer() -> None:
+        try:
+            pairing.install(tmp_path, pending, issued)
+        except ValueError as exc:
+            outcome["error"] = exc
+
+    with identity.enrollment_lock(tmp_path):
+        racer = threading.Thread(target=_racer)
+        racer.start()
+        time.sleep(0.5)
+        assert racer.is_alive()
+        for name in ("robot.key", "robot.crt", "ca.crt", "identity.yaml"):
+            (tmp_path / name).write_bytes((other / name).read_bytes())
+    racer.join(timeout=10)
+    assert "already enrolled" in str(outcome["error"])
+    assert (tmp_path / "robot.key").read_bytes() == (other / "robot.key").read_bytes()
+    assert (tmp_path / "robot.crt").read_bytes() == (other / "robot.crt").read_bytes()
+
+
 def test_module_cli_help_does_not_create_identity(tmp_path: Path) -> None:
     identity_dir = tmp_path / "identity"
     result = subprocess.run(  # noqa: S603 -- fixed interpreter/module/arguments

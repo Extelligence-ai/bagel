@@ -18,6 +18,7 @@ class FakeMsgInfo:
         self, rc: int = 0, published: bool = True, raise_on_wait: Exception | None = None
     ) -> None:
         self.rc = rc
+        self.mid = 1
         self._published = published
         self._raise = raise_on_wait
 
@@ -61,6 +62,15 @@ class FakeFleetPaho:
         self.subscribe_options: list[object] = []
         self.unsubscribed_topics: list[str] = []
         self.queued_message: FakeMqttMessage | None = None
+        # PUBACK/SUBACK simulation: `puback_reason` is handed to
+        # `on_publish` for every completed publish; `suback_reasons` (or
+        # `None` to drop the SUBACK entirely) to `on_subscribe`.
+        self.on_publish: object = None
+        self.on_subscribe: object = None
+        self.puback_reason: object = 0
+        self.suback_reasons: list[int] | None = [1]
+        self.subscribe_rc = 0
+        self._mid = 0
 
     def will_set(self, topic: str, payload: str, qos: int = 0, retain: bool = False) -> None:
         self.will = (topic, payload, qos, retain)
@@ -90,14 +100,23 @@ class FakeFleetPaho:
 
     def publish(self, topic: str, payload: str, qos: int = 0, retain: bool = False) -> FakeMsgInfo:
         self.calls.append(("publish", topic, payload, qos, retain))
-        return self.next_info
+        self._mid += 1
+        info = self.next_info
+        info.mid = self._mid
+        if info.is_published() and self.on_publish is not None:
+            self.on_publish(self, None, info.mid, self.puback_reason, None)
+        return info
 
-    def subscribe(self, topic: str, qos: int = 0, options: object = None) -> None:
+    def subscribe(self, topic: str, qos: int = 0, options: object = None) -> tuple[int, int]:
         self.calls.append(("subscribe", topic, qos, options))
         self.subscribed_topics.append(topic)
         self.subscribe_options.append(options)
+        self._mid += 1
+        if self.subscribe_rc == 0 and self.suback_reasons is not None and self.on_subscribe:
+            self.on_subscribe(self, None, self._mid, list(self.suback_reasons), None)
         if self.queued_message is not None and self.on_message is not None:
             self.on_message(self, None, self.queued_message)
+        return self.subscribe_rc, self._mid
 
     def unsubscribe(self, topic: str) -> None:
         self.calls.append(("unsubscribe", topic))
@@ -327,6 +346,102 @@ class TestPublish:
         fake["client"].next_info = FakeMsgInfo(raise_on_wait=RuntimeError("timed out"))
         with pytest.raises(PublishError, match="timed out|not acknowledged"):
             p.publish_channels({"v": 1})
+
+
+class TestBrokerAcks:
+    """PR #326 review: a broker's MQTT 5 failure reason codes must not read as success."""
+
+    def test_puback_failure_reason_raises(self, fake: dict[str, FakeFleetPaho]) -> None:
+        p = _publisher()
+        p.connect()
+        fake["client"].puback_reason = 0x87  # Not authorized
+        with pytest.raises(PublishError, match="rejected"):
+            p.publish_channels({"v": 1})
+
+    def test_puback_success_reason_with_no_matching_data_still_succeeds(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        p = _publisher()
+        p.connect()
+        fake["client"].puback_reason = 0x10  # No matching subscribers: still success
+        p.publish_channels({"v": 1})
+
+    def test_puback_failure_with_real_paho_reason_code(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        reasoncodes = pytest.importorskip("paho.mqtt.reasoncodes")
+        packettypes = pytest.importorskip("paho.mqtt.packettypes")
+        p = _publisher()
+        p.connect()
+        fake["client"].puback_reason = reasoncodes.ReasonCode(
+            packettypes.PacketTypes.PUBACK, identifier=0x87
+        )
+        with pytest.raises(PublishError, match="rejected"):
+            p.publish_event({"v": 1})
+
+    def test_retained_probe_suback_failure_fails_closed(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        prior = object()
+        client.on_message = prior
+        client.suback_reasons = [0x87]
+        with pytest.raises(PublishError, match="refused subscription"):
+            p.wait_for_retained_heartbeat(timeout_s=0.05)
+        assert client.unsubscribed_topics == ["bagel/v1/acme/r7/heartbeat"]
+        assert client.on_message is prior
+
+    def test_retained_probe_missing_suback_fails_closed(
+        self, fake: dict[str, FakeFleetPaho], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(publish_mqtt, "_SUBACK_TIMEOUT_S", 0.05)
+        p = _publisher()
+        p.connect()
+        fake["client"].suback_reasons = None
+        with pytest.raises(PublishError, match="no SUBACK"):
+            p.wait_for_retained_heartbeat(timeout_s=0.05)
+
+    def test_retained_probe_local_subscribe_error_fails_closed(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        p = _publisher()
+        p.connect()
+        fake["client"].subscribe_rc = 4
+        with pytest.raises(PublishError, match="subscribe failed"):
+            p.wait_for_retained_heartbeat(timeout_s=0.05)
+
+    def test_watch_suback_failure_raises_and_stops_watch(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        prior = object()
+        client.on_message = prior
+        client.suback_reasons = [0x87]
+        with pytest.raises(PublishError, match="refused subscription"):
+            p.watch_live_session()
+        assert client.on_message is prior
+        assert client.unsubscribed_topics == [
+            "bagel/v1/acme/r7/heartbeat",
+            "bagel/v1/acme/r7/schema",
+        ]
+
+    def test_late_suback_for_abandoned_mid_is_dropped(
+        self, fake: dict[str, FakeFleetPaho], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(publish_mqtt, "_SUBACK_TIMEOUT_S", 0.05)
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        client.suback_reasons = None
+        with pytest.raises(PublishError, match="no SUBACK"):
+            p.wait_for_retained_heartbeat(timeout_s=0.05)
+        abandoned_mid = client._mid
+        p._on_subscribe(client, None, abandoned_mid, [1], None)
+        assert abandoned_mid not in p._suback_reasons
 
 
 class TestClose:

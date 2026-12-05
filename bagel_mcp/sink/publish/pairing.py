@@ -176,18 +176,22 @@ def install(directory: pathlib.Path, pending: dict, response: dict) -> None:
     x509.load_pem_x509_certificate(response["ca_pem"].encode())
     if response.get("renew_url"):
         identity._validate_enroll_url(response["renew_url"])
-    if identity.is_enrolled(directory):
-        raise ValueError("Controller is already enrolled; refusing to replace its identity")
-    _durable_write(directory / "robot.key", pending["private_key_pem"].encode(), mode=0o600)
-    _durable_write(directory / "robot.crt", response["cert_pem"].encode())
-    _durable_write(directory / "ca.crt", response["ca_pem"].encode())
     document = {key: response[key] for key in ("tenant", "robot_id", "broker_url", "expires_at")}
     document.update(
         enroll_url=pending["url"], key_file="robot.key", cert_file="robot.crt", ca_file="ca.crt"
     )
     if response.get("renew_url"):
         document["renew_url"] = response["renew_url"]
-    _durable_write(directory / "identity.yaml", yaml.safe_dump(document).encode())
+    # Same commit lock as first-boot token enrolment (identity.enroll): the
+    # CLI's own .pairing.lock does not cover that path, so without this both
+    # could pass the enrolled check and interleave writes to the same files.
+    with identity.enrollment_lock(directory):
+        if identity.is_enrolled(directory):
+            raise ValueError("Controller is already enrolled; refusing to replace its identity")
+        _durable_write(directory / "robot.key", pending["private_key_pem"].encode(), mode=0o600)
+        _durable_write(directory / "robot.crt", response["cert_pem"].encode())
+        _durable_write(directory / "ca.crt", response["ca_pem"].encode())
+        _durable_write(directory / "identity.yaml", yaml.safe_dump(document).encode())
     (directory / "pairing-pending.json").unlink(missing_ok=True)
 
 

@@ -35,6 +35,7 @@ SERVER_ERROR_TOKEN = "server-error-token"  # noqa: S105
 # A 500 whose body echoes this token verbatim (debug-mode server / reflecting
 # proxy / malicious endpoint) -- the redaction regression test's token.
 ECHOING_ERROR_TOKEN = "echoing-error-token-secret-xyz"  # noqa: S105
+WRONG_CERT_TOKEN = "wrong-cert-token"  # noqa: S105 -- cert issued for some other key
 
 
 def _build_ca_and_robot_cert(common_name: str, robot_public_key: object) -> tuple[bytes, bytes]:
@@ -116,9 +117,12 @@ class _FakeEnrollHandler(http.server.BaseHTTPRequestHandler):
         from cryptography import x509
 
         csr = x509.load_pem_x509_csr(csr_pem)
-        robot_cert_pem, ca_cert_pem = _build_ca_and_robot_cert(
-            "forced-cn-by-server", csr.public_key()
-        )
+        public_key = csr.public_key()
+        if token == WRONG_CERT_TOKEN:
+            from cryptography.hazmat.primitives.asymmetric import ec
+
+            public_key = ec.generate_private_key(ec.SECP256R1()).public_key()
+        robot_cert_pem, ca_cert_pem = _build_ca_and_robot_cert("forced-cn-by-server", public_key)
         response_fields = {
             "cert_pem": robot_cert_pem.decode(),
             "ca_pem": ca_cert_pem.decode(),
@@ -705,6 +709,100 @@ class TestMaybeEnrollOnFirstBootNeverRaisesOnCorruptIdentity:
 
         # is_enrolled() saw the corrupt doc as not-enrolled, so this re-enrolled.
         assert identity_mod.is_enrolled(directory) is True
+
+
+class TestEnrollmentReviewFixes:
+    """PR #326 review: enrolment commit safety and startup robustness."""
+
+    def test_certificate_for_another_key_is_rejected_before_any_write(
+        self, fake_server: str, tmp_path: object
+    ) -> None:
+        directory = tmp_path / "identity"
+        with pytest.raises(EnrollmentError, match="does not match the generated key"):
+            identity_mod.enroll(WRONG_CERT_TOKEN, fake_server, directory)
+        assert not identity_mod.is_enrolled(directory)
+        assert not (directory / "robot.key").exists()
+        assert not (directory / "identity.yaml").exists()
+        # A retry with a good response still succeeds.
+        identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+        assert identity_mod.is_enrolled(directory)
+
+    def test_enroll_refuses_when_another_enrolment_commits_first(
+        self, fake_server: str, tmp_path: object
+    ) -> None:
+        """Both enrolment paths can pass their initial enrolled check; the commit
+        lock plus the re-check under it must let only the first one write."""
+        directory = tmp_path / "identity"
+        winner_dir = tmp_path / "winner"
+        winner = identity_mod.enroll(VALID_TOKEN, fake_server, winner_dir)
+        outcome: dict[str, object] = {}
+
+        def _racer() -> None:
+            try:
+                identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+            except EnrollmentError as exc:
+                outcome["error"] = exc
+
+        lock = identity_mod.enrollment_lock(directory)
+        with lock:
+            racer = threading.Thread(target=_racer)
+            racer.start()
+            time.sleep(0.5)  # racer reaches the lock, blocked behind us
+            assert racer.is_alive()
+            # The other path (e.g. the pairing CLI) commits while we hold the lock.
+            for name in ("robot.key", "robot.crt", "ca.crt", "identity.yaml"):
+                (directory / name).write_bytes((winner_dir / name).read_bytes())
+        racer.join(timeout=10)
+        assert "already enrolled" in str(outcome["error"])
+        stored = identity_mod.load_identity(directory)
+        assert stored.key_path.read_bytes() == winner.key_path.read_bytes()
+        assert identity_mod._cert_matches_key(
+            stored.cert_path.read_text(), stored.key_path.read_bytes()
+        )
+
+    def test_invalid_utf8_identity_yaml_is_not_enrolled(self, tmp_path: object) -> None:
+        directory = tmp_path / "identity"
+        directory.mkdir()
+        (directory / "identity.yaml").write_bytes(b"tenant: \xff\xfe\n")
+        with pytest.raises(FleetNotEnrolledError, match="corrupt"):
+            identity_mod.load_identity(directory)
+        assert identity_mod.is_enrolled(directory) is False
+
+    def test_first_boot_survives_invalid_utf8_identity_yaml(
+        self, fake_server: str, tmp_path: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        directory = tmp_path / "identity"
+        directory.mkdir()
+        (directory / "identity.yaml").write_bytes(b"\xff\xfe not utf-8")
+        monkeypatch.setattr(settings, "FLEET_ENROLL_TOKEN", VALID_TOKEN)
+        monkeypatch.setattr(settings, "FLEET_ENROLL_URL", fake_server)
+        monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(directory))
+
+        identity_mod.maybe_enroll_on_first_boot()  # must not raise
+
+        assert identity_mod.is_enrolled(directory) is True
+
+    def test_first_boot_never_raises_if_the_enrolled_check_itself_fails(
+        self, tmp_path: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "FLEET_ENROLL_TOKEN", VALID_TOKEN)
+        monkeypatch.setattr(settings, "FLEET_ENROLL_URL", "https://fleet.example")
+        monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+
+        def _boom(_directory: object) -> bool:
+            raise PermissionError("identity volume unreadable")
+
+        monkeypatch.setattr(identity_mod, "is_enrolled", _boom)
+        identity_mod.maybe_enroll_on_first_boot()  # must not raise
+
+    def test_delete_identity_removes_the_enrolment_lock_file(
+        self, fake_server: str, tmp_path: object
+    ) -> None:
+        directory = tmp_path / "identity"
+        identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+        assert (directory / identity_mod.ENROLL_LOCK_NAME).exists()
+        identity_mod.delete_identity(directory)
+        assert not directory.exists()
 
 
 class TestLastRenewalAttemptAtPersistence:
