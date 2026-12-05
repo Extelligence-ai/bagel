@@ -186,6 +186,47 @@ class TestEviction:
         assert remaining <= {p1, p2, p3}
         assert store.stats()["bytes"] <= store._max_bytes
 
+    def test_candidate_removed_between_glob_and_stat_does_not_abort_eviction(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PR #326 review (artifacts.py:221): a collector can remove an
+        eviction candidate between `glob()` and the `stat()` that orders
+        candidates. `store()` must still return the new file and finish
+        evicting the rest down to budget."""
+        probe = ArtifactStore(tmp_path / "probe", max_bytes=10 * 1024 * 1024)
+        one_file_bytes = probe.store("probe", "evt-0", "imu", STRUCT, _samples(3)).stat().st_size
+
+        store = ArtifactStore(tmp_path / "artifacts", max_bytes=10 * 1024 * 1024)
+        old = []
+        for i in range(3):
+            path = store.store("hard_decel", f"evt-{i}", "imu", STRUCT, _samples(3))
+            os.utime(path, (i, i))
+            old.append(path)
+        store._max_bytes = 2 * one_file_bytes
+
+        real_stat = pathlib.Path.stat
+        state = {"evt0_stats": 0, "vanished": False}
+
+        def collector_stat(self: pathlib.Path, *args: object, **kwargs: object) -> os.stat_result:
+            # `_evict` stats evt-0 first in `stats()` (the size scan), then in
+            # its candidate scan; the collector removes it just before the
+            # second, after `glob()` has already listed it.
+            if self.name.endswith("evt-0.mcap"):
+                state["evt0_stats"] += 1
+                if state["evt0_stats"] == 2:
+                    state["vanished"] = True
+                    os.unlink(self)
+            return real_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(pathlib.Path, "stat", collector_stat)
+        new = store.store("hard_decel", "evt-3", "imu", STRUCT, _samples(3))
+        monkeypatch.undo()
+
+        assert new is not None and new.exists()
+        assert state["vanished"]
+        assert set(store._root.iterdir()) == {old[2], new}
+        assert store.stats()["bytes"] <= store._max_bytes
+
 
 class TestStats:
     def test_empty_store(self, tmp_path: pathlib.Path) -> None:

@@ -38,6 +38,41 @@ def test_missing_paho_raises_typed_error(monkeypatch: pytest.MonkeyPatch) -> Non
         publish.require_fleet()
 
 
+def test_missing_cryptography_raises_typed_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR #326 review: a pip install with only the iot extra has paho but
+    not cryptography, which identity, pairing and uploads need. The gate
+    must close there, not only when paho is absent."""
+    monkeypatch.setattr(settings, "FLEET_ENABLED", True)
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "cryptography" or name.startswith("cryptography."):
+            raise ImportError("No module named 'cryptography'")
+        return real_import(name, *args, **kwargs)
+
+    for mod in [m for m in sys.modules if m == "cryptography" or m.startswith("cryptography.")]:
+        monkeypatch.delitem(sys.modules, mod)
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(publish.FleetNotInstalledError, match="cryptography"):
+        publish.require_fleet()
+
+
+def test_fleet_status_reports_not_installed_without_cryptography(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bagel_mcp.sink.publish import control
+
+    real_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name: str, *args: object, **kwargs: object) -> object:
+        if name == "cryptography":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    assert control._fleet_installed() is False
+
+
 def test_gate_passes_when_installed_and_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("paho")
     monkeypatch.setattr(settings, "FLEET_ENABLED", True)

@@ -259,8 +259,9 @@ def _open_live_session_watch(publisher: Publisher) -> object | None:
 def _abort_if_live_session_detected(watch: object | None, publisher: Publisher) -> None:
     """Raise the same typed refusal as `_check_no_live_session` if `watch` fired.
 
-    Called between every channel batch and immediately before the
-    heartbeat and event publishes (see `run_selftest`) -- checking the
+    Called immediately before the schema publish, between every channel
+    batch, and immediately before the heartbeat and event publishes (see
+    `run_selftest`) -- checking the
     SAME `watch.detected` Event a live message's paho callback sets the
     instant ANY message arrives on either watched topic (Codex round 3
     follow-up, PR #214 P1, comments 3927287968 and 3928569268), so a live
@@ -402,6 +403,10 @@ def run_selftest(  # noqa: PLR0913, PLR0915 -- fused #214 hardening + step-8 pro
             publisher.connect()
             _check_no_live_session(publisher)
             watch = _open_live_session_watch(publisher)
+            # The schema is the one publish a live consumer keeps using until
+            # the real service republishes, so a session detected after the
+            # start probe must abort the run BEFORE it is overwritten.
+            _abort_if_live_session_detected(watch, publisher)
             publisher.publish_schema({"v": 1, "channels": SELFTEST_CHANNELS})
 
             for i in range(batches):

@@ -16,7 +16,7 @@ import pytest
 from bagel_mcp.settings import settings
 from bagel_mcp.sink.publish.publisher import PublishError
 from bagel_mcp.sink.publish.spool import Spool
-from publish.conftest import FakePublisher
+from publish.conftest import FakeLiveSessionWatch, FakePublisher
 
 BROKER = os.environ.get("MQTT_TEST_BROKER")
 
@@ -392,6 +392,38 @@ class TestRefusesWhileLiveSessionConnectsMidRun:
         assert list(spool.pending("channels")) == []
         assert list(spool.pending("events")) == []
 
+    def test_session_detected_before_schema_publish_aborts_without_publishing_schema(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """PR #326 review (selftest.py:420): a live service that resumes
+        after the start probe but before the schema publish is already seen
+        by the watch -- the fixture schema must not overwrite the schema its
+        connected consumer is using."""
+        from bagel_mcp.sink.publish.selftest import SelftestPreconditionError, run_selftest
+
+        class ResumedBeforeSchemaPublisher(FakePublisher):
+            def watch_live_session(self) -> FakeLiveSessionWatch:
+                watch = super().watch_live_session()
+                watch.detected.set()
+                return watch
+
+        spool = Spool(tmp_path / "spool")
+        pub = ResumedBeforeSchemaPublisher()
+
+        with pytest.raises(SelftestPreconditionError, match="live fleet session"):
+            run_selftest(pub, spool, batches=2, interval_s=0.0)
+
+        assert pub.calls == [
+            "connect",
+            "live_session_probe",
+            "watch_open",
+            "disconnect_without_publishing",
+        ]
+        assert pub.schema_calls == []
+        assert pub.channel_calls == []
+        assert pub.close_calls == 0
+        assert list(spool.pending("channels")) == []
+
     def test_no_beat_ever_arriving_runs_to_completion_normally(
         self, tmp_path: pathlib.Path
     ) -> None:
@@ -549,6 +581,9 @@ class TestMain:
     ) -> None:
         import bagel_mcp.sink.publish.selftest as selftest_mod
 
+        # CLI wiring only: the publisher is faked, so the fleet extra need not be installed.
+        monkeypatch.setattr(selftest_mod, "require_fleet", lambda: None)
+
         monkeypatch.setattr(settings, "FLEET_ENABLED", True)
         monkeypatch.setattr(settings, "FLEET_DEV_INSECURE", True)
         monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path / "identity"))
@@ -593,6 +628,9 @@ class TestMain:
         streaming service is connected would silently displace it."""
         import bagel_mcp.sink.publish.selftest as selftest_mod
 
+        # CLI wiring only: the publisher is faked, so the fleet extra need not be installed.
+        monkeypatch.setattr(selftest_mod, "require_fleet", lambda: None)
+
         monkeypatch.setattr(settings, "FLEET_ENABLED", True)
         monkeypatch.setattr(settings, "FLEET_DEV_INSECURE", True)
         monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path / "identity"))
@@ -636,6 +674,9 @@ class TestMain:
         beat leaving a retained online:false (the robot looks dead until
         the next live beat)."""
         import bagel_mcp.sink.publish.selftest as selftest_mod
+
+        # CLI wiring only: the publisher is faked, so the fleet extra need not be installed.
+        monkeypatch.setattr(selftest_mod, "require_fleet", lambda: None)
 
         monkeypatch.setattr(settings, "FLEET_ENABLED", True)
         monkeypatch.setattr(settings, "FLEET_DEV_INSECURE", True)

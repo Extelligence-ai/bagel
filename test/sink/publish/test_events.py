@@ -11,6 +11,7 @@ import pathlib
 import sys
 import time
 import uuid
+from collections import deque
 
 import pyarrow as pa
 import pytest
@@ -284,6 +285,24 @@ class TestEdgeAndWindows:
         assert [t for t, _ in firing.window] == [3.0, 5.0]
 
 
+class TestSparseTopicWindow:
+    def test_late_releasing_sample_does_not_prune_the_pre_window(self) -> None:
+        """PR #326 review (events.py:169): on a 0.1 Hz topic the releasing
+        sample arrives ~10 s after the edge, beyond the ring's retention
+        horizon measured from it. Pruning must not run before the window
+        is sliced, or the pre-window samples vanish from the capture."""
+        rule = _rule(pre_seconds=5.0, post_seconds=2.0)
+        engine = _engine([rule])
+        firings: list[events.Firing] = []
+        for t, accel in [(100.0, -1.0), (104.0, -1.0), (105.0, -12.0), (115.0, -1.0)]:
+            firings.extend(engine.offer("imu", t, {"accel_x": accel}))
+
+        assert len(firings) == 1
+        assert firings[0].t_event == 105.0
+        assert firings[0].t_end == 107.0
+        assert [t for t, _ in firings[0].window] == [100.0, 104.0, 105.0]
+
+
 class TestRegressingTimestamps:
     """Codex review (P1, events.py:173): a source clock is not guaranteed
     monotonic (e.g. simulated time can reset across a log boundary).
@@ -328,6 +347,138 @@ class TestRegressingTimestamps:
         # A regressing sample that is NOT a hit must fire nothing.
         firings = engine.offer("imu", 9.0, {"accel_x": -1.0})
         assert firings == []
+
+
+class TestSourceClockReset:
+    def test_edges_after_a_large_clock_reset_fire_in_the_new_time_base(self) -> None:
+        """PR #326 review (events.py:171): a replay/sim restart moves source
+        time back by far more than jitter. Clamping to the old high-water
+        mark froze the trigger, so a later edge never released until the
+        source caught back up. The topic restarts in the new time base."""
+        rule = _rule(pre_seconds=1.0, post_seconds=2.0)
+        engine = _engine([rule])
+        firings: list[events.Firing] = []
+        for t, accel in [(1000.0, -1.0), (1001.0, -1.0)]:
+            firings.extend(engine.offer("imu", t, {"accel_x": accel}))
+        # Source clock resets to ~0.
+        for t, accel in [(0.0, -1.0), (1.0, -12.0), (2.0, -12.0), (3.0, -1.0)]:
+            firings.extend(engine.offer("imu", t, {"accel_x": accel}))
+
+        assert len(firings) == 1
+        assert firings[0].t_event == 1.0
+        assert firings[0].t_end == 3.0
+        assert [t for t, _ in firings[0].window] == [0.0, 1.0, 2.0, 3.0]
+
+    def test_pending_edge_is_flushed_against_the_old_ring_on_reset(self) -> None:
+        rule = _rule(pre_seconds=1.0, post_seconds=5.0)
+        engine = _engine([rule])
+        assert engine.offer("imu", 999.0, {"accel_x": -1.0}) == []
+        assert engine.offer("imu", 1000.0, {"accel_x": -12.0}) == []  # pending
+        assert engine.offer("imu", 1001.0, {"accel_x": -12.0}) == []
+
+        assert engine.offer("imu", 0.0, {"accel_x": -1.0}) == []  # held: reset or straggler?
+        firings = engine.offer("imu", 0.5, {"accel_x": -1.0})  # confirms the reset
+        assert len(firings) == 1
+        assert firings[0].t_event == 1000.0
+        assert firings[0].t_end == 1001.0
+        assert [t for t, _ in firings[0].window] == [999.0, 1000.0, 1001.0]
+
+    def test_suppression_window_carries_across_the_reset(self) -> None:
+        rule = _rule()
+        engine = _engine([rule], max_per_minute=1)
+        assert len(engine.offer("imu", 1000.0, {"accel_x": -12.0})) == 1
+        engine.offer("imu", 1001.0, {"accel_x": -1.0})
+        # Reset by 1000 s: an edge 2 s after the previous one (in continuous
+        # terms) is still inside the rolling minute and is suppressed.
+        assert engine.offer("imu", 2.0, {"accel_x": -1.0}) == []
+        assert engine.offer("imu", 3.0, {"accel_x": -12.0}) == []
+        assert engine.counters()["suppressed"] == 1
+
+    def test_widely_spaced_delayed_packets_do_not_flush_a_pending_capture(self) -> None:
+        """Round-2 review: two far-behind packets 100 s apart are not reset
+        evidence (they are not within the ring horizon of each other); the
+        pending capture completes on the live clock."""
+        rule = _rule(pre_seconds=1.0, post_seconds=5.0)
+        engine = _engine([rule])
+        engine.offer("imu", 999.0, {"accel_x": -1.0})
+        assert engine.offer("imu", 1000.0, {"accel_x": -12.0}) == []
+        assert engine.offer("imu", 1001.0, {"accel_x": -12.0}) == []
+        assert engine.offer("imu", 100.0, {"accel_x": -1.0}) == []
+        assert engine.offer("imu", 200.0, {"accel_x": -1.0}) == []
+        firings = engine.offer("imu", 1005.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.t_end) for f in firings] == [(1000.0, 1005.0)]
+        assert [t for t, _ in firings[0].window] == [999.0, 1000.0, 1001.0, 1005.0]
+
+    def test_out_of_order_sample_after_a_reset_keeps_the_first_edge(self) -> None:
+        """Round-2 review: the first post-reset sample (true) must not be
+        replaced by an older out-of-order successor (false)."""
+        engine = _engine([_rule()])
+        engine.offer("imu", 1000.0, {"accel_x": -1.0})
+        firings: list[events.Firing] = []
+        for t, accel in [(1.1, -12.0), (1.0, -1.0), (2.0, -1.0)]:
+            firings.extend(engine.offer("imu", t, {"accel_x": accel}))
+        assert [f.t_event for f in firings] == [1.1]
+
+    def test_still_true_predicate_fires_once_in_the_new_run(self) -> None:
+        """Round-2 review (P3): after a genuine reset, a condition already true
+        at the start of the new run is that run's own edge."""
+        engine = _engine([_rule()])
+        assert len(engine.offer("imu", 1000.0, {"accel_x": -12.0})) == 1
+        engine.offer("imu", 1001.0, {"accel_x": -12.0})
+        firings: list[events.Firing] = []
+        for t in (0.0, 1.0, 2.0):
+            firings.extend(engine.offer("imu", t, {"accel_x": -12.0}))
+        assert [f.t_event for f in firings] == [0.0]
+
+    def test_descending_delayed_packets_do_not_confirm_a_reset(self) -> None:
+        """Round-3 review: only a consecutive, non-decreasing far-behind pair
+        confirms; 101 then 100 is two delayed packets, not a new clock."""
+        rule = _rule(pre_seconds=1.0, post_seconds=5.0)
+        engine = _engine([rule])
+        engine.offer("imu", 999.0, {"accel_x": -1.0})
+        engine.offer("imu", 1000.0, {"accel_x": -12.0})
+        engine.offer("imu", 1001.0, {"accel_x": -12.0})
+        assert engine.offer("imu", 101.0, {"accel_x": -1.0}) == []
+        assert engine.offer("imu", 100.0, {"accel_x": -1.0}) == []
+        firings = engine.offer("imu", 1005.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.t_end) for f in firings] == [(1000.0, 1005.0)]
+
+    def test_non_consecutive_delayed_packets_do_not_confirm_a_reset(self) -> None:
+        rule = _rule(pre_seconds=1.0, post_seconds=5.0)
+        engine = _engine([rule])
+        engine.offer("imu", 999.0, {"accel_x": -1.0})
+        engine.offer("imu", 1000.0, {"accel_x": -12.0})
+        engine.offer("imu", 1001.0, {"accel_x": -12.0})
+        for t in (100.0, 300.0, 101.0):
+            assert engine.offer("imu", t, {"accel_x": -1.0}) == []
+        firings = engine.offer("imu", 1005.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.t_end) for f in firings] == [(1000.0, 1005.0)]
+
+    def test_held_samples_replay_in_source_time_order(self) -> None:
+        """Round-3 review (P3): held samples replay by timestamp, so t_event
+        is the earliest true sample, not the first to arrive."""
+        engine = _engine([_rule()])
+        engine.offer("imu", 1000.0, {"accel_x": -1.0})
+        firings: list[events.Firing] = []
+        for t, accel in [(2.0, -12.0), (1.0, -12.0), (3.0, -1.0)]:
+            firings.extend(engine.offer("imu", t, {"accel_x": accel}))
+        assert [f.t_event for f in firings] == [1.0]
+
+    def test_single_straggler_does_not_reset_the_topic(self) -> None:
+        """Review round 1: one very late packet on a live topic is not a
+        clock reset. It must not flush pending edges, clear the ring, or
+        disturb predicate state (a false new rising edge)."""
+        rule = _rule(pre_seconds=1.0, post_seconds=5.0)
+        engine = _engine([rule])
+        engine.offer("imu", 999.0, {"accel_x": -1.0})
+        assert engine.offer("imu", 1000.0, {"accel_x": -12.0}) == []  # pending edge
+        assert engine.offer("imu", 10.0, {"accel_x": -1.0}) == []  # straggler
+        assert engine.offer("imu", 1002.0, {"accel_x": -12.0}) == []  # still true: no new edge
+        firings = engine.offer("imu", 1005.0, {"accel_x": -12.0})
+
+        assert [f.t_event for f in firings] == [1000.0]
+        assert firings[0].t_end == 1005.0
+        assert [t for t, _ in firings[0].window] == [999.0, 1000.0, 1002.0, 1005.0]
 
 
 class TestDebounce:
@@ -433,12 +584,34 @@ class TestSuppressedCountPreservedUntilAck:
         firings = engine.offer("imu", 65.0, {"accel_x": -12.0})  # ages out t=1.0, fires again
         assert firings[0].suppressed == 1
 
-        # Simulate the caller never acknowledging this release (its append
-        # "failed"): a SECOND release, with no further suppression in
-        # between, must still report the SAME count -- not 0.
+        # The first release claimed the count, so a second release does not
+        # report it again (round-3 review). The counter itself survives until
+        # an ack: a caller that gives up on the first Firing hands the claim
+        # back, and the NEXT release reports it.
         engine.offer("imu", 66.0, {"accel_x": -1.0})
         firings2 = engine.offer("imu", 127.0, {"accel_x": -12.0})  # ages out t=65.0
-        assert firings2[0].suppressed == 1
+        assert firings2[0].suppressed == 0
+        assert engine.suppressed_pending(rule.name) == 1
+        engine.release_claim(rule.name, 1)
+        engine.offer("imu", 128.0, {"accel_x": -1.0})
+        firings3 = engine.offer("imu", 189.0, {"accel_x": -12.0})
+        assert firings3[0].suppressed == 1
+
+    def test_firings_released_together_claim_suppressions_in_release_order(self) -> None:
+        """Round-3 review: edges at t=1 and t=3 released by one t=8 sample;
+        the t=3 edge is gated, and its suppression belongs to the NEXT
+        firing, not to the t=1 one released in the same batch."""
+        rule = _rule(post_seconds=5.0)
+        engine = _engine([rule], max_per_minute=1)
+        engine.offer("imu", 1.0, {"accel_x": -12.0})
+        engine.offer("imu", 2.0, {"accel_x": -1.0})
+        engine.offer("imu", 3.0, {"accel_x": -12.0})
+        engine.offer("imu", 4.0, {"accel_x": -1.0})
+        firings = engine.offer("imu", 8.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.suppressed) for f in firings] == [(1.0, 0)]
+        engine.offer("imu", 70.0, {"accel_x": -12.0})
+        later = engine.offer("imu", 75.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.suppressed) for f in later] == [(70.0, 1)]
 
     def test_ack_suppressed_clears_only_the_acknowledged_amount(self) -> None:
         rule = _rule(post_seconds=0.0, debounce_seconds=0.0)
@@ -522,6 +695,238 @@ class TestRingBounds:
         assert len(window_times) < 6  # never errors, just holds fewer samples than requested
 
 
+class TestRingCapBeforeSlice:
+    def test_oversized_sample_is_evicted_before_an_immediate_firing_slices_it(self) -> None:
+        """Review round 2: the byte cap must bound the capture even for a
+        firing released by the oversized sample itself."""
+        rule = _rule(topic="blob", predicate="blob['accel_x'] < -10")
+        engine = events.EventEngine(
+            [rule],
+            {"blob": BLOB_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=1000,
+            ring_max_bytes=200,
+        )
+        firings = engine.offer("blob", 1.0, {"accel_x": -12.0, "note": "x" * 1000})
+        assert len(firings) == 1
+        assert firings[0].window == []
+
+
+class TestRingCapProtectsPendingCaptures:
+    def test_out_of_window_sample_does_not_evict_a_pending_capture(self) -> None:
+        """Round-2 review: with a one-sample ring, the releasing sample (out
+        of the window) must not evict the edge the pending capture needs."""
+        rule = _rule(post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"imu": IMU_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=1,
+            ring_max_bytes=10_000_000,
+        )
+        assert engine.offer("imu", 10.0, {"accel_x": -12.0}) == []
+        firings = engine.offer("imu", 20.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.t_end) for f in firings] == [(10.0, 12.0)]
+        assert [t for t, _ in firings[0].window] == [10.0]
+        assert len(engine._rings["imu"]) == 1  # caps apply again after release
+
+    def test_hard_cap_bounds_the_ring_and_marks_the_capture_truncated(self) -> None:
+        """Round-3 review: if source time stalls while an edge is pending, the
+        ring must not grow without bound. Past twice the cap the oldest
+        pending samples go, and the capture says it was truncated."""
+        rule = _rule(post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"imu": IMU_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=5,
+            ring_max_bytes=10_000_000,
+        )
+        engine.offer("imu", 10.0, {"accel_x": -12.0})
+        for _ in range(50):  # source time stalled at the edge
+            assert engine.offer("imu", 10.0, {"accel_x": -12.0}) == []
+            assert len(engine._rings["imu"]) <= 2 * 5
+        firings = engine.offer("imu", 13.0, {"accel_x": -1.0})
+        assert len(firings) == 1
+        assert firings[0].truncated is True
+        payload = events.build_event_payload(firings[0], seq=1, event_id="e")
+        assert payload["summary"]["window_truncated"] is True
+
+    def test_oversized_sample_outside_the_window_keeps_the_pending_capture(self) -> None:
+        """Round-4 review (C1 repro): a sample over twice the byte cap used
+        to evict the whole pending capture, then itself, and the event went
+        out with samples=0 and no window_truncated. The capture now keeps its
+        samples; the oversized one lies past t_end, so nothing in the window
+        was lost."""
+        rule = _rule(topic="blob", predicate="blob['accel_x'] < -10", post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"blob": BLOB_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=1000,
+            ring_max_bytes=1000,
+        )
+        out = engine.offer("blob", 10.0, {"accel_x": -20.0, "note": ""})
+        out += engine.offer("blob", 11.0, {"accel_x": 0.0, "note": ""})
+        out += engine.offer("blob", 20.0, {"accel_x": 0.0, "note": "x" * 3000})
+        assert [(f.t_event, len(f.window), f.truncated) for f in out] == [(10.0, 2, False)]
+
+    def test_oversized_sample_inside_the_window_marks_it_truncated(self) -> None:
+        rule = _rule(topic="blob", predicate="blob['accel_x'] < -10", post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"blob": BLOB_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=1000,
+            ring_max_bytes=1000,
+        )
+        out = engine.offer("blob", 10.0, {"accel_x": -20.0, "note": ""})
+        out += engine.offer("blob", 11.0, {"accel_x": 0.0, "note": "x" * 3000})
+        out += engine.offer("blob", 13.0, {"accel_x": 0.0, "note": ""})
+        assert [(f.t_event, [t for t, _ in f.window], f.truncated) for f in out] == [
+            (10.0, [10.0], True)
+        ]
+
+    def test_rate_limited_truncated_edges_leave_no_marks_behind(self) -> None:
+        """Round-5 review (leak repro): an edge marked truncated and then
+        suppressed by the rate limit used to keep its mark forever. Marks are
+        positional with the trigger's pending edges, so none outlive them."""
+        rule = _rule(post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"imu": IMU_STRUCT},
+            max_per_minute=1,
+            ring_max_samples=5,
+            ring_max_bytes=10_000_000,
+        )
+        for i in range(2000):  # flapping predicate, windows always over the 2x cap
+            engine.offer("imu", i * 0.01, {"accel_x": -20.0 if i % 2 else 0.0})
+        state = engine._states[rule.name]
+        assert engine.counters()["suppressed"] > 0
+        assert len(state.pending_truncated) == len(state.trigger.pending) <= 300
+
+    def test_pending_edges_with_the_same_timestamp_keep_separate_marks(self) -> None:
+        """Round-5 review: two pending edges at clamped t=10 must each report
+        their own truncation, not share one mark."""
+        rule = _rule(topic="blob", predicate="blob['accel_x'] < -10", post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"blob": BLOB_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=1000,
+            ring_max_bytes=1000,
+        )
+        engine.offer("blob", 10.0, {"accel_x": -20.0, "note": ""})  # edge 1 @10
+        engine.offer("blob", 9.0, {"accel_x": 0.0, "note": ""})  # clamped to 10
+        engine.offer("blob", 9.5, {"accel_x": -20.0, "note": ""})  # edge 2 @10 (clamped)
+        assert engine._states[rule.name].trigger.pending == (10.0, 10.0)
+        engine.offer("blob", 11.0, {"accel_x": 0.0, "note": "x" * 3000})  # dropped, in both
+        out = engine.offer("blob", 13.0, {"accel_x": 0.0, "note": "x" * 3000})
+        assert [(f.t_event, f.truncated) for f in out] == [(10.0, True), (10.0, True)]
+
+    def test_untruncated_capture_has_no_truncated_key(self) -> None:
+        rule = _rule(post_seconds=2.0)
+        engine = _engine([rule])
+        engine.offer("imu", 10.0, {"accel_x": -12.0})
+        firings = engine.offer("imu", 13.0, {"accel_x": -1.0})
+        assert firings[0].truncated is False
+        payload = events.build_event_payload(firings[0], seq=1, event_id="e")
+        assert "window_truncated" not in payload["summary"]
+
+
+class TestPendingMarks:
+    def test_marks_follow_edges_and_merge(self) -> None:
+        marks = events._PendingMarks()
+        marks.add(10.0, 2)  # two edges at the same timestamp
+        marks.add(20.0, 1)
+        marks.add(30.0, 1)
+        marks.mark(20.0, 1.0, 1.0)  # windows [t_event - 1, t_event + 1]
+        marks.mark(10.0, 1.0, 1.0)
+        assert len(marks) == 4
+        assert marks.take(2) == [True, True]
+        assert marks.take(2) == [True, False]
+        assert len(marks) == 0
+
+    def test_stalled_clock_marking_is_not_quadratic(self) -> None:
+        """Round-6 review: with every pending edge at one stalled timestamp,
+        each eviction used to walk all of them. Count the key evaluations the
+        bisections make instead of timing: logarithmic per mark, not linear."""
+        calls = {"n": 0}
+        real_bisect_left, real_bisect_right = events.bisect.bisect_left, events.bisect.bisect_right
+
+        def counting(real):  # noqa: ANN001, ANN202 -- test shim
+            def wrapped(a, x, lo=0, hi=None, *, key=None):  # noqa: ANN001, ANN202
+                def counted_key(e):  # noqa: ANN001, ANN202
+                    calls["n"] += 1
+                    return key(e) if key is not None else e
+
+                return real(a, x, lo, len(a) if hi is None else hi, key=counted_key)
+
+            return wrapped
+
+        marks = events._PendingMarks()
+        n = 20_000
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(events.bisect, "bisect_left", counting(real_bisect_left))
+            mp.setattr(events.bisect, "bisect_right", counting(real_bisect_right))
+            for _ in range(n):
+                marks.add(10.0, 1)
+                marks.mark(10.0, 2.0, 2.0)
+        assert marks.take(n) == [True] * n
+        # ~3 bisections of <= log2(n)+1 steps each per mark; linear would be ~n^2.
+        assert calls["n"] < n * 3 * 20
+
+    def test_boundary_sample_is_marked_exactly_as_the_window_slices_it(self) -> None:
+        """Round-7 review: 64.23 - 0.9 rounds to 63.330000000000005, so the
+        capture excludes a sample at 63.33; the mark must agree (the old
+        bound t + pre = 64.23 included it)."""
+        marks = events._PendingMarks()
+        marks.add(64.23, 1)
+        marks.mark(63.33, 0.9, 0.0)
+        assert 64.23 - 0.9 > 63.33  # the slice leaves this sample out
+        assert marks.take(1) == [False]
+
+        marks = events._PendingMarks()
+        marks.add(64.23, 1)
+        marks.mark(64.23 - 0.9, 0.9, 0.0)  # exactly the window start: kept and marked
+        assert marks.take(1) == [True]
+
+    def test_marks_match_the_window_test_on_random_floats(self) -> None:
+        import random
+
+        rng = random.Random(7)  # noqa: S311 -- deterministic test data
+        for _ in range(500):
+            pre, post = round(rng.uniform(0, 5), 1), round(rng.uniform(0, 5), 1)
+            times = sorted(round(rng.uniform(0, 100), 2) for _ in range(20))
+            marks = events._PendingMarks()
+            for t_event in times:
+                marks.add(t_event, 1)
+            dropped = [round(rng.uniform(0, 100), 2) for _ in range(5)]
+            for t in dropped:
+                marks.mark(t, pre, post)
+            expected = [any(te - pre <= t <= te + post for t in dropped) for te in times]
+            assert marks.take(len(times)) == expected
+
+    def test_compaction_keeps_ids_aligned(self) -> None:
+        marks = events._PendingMarks()
+        for i in range(300):
+            marks.add(float(i), 1)
+        marks.mark(250.0, 0.0, 0.0)
+        assert marks.take(200) == [False] * 200  # compacts the mirror list
+        assert marks.take(100) == [False] * 50 + [True] + [False] * 49
+
+    def test_broken_invariant_is_logged_and_reset_not_raised(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        rule = _rule(post_seconds=2.0)
+        engine = _engine([rule])
+        engine.offer("imu", 10.0, {"accel_x": -12.0})
+        engine._states[rule.name].pending_truncated = events._PendingMarks()  # desynced
+        firings = engine.offer("imu", 13.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.truncated) for f in firings] == [(10.0, False)]
+        assert "truncation marks" in caplog.text
+
+
 class TestPredicateRuntimeError:
     def test_error_on_one_sample_does_not_break_later_samples(
         self, monkeypatch: pytest.MonkeyPatch
@@ -557,7 +962,10 @@ class TestPredicateRuntimeError:
 
 
 class TestFlush:
-    def test_pending_post_window_fires_on_flush_with_now_as_t_end(self) -> None:
+    def test_pending_post_window_fires_on_flush_with_source_time_t_end(self) -> None:
+        """PR #326 review (P3): flush's `t_end` stays in the source time base
+        -- the newest buffered sample, capped at the rule's boundary -- never
+        the wall clock, which for a sim/replay source is a different base."""
         rule = _rule(post_seconds=5.0)
         engine = events.EventEngine(
             [rule],
@@ -567,11 +975,13 @@ class TestFlush:
             ring_max_bytes=10_000_000,
         )
         assert engine.offer("imu", 1.0, {"accel_x": -12.0}) == []  # edge, but not released yet
+        assert engine.offer("imu", 3.0, {"accel_x": -12.0}) == []
 
-        firings = engine.flush(20.0)
+        firings = engine.flush()
         assert len(firings) == 1
         assert firings[0].t_event == 1.0
-        assert firings[0].t_end == 20.0
+        assert firings[0].t_end == 3.0
+        assert [t for t, _ in firings[0].window] == [1.0, 3.0]
 
     def test_flush_still_applies_suppression_gate(self) -> None:
         rule = _rule(post_seconds=5.0)
@@ -583,7 +993,7 @@ class TestFlush:
             ring_max_bytes=10_000_000,
         )
         engine.offer("imu", 1.0, {"accel_x": -12.0})
-        firings = engine.flush(20.0)
+        firings = engine.flush()
         assert firings == []
         assert engine.counters()["suppressed"] == 1
 
@@ -857,6 +1267,342 @@ class TestEmitterStopAndFailures:
             monkeypatch.undo()
             emitter.stop()
 
+    def test_event_whose_append_fails_is_retried_until_the_spool_accepts_it(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PR #326 review (events.py:458): a transient spool failure must
+        not lose the event -- a predicate that stays true never produces a
+        replacement edge. The firing is held and retried, counted once."""
+        emitter, queue, spool = _emitter(tmp_path, [_rule()])
+        real_append_next = spool.append_next
+        state = {"fail": True, "attempts": 0}
+
+        def flaky(lane: str, build: object) -> object:
+            if state["fail"]:
+                state["attempts"] += 1
+                raise SpoolFullError("disk full")
+            return real_append_next(lane, build)
+
+        monkeypatch.setattr(spool, "append_next", flaky)
+        emitter.start()
+        try:
+            queue.put(("imu", 1.0, {"accel_x": -12.0}))
+            queue.put(("imu", 2.0, {"accel_x": -12.0}))  # still true: no new edge
+            assert _wait_until(lambda: state["attempts"] >= 3)  # retried on later ticks
+            assert emitter.status_counters()["spool_failures"] == 1
+            assert _events_lane(spool) == []
+
+            state["fail"] = False
+            assert _wait_until(lambda: len(_events_lane(spool)) == 1)
+        finally:
+            monkeypatch.undo()
+            emitter.stop()
+
+        assert _events_lane(spool)[0][1]["t_start"] == 1.0
+
+    def test_held_firings_report_a_suppressed_count_once(self, tmp_path: pathlib.Path) -> None:
+        """Review round 1: two Firings of one rule held across an outage must
+        not both report (and both ack) the same suppressed edge."""
+        rule = _rule()
+        emitter, _queue, spool = _emitter(tmp_path, [rule], max_per_minute=1)
+        engine = emitter._engine
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        for t, accel in [(1.0, -12.0), (2.0, -1.0), (3.0, -12.0), (4.0, -1.0)]:
+            for firing in engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)  # A fires, the 2nd edge is suppressed
+        for t, accel in [(65.0, -12.0), (66.0, -1.0)]:
+            for firing in engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)  # B fires; A and B both held
+        assert len(emitter._unspooled) == 2
+        assert emitter.status_counters()["spool_failures"] == 2  # each stalled event counts
+
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()
+        payloads = [p for _, p in _events_lane(spool)]
+        assert [p["t_start"] for p in payloads] == [1.0, 65.0]
+        # Each suppressed edge is reported once, on the event released after it.
+        assert [p["summary"].get("suppressed", 0) for p in payloads] == [0, 1]
+        assert engine.suppressed_pending(rule.name) == 0
+
+    def test_held_firing_keeps_only_its_sample_count_not_the_window(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(pre_seconds=5.0)])
+        engine = emitter._engine
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        engine.offer("imu", 1.0, {"accel_x": -1.0})
+        for firing in engine.offer("imu", 2.0, {"accel_x": -12.0}):
+            emitter._emit(firing)
+        assert emitter._unspooled[0].firing.window == []
+
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()
+        assert _events_lane(spool)[0][1]["summary"]["samples"] == 2
+
+    def test_artifact_evicted_while_held_is_reported_as_an_error(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Review round 2: the envelope must not advertise an MCAP the store
+        evicted while the event waited on the spool."""
+        store = ArtifactStore(tmp_path / "artifacts", max_bytes=10 * 1024 * 1024)
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(artifact="mcap")], artifact_store=store)
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        for firing in emitter._engine.offer("imu", 1.0, {"accel_x": -12.0}):
+            emitter._emit(firing)
+        held = emitter._unspooled[0]
+        assert held.artifact_path is not None and held.artifact_path.exists()
+        held.artifact_path.unlink()  # evicted by later writes
+
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()
+        payload = _events_lane(spool)[0][1]
+        assert "artifact" not in payload
+        assert payload["summary"]["artifact_error"] == (
+            "artifact evicted before the event was delivered"
+        )
+
+    def test_events_lost_at_stop_drop_their_artifacts(self, tmp_path: pathlib.Path) -> None:
+        store = ArtifactStore(tmp_path / "artifacts", max_bytes=10 * 1024 * 1024)
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(artifact="mcap")], artifact_store=store)
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        for firing in emitter._engine.offer("imu", 1.0, {"accel_x": -12.0}):
+            emitter._emit(firing)
+        assert store.stats()["files"] == 1
+        emitter._final_flush()
+        assert store.stats()["files"] == 0
+
+    def test_suppression_is_attributed_to_the_first_event_released_after_it(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Round-2 review: with A, B and C all held, a suppression after C's
+        release must not be reported on C; it goes to the next event."""
+        rule = _rule()
+        emitter, _queue, spool = _emitter(tmp_path, [rule], max_per_minute=1)
+        engine = emitter._engine
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+
+        def feed(*samples: tuple[float, float]) -> None:
+            for t, accel in samples:
+                for firing in engine.offer("imu", t, {"accel_x": accel}):
+                    emitter._emit(firing)
+
+        feed((1.0, -12.0), (2.0, -1.0), (3.0, -12.0), (4.0, -1.0))  # A, suppressed@3
+        feed((65.0, -12.0), (66.0, -1.0))  # B
+        feed((127.0, -12.0), (128.0, -1.0), (129.0, -12.0), (130.0, -1.0))  # C, suppressed@129
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()
+        feed((200.0, -12.0), (201.0, -1.0))  # D
+        payloads = [p for _, p in _events_lane(spool)]
+        assert [p["t_start"] for p in payloads] == [1.0, 65.0, 127.0, 200.0]
+        assert [p["summary"].get("suppressed", 0) for p in payloads] == [0, 1, 0, 1]
+
+    def test_batch_released_firings_attribute_suppression_correctly_end_to_end(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Round-3 review: claims happen per Firing at release, not after
+        the whole batch, so the emitter delivers each count once, in order."""
+        rule = _rule(post_seconds=5.0)
+        emitter, _queue, spool = _emitter(tmp_path, [rule], max_per_minute=1)
+        engine = emitter._engine
+        for t, accel in [(1.0, -12.0), (2.0, -1.0), (3.0, -12.0), (4.0, -1.0), (8.0, -1.0)]:
+            for firing in engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)
+        for t, accel in [(70.0, -12.0), (75.0, -1.0)]:
+            for firing in engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)
+        payloads = [p for _, p in _events_lane(spool)]
+        assert [(p["t_start"], p["summary"].get("suppressed", 0)) for p in payloads] == [
+            (1.0, 0),
+            (70.0, 1),
+        ]
+
+    def test_dropped_held_event_passes_its_suppressed_count_to_a_survivor(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Round-3 review: when overflow drops a held event that carried a
+        suppressed count, a surviving held event of the rule delivers it."""
+        rule = _rule()
+        emitter, _queue, spool = _emitter(tmp_path, [rule], max_per_minute=1)
+        monkeypatch.setattr(events, "MAX_UNSPOOLED_FIRINGS", 1)
+        engine = emitter._engine
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+
+        def feed(*samples: tuple[float, float]) -> None:
+            for t, accel in samples:
+                for firing in engine.offer("imu", t, {"accel_x": accel}):
+                    emitter._emit(firing)
+
+        feed((1.0, -12.0), (2.0, -1.0))  # A held (overflow pushes out nothing yet)
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()  # A delivered
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        feed((3.0, -12.0), (4.0, -1.0))  # suppressed
+        feed((65.0, -12.0), (66.0, -1.0))  # B held, carries 1
+        feed((127.0, -12.0), (128.0, -1.0))  # C held; B overflows out
+        assert [i.firing.t_event for i in emitter._unspooled] == [127.0]
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()
+        payloads = [p for _, p in _events_lane(spool)]
+        assert [(p["t_start"], p["summary"].get("suppressed", 0)) for p in payloads] == [
+            (1.0, 0),
+            (127.0, 1),
+        ]
+        assert engine.suppressed_pending(rule.name) == 0
+
+    def test_unbuildable_firing_hands_its_count_to_a_sibling_from_the_same_batch(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Round-4 review (C2 repro): two firings of a rule released by one
+        sample; the first carries a suppressed count and its payload cannot
+        be built. The sibling from the same batch delivers that count now."""
+        real_build = events.build_event_payload
+
+        def flaky(firing: events.Firing, **kwargs: object) -> dict:
+            if firing.suppressed > 0 and firing.t_event == 62.0:
+                raise ValueError("unbuildable")
+            return real_build(firing, **kwargs)
+
+        monkeypatch.setattr(events, "build_event_payload", flaky)
+        emitter, queue, spool = _emitter(tmp_path, [_rule(post_seconds=5.0)], max_per_minute=2)
+        for t in (1, 2, 3, 62, 63):
+            queue.put(("imu", float(t), {"accel_x": -20.0}))
+            queue.put(("imu", t + 0.5, {"accel_x": 0.0}))
+        queue.put(("imu", 80.0, {"accel_x": 0.0}))
+        emitter._tick(time.time())
+        delivered = [(p["t_start"], p["summary"].get("suppressed")) for _, p in _events_lane(spool)]
+        assert delivered == [(1.0, None), (2.0, None), (63.0, 1)]
+        assert emitter._engine.suppressed_pending("hard_decel") == 0
+
+    def test_large_batch_at_shutdown_is_spooled_not_dropped(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Round-5 review: the held-queue cap applies after a batch had its
+        chance to append, so a healthy spool takes a batch larger than it."""
+        monkeypatch.setattr(events, "MAX_UNSPOOLED_FIRINGS", 2)
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(post_seconds=100.0)])
+        for i in range(5):
+            emitter._emit_batch(emitter._engine.offer("imu", i * 2.0, {"accel_x": -12.0}))
+            emitter._emit_batch(emitter._engine.offer("imu", i * 2.0 + 1, {"accel_x": 0.0}))
+        assert _events_lane(spool) == []  # all five still waiting on their post window
+        emitter._final_flush()  # one batch of five
+        assert [p["t_start"] for _, p in _events_lane(spool)] == [0.0, 2.0, 4.0, 6.0, 8.0]
+
+    def test_artifact_evicted_by_a_sibling_in_the_same_batch_is_reported(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Round-5 review: when a batch's second MCAP evicts the first before
+        its envelope is appended, the first reports artifact_error."""
+        probe = ArtifactStore(tmp_path / "probe", max_bytes=10 * 1024 * 1024)
+        one = probe.store("p", "e", "imu", IMU_STRUCT, [(1.0, {"accel_x": -12.0})]).stat().st_size
+        store = ArtifactStore(tmp_path / "artifacts", max_bytes=int(one * 1.5))
+        emitter, _queue, spool = _emitter(
+            tmp_path, [_rule(artifact="mcap", post_seconds=5.0)], artifact_store=store
+        )
+        engine = emitter._engine
+        for t, accel in [(1.0, -12.0), (2.0, 0.0), (3.0, -12.0), (4.0, 0.0)]:
+            emitter._emit_batch(engine.offer("imu", t, {"accel_x": accel}))
+        emitter._emit_batch(engine.offer("imu", 20.0, {"accel_x": 0.0}))  # releases both
+        first, second = (p for _, p in _events_lane(spool))
+        assert "artifact" not in first
+        assert first["summary"]["artifact_error"] == (
+            "artifact evicted before the event was delivered"
+        )
+        assert second["artifact"]["kind"] == "mcap"
+
+    def test_every_stalled_event_in_a_batch_counts_as_a_spool_failure(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Round-5 review (P3): a batch of three that stalls on a failing spool
+        counts three, not just the head."""
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(post_seconds=5.0)])
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        engine = emitter._engine
+        for t, accel in [(1.0, -12.0), (2.0, 0.0), (3.0, -12.0), (4.0, 0.0), (5.0, -12.0)]:
+            emitter._emit_batch(engine.offer("imu", t, {"accel_x": accel}))
+        emitter._emit_batch(engine.offer("imu", 20.0, {"accel_x": 0.0}))  # releases three
+        assert len(emitter._unspooled) == 3
+        assert emitter.status_counters()["spool_failures"] == 3
+
+    def test_final_flush_hands_counts_back_to_the_engine(self, tmp_path: pathlib.Path) -> None:
+        """Round-4 review (P3): events still held at stop are discarded one
+        at a time, so their counts end with the engine, not bounced between
+        items that are all being discarded."""
+        rule = _rule()
+        emitter, _queue, spool = _emitter(tmp_path, [rule], max_per_minute=1)
+        engine = emitter._engine
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        for t, accel in [(1.0, -12.0), (2.0, -1.0), (3.0, -12.0), (4.0, -1.0)]:
+            emitter._emit_batch(engine.offer("imu", t, {"accel_x": accel}))
+        emitter._emit_batch(engine.offer("imu", 65.0, {"accel_x": -12.0}))
+        assert engine._states[rule.name].claimed == 1
+        emitter._final_flush()
+        assert emitter._unspooled == deque()
+        assert engine._states[rule.name].claimed == 0
+        assert engine.suppressed_pending(rule.name) == 1
+
+    def test_artifact_unlink_failure_on_overflow_does_not_kill_the_emitter(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Round-2 review: removing an overflowed event's artifact can fail
+        (read-only remount); the emitter must log and carry on."""
+        store = ArtifactStore(tmp_path / "artifacts", max_bytes=10 * 1024 * 1024)
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(artifact="mcap")], artifact_store=store)
+        monkeypatch.setattr(events, "MAX_UNSPOOLED_FIRINGS", 1)
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+
+        real_unlink = pathlib.Path.unlink
+
+        def readonly_unlink(self: pathlib.Path, missing_ok: bool = False) -> None:
+            if self.suffix == ".mcap" and not self.name.startswith("."):  # stored artifacts only
+                raise OSError(30, "Read-only file system")
+            real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(pathlib.Path, "unlink", readonly_unlink)
+        for t, accel in [(1.0, -12.0), (2.0, -1.0), (3.0, -12.0)]:
+            for firing in emitter._engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)  # the 2nd overflows the 1-slot queue
+        assert len(emitter._unspooled) == 1
+        assert emitter._unspooled[0].firing.t_event == 3.0
+        assert store.stats()["files"] == 2  # the overflowed artifact could not be removed
+
+    def test_unbuildable_event_is_dropped_not_retried_forever(self, tmp_path: pathlib.Path) -> None:
+        """Review round 1: only spool write errors are retried; a payload
+        that can never be built must not block every later event."""
+        emitter, _queue, spool = _emitter(tmp_path, [_rule()])
+        engine = emitter._engine
+        real_append_next = spool.append_next
+        calls = {"n": 0}
+
+        def first_raises_value_error(lane: str, build: object) -> object:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ValueError("cannot serialize")
+            return real_append_next(lane, build)
+
+        spool.append_next = first_raises_value_error
+        for t, accel in [(1.0, -12.0), (2.0, -1.0), (3.0, -12.0)]:
+            for firing in engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)
+        assert emitter._unspooled == deque()
+        assert [p["t_start"] for _, p in _events_lane(spool)] == [3.0]
+
+    def test_final_flush_retries_held_events(self, tmp_path: pathlib.Path) -> None:
+        """Review round 1: the spool may recover after the last failed tick;
+        stop() must try the held events once more."""
+        emitter, _queue, spool = _emitter(tmp_path, [_rule()])
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        for firing in emitter._engine.offer("imu", 1.0, {"accel_x": -12.0}):
+            emitter._emit(firing)
+        spool.append_next = real_append_next
+        emitter._final_flush()
+        assert len(_events_lane(spool)) == 1
+
     def test_fatal_tick_error_is_visible_via_alive_and_last_error(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -927,16 +1673,22 @@ class TestEmitterSuppressedCountSurvivesAppendFailure:
             queue.put(("imu", 66.0, {"accel_x": -1.0}))
             assert _wait_until(lambda: emitter.status_counters()["spool_failures"] == 1)
 
-            queue.put(("imu", 127.0, {"accel_x": -12.0}))  # Firing C: must still carry it
+            # Firing B is retried on the next tick (PR #326 review) and
+            # delivered with the count it carried, which is then cleared.
+            assert _wait_until(lambda: len(_events_lane(spool)) == 2)
+
+            queue.put(("imu", 127.0, {"accel_x": -12.0}))  # Firing C
             queue.put(("imu", 128.0, {"accel_x": -1.0}))
-            assert _wait_until(lambda: len(_events_lane(spool)) == 2)  # A and C only
+            assert _wait_until(lambda: len(_events_lane(spool)) == 3)
         finally:
             monkeypatch.undo()
             emitter.stop()
 
         payloads = [p for _, p in _events_lane(spool)]
+        assert [p["t_start"] for p in payloads] == [1.0, 65.0, 127.0]
         assert payloads[0]["summary"].get("suppressed", 0) == 0  # Firing A
-        assert payloads[1]["summary"]["suppressed"] == 1  # Firing C carries B's lost count
+        assert payloads[1]["summary"]["suppressed"] == 1  # Firing B, retried
+        assert payloads[2]["summary"].get("suppressed", 0) == 0  # Firing C
 
 
 class TestEmitterJoinTimeout:
@@ -997,6 +1749,52 @@ class TestEmitterHealthSchedule:
         assert first["t_end"] == 1000.0
         assert second["t_start"] == first["t_end"]  # reports describe an interval
         assert second["t_end"] == 4601.0
+
+    def test_forward_wall_clock_jump_sends_one_report_not_a_backlog(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PR #326 review: an RTC-less robot boots near 1970 and NTP later
+        jumps the clock forward by decades. The schedule must re-anchor on
+        the new time instead of emitting every missed interval back to back."""
+        monkeypatch.setattr(settings, "BAGEL_BUILD_ID", None)
+        monkeypatch.setattr(settings, "BAGEL_VCS_REF", None)
+        clock = _Clock(10.0)
+        emitter, _queue, spool = _emitter(
+            tmp_path, [], structs={}, health_settle_s=0.0, health_interval_s=100.0, now=clock
+        )
+        emitter.start()
+        try:
+            assert _wait_until(lambda: len(_events_lane(spool)) == 1)
+            clock.t = 1_800_000_000.0
+            assert _wait_until(lambda: len(_events_lane(spool)) == 2)
+            time.sleep(0.5)  # several more ticks at the same wall time
+            assert len(_events_lane(spool)) == 2
+            assert emitter.status_counters()["health"]["next_report_at"] == 1_800_000_100.0
+        finally:
+            emitter.stop()
+
+    def test_backward_wall_clock_jump_does_not_postpone_reports(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "BAGEL_BUILD_ID", None)
+        monkeypatch.setattr(settings, "BAGEL_VCS_REF", None)
+        clock = _Clock(1_800_000_000.0)
+        emitter, _queue, spool = _emitter(
+            tmp_path, [], structs={}, health_settle_s=0.0, health_interval_s=100.0, now=clock
+        )
+        emitter.start()
+        try:
+            assert _wait_until(lambda: len(_events_lane(spool)) == 1)
+            clock.t = 10.0  # clock stepped back by decades
+            assert _wait_until(
+                lambda: emitter.status_counters()["health"]["next_report_at"] == 110.0
+            )
+            clock.t = 111.0
+            assert _wait_until(lambda: len(_events_lane(spool)) == 2)
+        finally:
+            emitter.stop()
+        second = _events_lane(spool)[1][1]
+        assert second["t_start"] <= second["t_end"] == 111.0  # never a negative interval
 
     def test_summary_carries_build_when_provenance_set(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

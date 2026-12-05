@@ -70,12 +70,16 @@ The normal Dockerfiles copy the delivery package with the rest of `src` and star
 it through `server.py` when configured. For development with a cached fleet
 platform image, `docker/Dockerfile.fleet-review` copies this branch's source and
 refuses to build unless both `pyproject.toml` and `uv.lock` exactly match the
-platform image. It never combines files from a different source branch. Only pass a commit
-reference for a clean checkout; uncommitted review builds omit that reference.
-The review image clears inherited platform-image provenance.
+platform image. It removes the platform image's `bagel_mcp` and `doc` trees before
+copying, so it never combines files from a different source branch. `BAGEL_BASE`
+is required and must name the cached platform image, never the review tag this
+build produces. Only pass a commit reference for a clean checkout; uncommitted
+review builds omit that reference. The review image clears inherited
+platform-image provenance.
 
 ```sh
 docker build --platform linux/amd64 -f docker/Dockerfile.fleet-review \
+  --build-arg BAGEL_BASE="$BAGEL_PLATFORM_IMAGE" \
   --build-arg BAGEL_VCS_REF="$(git rev-parse HEAD)" \
   -t bagel-fleet-delivery:review .
 ```
@@ -90,6 +94,51 @@ repository and should exercise mTLS against this branch image.
 This is local development work, not a published version or production rollout.
 Capture contents still remain local; ROS2 hardware acceptance and a supported
 production install/recovery path remain open.
+
+## Known limitations
+
+- **Delayed packets versus a source clock reset.** When a topic's timestamps
+  fall more than the ring horizon (the largest `pre_seconds + post_seconds`
+  among its rules, plus 5 s) behind the newest sample, the event engine holds
+  that sample. Only the very next far-behind sample can confirm a clock reset,
+  and only if it does not run backward and lies within the ring horizon of the
+  held one. On a reset, pending events flush with the data buffered so far,
+  the topic restarts on the new clock with the held samples replayed in
+  timestamp order, and a condition already true there fires once as the new
+  run's own edge. A sample back on the old clock means the held ones were
+  stragglers, and they are dropped. Samples carry only their source timestamp,
+  not their arrival time, so two consecutive, ascending delayed packets close
+  together (for example a backlog flushed after a link drop) still read as a
+  reset. They end pending captures early, and if the stale packets satisfy a
+  predicate they emit a duplicate event for an edge already reported on the
+  live clock. A topic whose samples are further apart than its ring horizon
+  cannot confirm a reset; it stays on the old clock until its timestamps
+  catch up. A genuine reset whose first two samples arrive descending, with
+  no further sample before the stream stops, is never confirmed, so an edge
+  in those held samples is lost. Arrival timestamps would separate these
+  cases (EXT-39).
+- **Ring size caps during a capture.** Samples a pending capture needs survive
+  the ring's sample and byte caps up to twice their configured value. Past
+  that the oldest go anyway, so memory stays bounded even if source time
+  stalls. A single sample larger than twice the byte cap is never buffered.
+  When the caps drop a sample inside a pending event's window, that event
+  reports `window_truncated: true`. Samples dropped before the edge occurred
+  are tracked only by the newest dropped timestamp: the flag is set only if
+  that timestamp falls inside the window when the event is released, so a
+  later drop outside the window hides an earlier pre-window loss. An event
+  without the flag can still miss pre-window samples.
+- **Selftest versus a resuming live service.** The selftest refuses to start
+  while a live session is connected, watches for one throughout the run, and
+  checks the watch immediately before publishing its fixture schema. A live
+  service that publishes in the moment between that check and the publish can
+  still have its schema replaced until it republishes. Closing this gap over
+  MQTT would need the live service to cooperate. Pause the fleet service
+  before running the selftest.
+- **Spool partial writes.** A spool append that raises after part of its line
+  reached disk is not rolled back. The event emitter retries a failed append
+  for an event that has not been delivered, as the router and heartbeat paths
+  do, so a write that failed partway can leave a torn line before the retried
+  record. Only a torn final line is tolerated on recovery.
 
 ## Package layout and transport
 

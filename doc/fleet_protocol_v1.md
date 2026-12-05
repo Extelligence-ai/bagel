@@ -183,11 +183,14 @@ selftest (§10) still publishes one synthetic event (without `artifact`).
 carries the rule's configuration and the firing's window: `predicate` (the
 rule's SQL predicate string), `pre_seconds`/`post_seconds`/`debounce_seconds`
 (the configured windows), and `samples` (the number of source samples in the
-captured window). Three OPTIONAL keys may join them:
+captured window). Four OPTIONAL keys may join them:
 
 - `suppressed`: present **only when > 0** -- the number of firings the
   robot's per-rule rate cap suppressed since the previous delivered firing
   of this rule. Absent means zero.
+- `window_truncated`: present (`true`) only when the robot's sample ring hit
+  its size cap and dropped samples from this firing's window, so `samples` and
+  the artifact cover less than the configured window.
 - `artifact_error`: present when the rule requested an artifact but capturing
   it failed (byte budget exceeded, write error). The event itself is always
   delivered; artifact failure never suppresses an event.

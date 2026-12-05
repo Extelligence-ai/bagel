@@ -47,11 +47,17 @@ class StreamConfigError(Exception):
 
 
 def require_fleet() -> None:
-    """Check the kill switch, then that the MQTT client is importable.
+    """Check the kill switch, then that the whole ``fleet`` extra is importable.
+
+    Both halves of the extra are checked, not just the MQTT client: the iot
+    extra also ships ``paho``, so a pip install with only the iot extra has
+    paho but not ``cryptography``, which identity, pairing and uploads need.
+    Checking paho alone opened the gate there and failed later. (The Docker
+    images all install the upload extra, which brings cryptography.)
 
     Raises:
         FleetDisabledError: if ``settings.FLEET_ENABLED`` is false.
-        FleetNotInstalledError: if ``paho`` cannot be imported.
+        FleetNotInstalledError: if ``paho`` or ``cryptography`` cannot be imported.
 
     """
     if not settings.FLEET_ENABLED:
@@ -60,6 +66,7 @@ def require_fleet() -> None:
             "Set FLEET_ENABLED=1 and restart to use fleet tools."
         )
     try:
+        import cryptography.x509  # noqa: F401  (deferred: optional dependency)
         import paho.mqtt.client  # noqa: F401  (deferred: optional dependency)
     except ImportError as exc:
         raise FleetNotInstalledError(INSTALL_HINT) from exc
