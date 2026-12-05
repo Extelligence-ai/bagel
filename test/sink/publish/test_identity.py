@@ -1068,6 +1068,8 @@ class TestFinalReviewLocking:
             started = time.monotonic()
             assert identity_mod.renew(identity) is None
             assert time.monotonic() - started < 10  # well under the 90 s enrol timeout
+            assert identity_mod.renewal_deferred(identity) is True
+            assert identity_mod.renewal_deferred(identity) is False  # flag is consumed
         finally:
             release.set()
             holder.join(timeout=10)
@@ -1075,6 +1077,7 @@ class TestFinalReviewLocking:
         assert not list(directory.glob("robot-*"))
         # Next tick: the lock is free and the renewal goes through.
         assert identity_mod.renew(identity) is not None
+        assert identity_mod.renewal_deferred(identity) is False
 
     def test_delete_identity_busy_lock_is_a_clear_error(
         self, fake_server: str, tmp_path: object, monkeypatch: pytest.MonkeyPatch

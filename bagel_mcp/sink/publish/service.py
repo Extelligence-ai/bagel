@@ -33,7 +33,12 @@ from bagel_mcp.sink.publish.config import StreamsConfig
 from bagel_mcp.sink.publish.events import EventEmitter, EventEngine, validate_predicates
 from bagel_mcp.sink.publish.health import HealthInputs
 from bagel_mcp.sink.publish.heartbeat import HeartbeatThread, build_heartbeat, disk_free
-from bagel_mcp.sink.publish.identity import Identity, renew, should_attempt_renewal
+from bagel_mcp.sink.publish.identity import (
+    Identity,
+    renew,
+    renewal_deferred,
+    should_attempt_renewal,
+)
 from bagel_mcp.sink.publish.publisher import Publisher
 from bagel_mcp.sink.publish.router import RouterCore, SampleQueue, StreamRouter
 from bagel_mcp.sink.publish.spool import Spool
@@ -507,8 +512,14 @@ class FleetService:
         due = should_attempt_renewal(now, self._identity.expires_at, self._last_renewal_attempt_at)
         if not due:
             return
+        previous_attempt_at = self._last_renewal_attempt_at
         self._last_renewal_attempt_at = now
         new_identity = renew(self._identity)
+        if new_identity is None and renewal_deferred(self._identity):
+            # Deferred on a busy identity lock, not a failed attempt: undo the
+            # back-off stamp so the next heartbeat tick tries again.
+            self._last_renewal_attempt_at = previous_attempt_at
+            return
         if new_identity is not None:
             # CRITICAL: point the LIVE publisher at the new cert/key BEFORE
             # (or atomically with) swapping self._identity -- renew()'s

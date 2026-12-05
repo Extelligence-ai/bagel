@@ -61,6 +61,7 @@ import pathlib
 import re
 import ssl
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -112,6 +113,10 @@ _ENROLL_LOCK_TIMEOUT_S = 90.0
 # The renewal path runs on the heartbeat thread: wait only briefly for the
 # lock and defer to the next tick rather than stall heartbeats.
 _RENEWAL_LOCK_TIMEOUT_S = 2.0
+# Identity directories whose last renewal was deferred because the lock was
+# busy (see ``renewal_deferred``). Guarded by ``_DEFERRED_LOCK``.
+_DEFERRED_RENEWALS: set[str] = set()
+_DEFERRED_LOCK = threading.Lock()
 ENROLL_BUSY_REASON = "identity directory busy: another enrolment, renewal or unenrol is running"
 
 # delete_identity()'s pattern-glob sweep: the historical fixed names plus
@@ -871,6 +876,7 @@ def _record_renewal_attempt(identity: Identity, attempt_at: float, baseline: tup
         lock.acquire()
     except LockTimeout:
         logging.getLogger(__name__).info("Renewal attempt not recorded: identity directory busy")
+        _mark_renewal_deferred(identity)
         return
     try:
         if not _is_current_identity(identity, baseline):
@@ -886,6 +892,27 @@ def _record_renewal_attempt(identity: Identity, attempt_at: float, baseline: tup
         )
     finally:
         lock.release()
+
+
+def _mark_renewal_deferred(identity: Identity) -> None:
+    with _DEFERRED_LOCK:
+        _DEFERRED_RENEWALS.add(str(identity.key_path.parent))
+
+
+def renewal_deferred(identity: Identity) -> bool:
+    """Return (and clear) whether the last ``renew(identity)`` was deferred on a busy lock.
+
+    ``renew()`` returns ``None`` both for a failed attempt and for one it
+    deferred because ``.enroll.lock`` was busy (an enrolment, unenrol or
+    pairing commit was running). Only a failure should start the daily
+    back-off; a deferral should be retried on the next heartbeat tick.
+    """
+    key = str(identity.key_path.parent)
+    with _DEFERRED_LOCK:
+        if key in _DEFERRED_RENEWALS:
+            _DEFERRED_RENEWALS.discard(key)
+            return True
+        return False
 
 
 def _identity_fingerprint(identity: Identity) -> tuple | None:
@@ -928,8 +955,9 @@ def _commit_renewed_files_locked(
         lock.acquire()
     except LockTimeout:
         logging.getLogger(__name__).info(
-            "Renewal response discarded: identity directory busy; retrying on a later tick"
+            "Renewal response discarded: identity directory busy; retrying on the next tick"
         )
+        _mark_renewal_deferred(identity)
         return None
     try:
         if not _is_current_identity(identity, baseline):
@@ -1221,6 +1249,7 @@ def renew(identity: Identity) -> Identity | None:
     logger = logging.getLogger(__name__)
     now = time.time()
     baseline: tuple | None = None
+    renewal_deferred(identity)  # clear a stale flag from an earlier call
     try:
         baseline = _identity_fingerprint(identity)
         return _renew_inner(identity, now, logger, baseline)
