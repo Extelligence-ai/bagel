@@ -1,42 +1,58 @@
 "use strict";
 const el = id => document.getElementById(id);
+const PAIRING_ID = /^pair_[a-f0-9]{32}$/;
 let handoff = null;
-// Binds Retry to this attempt; the server refuses a saved attempt for another ID.
+// Binds every resume to this attempt; the server refuses a saved attempt for another ID.
 let pairingId = null;
 try {
   const hash = new URLSearchParams(location.hash.slice(1));
   const code = hash.get("code");
   const resumeId = hash.get("pairing_id");
-  history.replaceState(null, "", location.pathname);
-  if (resumeId && !code) {
-    if (!/^pair_[a-f0-9]{32}$/.test(resumeId)) throw new Error();
-    pairingId = resumeId;
-  }
   if (code) {
     if (!/^pair_[a-f0-9]{32}\.[a-f0-9]{64}$/.test(code)) throw new Error();
     handoff = {code};
     pairingId = code.split(".")[0];
-    el("intro").textContent = "Connect this controller to your selected robot. Then return to the fleet page to approve it.";
-    el("connect").hidden = false;
+  } else if (resumeId) {
+    if (!PAIRING_ID.test(resumeId)) throw new Error();
+    pairingId = resumeId;
   }
 } catch { el("error").textContent = "This setup link is invalid. Create a new connection from your robot’s fleet page."; }
+// Drop the secret token from the address bar and history, but keep the
+// (non-secret) pairing ID so a reload still resumes only this attempt.
+history.replaceState(null, "", location.pathname + (pairingId ? "#" + new URLSearchParams({pairing_id: pairingId}) : ""));
+if (handoff) {
+  el("intro").textContent = "Only continue if you opened this link yourself from your robot’s page in your own fleet workspace.";
+  el("review").hidden = false;
+  el("pairing").textContent = "Pairing: " + pairingId;
+  el("connect").hidden = false;
+}
 const messages = {
-  ready: "Ready to connect.", connecting: "Contacting your fleet service…",
+  ready: "Nothing has been sent yet. Check the details above, then connect.",
+  connecting: "Contacting your fleet service…",
   retrying: "Connection interrupted. Bagel is retrying automatically…",
   awaiting_confirmation: "Waiting for your approval on the fleet page.",
   connected: "Connected. Your certificate is installed.",
   enrolled: "This controller is already connected. Return to your fleet page to view its status.",
-  paused: "Connection paused. Retry to continue with the same identity.",
-  error: "Connection could not finish. Check the fleet page for an expired or cancelled request, or retry after restoring connectivity."
+  paused: "Connection paused.",
+  error: "Connection could not finish. Check the fleet page for an expired or cancelled request, or restore connectivity."
 };
 function show(s) {
   if (s.fleet_service) el("destination").textContent = "Fleet service: " + s.fleet_service;
+  const other = !!(s.pairing_id && s.pairing_id !== pairingId);
+  el("notice").textContent = other
+    ? "Bagel is working on a different pairing (" + s.pairing_id + "). The status below is for that attempt, not this link."
+    : "";
+  const labels = [["Workspace", s.workspace_name || s.tenant], ["Robot", s.asset_name || s.asset_id]]
+    .filter(([, value]) => value).map(([name, value]) => name + ": " + value);
+  el("workspace").textContent = other ? "" : labels.join(" · ");
   el("status").textContent = messages[s.status] || "Checking connection…";
-  el("identity").hidden = !s.public_key_sha256 || ["connected", "enrolled"].includes(s.status);
-  el("fingerprint").textContent = s.public_key_sha256 || "";
-  el("controller").textContent = s.controller_id ? "Controller: " + s.controller_id : "";
-  el("resume").hidden = !["paused", "error"].includes(s.status);
-  if (!["ready", "paused", "error"].includes(s.status)) el("connect").hidden = true;
+  el("identity").hidden = other || !s.public_key_sha256 || ["connected", "enrolled"].includes(s.status);
+  el("fingerprint").textContent = other ? "" : (s.public_key_sha256 || "");
+  el("controller").textContent = !other && s.controller_id ? "Controller: " + s.controller_id : "";
+  const stalled = ["paused", "error"].includes(s.status);
+  el("resume").hidden = !(stalled && pairingId && !handoff);
+  el("restart").hidden = !(stalled && !pairingId);
+  if (!["ready", "paused", "error"].includes(s.status)) el("connect").hidden = el("review").hidden = true;
   if (s.status === "connected") {
     handoff = null;
     el("intro").textContent = s.streams_reloaded ? "Existing data streams have been reloaded. Check your fleet page for live data." : "Your identity is ready. Data streaming still needs attention in the controller configuration.";
@@ -47,14 +63,17 @@ async function start(data) {
   el("connect").disabled = el("resume").disabled = true;
   try {
     const r = await fetch("/fleet/connect/start", {method: "POST", headers: {"Content-Type": "application/json", "X-Bagel-CSRF": document.querySelector('meta[name="bagel-csrf"]').content}, body: JSON.stringify(data)});
-    const s = await r.json();
-    if (!r.ok) throw new Error(s.error || "Connection could not start.");
+    if (r.status === 403) throw new Error("Bagel restarted since this page loaded. Reload the page and try again.");
+    let s = null;
+    try { s = await r.json(); } catch { /* non-JSON error body */ }
+    if (!r.ok || !s) throw new Error((s && s.error) || "Connection could not start.");
     show(s);
   } catch(e) { el("error").textContent = e.message; }
   finally { el("connect").disabled = el("resume").disabled = false; }
 }
+// Nothing is sent to the fleet service until this explicit click.
 el("connect").onclick = () => handoff && start(handoff);
-el("resume").onclick = () => start(pairingId ? {resume: true, pairing_id: pairingId} : {resume: true});
+el("resume").onclick = () => pairingId && start({resume: true, pairing_id: pairingId});
 async function poll() {
   try { const r = await fetch("/fleet/connect/status"); if (!r.ok) throw new Error(); show(await r.json()); }
   catch { el("status").textContent = "Cannot reach Bagel. Check that the controller is running; this page will retry."; }

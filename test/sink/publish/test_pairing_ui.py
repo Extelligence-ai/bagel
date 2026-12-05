@@ -1,5 +1,6 @@
 """Exercise browser enrollment boundaries and the real durable client lifecycle."""
 
+import json
 import time
 from pathlib import Path
 
@@ -8,7 +9,13 @@ from starlette.testclient import TestClient
 
 from bagel_mcp import mcp_compat
 from bagel_mcp.settings import settings
-from bagel_mcp.sink.publish import identity, pairing, pairing_ui
+from bagel_mcp.sink.publish import (
+    FleetDisabledError,
+    FleetNotInstalledError,
+    identity,
+    pairing,
+    pairing_ui,
+)
 from test.sink.publish.test_pairing import CODE, response
 
 
@@ -220,3 +227,81 @@ def test_resume_rejects_unknown_fields(ui: tuple, tmp_path: Path) -> None:
     pairing.prepare(tmp_path, "https://fleet.example", CODE)
     assert _resume(client, {"code": CODE, "pairing_id": OTHER_ID}).status_code == 409
     assert _resume(client, {"resume": True, "url": "https://x"}).status_code == 409
+
+
+@pytest.mark.parametrize(("setting", "value"), [("FLEET_ENABLED", False), ("missing_paho", True)])
+def test_pending_attempt_with_fleet_unavailable_keeps_the_server_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, value: bool
+) -> None:
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    monkeypatch.setattr(settings, "FLEET_PAIRING_UI_ENABLED", True)
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(settings, "FLEET_ENROLL_URL", "https://fleet.example")
+    if setting == "FLEET_ENABLED":
+        monkeypatch.setattr(settings, "FLEET_ENABLED", value)
+        expected = FleetDisabledError
+    else:
+        expected = FleetNotInstalledError
+
+        def missing() -> None:
+            raise FleetNotInstalledError("Fleet support is not installed.")
+
+        monkeypatch.setattr(pairing_ui, "require_fleet", missing)
+    monkeypatch.setattr(pairing, "exchange", lambda _: pytest.fail("must not contact the fleet"))
+    server = mcp_compat.create_server("test", "127.0.0.1", 8000)
+    manager = pairing_ui.register(server)  # must not raise
+    assert manager.worker is None
+    assert pairing.load_pending(tmp_path) == pending
+    client = TestClient(server.sse_app(), base_url="http://localhost:8000")
+    for body in ({"resume": True}, {"code": CODE}):
+        refused = client.post("/fleet/connect/start", json=body, headers=headers())
+        assert refused.status_code == 409
+        assert refused.json()["error"]
+        with pytest.raises(expected):
+            manager.start()
+    assert pairing.load_pending(tmp_path) == pending
+    assert not (tmp_path / "identity.yaml").exists()
+
+
+@pytest.mark.parametrize(
+    "body", [{"resume": False}, {"resume": "yes"}, {"resume": True, "pairing_id": None}]
+)
+def test_resume_must_be_true_and_pairing_id_a_string(ui: tuple, tmp_path: Path, body: dict) -> None:
+    client, manager = ui
+    pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    assert _resume(client, body).status_code == 409
+    assert manager.worker is None
+
+
+def test_status_names_the_attempt_and_fleet_supplied_labels(
+    ui: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, manager = ui
+    pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    answers = iter(
+        [
+            {
+                "status": "awaiting_confirmation",
+                "workspace_name": "Acme",
+                "asset_name": "r7",
+                "token": "SECRET",
+                "public_key_sha256": "x",
+            },
+        ]
+    )
+
+    def exchange(_: dict) -> dict:
+        try:
+            return next(answers)
+        except StopIteration:
+            raise ValueError("done") from None
+
+    monkeypatch.setattr(pairing, "exchange", exchange)
+    monkeypatch.setattr(pairing_ui.time, "sleep", lambda _: None)
+    assert _resume(client, {"resume": True, "pairing_id": CODE.split(".")[0]}).status_code == 200
+    wait_for(lambda: manager.status()["status"] == "error")
+    public = client.get("/fleet/connect/status").json()
+    assert public["pairing_id"] == CODE.split(".")[0]
+    assert public["workspace_name"] == "Acme"
+    assert public["asset_name"] == "r7"
+    assert "SECRET" not in json.dumps(public)

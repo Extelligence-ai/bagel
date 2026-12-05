@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import pathlib
 import secrets
 import threading
@@ -15,7 +16,19 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from bagel_mcp.settings import settings
-from bagel_mcp.sink.publish import identity, pairing, require_fleet
+from bagel_mcp.sink.publish import (
+    FleetDisabledError,
+    FleetNotInstalledError,
+    identity,
+    pairing,
+    require_fleet,
+)
+
+log = logging.getLogger(__name__)
+# Fleet-supplied, non-secret labels shown so the user can spot a link for
+# someone else's workspace. Matcha may add these to `awaiting_confirmation`;
+# `tenant`/`asset_id` arrive with `issued`.
+DISPLAY_FIELDS = ("workspace_name", "asset_name", "tenant", "asset_id")
 
 CSRF = secrets.token_hex(32)
 MAX_BODY = 4096
@@ -83,6 +96,7 @@ class BrowserPairing:
                     pending = pairing.prepare(self.directory, self.enroll_url, code)
                 self.state = {
                     "status": "connecting",
+                    "pairing_id": pending["request"]["pairing_id"],
                     "public_key_sha256": pending["public_key_sha256"],
                     "controller_id": pending["request"]["discovery"]["controller_id"],
                 }
@@ -107,6 +121,13 @@ class BrowserPairing:
                     self._set(status="retrying")
                     time.sleep(3)
                     continue
+                self._set(
+                    **{
+                        key: result[key][:200]
+                        for key in DISPLAY_FIELDS
+                        if isinstance(result.get(key), str)
+                    }
+                )
                 if result.get("status") == "issued":
                     pairing.install(self.directory, pending, result)
                     active = False
@@ -145,6 +166,31 @@ def _allowed(request: Request, *, mutation: bool = False) -> bool:
             and request.headers.get("content-type", "").split(";")[0] == "application/json"
         )
     return True
+
+
+def _start_arguments(data: object, enroll_url: str) -> tuple[str | None, str | None, str | None]:
+    """Map a start body to ``BrowserPairing.start`` arguments, or raise ValueError.
+
+    ``{"code"}`` starts; ``{"resume": true, "pairing_id"}`` resumes only that
+    attempt; bare ``{"resume": true}`` is the legacy unbound resume.
+    """
+    if not isinstance(data, dict) or set(data) not in (
+        {"code"},
+        {"resume"},
+        {"resume", "pairing_id"},
+    ):
+        raise ValueError("Invalid connection request.")
+    if "code" in data:
+        if not isinstance(data["code"], str):
+            raise ValueError("Invalid connection request.")
+        return enroll_url, data["code"], None
+    if data["resume"] is not True:
+        raise ValueError("Invalid connection request.")
+    if "pairing_id" not in data:
+        return None, None, None
+    if not isinstance(data["pairing_id"], str):
+        raise pairing.PairingIdMismatchError(pairing.PAIRING_ID_INVALID)
+    return None, None, data["pairing_id"]
 
 
 def register(server: object) -> BrowserPairing | None:  # noqa: C901 -- small, scoped route handlers
@@ -188,25 +234,11 @@ def register(server: object) -> BrowserPairing | None:  # noqa: C901 -- small, s
             if len(body) > MAX_BODY:
                 return Response(status_code=413, headers=HEADERS)
         try:
-            data = json.loads(body)
-            if not isinstance(data, dict) or set(data) not in (
-                {"code"},
-                {"resume"},
-                {"resume", "pairing_id"},
-            ):
-                raise ValueError("Invalid connection request.")
-            if "resume" in data:
-                pairing_id = data.get("pairing_id")
-                if pairing_id is not None and not isinstance(pairing_id, str):
-                    raise pairing.PairingIdMismatchError(pairing.PAIRING_ID_INVALID)
-                result = await asyncio.to_thread(manager.start, None, None, pairing_id)
-            elif isinstance(data["code"], str):
-                result = await asyncio.to_thread(manager.start, manager.enroll_url, data["code"])
-            else:
-                raise ValueError("Invalid connection request.")
+            url, code, pairing_id = _start_arguments(json.loads(body), manager.enroll_url)
+            result = await asyncio.to_thread(manager.start, url, code, pairing_id)
             return JSONResponse(result, headers=HEADERS)
-        except pairing.PairingIdMismatchError as exc:
-            # Fixed operator-facing messages shared with the CLI; no secrets.
+        except (pairing.PairingIdMismatchError, FleetDisabledError, FleetNotInstalledError) as exc:
+            # Fixed operator-facing messages (shared with the CLI); no secrets.
             return JSONResponse({"error": str(exc)}, status_code=409, headers=HEADERS)
         except (ValueError, OSError, Timeout, RuntimeError):
             return JSONResponse(
@@ -225,6 +257,9 @@ def register(server: object) -> BrowserPairing | None:  # noqa: C901 -- small, s
     ):
         try:
             manager.start()
+        except (FleetDisabledError, FleetNotInstalledError) as exc:
+            # Never take the MCP server down over pairing; the attempt stays saved.
+            log.warning("Saved fleet pairing attempt not resumed: %s", exc)
         except (ValueError, OSError, Timeout, RuntimeError):
             pass  # Setup remains available for an explicit retry.
     return manager

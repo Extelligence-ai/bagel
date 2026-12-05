@@ -38,15 +38,23 @@ Routes (registered only when enabled, and only for `localhost`, `127.0.0.1` or
   `<meta name="bagel-csrf">`.
 - `GET /fleet/connect/status`: public state (`ready`, `connecting`, `retrying`,
   `awaiting_confirmation`, `connected`, `enrolled`, `paused`, `error`), the fleet
-  service hostname, the public-key fingerprint and, once connected,
-  `streams_reloaded`. Never the pairing token or private key.
+  service hostname, the `pairing_id` of the attempt in progress, the public-key
+  fingerprint, any fleet-supplied `workspace_name`, `asset_name`, `tenant` and
+  `asset_id` labels and, once connected, `streams_reloaded`. Never the pairing
+  token or private key.
 - `POST /fleet/connect/start`: same-origin JSON `{"code": ...}`,
   `{"resume": true, "pairing_id": "pair_..."}` or (legacy) `{"resume": true}`
   with the `X-Bagel-CSRF` header. With `pairing_id`, a resume is refused with
   409 and the same message as `--resume --pairing-id` (nothing installed, the
-  saved attempt kept) unless the saved attempt is for that pairing. The setup
-  page binds its Retry button to the pairing ID from `#code=` or
-  `#pairing_id=`.
+  saved attempt kept) unless the saved attempt is for that pairing. Fleet unavailable
+  (`FLEET_ENABLED=0` or the fleet extra missing) is also a 409, and a saved
+  attempt is then left in place rather than stopping the server.
+
+The page never starts on its own: a `#code=` link shows the fleet service and
+pairing ID with a warning, and nothing is sent until **Connect this Bagel** is
+clicked. It replaces the code in the address bar with `#pairing_id=`, so a
+reload keeps resuming only that attempt; without a pairing ID it offers no
+Retry and asks the user to start again from the robot's page.
 
 The worker keeps going when the tab closes, and a pending attempt resumes on
 server restart. An already enrolled controller cannot be overwritten. Remote
