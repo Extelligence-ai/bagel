@@ -62,19 +62,19 @@ def test_predicate_hits_over_a_temporary_source_is_whole(parquet_files: list[str
     )
 
 
-def test_reader_feeds_another_relation_whole(parquet_files: list[str]) -> None:
+def test_copy_feeds_another_relation_whole(parquet_files: list[str]) -> None:
     sandboxed = query.sql(_source(parquet_files), "data", "SELECT ts FROM data")
-    copied = query.from_arrow(query.reader(sandboxed))
+    copied = query.copy(sandboxed)
     del sandboxed
     gc.collect()
     assert copied.aggregate("count(*)").fetchone() == (FILES * ROWS_PER_FILE,)
 
 
-def test_reader_feeds_a_file_write_whole(parquet_files: list[str], tmp_path: pathlib.Path) -> None:
+def test_copy_feeds_a_file_write_whole(parquet_files: list[str], tmp_path: pathlib.Path) -> None:
     """topic_sql's path: sandboxed result -> reader -> ordinary connection -> to_parquet."""
     sandboxed = query.sql(_source(parquet_files), "data", "SELECT ts FROM data")
     out = tmp_path / "result.parquet"
-    query.from_arrow(query.reader(sandboxed)).to_parquet(str(out))
+    query.copy(sandboxed).to_parquet(str(out))
     del sandboxed
     gc.collect()
     written = duckdb.sql("SELECT count(*) FROM read_parquet($p)", params={"p": str(out)})
