@@ -445,8 +445,9 @@ def test_unreadable_file_does_not_abort_batch(
     assert client.upload.call_count == 1
 
 
+@pytest.mark.parametrize("receipt_state", [True, False, None, "true"])
 def test_missing_local_file_recovers_confirmed_remote_capture(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receipt_state: object
 ) -> None:
     root = tmp_path / "releases"
     release = root / "release"
@@ -461,8 +462,17 @@ def test_missing_local_file_recovers_confirmed_remote_capture(
         "load_identity",
         lambda _: SimpleNamespace(tenant="a", robot_id="r", installation_id="i"),
     )
-    request = Mock(side_effect=[{"upload_id": "remote", "confirmed": False}, {"status": "queued"}])
+    request = Mock(
+        side_effect=[
+            {"upload_id": "remote", "confirmed": False},
+            {"status": "queued"},
+            {"upload_id": "remote", "confirmed": receipt_state},
+        ]
+    )
     monkeypatch.setattr(uploads.UploadClient, "request", request)
-    assert uploads.flush_pending(root, tmp_path / "identity")["uploaded"] == 1
-    assert request.call_args.args == ("confirm", {"upload_id": "remote"})
-    assert len(list(release.glob("uploads/*.confirmed"))) == 1
+    assert uploads.flush_pending(root, tmp_path / "identity")["uploaded"] == int(
+        receipt_state is True
+    )
+    assert request.call_args_list[1].args == ("confirm", {"upload_id": "remote"})
+    assert len(list(release.glob("uploads/*.confirmed"))) == int(receipt_state is True)
+    assert len(list(release.glob("uploads/*.json"))) == int(receipt_state is not True)

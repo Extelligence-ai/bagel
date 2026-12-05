@@ -41,3 +41,8 @@ A durable upload receipt whose source file was moved or removed can still reques
 server confirmation of an existing immutable object. The server verifies checksum,
 size, metadata and installation ownership; if that verification fails, the local
 receipt is retained for retry and no success is reported.
+
+Remote recovery requires an explicit `confirmed: true` from the presigned-receipt
+endpoint. A successful confirm response with `status: queued` alone does not
+retire the local receipt; the robot re-reads the receipt and leaves it pending
+if confirmation is absent or false.

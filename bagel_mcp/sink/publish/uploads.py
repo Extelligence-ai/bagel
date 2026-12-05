@@ -204,7 +204,11 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
                 # response. Confirm verifies its checksum, size and ownership.
                 client = UploadClient(directory, record["owner"])
                 grant = client.request("presigned", record["manifest"])
-                client.request("confirm", {"upload_id": grant["upload_id"]})
+                if grant.get("confirmed") is not True:
+                    client.request("confirm", {"upload_id": grant["upload_id"]})
+                    grant = client.request("presigned", record["manifest"])
+                if grant.get("confirmed") is not True:
+                    raise RuntimeError("Remote capture is not explicitly confirmed.") from None
                 receipt.rename(receipt.with_suffix(".confirmed"))
                 uploaded += 1
                 continue
