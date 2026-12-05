@@ -752,6 +752,41 @@ class TestRingCapProtectsPendingCaptures:
         payload = events.build_event_payload(firings[0], seq=1, event_id="e")
         assert payload["summary"]["window_truncated"] is True
 
+    def test_oversized_sample_outside_the_window_keeps_the_pending_capture(self) -> None:
+        """Round-4 review (C1 repro): a sample over twice the byte cap used
+        to evict the whole pending capture, then itself, and the event went
+        out with samples=0 and no window_truncated. The capture now keeps its
+        samples; the oversized one lies past t_end, so nothing in the window
+        was lost."""
+        rule = _rule(topic="blob", predicate="blob['accel_x'] < -10", post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"blob": BLOB_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=1000,
+            ring_max_bytes=1000,
+        )
+        out = engine.offer("blob", 10.0, {"accel_x": -20.0, "note": ""})
+        out += engine.offer("blob", 11.0, {"accel_x": 0.0, "note": ""})
+        out += engine.offer("blob", 20.0, {"accel_x": 0.0, "note": "x" * 3000})
+        assert [(f.t_event, len(f.window), f.truncated) for f in out] == [(10.0, 2, False)]
+
+    def test_oversized_sample_inside_the_window_marks_it_truncated(self) -> None:
+        rule = _rule(topic="blob", predicate="blob['accel_x'] < -10", post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"blob": BLOB_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=1000,
+            ring_max_bytes=1000,
+        )
+        out = engine.offer("blob", 10.0, {"accel_x": -20.0, "note": ""})
+        out += engine.offer("blob", 11.0, {"accel_x": 0.0, "note": "x" * 3000})
+        out += engine.offer("blob", 13.0, {"accel_x": 0.0, "note": ""})
+        assert [(f.t_event, [t for t, _ in f.window], f.truncated) for f in out] == [
+            (10.0, [10.0], True)
+        ]
+
     def test_untruncated_capture_has_no_truncated_key(self) -> None:
         rule = _rule(post_seconds=2.0)
         engine = _engine([rule])
@@ -1288,6 +1323,47 @@ class TestEmitterStopAndFailures:
             (127.0, 1),
         ]
         assert engine.suppressed_pending(rule.name) == 0
+
+    def test_unbuildable_firing_hands_its_count_to_a_sibling_from_the_same_batch(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Round-4 review (C2 repro): two firings of a rule released by one
+        sample; the first carries a suppressed count and its payload cannot
+        be built. The sibling from the same batch delivers that count now."""
+        real_build = events.build_event_payload
+
+        def flaky(firing: events.Firing, **kwargs: object) -> dict:
+            if firing.suppressed > 0 and firing.t_event == 62.0:
+                raise ValueError("unbuildable")
+            return real_build(firing, **kwargs)
+
+        monkeypatch.setattr(events, "build_event_payload", flaky)
+        emitter, queue, spool = _emitter(tmp_path, [_rule(post_seconds=5.0)], max_per_minute=2)
+        for t in (1, 2, 3, 62, 63):
+            queue.put(("imu", float(t), {"accel_x": -20.0}))
+            queue.put(("imu", t + 0.5, {"accel_x": 0.0}))
+        queue.put(("imu", 80.0, {"accel_x": 0.0}))
+        emitter._tick(time.time())
+        delivered = [(p["t_start"], p["summary"].get("suppressed")) for _, p in _events_lane(spool)]
+        assert delivered == [(1.0, None), (2.0, None), (63.0, 1)]
+        assert emitter._engine.suppressed_pending("hard_decel") == 0
+
+    def test_final_flush_hands_counts_back_to_the_engine(self, tmp_path: pathlib.Path) -> None:
+        """Round-4 review (P3): events still held at stop are discarded one
+        at a time, so their counts end with the engine, not bounced between
+        items that are all being discarded."""
+        rule = _rule()
+        emitter, _queue, spool = _emitter(tmp_path, [rule], max_per_minute=1)
+        engine = emitter._engine
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        for t, accel in [(1.0, -12.0), (2.0, -1.0), (3.0, -12.0), (4.0, -1.0)]:
+            emitter._emit_batch(engine.offer("imu", t, {"accel_x": accel}))
+        emitter._emit_batch(engine.offer("imu", 65.0, {"accel_x": -12.0}))
+        assert engine._states[rule.name].claimed == 1
+        emitter._final_flush()
+        assert emitter._unspooled == deque()
+        assert engine._states[rule.name].claimed == 0
+        assert engine.suppressed_pending(rule.name) == 1
 
     def test_artifact_unlink_failure_on_overflow_does_not_kill_the_emitter(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

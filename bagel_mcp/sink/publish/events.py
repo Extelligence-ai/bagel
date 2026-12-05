@@ -211,6 +211,8 @@ class EventEngine:
         # Newest timestamp the size caps evicted per topic: a released window
         # reaching back over it is reported as truncated.
         self._size_evicted_max_t: dict[str, float] = {}
+        # Pending edges (by rule name) whose window lost a sample to the caps.
+        self._truncated_pending: dict[str, set[float]] = {}
 
     def offer(self, topic: str, t: float, msg: dict) -> list[Firing]:
         """Feed one sample: append to its topic's ring, evaluate each rule on it.
@@ -358,6 +360,8 @@ class EventEngine:
         self._rings[topic].clear()
         self._ring_bytes[topic] = 0
         self._size_evicted_max_t.pop(topic, None)
+        for rule in self._rules_by_topic[topic]:
+            self._truncated_pending.pop(rule.name, None)
         del self._last_seen_t[topic]
         return firings
 
@@ -377,6 +381,11 @@ class EventEngine:
 
     def _append_to_ring(self, topic: str, t: float, msg: dict) -> None:
         approx_bytes = len(json.dumps(msg))
+        if approx_bytes > RING_HARD_CAP_FACTOR * self._ring_max_bytes:
+            # It could never fit: keep the ring (and every pending capture in
+            # it) and record this sample as the one that was dropped.
+            self._mark_evicted(topic, t)
+            return
         ring = self._rings[topic]
         ring.append((t, msg, approx_bytes))
         self._ring_bytes[topic] += approx_bytes
@@ -416,13 +425,23 @@ class EventEngine:
             )
             if protect_from is not None and ring[0][0] >= protect_from and not over_hard_cap:
                 break
-            evicted_t = ring[0][0]
-            previous = self._size_evicted_max_t.get(topic)
-            self._size_evicted_max_t[topic] = (
-                evicted_t if previous is None else max(previous, evicted_t)
-            )
+            self._mark_evicted(topic, ring[0][0])
             _, _, sample_bytes = ring.popleft()
             self._ring_bytes[topic] -= sample_bytes
+
+    def _mark_evicted(self, topic: str, t: float) -> None:
+        """Record that the size caps dropped the sample at `t`.
+
+        Every pending capture whose window contains `t` is marked truncated
+        by identity; the newest dropped timestamp also marks windows of
+        edges that are not pending yet (a later edge's pre-window).
+        """
+        previous = self._size_evicted_max_t.get(topic)
+        self._size_evicted_max_t[topic] = t if previous is None else max(previous, t)
+        for rule in self._rules_by_topic[topic]:
+            for t_event in self._states[rule.name].trigger.pending:
+                if t_event - rule.pre_seconds <= t <= t_event + rule.post_seconds:
+                    self._truncated_pending.setdefault(rule.name, set()).add(t_event)
 
     def _safe_evaluate(self, rule: EventRule, state: _RuleState, topic: str, msg: dict) -> bool:
         struct = self._structs[topic]
@@ -457,7 +476,9 @@ class EventEngine:
         window = self._window_slice(rule, t_event, t_end)
         start = t_event - rule.pre_seconds
         evicted = self._size_evicted_max_t.get(rule.topic)
-        truncated = evicted is not None and start <= evicted <= t_end
+        marked = self._truncated_pending.get(rule.name, set())
+        truncated = (evicted is not None and start <= evicted <= t_end) or t_event in marked
+        marked.discard(t_event)
         return Firing(
             rule=rule,
             t_event=t_event,
@@ -649,8 +670,7 @@ class EventEmitter(threading.Thread):
         """
         self._retry_unspooled()
         for topic, t, msg in self._queue.drain(max_items=500, timeout_s=0.2):
-            for firing in self._engine.offer(topic, t, msg):
-                self._emit(firing)
+            self._emit_batch(self._engine.offer(topic, t, msg))
         if self._next_health_at is None:
             return
         horizon = max(self._health_interval_s, self._health_settle_s)
@@ -663,7 +683,24 @@ class EventEmitter(threading.Thread):
                 self._next_health_at = now + self._health_interval_s
 
     def _emit(self, firing: Firing) -> None:
-        """Store the artifact (if any), then append the binding envelope to the events lane.
+        """Emit a single Firing (see `_emit_batch`)."""
+        self._emit_batch([firing])
+
+    def _emit_batch(self, firings: list[Firing]) -> None:
+        """Hold every Firing one sample released, then append them in release order.
+
+        All are queued before any append is attempted, so a Firing dropped
+        on append can hand its suppressed count to a sibling from the same
+        batch at once (`_discard`), not leave it for the rule's next release.
+        """
+        if not firings:
+            return
+        for firing in firings:
+            self._hold(firing)
+        self._retry_unspooled()
+
+    def _hold(self, firing: Firing) -> None:
+        """Store the artifact (if any) and queue the Firing for the events lane.
 
         `event_id` is allocated HERE, before the store call, so the artifact
         filename and the envelope share it (`build_event_payload` takes it as
@@ -713,7 +750,6 @@ class EventEmitter(threading.Thread):
                 dropped.firing.rule.name,
                 MAX_UNSPOOLED_FIRINGS,
             )
-        self._retry_unspooled()
 
     def _retry_unspooled(self) -> None:
         """Append held Firings to the events lane, oldest first, until one fails.
@@ -925,17 +961,14 @@ class EventEmitter(threading.Thread):
                 if not samples:
                     break
                 for topic, t, msg in samples:
-                    for firing in self._engine.offer(topic, t, msg):
-                        self._emit(firing)
-            for firing in self._engine.flush():
-                self._emit(firing)
+                    self._emit_batch(self._engine.offer(topic, t, msg))
+            self._emit_batch(self._engine.flush())
             if self._unspooled:
                 logger.warning(
                     "events: %d event(s) could not be spooled before stop", len(self._unspooled)
                 )
-                for item in self._unspooled:
-                    self._discard(item)
-                self._unspooled.clear()
+                while self._unspooled:
+                    self._discard(self._unspooled.popleft())
         except Exception as exc:
             logger.error("EventEmitter final flush failed", exc_info=True)
             self._last_error = repr(exc)

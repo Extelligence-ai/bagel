@@ -581,6 +581,9 @@ class TestMain:
     ) -> None:
         import bagel_mcp.sink.publish.selftest as selftest_mod
 
+        # CLI wiring only: the publisher is faked, so the fleet extra need not be installed.
+        monkeypatch.setattr(selftest_mod, "require_fleet", lambda: None)
+
         monkeypatch.setattr(settings, "FLEET_ENABLED", True)
         monkeypatch.setattr(settings, "FLEET_DEV_INSECURE", True)
         monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path / "identity"))
@@ -625,6 +628,9 @@ class TestMain:
         streaming service is connected would silently displace it."""
         import bagel_mcp.sink.publish.selftest as selftest_mod
 
+        # CLI wiring only: the publisher is faked, so the fleet extra need not be installed.
+        monkeypatch.setattr(selftest_mod, "require_fleet", lambda: None)
+
         monkeypatch.setattr(settings, "FLEET_ENABLED", True)
         monkeypatch.setattr(settings, "FLEET_DEV_INSECURE", True)
         monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path / "identity"))
@@ -668,6 +674,9 @@ class TestMain:
         beat leaving a retained online:false (the robot looks dead until
         the next live beat)."""
         import bagel_mcp.sink.publish.selftest as selftest_mod
+
+        # CLI wiring only: the publisher is faked, so the fleet extra need not be installed.
+        monkeypatch.setattr(selftest_mod, "require_fleet", lambda: None)
 
         monkeypatch.setattr(settings, "FLEET_ENABLED", True)
         monkeypatch.setattr(settings, "FLEET_DEV_INSECURE", True)

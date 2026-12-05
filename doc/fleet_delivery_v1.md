@@ -113,11 +113,17 @@ production install/recovery path remain open.
   predicate they emit a duplicate event for an edge already reported on the
   live clock. A topic whose samples are further apart than its ring horizon
   cannot confirm a reset; it stays on the old clock until its timestamps
-  catch up. Arrival timestamps would separate these cases.
+  catch up. A genuine reset whose first two samples arrive descending, with
+  no further sample before the stream stops, is never confirmed, so an edge
+  in those held samples is lost. Arrival timestamps would separate these
+  cases (EXT-39).
 - **Ring size caps during a capture.** Samples a pending capture needs survive
   the ring's sample and byte caps up to twice their configured value. Past
   that the oldest go anyway, so memory stays bounded even if source time
-  stalls, and the event reports `window_truncated: true`.
+  stalls. A single sample larger than twice the byte cap is never buffered.
+  Whenever the caps drop a sample inside an event's window (including
+  pre-window samples dropped before the edge occurred), the event reports
+  `window_truncated: true`.
 - **Selftest versus a resuming live service.** The selftest refuses to start
   while a live session is connected, watches for one throughout the run, and
   checks the watch immediately before publishing its fixture schema. A live
