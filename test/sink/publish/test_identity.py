@@ -982,56 +982,99 @@ class TestFinalReviewLocking:
         assert "already enrolled" in str(outcome["error"])
         assert sent == []
 
-    def test_renewal_after_delete_does_not_resurrect_the_identity(
-        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    @staticmethod
+    def _during_renewal(monkeypatch: pytest.MonkeyPatch, action: object) -> None:
+        """Run ``action`` once mid-renewal: after the baseline is taken and
+        before the renew POST, so the commit path itself sees the change."""
+        real = identity_mod.generate_key_and_csr
+        fired: list[bool] = []
+
+        def _keygen(*args: object, **kwargs: object) -> object:
+            if not fired:
+                fired.append(True)
+                action()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(identity_mod, "generate_key_and_csr", _keygen)
+
+    def test_delete_during_renewal_does_not_resurrect_the_identity(
+        self,
+        fake_server: str,
+        fake_renew_server: str,
+        tmp_path: object,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-ok")
         directory = identity.key_path.parent
-        identity_mod.delete_identity(directory)
+        self._during_renewal(monkeypatch, lambda: identity_mod.delete_identity(directory))
         assert identity_mod.renew(identity) is None
         assert not (directory / "identity.yaml").exists()
         assert not list(directory.glob("robot-*"))
 
-    def test_failed_renewal_after_delete_records_nothing(
-        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    @pytest.mark.parametrize("scenario", ["renew-ok", "renew-500"])
+    def test_reenrolment_during_renewal_is_not_overwritten(
+        self,
+        fake_server: str,
+        fake_renew_server: str,
+        tmp_path: object,
+        monkeypatch: pytest.MonkeyPatch,
+        scenario: str,
     ) -> None:
-        identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-500")
+        """Unenrol + re-enrol writes the same robot.key/robot.crt paths, so a
+        pointer-only check would let the old renewal overwrite the new
+        identity; the cert fingerprint and installation_id catch it."""
+        identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, scenario)
         directory = identity.key_path.parent
-        identity_mod.delete_identity(directory)
-        assert identity_mod.renew(identity) is None
-        assert not (directory / "identity.yaml").exists()
 
-    def test_renewal_commit_waits_for_a_running_delete(
-        self, fake_server: str, fake_renew_server: str, tmp_path: object
+        def _reenrol() -> None:
+            identity_mod.delete_identity(directory)
+            identity_mod.enroll("installation:inst-new", fake_server, directory)
+
+        self._during_renewal(monkeypatch, _reenrol)
+
+        assert identity_mod.renew(identity) is None
+        on_disk = identity_mod.load_identity(directory)
+        assert on_disk.installation_id == "inst-new"
+        assert on_disk.cert_path.name == "robot.crt"
+        doc = yaml.safe_load((directory / "identity.yaml").read_text())
+        assert "last_renewal_attempt_at" not in doc  # the old renewal wrote nothing
+        assert not list(directory.glob("robot-*"))
+
+    def test_renewal_with_a_busy_lock_defers_quickly_and_writes_nothing(
+        self,
+        fake_server: str,
+        fake_renew_server: str,
+        tmp_path: object,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """The renewal commit takes the same lock as delete_identity: while
-        a delete holds it the commit cannot run, and afterwards it sees the
-        identity is gone and writes nothing."""
+        """The heartbeat thread waits only _RENEWAL_LOCK_TIMEOUT_S, not the
+        enrolment timeout, and leaves everything for a later tick."""
+        monkeypatch.setattr(identity_mod, "_RENEWAL_LOCK_TIMEOUT_S", 0.2)
         identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-ok")
         directory = identity.key_path.parent
-        outcome: dict[str, object] = {}
-        entered = threading.Event()
-        real_lock = identity_mod.enrollment_lock
+        before = (directory / "identity.yaml").read_bytes()
+        held = threading.Event()
+        release = threading.Event()
 
-        def _signalling_lock(target: object) -> object:
-            entered.set()
-            return real_lock(target)
+        def _holder() -> None:
+            with identity_mod.enrollment_lock(directory):
+                held.set()
+                release.wait(30)
 
-        def _renewer() -> None:
-            outcome["result"] = identity_mod.renew(identity)
-
-        with real_lock(directory), pytest.MonkeyPatch.context() as mp:
-            mp.setattr(identity_mod, "enrollment_lock", _signalling_lock)
-            renewer = threading.Thread(target=_renewer)
-            renewer.start()
-            assert entered.wait(10)
-            renewer.join(timeout=0.3)
-            assert renewer.is_alive()  # commit blocked behind the "delete"
-            for name in ("identity.yaml", identity.key_path.name, identity.cert_path.name):
-                (directory / name).unlink()
-        renewer.join(timeout=10)
-        assert outcome["result"] is None
-        assert not (directory / "identity.yaml").exists()
+        holder = threading.Thread(target=_holder)
+        holder.start()
+        try:
+            assert held.wait(10)
+            started = time.monotonic()
+            assert identity_mod.renew(identity) is None
+            assert time.monotonic() - started < 10  # well under the 90 s enrol timeout
+        finally:
+            release.set()
+            holder.join(timeout=10)
+        assert (directory / "identity.yaml").read_bytes() == before
+        assert not list(directory.glob("robot-*"))
+        # Next tick: the lock is free and the renewal goes through.
+        assert identity_mod.renew(identity) is not None
 
     def test_delete_identity_busy_lock_is_a_clear_error(
         self, fake_server: str, tmp_path: object, monkeypatch: pytest.MonkeyPatch

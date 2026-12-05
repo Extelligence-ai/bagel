@@ -530,10 +530,45 @@ class TestBrokerAcks:
         )
         with pytest.raises(PublishError, match="not acknowledged"):
             p.publish_channels({"v": 1})
-        assert client.next_info.mid in p._acks[client].puback_abandoned
+        # A local failure sent nothing, so no PUBACK will come: never park it.
+        assert client.next_info.mid not in p._acks[client].puback_abandoned
         client.next_info = _DisconnectedInfo(rc=4)
         with pytest.raises(PublishError, match="publish failed"):
             p.publish_channels({"v": 1})
+
+    def test_puback_is_matched_to_its_own_message_across_a_mid_wrap(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        """Reasons are tagged with paho's message info: a later publish that
+        reused the mid and reads first must not take the stalled one's reason."""
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        stalled, later = FakeMsgInfo(), FakeMsgInfo()
+        stalled.mid = later.mid = 9
+        client._out_messages = {9: types.SimpleNamespace(info=stalled)}
+        p._on_publish(client, None, 9, 0x87, None)  # stalled publish: rejected
+        client._out_messages = {9: types.SimpleNamespace(info=later)}
+        p._on_publish(client, None, 9, 0, None)  # later publish, same mid: ok
+        acks = p._acks[client]
+        assert p._take_puback(acks, later) == 0  # reads first, gets its own
+        assert p._take_puback(acks, stalled) == 0x87
+        assert acks.puback == {}
+
+    def test_parked_mid_is_not_poisoned_by_a_local_failure(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        client.next_info = FakeMsgInfo(rc=4, published=False)
+        with pytest.raises(PublishError, match="publish failed"):
+            p.publish_channels({"v": 1})
+        failed_mid = client.next_info.mid
+        assert failed_mid not in p._acks[client].puback_abandoned
+        # A later publish that reuses this mid still gets its PUBACK.
+        p._on_publish(client, None, failed_mid, 0, None)
+        assert failed_mid in p._acks[client].puback
 
     def test_late_puback_after_a_timeout_is_dropped(self, fake: dict[str, FakeFleetPaho]) -> None:
         p = _publisher()

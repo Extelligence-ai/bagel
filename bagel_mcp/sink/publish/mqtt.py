@@ -42,6 +42,21 @@ _MISSING_REASON = object()
 _REASON_FAILURE_MIN = 0x80
 
 
+def _message_info(client: object, mid: int) -> object | None:
+    """Return paho's `MQTTMessageInfo` for the in-flight `mid`, or None.
+
+    paho calls on_publish while the message is still in `_out_messages`
+    (it is popped right after), so the PUBACK reason can be tagged with the
+    exact publish it answers. None when unavailable (another paho version,
+    or a test double): the reader then falls back to FIFO order per mid.
+    """
+    try:
+        message = client._out_messages.get(mid)  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    return getattr(message, "info", None)
+
+
 def _is_published(info: object) -> bool:
     """`info.is_published()`, but False instead of raising.
 
@@ -116,7 +131,9 @@ class _AckState:
     or confuse the acknowledgements an in-flight call on the old client is
     still waiting to read.
 
-    - `puback`: PUBACK reasons by mid, oldest first, appended by on_publish.
+    - `puback`: (message info, PUBACK reason) pairs by mid, oldest first,
+      appended by on_publish; the info tag lets `_take_puback` match a
+      reason to its own publish even across a mid wrap.
       paho calls on_publish BEFORE it marks the message info published, so a
       reader that looks only after `is_published()` finds its own reason at
       the front even if the 16-bit mid has since been reused by a later
@@ -483,7 +500,9 @@ class MqttPublisher(Publisher):
                 if mid in acks.puback_abandoned:
                     acks.puback_abandoned.discard(mid)
                     return
-                acks.puback.setdefault(mid, collections.deque()).append(reason_code)
+                acks.puback.setdefault(mid, collections.deque()).append(
+                    (_message_info(client, mid), reason_code)
+                )
 
     def _on_subscribe(
         self,
@@ -602,16 +621,28 @@ class MqttPublisher(Publisher):
 
     @staticmethod
     def _take_puback(acks: _AckState, info: object) -> object:
-        """Pop this publish's PUBACK reason (oldest for its mid), or park the mid."""
+        """Pop this publish's PUBACK reason, or park the mid.
+
+        Prefers the entry tagged with this very `info` object (so a reader
+        that stalled across a 16-bit mid wrap still gets its own reason, not
+        a later publish's); falls back to the oldest untagged entry. The mid
+        is parked only when paho actually sent the message (`rc == 0`) and
+        no PUBACK has come yet: after a local failure no PUBACK can arrive,
+        and parking would poison a later reuse of the mid.
+        """
         mid = getattr(info, "mid", None)
         with acks.lock:
             queue = acks.puback.get(mid)
             if queue:
-                reason = queue.popleft()
-                if not queue:
-                    del acks.puback[mid]
-                return reason
-            if mid is not None and not _is_published(info):
+                entry = next((e for e in queue if e[0] is info), None)
+                if entry is None:
+                    entry = next((e for e in queue if e[0] is None), None)
+                if entry is not None:
+                    queue.remove(entry)
+                    if not queue:
+                        del acks.puback[mid]
+                    return entry[1]
+            if mid is not None and getattr(info, "rc", 1) == 0 and not _is_published(info):
                 acks.puback_abandoned.add(mid)
             return _MISSING_REASON
 
