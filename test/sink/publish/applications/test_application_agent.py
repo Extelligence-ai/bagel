@@ -291,3 +291,41 @@ def test_new_installation_cannot_recover_stale_application_before_authorization(
     with pytest.raises(ValueError, match="Installation changed"):
         restarted.tick()
     assert engine.commands == before
+
+
+def test_one_unavailable_application_does_not_block_other_inventory(tmp_path: Path) -> None:
+    agent, channel, engine = provision(tmp_path)
+    agent.config["applications"]["unavailable"] = agent.config["applications"]["inspection"]
+    factory = agent.runtime_factory
+
+    def isolated(root: Path, name: str, config: dict, binding: dict) -> DockerRuntime:
+        if name == "unavailable":
+            raise RuntimeError("daemon unavailable")
+        return factory(root, name, config, binding)
+
+    agent.runtime_factory = isolated
+    agent.tick()
+    assert channel.reports[-1]["status"] == "healthy"
+    assert "unavailable" not in agent.runtimes
+    assert any(c["State"]["Running"] for c in engine.containers.values())
+
+
+def test_lost_admission_ack_does_not_send_second_applying_sequence(tmp_path: Path) -> None:
+    agent, channel, _ = provision(tmp_path)
+    channel.lose_status = "applying"
+    with pytest.raises(httpx.ConnectError):
+        agent.tick()
+    admitted = [r for r in channel.reports if r["status"] == "applying"][-1]
+    agent.tick()
+    retries = [r for r in channel.reports if r["status"] == "applying"]
+    assert retries == [admitted, admitted]  # Exact outbox replay, no new admission.
+    assert channel.reports[-1]["status"] == "healthy"
+
+
+@pytest.mark.parametrize("expires", ["2099-01-01", None, "invalid"])
+def test_malformed_admission_time_cannot_activate(tmp_path: Path, expires: str | None) -> None:
+    agent, channel, engine = provision(tmp_path)
+    channel.jobs[0]["expires_at"] = expires
+    agent.tick()
+    assert channel.reports[-1]["status"] == "failed"
+    assert not engine.containers

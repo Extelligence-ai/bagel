@@ -394,3 +394,11 @@ def test_identical_redeploy_restarts_worker_with_new_provenance(tmp_path: Path) 
     assert seen == ["new-target"]
     assert agent.state["active"]["target_id"] == "new-target"
     assert runtime.calls == ["prepare", "activate", "prepare", "activate"]
+
+
+def test_wire_timestamp_accepts_z_and_rejects_naive_time() -> None:
+    from bagel_mcp.sink.publish.delivery.main import timestamp
+
+    assert timestamp("2026-12-05T00:00:00Z") == timestamp("2026-12-05T00:00:00+00:00")
+    with pytest.raises(ValueError, match="timezone"):
+        timestamp("2026-12-05T00:00:00")

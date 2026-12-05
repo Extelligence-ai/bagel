@@ -48,6 +48,16 @@ def atomic(path: Path | str, value: object) -> None:
         os.close(directory)
 
 
+def timestamp(value: str) -> datetime:
+    """Parse an aware wire timestamp, including RFC3339 Z on Python 3.10."""
+    if not isinstance(value, str):
+        raise ValueError("Timestamp must be a timezone-aware string.")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("Timestamp must include a timezone.")
+    return parsed
+
+
 class Channel:
     """Authenticated control transport using the existing fleet identity."""
 
@@ -256,8 +266,6 @@ class Agent:
             self.runtime.digest == job["digest"]
             and self.state.get("active", {}).get("target_id") == job["target_id"]
         ):
-            if self.state.get("active", {}).get("target_id") != job["target_id"]:
-                self.observe(job, "applying")
             self.state.update(active=job, desired=job, seen_revision=job["revision"])
             self.save()
             self.observe(job, "active")
@@ -274,8 +282,8 @@ class Agent:
         self.save()  # desired journal precedes every effect
         prepared = None
         try:
-            now = datetime.fromisoformat(response["server_time"])
-            expired = datetime.fromisoformat(job["expires_at"]) <= now
+            now = timestamp(response["server_time"])
+            expired = timestamp(job["expires_at"]) <= now
             known_active = self.state.get("active", {}).get("target_id") == job["target_id"]
             if expired and not known_active:
                 self.observe(
@@ -296,8 +304,7 @@ class Agent:
                 prepared.stop()
                 return
             if (
-                datetime.fromisoformat(job["expires_at"])
-                <= datetime.fromisoformat(latest["server_time"])
+                timestamp(job["expires_at"]) <= timestamp(latest["server_time"])
                 and not known_active
             ):
                 raise ValueError("Admission deadline expired during preparation.")
@@ -375,6 +382,8 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
             log.warning("Prior capture could not be restored: %s", type(exc).__name__)
         while not stopping:
             try:
+                if runtime.digest is None:
+                    agent.restore()
                 agent.tick()
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code == HTTPStatus.FORBIDDEN:
