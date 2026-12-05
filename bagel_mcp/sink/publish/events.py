@@ -31,7 +31,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pyarrow as pa
 
@@ -42,7 +42,7 @@ from bagel_mcp.sink.publish.config import EventRule
 from bagel_mcp.sink.publish.health import HealthInputs, HealthSnapshot, build_health_report
 from bagel_mcp.sink.publish.provenance import build_provenance
 from bagel_mcp.sink.publish.router import SampleQueue
-from bagel_mcp.sink.publish.spool import Spool
+from bagel_mcp.sink.publish.spool import Spool, SpoolError
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +114,8 @@ class Firing:
 class _UnspooledFiring:
     """A released Firing whose envelope has not yet reached the spool."""
 
-    firing: Firing
+    firing: Firing  # window already dropped: the artifact was written, only the count is needed
+    samples: int
     event_id: str
     artifact_uri: str | None
     artifact_error: str | None
@@ -180,6 +181,7 @@ class EventEngine:
         self._suppressed = 0
         self._last_event_at: float | None = None
         self._last_seen_t: dict[str, float] = {}
+        self._reset_candidates: dict[str, tuple[float, dict]] = {}
 
     def offer(self, topic: str, t: float, msg: dict) -> list[Firing]:
         """Feed one sample: append to its topic's ring, evaluate each rule on it.
@@ -200,12 +202,17 @@ class EventEngine:
         resulting Firing's `t_event`/`t_end` are clamped.
 
         The clamp is only for small regressions (out-of-order jitter). A
-        regression larger than the topic's ring retention is a source clock
-        RESET (a replay loop, a sim restart): clamping it would freeze the
-        trigger's time at the old maximum until the source caught back up,
-        stalling every later edge on the topic. Instead the topic restarts
-        in the new time base -- pending edges flush against the old ring
-        first, then the ring and triggers start fresh (`_reset_topic`).
+        regression larger than the topic's ring retention is either a source
+        clock RESET (a replay loop, a sim restart) or one very late packet.
+        Clamping a reset would freeze the trigger's time at the old maximum
+        until the source caught back up, stalling every later edge on the
+        topic. So such a sample is held, not evaluated: if the NEXT sample
+        is also far behind and close to it, the clock really reset -- the
+        topic restarts in the new time base (pending edges flush against the
+        old ring first, then the ring and triggers start fresh,
+        `_reset_topic`) and both samples are replayed into it. Otherwise the
+        held sample was a straggler older than every window and is dropped,
+        leaving pending edges and predicate state untouched.
 
         Time-based ring pruning runs AFTER the rules have released and
         sliced their windows: on a sparse topic the releasing sample can
@@ -215,12 +222,24 @@ class EventEngine:
         if topic not in self._rules_by_topic:
             return []
 
+        retain = self._retain_seconds[topic]
+        last_seen = self._last_seen_t.get(topic)
+        candidate = self._reset_candidates.pop(topic, None)
+        if last_seen is None or last_seen - t <= retain:
+            if candidate is not None:
+                logger.debug("events: dropped a straggler on '%s' at t=%s", topic, candidate[0])
+            return self._offer_sample(topic, t, msg)
+        if candidate is None or abs(t - candidate[0]) > retain:
+            self._reset_candidates[topic] = (t, msg)
+            return []
+        firings = self._reset_topic(topic, last_seen - candidate[0])
+        firings.extend(self._offer_sample(topic, *candidate))
+        firings.extend(self._offer_sample(topic, t, msg))
+        return firings
+
+    def _offer_sample(self, topic: str, t: float, msg: dict) -> list[Firing]:
         firings: list[Firing] = []
         last_seen = self._last_seen_t.get(topic)
-        if last_seen is not None and last_seen - t > self._retain_seconds[topic]:
-            firings.extend(self._reset_topic(topic, last_seen - t))
-            last_seen = None
-
         self._append_to_ring(topic, t, msg)
 
         feed_t = t if last_seen is None else max(t, last_seen)
@@ -363,6 +382,11 @@ class EventEngine:
         window = self._window_slice(rule, t_event, t_end)
         return Firing(rule=rule, t_event=t_event, t_end=t_end, window=window, suppressed=suppressed)
 
+    def suppressed_pending(self, rule_name: str) -> int:
+        """Return a rule's suppressed count not yet carried by a delivered event."""
+        state = self._states.get(rule_name)
+        return state.suppressed_since_last if state is not None else 0
+
     def ack_suppressed(self, rule_name: str, amount: int) -> None:
         """Clear `amount` off a rule's pending suppressed-since-last count.
 
@@ -392,13 +416,14 @@ class EventEngine:
         return [(t, msg) for t, msg, _ in self._rings[rule.topic] if start <= t <= t_end]
 
 
-def build_event_payload(
+def build_event_payload(  # noqa: PLR0913 -- envelope fields are keyword-only
     firing: Firing,
     *,
     seq: int,
     event_id: str,
     artifact_uri: str | None = None,
     artifact_error: str | None = None,
+    samples: int | None = None,
 ) -> dict:
     """Build the binding event envelope for one Firing (pure, module function).
 
@@ -412,7 +437,7 @@ def build_event_payload(
         "pre_seconds": rule.pre_seconds,
         "post_seconds": rule.post_seconds,
         "debounce_seconds": rule.debounce_seconds,
-        "samples": len(firing.window),
+        "samples": len(firing.window) if samples is None else samples,
     }
     if firing.suppressed > 0:
         summary["suppressed"] = firing.suppressed
@@ -494,6 +519,7 @@ class EventEmitter(threading.Thread):
         self._last_report_at: float | None = None
         self._next_health_at: float | None = None
         self._unspooled: deque[_UnspooledFiring] = deque()
+        self._last_append_error: Exception | None = None
 
     def run(self) -> None:
         """Arm the health schedule, then tick until stop() -- fatal-catch like the router."""
@@ -569,7 +595,14 @@ class EventEmitter(threading.Thread):
                     artifact_error = "artifact byte budget exceeded"
                 else:
                     uri = path.as_uri()
-        self._unspooled.append(_UnspooledFiring(firing, event_id, uri, artifact_error))
+        held = _UnspooledFiring(
+            replace(firing, window=[]), len(firing.window), event_id, uri, artifact_error
+        )
+        if self._unspooled and self._unspooled[0].failed:
+            # Queued behind a failing append: it is stalled too, so count it.
+            held.failed = True
+            self._spool_failures += 1
+        self._unspooled.append(held)
         if len(self._unspooled) > MAX_UNSPOOLED_FIRINGS:
             dropped = self._unspooled.popleft()
             logger.error(
@@ -585,30 +618,41 @@ class EventEmitter(threading.Thread):
         A failed append (disk full, a transient I/O error) keeps the Firing
         -- with its already-stored artifact and event id -- for the next
         tick instead of losing it: a predicate that stays true produces no
-        new rising edge to replace it. Only the first failure per Firing
-        counts in `spool_failures` and logs at WARNING.
+        new rising edge to replace it. Each stalled Firing counts once in
+        `spool_failures`. Only spool write errors are retried: any other
+        exception (a payload that can never be built) drops that one event,
+        as before, so it cannot block every later one.
+
+        The suppressed count is read when the envelope is appended, not when
+        the Firing was released: two Firings of one rule held across an
+        outage would otherwise both report, and both ack, the same count.
         """
         while self._unspooled:
             item = self._unspooled[0]
+            rule_name = item.firing.rule.name
+            suppressed = self._engine.suppressed_pending(rule_name)
+            firing = replace(item.firing, suppressed=suppressed)
             success = self._append_to_events_lane(
-                lambda seq, item=item: build_event_payload(
-                    item.firing,
+                lambda seq, item=item, firing=firing: build_event_payload(
+                    firing,
                     seq=seq,
                     event_id=item.event_id,
                     artifact_uri=item.artifact_uri,
                     artifact_error=item.artifact_error,
+                    samples=item.samples,
                 ),
                 count_failure=not item.failed,
             )
-            if not success:
+            if not success and isinstance(self._last_append_error, SpoolError | OSError):
                 item.failed = True
                 return
             self._unspooled.popleft()
-            # Only clear the rule's suppressed-since-last count once this
-            # Firing's envelope has actually been delivered (Codex review):
-            # clearing it earlier (inside the engine's own `_release`)
-            # would lose the count on an append failure.
-            self._engine.ack_suppressed(item.firing.rule.name, item.firing.suppressed)
+            if success:
+                # Only clear the count once an envelope carrying it has
+                # actually been delivered (Codex review).
+                self._engine.ack_suppressed(rule_name, suppressed)
+            else:
+                logger.error("events[%s]: dropping an event that cannot be spooled", rule_name)
 
     def _emit_health(self, now: float) -> None:
         """Build one scheduled health report and append it to the events lane.
@@ -644,6 +688,9 @@ class EventEmitter(threading.Thread):
         if build is not None:
             summary["build"] = build
         t_start = self._last_report_at if self._last_report_at is not None else self._started_at
+        # After a backward wall-clock step the baseline can be later than
+        # `now`; never emit a negative-duration interval.
+        t_start = min(t_start, now)
         success = self._append_to_events_lane(
             lambda seq: {
                 "v": 1,
@@ -686,9 +733,11 @@ class EventEmitter(threading.Thread):
         (Codex review) -- rather than committing eagerly and losing that
         state on a failure this method already swallowed.
         """
+        self._last_append_error = None
         try:
             self._spool.append_next("events", build)
-        except Exception:
+        except Exception as exc:
+            self._last_append_error = exc
             if not count_failure:
                 logger.debug("events spool append retry failed on lane 'events'", exc_info=True)
                 return False
@@ -736,6 +785,7 @@ class EventEmitter(threading.Thread):
         always completes.
         """
         try:
+            self._retry_unspooled()
             while True:
                 samples = self._queue.drain(max_items=500, timeout_s=0.0)
                 if not samples:

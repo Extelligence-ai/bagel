@@ -11,6 +11,7 @@ import pathlib
 import sys
 import time
 import uuid
+from collections import deque
 
 import pyarrow as pa
 import pytest
@@ -375,7 +376,8 @@ class TestSourceClockReset:
         assert engine.offer("imu", 1000.0, {"accel_x": -12.0}) == []  # pending
         assert engine.offer("imu", 1001.0, {"accel_x": -12.0}) == []
 
-        firings = engine.offer("imu", 0.0, {"accel_x": -1.0})  # reset
+        assert engine.offer("imu", 0.0, {"accel_x": -1.0}) == []  # held: reset or straggler?
+        firings = engine.offer("imu", 0.5, {"accel_x": -1.0})  # confirms the reset
         assert len(firings) == 1
         assert firings[0].t_event == 1000.0
         assert firings[0].t_end == 1001.0
@@ -388,8 +390,25 @@ class TestSourceClockReset:
         engine.offer("imu", 1001.0, {"accel_x": -1.0})
         # Reset by 1000 s: an edge 2 s after the previous one (in continuous
         # terms) is still inside the rolling minute and is suppressed.
+        assert engine.offer("imu", 2.0, {"accel_x": -1.0}) == []
         assert engine.offer("imu", 3.0, {"accel_x": -12.0}) == []
         assert engine.counters()["suppressed"] == 1
+
+    def test_single_straggler_does_not_reset_the_topic(self) -> None:
+        """Review round 1: one very late packet on a live topic is not a
+        clock reset. It must not flush pending edges, clear the ring, or
+        disturb predicate state (a false new rising edge)."""
+        rule = _rule(pre_seconds=1.0, post_seconds=5.0)
+        engine = _engine([rule])
+        engine.offer("imu", 999.0, {"accel_x": -1.0})
+        assert engine.offer("imu", 1000.0, {"accel_x": -12.0}) == []  # pending edge
+        assert engine.offer("imu", 10.0, {"accel_x": -1.0}) == []  # straggler
+        assert engine.offer("imu", 1002.0, {"accel_x": -12.0}) == []  # still true: no new edge
+        firings = engine.offer("imu", 1005.0, {"accel_x": -12.0})
+
+        assert [f.t_event for f in firings] == [1000.0]
+        assert firings[0].t_end == 1005.0
+        assert [t for t, _ in firings[0].window] == [999.0, 1000.0, 1002.0, 1005.0]
 
 
 class TestDebounce:
@@ -957,6 +976,79 @@ class TestEmitterStopAndFailures:
 
         assert _events_lane(spool)[0][1]["t_start"] == 1.0
 
+    def test_held_firings_report_a_suppressed_count_once(self, tmp_path: pathlib.Path) -> None:
+        """Review round 1: two Firings of one rule held across an outage must
+        not both report (and both ack) the same suppressed edge."""
+        rule = _rule()
+        emitter, _queue, spool = _emitter(tmp_path, [rule], max_per_minute=1)
+        engine = emitter._engine
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        for t, accel in [(1.0, -12.0), (2.0, -1.0), (3.0, -12.0), (4.0, -1.0)]:
+            for firing in engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)  # A fires, the 2nd edge is suppressed
+        for t, accel in [(65.0, -12.0), (66.0, -1.0)]:
+            for firing in engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)  # B fires; A and B both held
+        assert len(emitter._unspooled) == 2
+        assert emitter.status_counters()["spool_failures"] == 2  # each stalled event counts
+
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()
+        payloads = [p for _, p in _events_lane(spool)]
+        assert [p["t_start"] for p in payloads] == [1.0, 65.0]
+        assert [p["summary"].get("suppressed", 0) for p in payloads] == [1, 0]
+        assert engine.suppressed_pending(rule.name) == 0
+
+    def test_held_firing_keeps_only_its_sample_count_not_the_window(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(pre_seconds=5.0)])
+        engine = emitter._engine
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        engine.offer("imu", 1.0, {"accel_x": -1.0})
+        for firing in engine.offer("imu", 2.0, {"accel_x": -12.0}):
+            emitter._emit(firing)
+        assert emitter._unspooled[0].firing.window == []
+
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()
+        assert _events_lane(spool)[0][1]["summary"]["samples"] == 2
+
+    def test_unbuildable_event_is_dropped_not_retried_forever(self, tmp_path: pathlib.Path) -> None:
+        """Review round 1: only spool write errors are retried; a payload
+        that can never be built must not block every later event."""
+        emitter, _queue, spool = _emitter(tmp_path, [_rule()])
+        engine = emitter._engine
+        real_append_next = spool.append_next
+        calls = {"n": 0}
+
+        def first_raises_value_error(lane: str, build: object) -> object:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ValueError("cannot serialize")
+            return real_append_next(lane, build)
+
+        spool.append_next = first_raises_value_error
+        for t, accel in [(1.0, -12.0), (2.0, -1.0), (3.0, -12.0)]:
+            for firing in engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)
+        assert emitter._unspooled == deque()
+        assert [p["t_start"] for _, p in _events_lane(spool)] == [3.0]
+
+    def test_final_flush_retries_held_events(self, tmp_path: pathlib.Path) -> None:
+        """Review round 1: the spool may recover after the last failed tick;
+        stop() must try the held events once more."""
+        emitter, _queue, spool = _emitter(tmp_path, [_rule()])
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        for firing in emitter._engine.offer("imu", 1.0, {"accel_x": -12.0}):
+            emitter._emit(firing)
+        spool.append_next = real_append_next
+        emitter._final_flush()
+        assert len(_events_lane(spool)) == 1
+
     def test_fatal_tick_error_is_visible_via_alive_and_last_error(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1147,6 +1239,8 @@ class TestEmitterHealthSchedule:
             assert _wait_until(lambda: len(_events_lane(spool)) == 2)
         finally:
             emitter.stop()
+        second = _events_lane(spool)[1][1]
+        assert second["t_start"] <= second["t_end"] == 111.0  # never a negative interval
 
     def test_summary_carries_build_when_provenance_set(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
