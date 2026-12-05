@@ -42,6 +42,19 @@ _MISSING_REASON = object()
 _REASON_FAILURE_MIN = 0x80
 
 
+def _is_published(info: object) -> bool:
+    """`info.is_published()`, but False instead of raising.
+
+    paho's `MQTTMessageInfo.is_published()` raises RuntimeError when the
+    publish failed locally (e.g. "client is not currently connected"); on the
+    publish path that must surface as a `PublishError`, never escape raw.
+    """
+    try:
+        return bool(info.is_published())  # type: ignore[attr-defined]
+    except (RuntimeError, ValueError):
+        return False
+
+
 def _reason_failed(code: object) -> bool:
     """Return whether an MQTT reason code (paho `ReasonCode` or int) is a failure.
 
@@ -572,7 +585,7 @@ class MqttPublisher(Publisher):
                 info.wait_for_publish(timeout=timeout_s)
             except Exception as exc:
                 raise PublishError(f"{topic}: not acknowledged within {timeout_s}s: {exc}") from exc
-            if info.rc != 0 or not info.is_published():
+            if info.rc != 0 or not _is_published(info):
                 raise PublishError(f"{topic}: publish failed (rc={info.rc})")
         finally:
             # A completed QoS 1 publish only means a PUBACK arrived; under
@@ -598,7 +611,7 @@ class MqttPublisher(Publisher):
                 if not queue:
                     del acks.puback[mid]
                 return reason
-            if mid is not None and not info.is_published():  # type: ignore[attr-defined]
+            if mid is not None and not _is_published(info):
                 acks.puback_abandoned.add(mid)
             return _MISSING_REASON
 

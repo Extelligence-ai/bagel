@@ -106,7 +106,7 @@ class FakeFleetPaho:
         self._mid += 1
         info = self.next_info
         info.mid = self._mid
-        if info.is_published() and self.on_publish is not None:
+        if info.rc == 0 and info.is_published() and self.on_publish is not None:
             self.on_publish(self, None, info.mid, self.puback_reason, None)
         return info
 
@@ -511,6 +511,29 @@ class TestBrokerAcks:
         assert p._take_puback(p._acks[client], published) == 0x87
         assert p._take_puback(p._acks[client], published) == 0
         assert p._acks[client].puback == {}
+
+    def test_disconnected_publish_raises_publish_error_not_runtime_error(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        """paho's is_published() raises RuntimeError after a local publish
+        failure; that must stay a PublishError the router can retry on."""
+
+        class _DisconnectedInfo(FakeMsgInfo):
+            def is_published(self) -> bool:
+                raise RuntimeError("Message publish failed: The client is not currently connected.")
+
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        client.next_info = _DisconnectedInfo(
+            rc=4, raise_on_wait=RuntimeError("Message publish failed: not connected")
+        )
+        with pytest.raises(PublishError, match="not acknowledged"):
+            p.publish_channels({"v": 1})
+        assert client.next_info.mid in p._acks[client].puback_abandoned
+        client.next_info = _DisconnectedInfo(rc=4)
+        with pytest.raises(PublishError, match="publish failed"):
+            p.publish_channels({"v": 1})
 
     def test_late_puback_after_a_timeout_is_dropped(self, fake: dict[str, FakeFleetPaho]) -> None:
         p = _publisher()
