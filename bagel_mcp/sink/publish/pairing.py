@@ -294,9 +294,9 @@ def _parse_args() -> argparse.Namespace:
 def main() -> int:  # noqa: C901 -- explicit CLI lifecycle and recovery branches
     """Run from the same environment and identity volume as the Bagel server."""
     args = _parse_args()
-    pairing_id: str | None = args.pairing_id or (
-        args.code.split(".")[0] if args.code and "." in args.code else None
-    )
+    # Set only once an attempt is actually saved (loaded or prepared), so
+    # recovery advice never names an attempt that does not exist.
+    pairing_id: str | None = None
     require_fleet()
     directory = pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)

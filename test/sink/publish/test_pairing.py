@@ -306,6 +306,21 @@ def test_fresh_pairing_recovery_message_pins_the_pairing_id(
     assert "--resume --pairing-id " + OTHER_CODE.split(".")[0] in capsys.readouterr().out
 
 
+def test_failed_prepare_does_not_advise_an_unsaved_pairing_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bagel_mcp.settings import settings
+
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(pairing, "require_fleet", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["pairing", "--url", "ftp://fleet.example", "--code", CODE])
+    assert pairing.main() == 1  # prepare rejects the URL: nothing saved
+    out = capsys.readouterr().out
+    assert not (tmp_path / "pairing-pending.json").exists()
+    assert "use --resume after" in out
+    assert "--pairing-id" not in out
+
+
 def test_resume_command_without_a_known_id_is_bare() -> None:
     assert pairing.resume_command(None) == "--resume"
     assert pairing.resume_command("not-an-id") == "--resume"

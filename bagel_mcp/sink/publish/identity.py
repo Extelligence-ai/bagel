@@ -709,6 +709,8 @@ def delete_identity(directory: pathlib.Path) -> list[str]:
                 to_delete["identity.yaml"] = identity_path
             for path in to_delete.values():
                 path.unlink(missing_ok=True)
+            # A pending renewal's private key must not outlive the identity.
+            _forget_renewal_state(directory)
         finally:
             lock.release()
     try:
@@ -928,6 +930,16 @@ def _mark_renewal_deferred(identity: Identity, pending: tuple | None = None) -> 
 def _clear_renewal_deferral(key: str) -> None:
     with _DEFERRED_LOCK:
         _RENEWAL_DEFERRALS.pop(key, None)
+
+
+def _forget_renewal_state(directory: pathlib.Path) -> None:
+    """Drop in-memory renewal state (back-off and any pending key/cert) for ``directory``."""
+    target = pathlib.Path(directory).resolve()
+    with _DEFERRED_LOCK:
+        for key in [k for k in _RENEWAL_DEFERRALS if pathlib.Path(k).resolve() == target]:
+            del _RENEWAL_DEFERRALS[key]
+        for key in [k for k in _DEFERRED_RENEWALS if pathlib.Path(k).resolve() == target]:
+            _DEFERRED_RENEWALS.discard(key)
 
 
 def _deferral_flagged(key: str) -> bool:
@@ -1304,7 +1316,10 @@ def renew(identity: Identity) -> Identity | None:
             result = _commit_renewed_files_locked(identity, new_key_pem, payload, now, baseline)
         else:
             if state is not None:
-                _clear_renewal_deferral(key)  # drop a pending cert for a changed identity
+                # Drop a pending cert for a changed identity, but keep the
+                # back-off count so repeated deferrals keep doubling.
+                with _DEFERRED_LOCK:
+                    state.pending = None
             result = _renew_inner(identity, now, logger, baseline)
         if not _deferral_flagged(key):
             _clear_renewal_deferral(key)

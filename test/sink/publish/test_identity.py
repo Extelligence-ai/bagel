@@ -1160,10 +1160,16 @@ class TestFinalReviewLocking:
             assert identity_mod.renew(identity) is None
         finally:
             stop()
-        identity_mod.delete_identity(directory)
-        identity_mod.enroll("installation:inst-new", fake_server, directory)
-        identity_mod._RENEWAL_DEFERRALS[str(directory)].next_try_at = 0.0
+        # Replace the identity on disk without delete_identity (which would
+        # also forget the pending cert): the fingerprint check must drop it.
+        other = tmp_path / "other"
+        identity_mod.enroll("installation:inst-new", fake_server, other)
+        for name in ("robot.key", "robot.crt", "ca.crt", "identity.yaml"):
+            (directory / name).write_bytes((other / name).read_bytes())
+        state = identity_mod._RENEWAL_DEFERRALS[str(directory)]
+        state.next_try_at = 0.0
         assert identity_mod.renew(identity) is None  # stale identity: nothing committed
+        assert state.pending is None  # the held cert was dropped
         on_disk = identity_mod.load_identity(directory)
         assert on_disk.installation_id == "inst-new"
         assert not list(directory.glob("robot-*"))
@@ -1191,6 +1197,52 @@ class TestFinalReviewLocking:
         finally:
             stop()
         assert [round(d, -1) for d in delays] == [100.0, 200.0, 400.0]
+
+    def test_record_path_deferrals_keep_doubling(
+        self,
+        fake_server: str,
+        fake_renew_server: str,
+        tmp_path: object,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A failed POST whose attempt record hits a busy lock defers with no
+        pending cert; the back-off must keep doubling, not restart."""
+        monkeypatch.setattr(identity_mod, "_RENEWAL_LOCK_TIMEOUT_S", 0.1)
+        monkeypatch.setattr(identity_mod, "_DEFER_BASE_S", 100.0)
+        identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-500")
+        key = str(identity.key_path.parent)
+        _, stop = self._hold_lock(identity.key_path.parent)
+        try:
+            delays = []
+            for _ in range(3):
+                assert identity_mod.renew(identity) is None
+                state = identity_mod._RENEWAL_DEFERRALS[key]
+                assert state.pending is None
+                delays.append(state.next_try_at - time.monotonic())
+                state.next_try_at = 0.0
+        finally:
+            stop()
+        assert [round(d, -1) for d in delays] == [100.0, 200.0, 400.0]
+
+    def test_delete_identity_forgets_a_pending_renewal_key(
+        self,
+        fake_server: str,
+        fake_renew_server: str,
+        tmp_path: object,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(identity_mod, "_RENEWAL_LOCK_TIMEOUT_S", 0.2)
+        identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-ok")
+        directory = identity.key_path.parent
+        _, stop = self._hold_lock(directory)
+        try:
+            assert identity_mod.renew(identity) is None
+        finally:
+            stop()
+        assert identity_mod._RENEWAL_DEFERRALS[str(directory)].pending is not None
+        identity_mod.delete_identity(directory)
+        assert str(directory) not in identity_mod._RENEWAL_DEFERRALS
+        assert identity_mod.renewal_deferred(identity) is False
 
     def test_delete_identity_busy_lock_is_a_clear_error(
         self, fake_server: str, tmp_path: object, monkeypatch: pytest.MonkeyPatch
