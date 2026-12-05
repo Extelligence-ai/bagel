@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import queue
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+log = logging.getLogger("fleet-agent")
 
 
 class RuntimeFailureError(RuntimeError):
@@ -142,11 +145,14 @@ class BagelRuntime:
             "sources": sources,
             "current_digest": self.digest,
         }
-        from bagel_mcp.sink.publish.delivery import edge_query
+        try:  # an edge-query config problem must never break the capture tick
+            from bagel_mcp.sink.publish.delivery import edge_query
 
-        advertised = edge_query.capability(self.sources)
-        if advertised:
-            inventory["capabilities"] = {edge_query.SCHEMA: advertised}
+            advertised = edge_query.capability(self.sources)
+            if advertised:
+                inventory["capabilities"] = {edge_query.SCHEMA: advertised}
+        except Exception:
+            log.warning("Edge query capability unavailable; inventory sent without it")
         return inventory
 
     def prepare(self, job: dict) -> Worker:

@@ -85,10 +85,12 @@ class Channel:
         context.load_cert_chain(paths[1], paths[2])
         return identity, url, context
 
-    def request(self, method: str, route: str, body: dict | None = None) -> dict:
+    def request(
+        self, method: str, route: str, body: dict | None = None, timeout: float = 10
+    ) -> dict:
         """Exchange one bounded control request using the current client certificate."""
         _, url, context = self.config()  # reload renewed certificates on each call
-        with httpx.Client(verify=context, trust_env=False, timeout=10) as client:
+        with httpx.Client(verify=context, trust_env=False, timeout=timeout) as client:
             response = client.request(
                 method,
                 url + "/v1/control/" + route,

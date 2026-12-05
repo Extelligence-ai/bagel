@@ -28,6 +28,8 @@ import json
 import logging
 import re
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -48,6 +50,11 @@ MAX_FILES = 2000
 POLL_SECONDS = 1.0
 MAX_REMEMBERED = 1000
 FIRST_SERVER_ERROR = 500
+MAX_TEXT = 300  # contract limit for window source / evidence / error strings
+MAX_BODY_BYTES = 32 * 1024 - 512  # the gateway refuses bodies over 32 KiB (413)
+MAX_DEADLINE_SECONDS = 30.0
+TRANSPORT_TIMEOUT = 10.0
+SOURCE_COLUMN = "__bagel_edge_source__"
 
 
 def _now() -> datetime:
@@ -76,8 +83,14 @@ def load_queries(sources: Path | str) -> Json:
         config = json.loads(Path(sources).read_text())
     except (OSError, ValueError):
         return {}
+    raw = config.get("queries") if isinstance(config, dict) else None
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        log.warning("Ignoring edge query config: 'queries' must be an object")
+        return {}
     out = {}
-    for name, entry in (config.get("queries") or {}).items() if isinstance(config, dict) else ():
+    for name, entry in raw.items():
         if not (isinstance(name, str) and NAME.fullmatch(name) and isinstance(entry, dict)):
             log.warning("Ignoring invalid edge query entry")
             continue
@@ -108,7 +121,11 @@ def load_queries(sources: Path | str) -> Json:
 
 def capability(sources: Path | str) -> Json | None:
     """Return the inventory advertisement, or None when no queries are configured."""
-    names = sorted(load_queries(sources))
+    try:
+        names = sorted(load_queries(sources))
+    except Exception as exc:  # a bad config never breaks inventory or the capture tick
+        log.warning("Edge query config unreadable: %s", type(exc).__name__)
+        return None
     return {"tags": names[:256]} if names else None
 
 
@@ -125,6 +142,32 @@ def _answer(request: Json, status: str, **fields: object) -> Json:
     }
     body.update(fields)
     body["errors"] = [str(e)[:300] for e in body["errors"]][:8]
+    return body
+
+
+def _clip(text: str) -> str:
+    """Keep the meaningful end of a path-like string within the contract limit."""
+    return text if len(text) <= MAX_TEXT else "…" + text[-(MAX_TEXT - 1) :]
+
+
+def fit(body: Json) -> Json:
+    """Clamp an answer to the contract's limits so the gateway never refuses it (400/413).
+
+    Strings are clipped to 300 characters; if the body is still over the size
+    cap, windows are dropped from the end (the count and coverage are kept).
+    """
+    body = dict(body)
+    body["errors"] = [str(e)[:MAX_TEXT] for e in body.get("errors") or []][:8]
+    body["windows"] = [
+        {
+            **w,
+            "source": _clip(str(w["source"])) or "?",
+            "evidence": str(w.get("evidence", ""))[:MAX_TEXT],
+        }
+        for w in (body.get("windows") or [])[:MAX_WINDOWS]
+    ]
+    while body["windows"] and len(json.dumps(body).encode()) > MAX_BODY_BYTES:
+        body["windows"] = body["windows"][: len(body["windows"]) // 2]
     return body
 
 
@@ -161,13 +204,32 @@ def evaluate(request: Json, root: Path | str, queries: Json) -> Json:
         return _answer(request, "error", errors=[f"evaluation failed: {type(exc).__name__}"])
 
 
-def _relation(files: list[Path]) -> duckdb.DuckDBPyRelation:
+def _table(files: list[Path]) -> tuple[Any, str]:
+    """Read exactly these resolved files, with no glob re-expansion of their names.
+
+    Names such as `[ab].parquet` are read as-is. Each row is tagged with its file
+    in a column no data column uses, so a data column such as `filename` is fine.
+    """
+    import pyarrow as pa
+    import pyarrow.csv as pa_csv
+    import pyarrow.parquet as pq
+
+    tables = [pq.read_table(p) if p.suffix == ".parquet" else pa_csv.read_csv(p) for p in files]
+    names = {n for t in tables for n in t.column_names}
+    column = SOURCE_COLUMN
+    while column in names:
+        column += "_"
+    tagged = [
+        t.append_column(column, pa.array([str(p)] * t.num_rows, type=pa.string()))
+        for t, p in zip(tables, files, strict=True)
+    ]
+    return pa.concat_tables(tagged, promote_options="permissive"), column
+
+
+def _relation(table: Any) -> duckdb.DuckDBPyRelation:  # noqa: ANN401
     from bagel_mcp import query as q
 
-    paths = [str(p) for p in files]
-    if all(p.suffix == ".parquet" for p in files):
-        return q.connection().read_parquet(paths, filename=True, union_by_name=True)
-    return q.connection().read_csv(paths, filename=True, union_by_name=True)
+    return q.from_arrow(table)
 
 
 def _count(  # noqa: PLR0913
@@ -194,8 +256,9 @@ def _count(  # noqa: PLR0913
     match = " AND ".join([f"({entry['where']})", *bounds])
     span_sql = f"SELECT CAST(min({field}) AS DOUBLE), CAST(max({field}) AS DOUBLE) FROM data"  # noqa: S608
     count_sql = f"SELECT count(*) FROM data WHERE {match}"  # noqa: S608
-    span = q.sql(_relation(files), "data", span_sql).fetchone()
-    count = q.sql(_relation(files), "data", count_sql).fetchone()[0]
+    table, source_column = _table(files)
+    span = q.sql(_relation(table), "data", span_sql).fetchone()
+    count = q.sql(_relation(table), "data", count_sql).fetchone()[0]
     coverage = {
         "from": _iso(span[0]),
         "to": _iso(span[1]),
@@ -209,9 +272,10 @@ def _count(  # noqa: PLR0913
     if query["aggregation"] == "windows" and limit:
         evidence = f', CAST("{entry["evidence"]}" AS VARCHAR)' if entry["evidence"] else ", ''"
         rows_sql = (
-            f"SELECT {field}, filename{evidence} FROM data WHERE {match} ORDER BY 1 LIMIT {limit}"  # noqa: S608
+            f'SELECT {field}, "{source_column}"{evidence} FROM data '  # noqa: S608
+            f"WHERE {match} AND {field} IS NOT NULL ORDER BY 1 LIMIT {limit}"
         )
-        rows = q.sql(_relation(files), "data", rows_sql).fetchall()
+        rows = q.sql(_relation(table), "data", rows_sql).fetchall()
         for ts, filename, ev in rows:
             source = Path(filename).resolve()
             windows.append(
@@ -237,15 +301,33 @@ def valid_request(request: object) -> bool:
             and isinstance(request.get("query"), dict)
             and _parse(request["deadline"]) is not None
         )
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, AttributeError):
         return False
 
 
 class Channel(Protocol):
     """The delivery agent's authenticated mTLS control transport."""
 
-    def request(self, method: str, route: str, body: Json | None = None) -> Json:
+    def request(
+        self, method: str, route: str, body: Json | None = None, timeout: float = TRANSPORT_TIMEOUT
+    ) -> Json:
         """Exchange one bounded control request."""
+
+
+def local_deadline(request: Json, received: float) -> float:
+    """Return a monotonic deadline from the gateway's own relative budget.
+
+    The budget is deadline - issued_at, both gateway timestamps, so a robot whose
+    wall clock is off still answers in time.
+    """
+    try:
+        issued = _parse(request["issued_at"])
+        budget = (_deadline(request) - issued).total_seconds() if issued else None
+    except (KeyError, TypeError, ValueError):
+        budget = None
+    if budget is None:
+        budget = (_deadline(request) - _now()).total_seconds()  # older requests: wall clock
+    return received + max(0.0, min(budget, MAX_DEADLINE_SECONDS))
 
 
 class QueryLoop:
@@ -256,42 +338,60 @@ class QueryLoop:
         self.channel, self.root, self.sources = channel, Path(root), Path(sources)
         self.stopping = threading.Event()
         self.answered: set[str] = set()
+        self.deadlines: dict[str, float] = {}  # query_id -> monotonic deadline, from first sight
+        self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="edge-answer")
 
     def poll_once(self) -> int:
-        """Fetch, answer and post pending queries; returns how many were answered."""
+        """Fetch, answer and post pending queries concurrently; returns how many were answered."""
         response = self.channel.request("GET", "queries")
+        received = time.monotonic()
         queries = load_queries(self.sources)
-        done = 0
+        jobs = []
         for request in (response or {}).get("queries") or []:
             if not valid_request(request):
                 log.warning("Dropping malformed edge query")
                 continue
-            if request["query_id"] in self.answered or _deadline(request) <= _now():
+            qid = request["query_id"]
+            deadline = self.deadlines.setdefault(qid, local_deadline(request, received))
+            if qid in self.answered or deadline <= time.monotonic():
                 continue
-            body = evaluate(request, self.root, queries)
-            if self._post(request, body):
-                self.answered.add(request["query_id"])
+            jobs.append((qid, self.pool.submit(self._answer_one, request, queries, deadline)))
+        done = 0
+        for qid, job in jobs:  # each job ends by its own deadline, so none blocks the others
+            if job.result():
+                self.answered.add(qid)
                 done += 1
         if len(self.answered) > MAX_REMEMBERED:
             self.answered.clear()
+        now = time.monotonic()
+        self.deadlines = {k: v for k, v in self.deadlines.items() if v > now - 60}
         return done
 
-    def _post(self, request: Json, body: Json) -> bool:
+    def _answer_one(self, request: Json, queries: Json, deadline: float) -> bool:
+        return self._post(fit(evaluate(request, self.root, queries)), deadline)
+
+    def _post(self, body: Json, deadline: float) -> bool:
+        """Post until accepted or refused, each attempt bounded by the time left."""
         import httpx
 
-        while _deadline(request) > _now() and not self.stopping.is_set():
+        while not self.stopping.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
             try:
-                self.channel.request("POST", "queries/answer", body)
+                self.channel.request(
+                    "POST", "queries/answer", body, timeout=min(TRANSPORT_TIMEOUT, remaining)
+                )
                 return True
             except httpx.HTTPStatusError as exc:
                 if (
                     exc.response.status_code < FIRST_SERVER_ERROR
-                ):  # 409 is final; 400/403 will not improve
+                ):  # 409 final; 400/403 won't improve
                     log.warning("Edge answer refused: HTTP %s", exc.response.status_code)
                     return True
             except httpx.HTTPError:
                 pass
-            self.stopping.wait(0.5)
+            self.stopping.wait(min(0.5, max(0.0, deadline - time.monotonic())))
         return False
 
     def run(self) -> None:
@@ -304,3 +404,4 @@ class QueryLoop:
                 self.stopping.wait(5)
                 continue
             self.stopping.wait(POLL_SECONDS)
+        self.pool.shutdown(wait=False, cancel_futures=True)

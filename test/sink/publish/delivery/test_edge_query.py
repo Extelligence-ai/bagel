@@ -149,7 +149,9 @@ class Gateway:
     def __init__(self, queries: list, answer_codes: tuple = ()) -> None:
         self.queries, self.answers, self.codes = queries, [], list(answer_codes)
 
-    def request(self, method: str, route: str, body: dict | None = None) -> dict:
+    def request(
+        self, method: str, route: str, body: dict | None = None, timeout: float = 10
+    ) -> dict:
         if method == "GET":
             assert route == "queries"
             return {"schema": edge_query.SCHEMA, "queries": self.queries}
@@ -183,3 +185,123 @@ def test_loop_drops_late_queries_and_treats_409_as_final(robot: tuple[Path, Path
     loop = edge_query.QueryLoop(refused, root, sources)
     loop.poll_once()
     assert refused.answers == [] and loop.poll_once() == 0
+
+
+def _write(path: Path, sql_values: str, columns: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    duckdb.sql(
+        f"COPY (SELECT * FROM (VALUES {sql_values}) t({columns})) TO '{path}' (FORMAT parquet)"
+    )
+
+
+@pytest.mark.parametrize("bad", ["not-an-object", ["blueberry_pick"], 7, True])
+def test_bad_queries_block_is_ignored_and_never_breaks_inventory(
+    tmp_path: Path, bad: object
+) -> None:
+    sources = tmp_path / "sources.json"
+    sources.write_text(json.dumps({"sources": {}, "queries": bad}))
+    assert edge_query.load_queries(sources) == {}
+    assert edge_query.capability(sources) is None
+    inventory = BagelRuntime(tmp_path / "releases", sources).inventory()
+    assert inventory["protocol"] == 2 and "capabilities" not in inventory
+
+
+def test_inventory_survives_an_unexpected_capability_failure(
+    robot: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, sources = robot
+
+    def boom(_: object) -> None:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(edge_query, "capability", boom)
+    assert "capabilities" not in BagelRuntime(root / "releases", sources).inventory()
+
+
+def test_answers_are_fitted_to_contract_limits(robot: tuple[Path, Path]) -> None:
+    root, _ = robot
+    long_name = root / "recordings" / ("x" * 120) / ("z" * 120) / ("y" * 120 + ".parquet")
+    _write(long_name, f"({T0}, 'blueberry', true)", "timestamp, fruit, success")
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "recordings/**/*.parquet"}}
+    body = edge_query.fit(edge_query.evaluate(request("b", aggregation="windows"), root, queries))
+    assert body["count"] == 1 and len(body["windows"][0]["source"]) <= edge_query.MAX_TEXT
+    assert body["windows"][0]["source"].endswith(".parquet")
+    huge = {
+        **body,
+        "windows": [{"t_start": 1.0, "t_end": 1.0, "source": "s" * 900, "evidence": "e" * 900}]
+        * 50,
+    }
+    fitted = edge_query.fit(huge)
+    assert len(json.dumps(fitted).encode()) <= 32 * 1024 and fitted["count"] == 1
+    assert all(len(w["source"]) <= 300 and len(w["evidence"]) <= 300 for w in fitted["windows"])
+
+
+def test_glob_characters_in_file_names_are_not_re_expanded(tmp_path: Path) -> None:
+    rows = ", ".join(f"({T0 + i}, 'blueberry', true)" for i in range(10))
+    _write(tmp_path / "rec" / "a.parquet", rows, "timestamp, fruit, success")
+    _write(
+        tmp_path / "rec" / "[ab].parquet", f"({T0}, 'blueberry', true)", "timestamp, fruit, success"
+    )
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    body = edge_query.evaluate(request("b"), tmp_path, queries)
+    assert body["status"] == "answered" and body["count"] == 11  # not 10 + 10 re-globbed
+
+
+def test_a_data_column_named_filename_does_not_break_answers(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "rec" / "p.parquet",
+        f"({T0}, 'blueberry', true, 'cam0.jpg')",
+        "timestamp, fruit, success, filename",
+    )
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    body = edge_query.evaluate(request("b", aggregation="windows"), tmp_path, queries)
+    assert body["status"] == "answered" and body["count"] == 1
+    assert body["windows"][0]["source"] == "rec/p.parquet"
+
+
+def test_deadline_comes_from_the_gateway_budget_not_the_robot_clock() -> None:
+    skewed = request(deadline_s=8)
+    hour = timedelta(hours=1)
+    for key in ("issued_at", "deadline"):  # gateway clock an hour behind the robot's
+        skewed[key] = (datetime.fromisoformat(skewed[key]) - hour).isoformat()
+    assert edge_query.local_deadline(skewed, received=100.0) == pytest.approx(108.0)
+    assert edge_query.local_deadline(request(deadline_s=999), received=0.0) == 30.0
+
+
+class SlowGateway(Gateway):
+    """The first answer post hangs until its timeout; others return at once."""
+
+    def __init__(self, queries: list) -> None:
+        super().__init__(queries)
+        self.timeouts: list[float] = []
+
+    def request(
+        self, method: str, route: str, body: dict | None = None, timeout: float = 10
+    ) -> dict:
+        if method == "POST":
+            self.timeouts.append(timeout)
+            if body and body["query_id"] == "q_aaaaaaaaaaaa":
+                import time as _time
+
+                _time.sleep(timeout)
+                raise httpx.ReadTimeout("slow")
+        return super().request(method, route, body)
+
+
+def test_one_slow_answer_never_blocks_the_others(robot: tuple[Path, Path]) -> None:
+    import time as _time
+
+    root, sources = robot
+    slow, fast = request(deadline_s=2), request(deadline_s=2)
+    slow["query_id"], fast["query_id"] = "q_aaaaaaaaaaaa", "q_bbbbbbbbbbbb"
+    gateway = SlowGateway([slow, fast])
+    started = _time.monotonic()
+    assert edge_query.QueryLoop(gateway, root, sources).poll_once() == 1
+    assert _time.monotonic() - started < 3.5  # bounded by the 2 s deadline, not 10 s timeouts
+    assert [a["query_id"] for a in gateway.answers] == ["q_bbbbbbbbbbbb"]
+    assert max(gateway.timeouts) <= 2.0  # each post bounded by the time left
+
+
+def test_non_string_deadline_is_dropped_not_raised() -> None:
+    bad = {**request(), "deadline": 12345}
+    assert edge_query.valid_request(bad) is False
