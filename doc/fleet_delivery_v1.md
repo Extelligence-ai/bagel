@@ -130,8 +130,10 @@ new enrollment may reuse a run name without inheriting old data.
 
 Each capture target has a separate release directory, even when specifications
 match. Execution evidence supplies `release_id` for resolving artifact paths.
-The artifact quota counts retained output files across targets, excluding source
-buffers, caches and receipt metadata. It intentionally stops capture when retained
+The storage quota counts retained outputs, buffers, caches and receipt metadata
+across targets. Once a worker has terminated, its own cache is reclaimed after
+checking its job manifest; artifacts, upload receipts and rollback job files are
+preserved. Recovered workers refill their source buffers. It intentionally stops capture when retained
 outputs reach the cap. Confirming an upload does not delete local evidence:
 operators must archive retained data and adjust capacity before resuming; there
 is no automatic broad deletion of old release directories.

@@ -24,9 +24,9 @@ def emit(value: object) -> None:
 
 
 def artifact_bytes(releases: Path) -> int:
-    """Count retained capture artifacts, not caches, buffers or upload receipts."""
+    """Count managed release storage, including active and unreclaimed source caches."""
     total = 0
-    for path in releases.glob("*/artifacts/**/*"):
+    for path in releases.glob("**/*"):
         if path.is_file():
             try:
                 total += path.stat().st_size
@@ -155,6 +155,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                         {
                             "type": "execution",
                             "event_id": uuid.uuid4().hex,
+                            "release_id": directory.name,
                             "digest": job["digest"],
                             "asof": asof,
                             "status": "failed",

@@ -483,5 +483,37 @@ def test_staging_collision_after_journaling_never_removes_foreign_resources(tmp_
     with pytest.raises(RuntimeError):
         app._stage_oci({"uri": "oci://" + IMAGE, "sha256": "b" * 64}, "collision")
     assert engine.volumes and engine.containers
-    assert "staged" in app.state
+    assert app.state["retained_staging"]
+    assert "staged" not in app.state
+    app.run = original
+    app.activate(app.prepare(PAIR, "later-rollout"))
+    assert app.current() == (PAIR, True)
     assert not any(cmd[0] == "rm" or cmd[:2] == ["volume", "rm"] for cmd in engine.commands)
+
+
+@pytest.mark.parametrize(
+    "labels,running",
+    [
+        (None, False),
+        ({"bagel.owner": "foreign"}, False),
+        ({"bagel.owner": contract.digest(BINDING)}, True),
+    ],
+)
+def test_legacy_or_live_seed_retained_without_blocking_next_rollout(
+    tmp_path: Path, labels: dict | None, running: bool
+) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    volume = app.prefix + "-model-legacy"
+    seed = volume + "-seed"
+    engine.volumes[volume] = labels
+    engine.containers[seed] = {"Config": {"Labels": labels}, "State": {"Running": running}}
+    staged = {"seed": seed, "volume": volume}
+    app.state["staged"] = staged
+    app.save()
+    app.discard_staged()
+    assert app.state["retained_staging"] == [staged]
+    assert seed in engine.containers and volume in engine.volumes
+    app.activate(app.prepare(PAIR, "new-rollout"))
+    assert app.current() == (PAIR, True)
+    assert seed in engine.containers and volume in engine.volumes

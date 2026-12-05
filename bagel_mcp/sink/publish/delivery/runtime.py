@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -24,6 +26,7 @@ class Worker:
     def __init__(self, job: dict, root: Path | str, sources: Path | str) -> None:
         """Initialize local state and the collaborators owned by this instance."""
         self.job = job
+        self._cache_cleaned = False
         release = hashlib.sha256((job["digest"] + ":" + job["target_id"]).encode()).hexdigest()
         self.root = Path(root) / release
         self.root.mkdir(parents=True, exist_ok=True)
@@ -99,6 +102,17 @@ class Worker:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(timeout=5)
+        if not self._cache_cleaned and self.process.poll() is not None:
+            self._cache_cleaned = True
+            cache = self.root / "cache"
+            try:
+                manifest = json.loads((self.root / "job.json").read_text())
+                if manifest == self.job and not cache.is_symlink():
+                    shutil.rmtree(cache)  # Only this terminated worker's transient source cache.
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                logging.warning("Stopped capture cache retained after cleanup failure.")
 
 
 class BagelRuntime:

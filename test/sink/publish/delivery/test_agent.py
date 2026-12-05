@@ -423,7 +423,7 @@ def test_worker_storage_isolated_for_identical_spec_targets(
     assert json.loads((second.root / "job.json").read_text())["target_id"] == "second"
 
 
-def test_artifact_quota_excludes_old_buffers_and_receipts(tmp_path: Path) -> None:
+def test_storage_quota_includes_buffers_and_receipts(tmp_path: Path) -> None:
     from bagel_mcp.sink.publish.delivery.worker import artifact_bytes
 
     for relative, content in [
@@ -435,4 +435,39 @@ def test_artifact_quota_excludes_old_buffers_and_receipts(tmp_path: Path) -> Non
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
-    assert artifact_bytes(tmp_path) == 7
+    assert artifact_bytes(tmp_path) == 207
+
+
+def test_restore_failure_still_polls_authoritative_stop(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery.main import reconcile_once
+
+    agent = Mock()
+    agent.restore.side_effect = RuntimeError("prior source unavailable")
+    reconcile_once(agent, Runtime())
+    agent.tick.assert_called_once()
+
+
+def test_stopped_worker_reclaims_only_own_cache_once(tmp_path: Path) -> None:
+    import json
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery.runtime import Worker
+
+    worker = object.__new__(Worker)
+    worker.root, worker.job, worker._cache_cleaned = tmp_path, Channel().job, False
+    worker.process = Mock()
+    worker.process.poll.return_value = 0
+    (tmp_path / "job.json").write_text(json.dumps(worker.job))
+    for name in ("cache", "artifacts", "uploads"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "keep").write_bytes(b"data")
+    worker.stop()
+    assert not (tmp_path / "cache").exists()
+    assert (tmp_path / "artifacts/keep").read_bytes() == b"data"
+    assert (tmp_path / "uploads/keep").read_bytes() == b"data"
+    (tmp_path / "cache").mkdir()  # A later recovery may use the same target again.
+    (tmp_path / "cache/new").write_bytes(b"new worker")
+    worker.stop()
+    assert (tmp_path / "cache/new").exists()

@@ -327,6 +327,16 @@ class Agent:
             raise
 
 
+def reconcile_once(agent: Agent, runtime: BagelRuntime) -> None:
+    """Retry recovery without preventing authoritative stop/replacement polling."""
+    if runtime.digest is None:
+        try:
+            agent.restore()
+        except Exception as exc:
+            log.warning("Capture recovery unavailable: %s", type(exc).__name__)
+    agent.tick()
+
+
 def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and recovery
     """Run the opt-in fleet capture process."""
     parser = argparse.ArgumentParser(
@@ -382,9 +392,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
             log.warning("Prior capture could not be restored: %s", type(exc).__name__)
         while not stopping:
             try:
-                if runtime.digest is None:
-                    agent.restore()
-                agent.tick()
+                reconcile_once(agent, runtime)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code == HTTPStatus.FORBIDDEN:
                     agent.deny()

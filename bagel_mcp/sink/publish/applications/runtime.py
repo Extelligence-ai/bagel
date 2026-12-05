@@ -470,6 +470,7 @@ class DockerRuntime:
         preserved = [self.state.get(key) for key in ("active", "previous")]
         if not any(item and item.get("volume") == staged["volume"] for item in preserved):
             if not staged["seed"].startswith(self.prefix + "-model-"):
+                self.retain_unverified_staging(staged)
                 return
             seed = self.inspect(staged["seed"])
             if seed:
@@ -477,14 +478,25 @@ class DockerRuntime:
                 if seed["State"]["Running"] or labels.get("bagel.owner") != contract.digest(
                     self.binding
                 ):
+                    self.retain_unverified_staging(staged)
                     return
                 self.run(["rm", staged["seed"]])
             if not self._reclaim_retired_volume(staged["volume"], set()):
+                self.retain_unverified_staging(staged)
                 return
         cleaned = {**self.state}
         cleaned.pop("staged")
         atomic(self.path, cleaned)
         self.state = cleaned
+
+    def retain_unverified_staging(self, staged: dict) -> None:
+        """Keep legacy/foreign resources for operators without blocking new targets."""
+        retained = [*self.state.get("retained_staging", []), staged]
+        cleaned = {**self.state, "retained_staging": retained}
+        cleaned.pop("staged", None)
+        atomic(self.path, cleaned)
+        self.state = cleaned
+        logging.warning("Unverified model staging retained for operator reconciliation.")
 
     def _restore_previous(self, previous: dict | None) -> dict | None:
         """Restore a confirmed fallback, distinguishing failed health from daemon failure."""
