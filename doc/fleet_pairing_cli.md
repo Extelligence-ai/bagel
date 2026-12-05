@@ -40,8 +40,13 @@ Routes (registered only when enabled, and only for `localhost`, `127.0.0.1` or
   `awaiting_confirmation`, `connected`, `enrolled`, `paused`, `error`), the fleet
   service hostname, the public-key fingerprint and, once connected,
   `streams_reloaded`. Never the pairing token or private key.
-- `POST /fleet/connect/start`: same-origin JSON `{"code": ...}` or
-  `{"resume": true}` with the `X-Bagel-CSRF` header.
+- `POST /fleet/connect/start`: same-origin JSON `{"code": ...}`,
+  `{"resume": true, "pairing_id": "pair_..."}` or (legacy) `{"resume": true}`
+  with the `X-Bagel-CSRF` header. With `pairing_id`, a resume is refused with
+  409 and the same message as `--resume --pairing-id` (nothing installed, the
+  saved attempt kept) unless the saved attempt is for that pairing. The setup
+  page binds its Retry button to the pairing ID from `#code=` or
+  `#pairing_id=`.
 
 The worker keeps going when the tab closes, and a pending attempt resumes on
 server restart. An already enrolled controller cannot be overwritten. Remote

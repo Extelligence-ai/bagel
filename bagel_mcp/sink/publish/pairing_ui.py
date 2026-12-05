@@ -49,8 +49,14 @@ class BrowserPairing:
                 return {"status": "enrolled", "fleet_service": urlsplit(self.enroll_url).hostname}
             return {**self.state, "fleet_service": urlsplit(self.enroll_url).hostname}
 
-    def start(self, url: str | None = None, code: str | None = None) -> dict:
-        """Start or resume the same durable attempt without replacing active work."""
+    def start(
+        self, url: str | None = None, code: str | None = None, pairing_id: str | None = None
+    ) -> dict:
+        """Start or resume the same durable attempt without replacing active work.
+
+        A resume with ``pairing_id`` refuses (``PairingIdMismatchError``, nothing
+        installed, pending attempt kept) unless the saved attempt is for that ID.
+        """
         require_fleet()
         with self.mutex:
             if identity.is_enrolled(self.directory):
@@ -63,7 +69,7 @@ class BrowserPairing:
             lock.acquire(timeout=0)
             try:
                 if url is None and code is None:
-                    pending = json.loads((self.directory / "pairing-pending.json").read_text())
+                    pending = pairing.load_pending(self.directory, pairing_id)
                     url = pending["url"]
                 else:
                     pending = None
@@ -183,15 +189,25 @@ def register(server: object) -> BrowserPairing | None:  # noqa: C901 -- small, s
                 return Response(status_code=413, headers=HEADERS)
         try:
             data = json.loads(body)
-            if not isinstance(data, dict) or set(data) not in ({"code"}, {"resume"}):
+            if not isinstance(data, dict) or set(data) not in (
+                {"code"},
+                {"resume"},
+                {"resume", "pairing_id"},
+            ):
                 raise ValueError("Invalid connection request.")
             if "resume" in data:
-                result = await asyncio.to_thread(manager.start)
+                pairing_id = data.get("pairing_id")
+                if pairing_id is not None and not isinstance(pairing_id, str):
+                    raise pairing.PairingIdMismatchError(pairing.PAIRING_ID_INVALID)
+                result = await asyncio.to_thread(manager.start, None, None, pairing_id)
             elif isinstance(data["code"], str):
                 result = await asyncio.to_thread(manager.start, manager.enroll_url, data["code"])
             else:
                 raise ValueError("Invalid connection request.")
             return JSONResponse(result, headers=HEADERS)
+        except pairing.PairingIdMismatchError as exc:
+            # Fixed operator-facing messages shared with the CLI; no secrets.
+            return JSONResponse({"error": str(exc)}, status_code=409, headers=HEADERS)
         except (ValueError, OSError, Timeout, RuntimeError):
             return JSONResponse(
                 {

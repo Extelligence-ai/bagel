@@ -143,3 +143,80 @@ def test_restart_resumes_pending_key_without_a_browser_click(
     assert seen == [pending]
     assert "SECRET" not in str(manager.status())
     assert pairing.prepare(tmp_path, "https://fleet.example", CODE) == pending
+
+
+OTHER_ID = "pair_" + "c" * 32
+
+
+def _resume(client: TestClient, body: dict) -> object:
+    return client.post("/fleet/connect/start", json=body, headers=headers())
+
+
+def _no_exchange(monkeypatch: pytest.MonkeyPatch) -> list:
+    calls: list = []
+
+    def exchange(request: dict) -> dict:
+        calls.append(request)
+        raise ValueError("stop the worker after recording the request")
+
+    monkeypatch.setattr(pairing, "exchange", exchange)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("pairing_id", "message"),
+    [
+        (OTHER_ID, pairing.PAIRING_ID_MISMATCH.format(pairing_id=OTHER_ID)),
+        ("pair_SHOUTING", pairing.PAIRING_ID_INVALID),
+        (42, pairing.PAIRING_ID_INVALID),
+    ],
+)
+def test_resume_refuses_another_assets_attempt(
+    ui: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pairing_id: object, message: str
+) -> None:
+    client, manager = ui
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    calls = _no_exchange(monkeypatch)
+    refused = _resume(client, {"resume": True, "pairing_id": pairing_id})
+    assert refused.status_code == 409
+    assert refused.json() == {"error": message}
+    assert calls == []
+    assert manager.worker is None
+    assert not (tmp_path / "identity.yaml").exists()
+    assert not (tmp_path / "robot.key").exists()
+    assert pairing.load_pending(tmp_path) == pending
+    # The lock was released: the right ID can still resume.
+    assert _resume(client, {"resume": True, "pairing_id": CODE.split(".")[0]}).status_code == 200
+    wait_for(lambda: manager.status()["status"] == "error")
+    assert calls == [pending]
+
+
+def test_resume_with_pairing_id_and_nothing_saved(ui: tuple, tmp_path: Path) -> None:
+    client, _ = ui
+    pairing_id = CODE.split(".")[0]
+    refused = _resume(client, {"resume": True, "pairing_id": pairing_id})
+    assert refused.status_code == 409
+    assert refused.json() == {"error": pairing.PAIRING_ID_NO_PENDING.format(pairing_id=pairing_id)}
+    assert list(tmp_path.glob("pairing-*.json")) == []
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_resume_matching_or_unbound_continues_the_saved_attempt(
+    ui: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: bool
+) -> None:
+    client, manager = ui
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    calls = _no_exchange(monkeypatch)
+    body = {"resume": True, "pairing_id": CODE.split(".")[0]} if bound else {"resume": True}
+    started = _resume(client, body)
+    assert started.status_code == 200, started.text
+    assert started.json()["public_key_sha256"] == pending["public_key_sha256"]
+    wait_for(lambda: manager.status()["status"] == "error")
+    assert calls == [pending]
+
+
+def test_resume_rejects_unknown_fields(ui: tuple, tmp_path: Path) -> None:
+    client, _ = ui
+    pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    assert _resume(client, {"code": CODE, "pairing_id": OTHER_ID}).status_code == 409
+    assert _resume(client, {"resume": True, "url": "https://x"}).status_code == 409

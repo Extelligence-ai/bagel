@@ -1,13 +1,21 @@
 "use strict";
 const el = id => document.getElementById(id);
 let handoff = null;
+// Binds Retry to this attempt; the server refuses a saved attempt for another ID.
+let pairingId = null;
 try {
   const hash = new URLSearchParams(location.hash.slice(1));
   const code = hash.get("code");
+  const resumeId = hash.get("pairing_id");
   history.replaceState(null, "", location.pathname);
+  if (resumeId && !code) {
+    if (!/^pair_[a-f0-9]{32}$/.test(resumeId)) throw new Error();
+    pairingId = resumeId;
+  }
   if (code) {
     if (!/^pair_[a-f0-9]{32}\.[a-f0-9]{64}$/.test(code)) throw new Error();
     handoff = {code};
+    pairingId = code.split(".")[0];
     el("intro").textContent = "Connect this controller to your selected robot. Then return to the fleet page to approve it.";
     el("connect").hidden = false;
   }
@@ -46,7 +54,7 @@ async function start(data) {
   finally { el("connect").disabled = el("resume").disabled = false; }
 }
 el("connect").onclick = () => handoff && start(handoff);
-el("resume").onclick = () => start({resume: true});
+el("resume").onclick = () => start(pairingId ? {resume: true, pairing_id: pairingId} : {resume: true});
 async function poll() {
   try { const r = await fetch("/fleet/connect/status"); if (!r.ok) throw new Error(); show(await r.json()); }
   catch { el("status").textContent = "Cannot reach Bagel. Check that the controller is running; this page will retry."; }
