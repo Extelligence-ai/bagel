@@ -1,11 +1,11 @@
-"""Answer Matcha fleet questions on the robot: the `bagel.query.v1` handler.
+"""Answer fleet questions on the robot: the `bagel.query.v1` handler.
 
-Contract: Matcha-ext `docs/fleet/edge-query.md`. Matcha grounds a question to a
+Contract: the fleet control plane's edge-query spec. The cloud grounds a question to a
 named subject, a time window and an aggregation; this robot answers from its
 own recorded files and posts only counts, window bounds and short evidence.
 File contents never leave the robot.
 
-What a name means is decided locally, never by Matcha: the administrator-owned
+What a name means is decided locally, never by the cloud: the administrator-owned
 delivery sources file maps each advertised name to recorded files and a filter:
 
     "queries": {
@@ -190,7 +190,7 @@ def _count(  # noqa: PLR0913
         bounds.append(f"{field} < {until.timestamp()!r}")
     # SQL text comes only from the administrator-owned local config (validated
     # identifiers, numeric bounds) and runs on bagel_mcp's sandboxed SELECT-only
-    # connection; nothing in it comes from Matcha.
+    # connection; nothing in it comes from the cloud.
     match = " AND ".join([f"({entry['where']})", *bounds])
     span_sql = f"SELECT CAST(min({field}) AS DOUBLE), CAST(max({field}) AS DOUBLE) FROM data"  # noqa: S608
     count_sql = f"SELECT count(*) FROM data WHERE {match}"  # noqa: S608
