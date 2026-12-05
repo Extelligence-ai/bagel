@@ -57,6 +57,10 @@ RING_SLACK_SECONDS = 5.0
 MAX_UNSPOOLED_FIRINGS = 1000
 # Far-behind samples held per topic while a source clock reset is unconfirmed.
 MAX_HELD_RESET_SAMPLES = 32
+# Samples a pending capture still needs survive the ring's size caps up to this
+# multiple of them; past it the oldest go anyway and the capture is reported
+# truncated, so memory stays bounded even if source time stalls.
+RING_HARD_CAP_FACTOR = 2
 
 
 def validate_predicates(rules: list[EventRule], structs: dict[str, pa.StructType]) -> None:
@@ -111,6 +115,7 @@ class Firing:
     t_end: float
     window: list[tuple[float, dict]]
     suppressed: int
+    truncated: bool = False  # the ring's size cap evicted part of this window
 
 
 @dataclass
@@ -143,7 +148,7 @@ class _UnspooledFiring:
 class _RuleState:
     """Per-rule mutable state: the trigger, the suppression clock, and counters."""
 
-    __slots__ = ("fired_at", "predicate_errors", "suppressed_since_last", "trigger")
+    __slots__ = ("claimed", "fired_at", "predicate_errors", "suppressed_since_last", "trigger")
 
     def __init__(self, rule: EventRule) -> None:
         self.trigger = live.LiveEventTrigger(
@@ -151,6 +156,9 @@ class _RuleState:
         )
         self.fired_at: deque[float] = deque()  # accepted-firing timestamps, trailing 60s
         self.suppressed_since_last = 0
+        # Part of suppressed_since_last already carried by a released, not yet
+        # acknowledged Firing: each suppressed edge belongs to exactly one.
+        self.claimed = 0
         self.predicate_errors = 0
 
 
@@ -200,6 +208,9 @@ class EventEngine:
         self._last_event_at: float | None = None
         self._last_seen_t: dict[str, float] = {}
         self._reset_candidates: dict[str, deque[tuple[float, dict]]] = {}
+        # Newest timestamp the size caps evicted per topic: a released window
+        # reaching back over it is reported as truncated.
+        self._size_evicted_max_t: dict[str, float] = {}
 
     def offer(self, topic: str, t: float, msg: dict) -> list[Firing]:
         """Feed one sample: append to its topic's ring, evaluate each rule on it.
@@ -224,13 +235,14 @@ class EventEngine:
         clock RESET (a replay loop, a sim restart) or one very late packet.
         Clamping a reset would freeze the trigger's time at the old maximum
         until the source caught back up, stalling every later edge on the
-        topic. So such a sample is held, not evaluated. A later far-behind
-        sample within the ring horizon of a held one confirms a reset: the
-        topic restarts in the new time base (pending edges flush against the
-        old ring first, then the ring and triggers start fresh,
-        `_reset_topic`) and the held samples near it are replayed in arrival
-        order, then the confirming one -- so the first post-reset sample is
-        never lost to an out-of-order successor. A sample back within the
+        topic. So such a sample is held, not evaluated. Only the very next
+        far-behind sample can confirm a reset, and only if it does not run
+        backward from the previous held one and lies within the ring horizon
+        of it: the topic restarts in the new time base (pending edges flush
+        against the old ring first, then the ring and triggers start fresh,
+        `_reset_topic`) and the held samples near it are replayed in source
+        time order with the confirming one -- so the first post-reset sample
+        is never lost to an out-of-order successor. A sample back within the
         horizon of the old clock means the held ones were stragglers older
         than every window: they are dropped, leaving pending edges and
         predicate state untouched. Delayed packets close together still look
@@ -253,15 +265,18 @@ class EventEngine:
                 logger.debug("events: dropped %d straggler(s) on '%s'", len(held), topic)
             return self._offer_sample(topic, t, msg)
         held = self._reset_candidates.setdefault(topic, deque(maxlen=MAX_HELD_RESET_SAMPLES))
-        near = [sample for sample in held if abs(t - sample[0]) <= retain]
-        if not near:
+        previous_t = held[-1][0] if held else None
+        if previous_t is None or not (previous_t <= t <= previous_t + retain):
             held.append((t, msg))
             return []
         del self._reset_candidates[topic]
-        firings = self._reset_topic(topic, last_seen - min(sample[0] for sample in near))
+        near = sorted(
+            [sample for sample in held if abs(t - sample[0]) <= retain] + [(t, msg)],
+            key=lambda sample: sample[0],
+        )
+        firings = self._reset_topic(topic, last_seen - near[0][0])
         for sample_t, sample_msg in near:
             firings.extend(self._offer_sample(topic, sample_t, sample_msg))
-        firings.extend(self._offer_sample(topic, t, msg))
         return firings
 
     def _offer_sample(self, topic: str, t: float, msg: dict) -> list[Firing]:
@@ -342,6 +357,7 @@ class EventEngine:
             state.fired_at = deque(at - regression for at in state.fired_at)
         self._rings[topic].clear()
         self._ring_bytes[topic] = 0
+        self._size_evicted_max_t.pop(topic, None)
         del self._last_seen_t[topic]
         return firings
 
@@ -394,8 +410,17 @@ class EventEngine:
         while ring and (
             len(ring) > self._ring_max_samples or self._ring_bytes[topic] > self._ring_max_bytes
         ):
-            if protect_from is not None and ring[0][0] >= protect_from:
+            over_hard_cap = (
+                len(ring) > RING_HARD_CAP_FACTOR * self._ring_max_samples
+                or self._ring_bytes[topic] > RING_HARD_CAP_FACTOR * self._ring_max_bytes
+            )
+            if protect_from is not None and ring[0][0] >= protect_from and not over_hard_cap:
                 break
+            evicted_t = ring[0][0]
+            previous = self._size_evicted_max_t.get(topic)
+            self._size_evicted_max_t[topic] = (
+                evicted_t if previous is None else max(previous, evicted_t)
+            )
             _, _, sample_bytes = ring.popleft()
             self._ring_bytes[topic] -= sample_bytes
 
@@ -420,14 +445,27 @@ class EventEngine:
             return None
         self._fired += 1
         self._last_event_at = t_event
-        # Reads, but deliberately does NOT clear, suppressed_since_last: it
-        # is only cleared via `ack_suppressed`, once the caller has durably
-        # spooled this Firing (Codex review) -- clearing it here, before
-        # the append even happens, would lose the count if that append
-        # then failed.
-        suppressed = state.suppressed_since_last
+        # Claims, but deliberately does NOT clear, the suppressions no earlier
+        # Firing has claimed: suppressed_since_last is only cleared via
+        # `ack_suppressed`, once the caller has durably spooled this Firing
+        # (Codex review). Claiming here, at release, attributes each
+        # suppressed edge to the first Firing released after it, even when
+        # several Firings are released by one sample. A caller that gives up
+        # on a Firing hands its claim back with `release_claim`.
+        suppressed = max(0, state.suppressed_since_last - state.claimed)
+        state.claimed += suppressed
         window = self._window_slice(rule, t_event, t_end)
-        return Firing(rule=rule, t_event=t_event, t_end=t_end, window=window, suppressed=suppressed)
+        start = t_event - rule.pre_seconds
+        evicted = self._size_evicted_max_t.get(rule.topic)
+        truncated = evicted is not None and start <= evicted <= t_end
+        return Firing(
+            rule=rule,
+            t_event=t_event,
+            t_end=t_end,
+            window=window,
+            suppressed=suppressed,
+            truncated=truncated,
+        )
 
     def suppressed_pending(self, rule_name: str) -> int:
         """Return a rule's suppressed count not yet carried by a delivered event."""
@@ -445,6 +483,17 @@ class EventEngine:
         state = self._states.get(rule_name)
         if state is not None:
             state.suppressed_since_last = max(0, state.suppressed_since_last - amount)
+            state.claimed = max(0, state.claimed - amount)
+
+    def release_claim(self, rule_name: str, amount: int) -> None:
+        """Hand back a claim from a Firing that will never be delivered.
+
+        The suppressed edges stay counted and the next released Firing of
+        the rule claims them.
+        """
+        state = self._states.get(rule_name)
+        if state is not None:
+            state.claimed = max(0, state.claimed - amount)
 
     def _gate(self, state: _RuleState, t_event: float) -> bool:
         while state.fired_at and t_event - state.fired_at[0] >= SUPPRESSION_WINDOW_SECONDS:
@@ -488,6 +537,8 @@ def build_event_payload(  # noqa: PLR0913 -- envelope fields are keyword-only
     }
     if firing.suppressed > 0:
         summary["suppressed"] = firing.suppressed
+    if firing.truncated:
+        summary["window_truncated"] = True
     if artifact_error is not None:
         summary["artifact_error"] = artifact_error
     build = build_provenance()
@@ -567,7 +618,6 @@ class EventEmitter(threading.Thread):
         self._next_health_at: float | None = None
         self._unspooled: deque[_UnspooledFiring] = deque()
         self._last_append_error: Exception | None = None
-        self._claimed_suppressed: dict[str, int] = {}
 
     def run(self) -> None:
         """Arm the health schedule, then tick until stop() -- fatal-catch like the router."""
@@ -643,14 +693,8 @@ class EventEmitter(threading.Thread):
                     artifact_error = "artifact byte budget exceeded"
                 else:
                     artifact_path = path
-        # Claim, in release order, the suppressions no earlier held event has
-        # claimed: each suppressed edge is attributed to exactly one event --
-        # the first one released after it -- however appends later succeed.
-        claimed = self._claimed_suppressed.get(rule.name, 0)
-        claim = max(0, self._engine.suppressed_pending(rule.name) - claimed)
-        self._claimed_suppressed[rule.name] = claimed + claim
         held = _UnspooledFiring(
-            replace(firing, window=[], suppressed=claim),
+            replace(firing, window=[]),
             len(firing.window),
             event_id,
             artifact_path,
@@ -682,9 +726,10 @@ class EventEmitter(threading.Thread):
         exception (a payload that can never be built) drops that one event,
         as before, so it cannot block every later one.
 
-        Each held Firing carries the suppressed edges it claimed at release
-        (`_emit`); they are acked on delivery, or handed back on a drop so the
-        next released event reports them.
+        Each held Firing carries the suppressed edges the engine attributed
+        to it at release; they are acked on delivery. A dropped Firing's
+        count moves to a surviving held Firing of the same rule, or back to
+        the engine for the next release (`_discard`).
 
         An artifact evicted while its event was held is reported as an
         `artifact_error` instead of a URI that no longer resolves.
@@ -720,21 +765,28 @@ class EventEmitter(threading.Thread):
             if success:
                 # Only clear the count once an envelope carrying it has
                 # actually been delivered (Codex review).
-                self._release_claim(item)
                 self._engine.ack_suppressed(rule_name, firing.suppressed)
             else:
                 self._discard(item)
                 logger.error("events[%s]: dropping an event that cannot be spooled", rule_name)
 
-    def _release_claim(self, item: _UnspooledFiring) -> None:
-        name = item.firing.rule.name
-        remaining = self._claimed_suppressed.get(name, 0) - item.firing.suppressed
-        self._claimed_suppressed[name] = max(0, remaining)
-
     def _discard(self, item: _UnspooledFiring) -> None:
-        """Give up on a held event: hand its suppressed claim back, remove its artifact."""
-        self._release_claim(item)
+        """Give up on a held event: pass its suppressed count on, remove its artifact.
+
+        The count goes to the oldest surviving held event of the same rule,
+        which will be delivered first; with none, the engine takes the claim
+        back and the rule's next released event reports it.
+        """
         item.drop_artifact()
+        count = item.firing.suppressed
+        if count <= 0:
+            return
+        name = item.firing.rule.name
+        for other in self._unspooled:
+            if other is not item and other.firing.rule.name == name:
+                other.firing = replace(other.firing, suppressed=other.firing.suppressed + count)
+                return
+        self._engine.release_claim(name, count)
 
     def _emit_health(self, now: float) -> None:
         """Build one scheduled health report and append it to the events lane.

@@ -430,6 +430,40 @@ class TestSourceClockReset:
             firings.extend(engine.offer("imu", t, {"accel_x": -12.0}))
         assert [f.t_event for f in firings] == [0.0]
 
+    def test_descending_delayed_packets_do_not_confirm_a_reset(self) -> None:
+        """Round-3 review: only a consecutive, non-decreasing far-behind pair
+        confirms; 101 then 100 is two delayed packets, not a new clock."""
+        rule = _rule(pre_seconds=1.0, post_seconds=5.0)
+        engine = _engine([rule])
+        engine.offer("imu", 999.0, {"accel_x": -1.0})
+        engine.offer("imu", 1000.0, {"accel_x": -12.0})
+        engine.offer("imu", 1001.0, {"accel_x": -12.0})
+        assert engine.offer("imu", 101.0, {"accel_x": -1.0}) == []
+        assert engine.offer("imu", 100.0, {"accel_x": -1.0}) == []
+        firings = engine.offer("imu", 1005.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.t_end) for f in firings] == [(1000.0, 1005.0)]
+
+    def test_non_consecutive_delayed_packets_do_not_confirm_a_reset(self) -> None:
+        rule = _rule(pre_seconds=1.0, post_seconds=5.0)
+        engine = _engine([rule])
+        engine.offer("imu", 999.0, {"accel_x": -1.0})
+        engine.offer("imu", 1000.0, {"accel_x": -12.0})
+        engine.offer("imu", 1001.0, {"accel_x": -12.0})
+        for t in (100.0, 300.0, 101.0):
+            assert engine.offer("imu", t, {"accel_x": -1.0}) == []
+        firings = engine.offer("imu", 1005.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.t_end) for f in firings] == [(1000.0, 1005.0)]
+
+    def test_held_samples_replay_in_source_time_order(self) -> None:
+        """Round-3 review (P3): held samples replay by timestamp, so t_event
+        is the earliest true sample, not the first to arrive."""
+        engine = _engine([_rule()])
+        engine.offer("imu", 1000.0, {"accel_x": -1.0})
+        firings: list[events.Firing] = []
+        for t, accel in [(2.0, -12.0), (1.0, -12.0), (3.0, -1.0)]:
+            firings.extend(engine.offer("imu", t, {"accel_x": accel}))
+        assert [f.t_event for f in firings] == [1.0]
+
     def test_single_straggler_does_not_reset_the_topic(self) -> None:
         """Review round 1: one very late packet on a live topic is not a
         clock reset. It must not flush pending edges, clear the ring, or
@@ -550,12 +584,34 @@ class TestSuppressedCountPreservedUntilAck:
         firings = engine.offer("imu", 65.0, {"accel_x": -12.0})  # ages out t=1.0, fires again
         assert firings[0].suppressed == 1
 
-        # Simulate the caller never acknowledging this release (its append
-        # "failed"): a SECOND release, with no further suppression in
-        # between, must still report the SAME count -- not 0.
+        # The first release claimed the count, so a second release does not
+        # report it again (round-3 review). The counter itself survives until
+        # an ack: a caller that gives up on the first Firing hands the claim
+        # back, and the NEXT release reports it.
         engine.offer("imu", 66.0, {"accel_x": -1.0})
         firings2 = engine.offer("imu", 127.0, {"accel_x": -12.0})  # ages out t=65.0
-        assert firings2[0].suppressed == 1
+        assert firings2[0].suppressed == 0
+        assert engine.suppressed_pending(rule.name) == 1
+        engine.release_claim(rule.name, 1)
+        engine.offer("imu", 128.0, {"accel_x": -1.0})
+        firings3 = engine.offer("imu", 189.0, {"accel_x": -12.0})
+        assert firings3[0].suppressed == 1
+
+    def test_firings_released_together_claim_suppressions_in_release_order(self) -> None:
+        """Round-3 review: edges at t=1 and t=3 released by one t=8 sample;
+        the t=3 edge is gated, and its suppression belongs to the NEXT
+        firing, not to the t=1 one released in the same batch."""
+        rule = _rule(post_seconds=5.0)
+        engine = _engine([rule], max_per_minute=1)
+        engine.offer("imu", 1.0, {"accel_x": -12.0})
+        engine.offer("imu", 2.0, {"accel_x": -1.0})
+        engine.offer("imu", 3.0, {"accel_x": -12.0})
+        engine.offer("imu", 4.0, {"accel_x": -1.0})
+        firings = engine.offer("imu", 8.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.suppressed) for f in firings] == [(1.0, 0)]
+        engine.offer("imu", 70.0, {"accel_x": -12.0})
+        later = engine.offer("imu", 75.0, {"accel_x": -1.0})
+        assert [(f.t_event, f.suppressed) for f in later] == [(70.0, 1)]
 
     def test_ack_suppressed_clears_only_the_acknowledged_amount(self) -> None:
         rule = _rule(post_seconds=0.0, debounce_seconds=0.0)
@@ -673,6 +729,37 @@ class TestRingCapProtectsPendingCaptures:
         assert [(f.t_event, f.t_end) for f in firings] == [(10.0, 12.0)]
         assert [t for t, _ in firings[0].window] == [10.0]
         assert len(engine._rings["imu"]) == 1  # caps apply again after release
+
+    def test_hard_cap_bounds_the_ring_and_marks_the_capture_truncated(self) -> None:
+        """Round-3 review: if source time stalls while an edge is pending, the
+        ring must not grow without bound. Past twice the cap the oldest
+        pending samples go, and the capture says it was truncated."""
+        rule = _rule(post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"imu": IMU_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=5,
+            ring_max_bytes=10_000_000,
+        )
+        engine.offer("imu", 10.0, {"accel_x": -12.0})
+        for _ in range(50):  # source time stalled at the edge
+            assert engine.offer("imu", 10.0, {"accel_x": -12.0}) == []
+            assert len(engine._rings["imu"]) <= 2 * 5
+        firings = engine.offer("imu", 13.0, {"accel_x": -1.0})
+        assert len(firings) == 1
+        assert firings[0].truncated is True
+        payload = events.build_event_payload(firings[0], seq=1, event_id="e")
+        assert payload["summary"]["window_truncated"] is True
+
+    def test_untruncated_capture_has_no_truncated_key(self) -> None:
+        rule = _rule(post_seconds=2.0)
+        engine = _engine([rule])
+        engine.offer("imu", 10.0, {"accel_x": -12.0})
+        firings = engine.offer("imu", 13.0, {"accel_x": -1.0})
+        assert firings[0].truncated is False
+        payload = events.build_event_payload(firings[0], seq=1, event_id="e")
+        assert "window_truncated" not in payload["summary"]
 
 
 class TestPredicateRuntimeError:
@@ -1147,6 +1234,60 @@ class TestEmitterStopAndFailures:
         payloads = [p for _, p in _events_lane(spool)]
         assert [p["t_start"] for p in payloads] == [1.0, 65.0, 127.0, 200.0]
         assert [p["summary"].get("suppressed", 0) for p in payloads] == [0, 1, 0, 1]
+
+    def test_batch_released_firings_attribute_suppression_correctly_end_to_end(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Round-3 review: claims happen per Firing at release, not after
+        the whole batch, so the emitter delivers each count once, in order."""
+        rule = _rule(post_seconds=5.0)
+        emitter, _queue, spool = _emitter(tmp_path, [rule], max_per_minute=1)
+        engine = emitter._engine
+        for t, accel in [(1.0, -12.0), (2.0, -1.0), (3.0, -12.0), (4.0, -1.0), (8.0, -1.0)]:
+            for firing in engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)
+        for t, accel in [(70.0, -12.0), (75.0, -1.0)]:
+            for firing in engine.offer("imu", t, {"accel_x": accel}):
+                emitter._emit(firing)
+        payloads = [p for _, p in _events_lane(spool)]
+        assert [(p["t_start"], p["summary"].get("suppressed", 0)) for p in payloads] == [
+            (1.0, 0),
+            (70.0, 1),
+        ]
+
+    def test_dropped_held_event_passes_its_suppressed_count_to_a_survivor(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Round-3 review: when overflow drops a held event that carried a
+        suppressed count, a surviving held event of the rule delivers it."""
+        rule = _rule()
+        emitter, _queue, spool = _emitter(tmp_path, [rule], max_per_minute=1)
+        monkeypatch.setattr(events, "MAX_UNSPOOLED_FIRINGS", 1)
+        engine = emitter._engine
+        real_append_next = spool.append_next
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+
+        def feed(*samples: tuple[float, float]) -> None:
+            for t, accel in samples:
+                for firing in engine.offer("imu", t, {"accel_x": accel}):
+                    emitter._emit(firing)
+
+        feed((1.0, -12.0), (2.0, -1.0))  # A held (overflow pushes out nothing yet)
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()  # A delivered
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        feed((3.0, -12.0), (4.0, -1.0))  # suppressed
+        feed((65.0, -12.0), (66.0, -1.0))  # B held, carries 1
+        feed((127.0, -12.0), (128.0, -1.0))  # C held; B overflows out
+        assert [i.firing.t_event for i in emitter._unspooled] == [127.0]
+        spool.append_next = real_append_next
+        emitter._retry_unspooled()
+        payloads = [p for _, p in _events_lane(spool)]
+        assert [(p["t_start"], p["summary"].get("suppressed", 0)) for p in payloads] == [
+            (1.0, 0),
+            (127.0, 1),
+        ]
+        assert engine.suppressed_pending(rule.name) == 0
 
     def test_artifact_unlink_failure_on_overflow_does_not_kill_the_emitter(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

@@ -100,17 +100,24 @@ production install/recovery path remain open.
 - **Delayed packets versus a source clock reset.** When a topic's timestamps
   fall more than the ring horizon (the largest `pre_seconds + post_seconds`
   among its rules, plus 5 s) behind the newest sample, the event engine holds
-  that sample. A later far-behind sample within the ring horizon of a held one
-  confirms a clock reset: pending events flush with the data buffered so far,
-  the topic restarts on the new clock, and a condition already true there
-  fires once as the new run's own edge. A sample back on the old clock means
-  the held ones were stragglers, and they are dropped. Samples carry only
-  their source timestamp, not their arrival time, so two delayed packets close
+  that sample. Only the very next far-behind sample can confirm a clock reset,
+  and only if it does not run backward and lies within the ring horizon of the
+  held one. On a reset, pending events flush with the data buffered so far,
+  the topic restarts on the new clock with the held samples replayed in
+  timestamp order, and a condition already true there fires once as the new
+  run's own edge. A sample back on the old clock means the held ones were
+  stragglers, and they are dropped. Samples carry only their source timestamp,
+  not their arrival time, so two consecutive, ascending delayed packets close
   together (for example a backlog flushed after a link drop) still read as a
-  reset and end pending captures early. A topic whose samples are further
-  apart than its ring horizon cannot confirm a reset; it stays on the old
-  clock until its timestamps catch up. Arrival timestamps would separate
-  these cases.
+  reset. They end pending captures early, and if the stale packets satisfy a
+  predicate they emit a duplicate event for an edge already reported on the
+  live clock. A topic whose samples are further apart than its ring horizon
+  cannot confirm a reset; it stays on the old clock until its timestamps
+  catch up. Arrival timestamps would separate these cases.
+- **Ring size caps during a capture.** Samples a pending capture needs survive
+  the ring's sample and byte caps up to twice their configured value. Past
+  that the oldest go anyway, so memory stays bounded even if source time
+  stalls, and the event reports `window_truncated: true`.
 - **Selftest versus a resuming live service.** The selftest refuses to start
   while a live session is connected, watches for one throughout the run, and
   checks the watch immediately before publishing its fixture schema. A live
