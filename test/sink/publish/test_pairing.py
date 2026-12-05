@@ -164,6 +164,100 @@ def test_install_busy_lock_is_a_clear_error_and_keeps_pending(
     assert (tmp_path / "pairing-pending.json").exists()
 
 
+OTHER_CODE = "pair_" + "c" * 32 + "." + "d" * 64
+
+
+def _run_cli(
+    monkeypatch: pytest.MonkeyPatch, directory: Path, argv: list[str], exchanged: list[dict]
+) -> int:
+    from bagel_mcp.settings import settings
+
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(directory))
+    monkeypatch.setattr(pairing, "require_fleet", lambda: None)
+
+    def _exchange(pending: dict) -> dict:
+        exchanged.append(pending)
+        return response(pending) | {"status": "issued"}
+
+    async def _activate() -> bool:
+        return False
+
+    monkeypatch.setattr(pairing, "exchange", _exchange)
+    monkeypatch.setattr(pairing, "activate", _activate)
+    monkeypatch.setattr(sys, "argv", ["pairing", *argv])
+    return pairing.main()
+
+
+def test_resume_with_matching_pairing_id_installs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    exchanged: list[dict] = []
+    code = _run_cli(
+        monkeypatch, tmp_path, ["--resume", "--pairing-id", CODE.split(".")[0]], exchanged
+    )
+    assert code == 0
+    assert len(exchanged) == 1
+    assert identity.is_enrolled(tmp_path)
+
+
+def test_resume_with_another_pairing_id_refuses_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Another asset's attempt replaced pairing-pending.json: refuse it."""
+    pending = pairing.prepare(tmp_path, "https://fleet.example", OTHER_CODE)
+    wanted = CODE.split(".")[0]
+    exchanged: list[dict] = []
+    code = _run_cli(monkeypatch, tmp_path, ["--resume", "--pairing-id", wanted], exchanged)
+    assert code == 1
+    assert exchanged == []  # no network call
+    assert not identity.is_enrolled(tmp_path)
+    assert json.loads((tmp_path / "pairing-pending.json").read_text()) == pending
+    assert pairing.PAIRING_ID_MISMATCH.format(pairing_id=wanted) in capsys.readouterr().out
+
+
+def test_resume_with_pairing_id_and_no_saved_attempt_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wanted = CODE.split(".")[0]
+    code = _run_cli(monkeypatch, tmp_path, ["--resume", "--pairing-id", wanted], [])
+    assert code == 1
+    assert pairing.PAIRING_ID_NO_PENDING.format(pairing_id=wanted) in capsys.readouterr().out
+    assert not identity.is_enrolled(tmp_path)
+
+
+def test_resume_with_malformed_pairing_id_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    code = _run_cli(monkeypatch, tmp_path, ["--resume", "--pairing-id", "pair_XYZ"], [])
+    assert code == 1
+    assert pairing.PAIRING_ID_INVALID in capsys.readouterr().out
+    assert not identity.is_enrolled(tmp_path)
+
+
+def test_bare_resume_still_resumes_the_saved_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pairing.prepare(tmp_path, "https://fleet.example", OTHER_CODE)
+    exchanged: list[dict] = []
+    assert _run_cli(monkeypatch, tmp_path, ["--resume"], exchanged) == 0
+    assert exchanged[0]["request"]["pairing_id"] == OTHER_CODE.split(".")[0]
+    assert identity.is_enrolled(tmp_path)
+
+
+def test_pairing_id_without_resume_is_a_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(SystemExit):
+        _run_cli(
+            monkeypatch,
+            tmp_path,
+            ["--url", "https://fleet.example", "--code", CODE, "--pairing-id", "pair_" + "a" * 32],
+            [],
+        )
+
+
 def test_module_cli_help_does_not_create_identity(tmp_path: Path) -> None:
     identity_dir = tmp_path / "identity"
     result = subprocess.run(  # noqa: S603 -- fixed interpreter/module/arguments

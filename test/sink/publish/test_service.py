@@ -737,20 +737,23 @@ class TestIdentityWiring:
     ) -> None:
         """A renewal deferred on a busy identity lock must not start the
         24 h back-off: the very next heartbeat tick tries again."""
-        from bagel_mcp.sink.publish import identity as identity_mod
-
         old_identity = _fake_identity(tmp_path, expires_at="2026-09-05T00:00:00Z")  # due
         new_identity = dataclasses.replace(old_identity, expires_at="2027-09-05T00:00:00Z")
         calls: list[Identity] = []
+        deferred: list[bool] = []
 
         def fake_renew(identity: Identity) -> Identity | None:
             calls.append(identity)
             if len(calls) == 1:
-                identity_mod._mark_renewal_deferred(identity)  # lock was busy
+                deferred.append(True)  # the identity lock was busy
                 return None
             return new_identity
 
+        def fake_renewal_deferred(_identity: Identity) -> bool:
+            return bool(deferred and deferred.pop())
+
         monkeypatch.setattr(service_mod, "renew", fake_renew)
+        monkeypatch.setattr(service_mod, "renewal_deferred", fake_renewal_deferred)
         service = FleetService(
             sink=FakeSink({}),
             streams=_imu_streams(),
