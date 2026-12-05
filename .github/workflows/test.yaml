@@ -123,10 +123,13 @@ jobs:
         # (the service images run them again on the native backend's parity tests).
         # fleet: the fleet streaming publisher, spool and identity suites.
         run: uv sync --locked --extra iot --extra automotive --extra upload --extra viz --extra px4 --extra ros --extra fleet
+      - name: Start disposable application registry
+        run: docker run -d --name application-registry -p 127.0.0.1:5017:5000 registry:2
       - name: Run host-side tests
         env:
           COVERAGE_FILE: .coverage.host-${{ matrix.python }}
           BAGEL_REQUIRE_OPTIONAL_TESTS: "1"
+          BAGEL_TEST_REGISTRY: localhost:5017
         run: |
           uv run --no-sync pytest --cov --cov-config=pyproject.toml --cov-branch --cov-report= --junitxml=junit-host.xml \
             test/*.py \
