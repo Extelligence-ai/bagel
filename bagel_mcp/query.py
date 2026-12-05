@@ -8,9 +8,11 @@ sources such as Postgres need.
 """
 
 import threading
+from collections.abc import Iterator
 from typing import cast
 
 import duckdb
+import pyarrow as pa
 
 _local = threading.local()
 
@@ -52,9 +54,28 @@ def from_arrow(table: object) -> duckdb.DuckDBPyRelation:
     return connection().from_arrow(table)
 
 
+def _batches(
+    relation: duckdb.DuckDBPyRelation, source: pa.RecordBatchReader
+) -> Iterator[pa.RecordBatch]:
+    """Yield the source's batches; holding `relation` here keeps it alive while they stream."""
+    yield from source
+    del relation
+
+
+def reader(relation: duckdb.DuckDBPyRelation) -> pa.RecordBatchReader:
+    """Return an Arrow stream of the relation that holds the relation until it is read.
+
+    A relation garbage-collected mid-stream ends its stream early without an error,
+    so a temporary such as `sql(conn.sql(...), ...)` would see only the first batches
+    (EXT-56). Use this rather than `fetch_arrow_reader()` to feed another relation.
+    """
+    source = relation.fetch_arrow_reader()
+    return pa.RecordBatchReader.from_batches(source.schema, _batches(relation, source))
+
+
 def untrusted(relation: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
     """Stream a relation into the sandbox, where untrusted SQL text may be applied to it."""
-    return sandbox().from_arrow(relation.fetch_arrow_reader())
+    return sandbox().from_arrow(reader(relation))
 
 
 def check_select(statement: str) -> None:
