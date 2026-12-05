@@ -248,6 +248,23 @@ jobs:
             test/sink/publish/test_enroll_e2e.py \
             test/sink/publish/test_selftest.py
 
+  application-installer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.8.0"
+          python-version: "3.12"
+      - run: uv sync --locked --extra fleet
+      - name: Start disposable artifact registry
+        run: docker run -d --name application-registry -p 127.0.0.1:5017:5000 registry:2
+      - name: Verify real software and model activation and recovery
+        env:
+          BAGEL_TEST_REGISTRY: localhost:5017
+        run: uv run --no-sync pytest test/sink/publish/applications/test_docker_integration.py -q
+
   coverage-gate:
     needs: [docker, host-tests]
     runs-on: ubuntu-latest
