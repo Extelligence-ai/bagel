@@ -25,7 +25,9 @@ class RuntimeFailureError(RuntimeError):
 class Worker:
     """One isolated native capture runtime with an acknowledgment channel."""
 
-    def __init__(self, job: dict, root: Path | str, sources: Path | str) -> None:
+    def __init__(
+        self, job: dict, root: Path | str, sources: Path | str, predecessor: Path | None = None
+    ) -> None:
         """Initialize local state and the collaborators owned by this instance."""
         self.job = job
         self._cache_cleaned = False
@@ -44,21 +46,29 @@ class Worker:
         self.events = queue.Queue(maxsize=100)
         self.last_execution = {}
         # Share the supervisor session so forced server shutdown also kills workers.
-        self.process = subprocess.Popen(  # noqa: S603 -- fixed worker module and local paths
-            [
-                sys.executable,
-                "-m",
-                "bagel_mcp.sink.publish.delivery.worker",
-                str(manifest),
-                str(sources),
-                str(self.root),
-            ],
-            pass_fds=(self._lease.fileno(),),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
+        try:
+            self.process = subprocess.Popen(  # noqa: S603 -- fixed worker module and local paths
+                [
+                    sys.executable,
+                    "-m",
+                    "bagel_mcp.sink.publish.delivery.worker",
+                    str(manifest),
+                    str(sources),
+                    str(self.root),
+                    str(predecessor) if predecessor is not None else "",
+                ],
+                pass_fds=(self._lease.fileno(),),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except Exception:
+            self._lease.close()
+            (self.root / "job.json").unlink(missing_ok=True)
+            (self.root / "worker.lock").unlink(missing_ok=True)
+            self.root.rmdir()
+            raise
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self) -> None:
@@ -126,6 +136,32 @@ class Worker:
             finally:
                 if getattr(self, "_lease", None):
                     self._lease.close()
+
+    def discard_prepared(self) -> None:
+        """Remove a failed, stopped preparation only when it contains no capture data."""
+        self.stop()
+        if self.process.poll() is None:
+            return
+        try:
+            if json.loads((self.root / "job.json").read_text()) != self.job:
+                return
+            entries = list(self.root.rglob("*"))
+            if any(path.is_symlink() for path in entries):
+                return
+            if any(
+                path.is_file() and path not in {self.root / "job.json", self.root / "worker.lock"}
+                for path in entries
+            ):
+                return
+            for directory in sorted(
+                (p for p in entries if p.is_dir()), key=lambda p: len(p.parts), reverse=True
+            ):
+                directory.rmdir()  # Empty preparation directories only; never capture files.
+            (self.root / "job.json").unlink()
+            (self.root / "worker.lock").unlink(missing_ok=True)
+            self.root.rmdir()
+        except (OSError, ValueError):
+            logging.warning("Failed preparation retained for local reconciliation.")
 
 
 class BagelRuntime:
@@ -198,12 +234,13 @@ class BagelRuntime:
     def prepare(self, job: dict) -> Worker:
         """Build an isolated worker without activating subscriptions."""
         self.reclaim_caches()
-        worker = Worker(job, self.root, self.sources)
+        predecessor = self.worker.root / "cache" if self.worker else None
+        worker = Worker(job, self.root, self.sources, predecessor)
         try:
             worker.wait("ready")
             return worker
         except Exception:
-            worker.stop()
+            worker.discard_prepared()
             raise
 
     def activate(self, prepared: Worker) -> None:
@@ -214,7 +251,7 @@ class BagelRuntime:
             prepared.activate()
             self.worker = prepared
         except Exception:
-            prepared.stop()
+            prepared.discard_prepared()
             if old_job:
                 previous = None
                 try:
@@ -223,7 +260,7 @@ class BagelRuntime:
                     self.worker = previous
                 except Exception:
                     if previous:
-                        previous.stop()
+                        previous.discard_prepared()
                     self.worker = None
             raise
 

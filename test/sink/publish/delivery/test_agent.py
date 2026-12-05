@@ -200,6 +200,9 @@ def test_failed_activation_restores_previous_worker_and_cleans_failed_restore(
         def stop(self) -> None:
             self.stopped = True
 
+        def discard_prepared(self) -> None:
+            self.stop()
+
         def activate(self) -> None:
             if self.fail:
                 raise RuntimeFailureError("activation interrupted")
@@ -513,3 +516,60 @@ def test_storage_admission_accounts_for_both_buffer_segments() -> None:
         1024,
         4097,
     )
+
+
+def test_failed_prepare_does_not_leak_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+    process.poll.return_value = 1
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: process)
+    supervisor = runtime.BagelRuntime(tmp_path, tmp_path / "sources")
+    for _ in range(3):
+        with pytest.raises(RuntimeFailureError):
+            supervisor.prepare(Channel().job)
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setattr(runtime.subprocess, "Popen", Mock(side_effect=OSError("spawn failed")))
+    with pytest.raises(OSError, match="spawn failed"):
+        supervisor.prepare(Channel().job)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_handoff_admission_excludes_only_predecessor_cache(tmp_path: Path) -> None:
+    from bagel_mcp.sink.publish.delivery.worker import artifact_bytes, preparation_bytes
+
+    for relative in ("old/cache/buffer", "old/artifacts/clip", "new/cache/buffer"):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 100)
+    assert artifact_bytes(tmp_path) == 300
+    assert preparation_bytes(tmp_path, tmp_path / "old/cache") == 200
+    with pytest.raises(ValueError, match="outside"):
+        preparation_bytes(tmp_path, tmp_path.parent / "foreign/cache")
+
+
+def test_failed_prepare_keeps_captured_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+    process.poll.return_value = 1
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: process)
+    worker = runtime.Worker(Channel().job, tmp_path, tmp_path / "sources")
+    (worker.root / "artifacts").mkdir()
+    clip = worker.root / "artifacts/clip"
+    clip.write_bytes(b"preserve")
+    worker.discard_prepared()
+    assert clip.read_bytes() == b"preserve"
+    clip.unlink()
+    worker.discard_prepared()
+    assert not worker.root.exists()

@@ -35,6 +35,17 @@ def artifact_bytes(releases: Path) -> int:
     return total
 
 
+def preparation_bytes(releases: Path, predecessor: Path | None = None) -> int:
+    """Admission excludes only the owned cache reclaimed before new subscriptions."""
+    used = artifact_bytes(releases)
+    if predecessor is not None:
+        predecessor = predecessor.resolve()
+        if predecessor.parent.parent != releases.resolve() or predecessor.name != "cache":
+            raise ValueError("Predecessor cache is outside managed releases.")
+        used -= artifact_bytes(predecessor)
+    return used
+
+
 def storage_limits(config: dict, topic_count: int) -> tuple[int, int]:
     """Validate the same live buffer allocation used by capture accounting.
 
@@ -81,7 +92,9 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
     settings.ARTIFACT_DIRECTORY = str(directory / "artifacts")
     settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES, quota = storage_limits(config, len(spec["topics"]))
     settings.SINK_TOTAL_BUFFER_BYTES = settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES * 8
-    if artifact_bytes(directory.parent) >= quota:
+    predecessor_arg = next(iter(sys.argv[4:]), "")
+    predecessor = Path(predecessor_arg) if predecessor_arg else None
+    if preparation_bytes(directory.parent, predecessor) >= quota:
         raise ValueError("Retained release storage already reaches the capture quota.")
     sink = module.provide(
         "bagel_mcp.sink." + source["sink"],

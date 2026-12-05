@@ -155,7 +155,11 @@ persisted worker lease; live workers inherit that lease. Legacy release roots
 without leases remain retained for operator reconciliation and still count as
 occupied storage.
 
-Preparation and capture both count actual files throughout managed releases.
+Capture counts actual files throughout managed releases. Preparation uses the
+same accounting except for the active predecessor cache, which is reclaimed
+before replacement subscriptions start; retained predecessor artifacts still
+count. Failed owned preparations are removed only when they contain no capture
+files; retries do not accumulate empty release roots.
 Configuration must allow more than two configured JSONL buffer segments per
 selected topic, and preparation rejects storage already at quota. This is a
 capture refusal threshold, not a filesystem hard quota or a promise that every
