@@ -56,6 +56,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import ssl
 import tempfile
 import time
@@ -77,6 +78,16 @@ _REQUIRED_RESPONSE_FIELDS = (
     "robot_id",
     "expires_at",
 )
+
+# Optional, server-assigned installation id: a stable owner id that survives
+# certificate renewal. Validated on the way in (enrol/pairing) and on load.
+_INSTALLATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+def valid_installation_id(value: object) -> bool:
+    """Return whether ``value`` is a well-formed installation id string."""
+    return isinstance(value, str) and _INSTALLATION_ID_RE.fullmatch(value) is not None
+
 
 _RENEWAL_WINDOW_S = 30 * 86400
 _RENEWAL_MIN_INTERVAL_S = 86400
@@ -179,6 +190,13 @@ class Identity:
     POST roughly every restart. Defaults to ``None`` so every existing
     construction of this dataclass keeps working unchanged.
     """
+    installation_id: str | None = None
+    """Server-assigned installation id, stable across renewals; ``None`` if absent.
+
+    Written by enrolment and pairing when the server sends one, carried
+    forward unchanged by every renewal (never taken from a renew response),
+    and ``None`` for a legacy identity or an invalid stored value.
+    """
 
     @property
     def robot(self) -> str:
@@ -260,6 +278,25 @@ def generate_key_and_csr(common_name: str = "robot") -> tuple[bytes, bytes]:
     return private_key_pem, csr_pem
 
 
+def _validate_enroll_payload(status: int, payload: dict, private_key_pem: bytes) -> None:
+    """Reject a 200 enrol response that must not be committed (see ``enroll()``)."""
+    missing = [field for field in _REQUIRED_RESPONSE_FIELDS if field not in payload]
+    if missing:
+        raise EnrollmentError(status, f"malformed response: missing {missing}")
+
+    # A certificate issued for some other CSR would commit a complete-looking
+    # identity (is_enrolled accepts it, so retries stop) that can never pass
+    # mTLS. Reject it before anything touches disk.
+    cert_pem = payload["cert_pem"]
+    if not isinstance(cert_pem, str) or not _cert_matches_key(cert_pem, private_key_pem):
+        raise EnrollmentError(
+            status, "malformed response: certificate does not match the generated key"
+        )
+    installation_id = payload.get("installation_id")
+    if installation_id is not None and not valid_installation_id(installation_id):
+        raise EnrollmentError(status, "malformed response: invalid installation_id")
+
+
 def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
     """Enroll this robot: keygen, POST the CSR, store the returned identity.
 
@@ -333,18 +370,7 @@ def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
     if not isinstance(payload, dict):
         raise EnrollmentError(status, "malformed response: not a JSON object")
 
-    missing = [field for field in _REQUIRED_RESPONSE_FIELDS if field not in payload]
-    if missing:
-        raise EnrollmentError(status, f"malformed response: missing {missing}")
-
-    # A certificate issued for some other CSR would commit a complete-looking
-    # identity (is_enrolled accepts it, so retries stop) that can never pass
-    # mTLS. Reject it before anything touches disk.
-    cert_pem = payload["cert_pem"]
-    if not isinstance(cert_pem, str) or not _cert_matches_key(cert_pem, private_key_pem):
-        raise EnrollmentError(
-            status, "malformed response: certificate does not match the generated key"
-        )
+    _validate_enroll_payload(status, payload, private_key_pem)
 
     directory = pathlib.Path(directory)
     with enrollment_lock(directory):
@@ -394,6 +420,9 @@ def _commit_enrollment(
     }
     if renew_url is not None:
         doc["renew_url"] = renew_url
+    installation_id = payload.get("installation_id")
+    if installation_id is not None:
+        doc["installation_id"] = installation_id
     _atomic_write(identity_path, yaml.safe_dump(doc).encode())
 
     return Identity(
@@ -406,6 +435,7 @@ def _commit_enrollment(
         cert_path=cert_path,
         ca_path=ca_path,
         renew_url=renew_url,
+        installation_id=installation_id,
     )
 
 
@@ -527,6 +557,9 @@ def load_identity(directory: pathlib.Path) -> Identity:
     for path in (key_path, cert_path, ca_path):
         if not path.is_file():
             raise FleetNotEnrolledError(f"missing identity file: {path}")
+    installation_id = data.get("installation_id")
+    if not valid_installation_id(installation_id):
+        installation_id = None  # legacy or invalid: callers treat ownership as unknown
 
     return Identity(
         tenant=tenant,
@@ -539,6 +572,7 @@ def load_identity(directory: pathlib.Path) -> Identity:
         ca_path=ca_path,
         renew_url=renew_url,
         last_renewal_attempt_at=last_renewal_attempt_at,
+        installation_id=installation_id,
     )
 
 
@@ -773,6 +807,10 @@ def _write_identity_yaml(  # noqa: PLR0913 -- one field per identity.yaml key; s
     }
     if renew_url is not None:
         doc["renew_url"] = renew_url
+    # Carried forward from the CURRENT identity, never from a renew response:
+    # the installation id is the stable owner id across certificate rotation.
+    if identity.installation_id is not None:
+        doc["installation_id"] = identity.installation_id
     _atomic_write(directory / "identity.yaml", yaml.safe_dump(doc).encode())
 
 

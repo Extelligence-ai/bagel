@@ -139,6 +139,9 @@ class _FakeEnrollHandler(http.server.BaseHTTPRequestHandler):
         # split-host topology).
         if token is not None and token.startswith("renew-url:"):
             response_fields["renew_url"] = token[len("renew-url:") :]
+        # An "installation:<id>" token asks for that `installation_id`.
+        if token is not None and token.startswith("installation:"):
+            response_fields["installation_id"] = token[len("installation:") :]
         body = json.dumps(response_fields).encode()
         self._respond(200, body)
 
@@ -238,6 +241,9 @@ class _FakeRenewHandler(http.server.BaseHTTPRequestHandler):
         # TestRenewUrl's rotation tests.
         if scenario.startswith("renew-url:"):
             response_fields["renew_url"] = scenario[len("renew-url:") :]
+        # A renew response that tries to change the installation id.
+        if scenario == "renew-other-installation":
+            response_fields["installation_id"] = "inst-other"
         body = json.dumps(response_fields).encode()
         self._respond(200, body)
 
@@ -803,6 +809,64 @@ class TestEnrollmentReviewFixes:
         assert (directory / identity_mod.ENROLL_LOCK_NAME).exists()
         identity_mod.delete_identity(directory)
         assert not directory.exists()
+
+
+class TestInstallationId:
+    """installation_id: optional, validated, stable across renewal."""
+
+    def test_enroll_stores_and_loads_installation_id(
+        self, fake_server: str, tmp_path: object
+    ) -> None:
+        directory = tmp_path / "identity"
+        enrolled = identity_mod.enroll("installation:inst-1", fake_server, directory)
+        assert enrolled.installation_id == "inst-1"
+        assert identity_mod.load_identity(directory).installation_id == "inst-1"
+
+    def test_legacy_identity_has_none(self, fake_server: str, tmp_path: object) -> None:
+        directory = tmp_path / "identity"
+        identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+        assert identity_mod.load_identity(directory).installation_id is None
+
+    @pytest.mark.parametrize("bad", ["", "-x", "a b", "x" * 129, "a/b"])
+    def test_invalid_installation_id_rejects_enrolment_before_writing(
+        self, fake_server: str, tmp_path: object, bad: str
+    ) -> None:
+        directory = tmp_path / "identity"
+        with pytest.raises(EnrollmentError, match="installation_id"):
+            identity_mod.enroll("installation:" + bad, fake_server, directory)
+        assert not (directory / "identity.yaml").exists()
+
+    @pytest.mark.parametrize("bad", [123, "", "a b", ["x"]])
+    def test_invalid_stored_installation_id_loads_as_none(
+        self, fake_server: str, tmp_path: object, bad: object
+    ) -> None:
+        directory = tmp_path / "identity"
+        identity_mod.enroll("installation:inst-1", fake_server, directory)
+        doc = yaml.safe_load((directory / "identity.yaml").read_text())
+        doc["installation_id"] = bad
+        (directory / "identity.yaml").write_text(yaml.safe_dump(doc))
+        assert identity_mod.load_identity(directory).installation_id is None
+
+    @pytest.mark.parametrize("scenario", ["renew-ok", "renew-other-installation"])
+    def test_installation_id_survives_renewal(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object, scenario: str
+    ) -> None:
+        directory = tmp_path / "identity"
+        enrolled = identity_mod.enroll("installation:inst-1", fake_server, directory)
+        current = dataclasses.replace(enrolled, robot_id=scenario, enroll_url=fake_renew_server)
+        renewed = identity_mod.renew(current)
+        assert renewed is not None
+        assert renewed.installation_id == "inst-1"
+        assert identity_mod.load_identity(directory).installation_id == "inst-1"
+
+    def test_failed_renewal_attempt_keeps_installation_id(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    ) -> None:
+        directory = tmp_path / "identity"
+        enrolled = identity_mod.enroll("installation:inst-1", fake_server, directory)
+        current = dataclasses.replace(enrolled, robot_id="renew-500", enroll_url=fake_renew_server)
+        assert identity_mod.renew(current) is None
+        assert identity_mod.load_identity(directory).installation_id == "inst-1"
 
 
 class TestLastRenewalAttemptAtPersistence:

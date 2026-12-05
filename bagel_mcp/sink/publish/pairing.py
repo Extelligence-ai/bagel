@@ -176,12 +176,17 @@ def install(directory: pathlib.Path, pending: dict, response: dict) -> None:
     x509.load_pem_x509_certificate(response["ca_pem"].encode())
     if response.get("renew_url"):
         identity._validate_enroll_url(response["renew_url"])
+    installation_id = response.get("installation_id")
+    if installation_id is not None and not identity.valid_installation_id(installation_id):
+        raise ValueError("Issued identity has an invalid installation ID")
     document = {key: response[key] for key in ("tenant", "robot_id", "broker_url", "expires_at")}
     document.update(
         enroll_url=pending["url"], key_file="robot.key", cert_file="robot.crt", ca_file="ca.crt"
     )
     if response.get("renew_url"):
         document["renew_url"] = response["renew_url"]
+    if installation_id is not None:
+        document["installation_id"] = installation_id
     # Same commit lock as first-boot token enrolment (identity.enroll): the
     # CLI's own .pairing.lock does not cover that path, so without this both
     # could pass the enrolled check and interleave writes to the same files.

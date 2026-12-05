@@ -77,6 +77,27 @@ def test_wrong_certificate_does_not_commit_identity(tmp_path: Path) -> None:
     assert json.loads((tmp_path / "pairing-pending.json").read_text()) == pending
 
 
+def test_install_preserves_valid_installation_id(tmp_path: Path) -> None:
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    issued = response(pending) | {"installation_id": "inst-9"}
+    pairing.install(tmp_path, pending, issued)
+    assert identity.load_identity(tmp_path).installation_id == "inst-9"
+
+
+def test_install_without_installation_id_loads_none(tmp_path: Path) -> None:
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    pairing.install(tmp_path, pending, response(pending))
+    assert identity.load_identity(tmp_path).installation_id is None
+
+
+def test_install_rejects_invalid_installation_id(tmp_path: Path) -> None:
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    issued = response(pending) | {"installation_id": "../etc"}
+    with pytest.raises(ValueError, match="installation ID"):
+        pairing.install(tmp_path, pending, issued)
+    assert not identity.is_enrolled(tmp_path)
+
+
 def test_install_refuses_when_token_enrolment_commits_first(tmp_path: Path) -> None:
     """PR #326 review: the pairing CLI lock does not cover first-boot token
     enrolment, so install must re-check under the shared enrolment lock."""
