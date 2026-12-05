@@ -67,6 +67,11 @@ class UploadClient:
         require_fleet()
         identity = load_identity(self.directory)
         expected = self.owner or {"tenant_id": identity.tenant, "robot_id": identity.robot_id}
+        if "installation_id" in expected and (
+            not expected["installation_id"]
+            or expected["installation_id"] != getattr(identity, "installation_id", None)
+        ):
+            raise ValueError("Upload belongs to another installation; retained locally.")
         certificate = identity.cert_path.read_text()
         cert = x509.load_pem_x509_certificate(certificate.encode())
         cn = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
@@ -145,6 +150,9 @@ def enqueue(root: Path, path: Path, provenance: dict, owner: dict) -> None:
     root = root.resolve()
     if not path.is_relative_to(root):
         raise ValueError("Upload artifact must remain inside its managed release.")
+    from bagel_mcp.sink.publish import capture_metadata
+
+    capture_metadata.stamp(path, owner)
     manifest = manifest_for(path, path.name, provenance)
     key = hashlib.sha256(canonical(manifest).encode()).hexdigest()
     _atomic_write(
@@ -160,13 +168,20 @@ def enqueue(root: Path, path: Path, provenance: dict, owner: dict) -> None:
     )
 
 
-def flush_pending(root: Path, directory: Path, limit: int = 8) -> None:
+def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
     """Retry durable capture receipts across worker stops and agent restarts."""
     identity = load_identity(directory)
+    uploaded, quarantined = 0, 0
     for receipt in sorted(root.glob("*/uploads/*.json"), key=lambda p: p.stat().st_mtime)[:limit]:
         try:
             record = json.loads(receipt.read_text())
-            if record["owner"] != {"tenant_id": identity.tenant, "robot_id": identity.robot_id}:
+            installation = getattr(identity, "installation_id", None)
+            if not installation or record["owner"] != {
+                "tenant_id": identity.tenant,
+                "robot_id": identity.robot_id,
+                "installation_id": installation,
+            }:
+                quarantined += 1
                 raise ValueError("Capture belongs to another enrollment; retained locally.")
             release = receipt.parent.parent.resolve()
             path = (release / record["path"]).resolve()
@@ -175,8 +190,15 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> None:
             UploadClient(directory, record["owner"]).upload(path, record["manifest"])
             # Retain the receipt for local audit, but never resend confirmed work.
             receipt.rename(receipt.with_suffix(".confirmed"))
+            uploaded += 1
         except Exception as exc:
             # Rotate failed receipts behind work not yet attempted. A poisoned
             # capture or a previous enrollment must not starve later files.
             receipt.touch()
             log.warning("Capture upload pending (%s); receipt retained", type(exc).__name__)
+
+    if quarantined:
+        log.warning(
+            "Capture upload scan: %d quarantined locally; no ownership inferred", quarantined
+        )
+    return {"uploaded": uploaded, "quarantined": quarantined}

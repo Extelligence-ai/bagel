@@ -580,8 +580,12 @@ class Pipeline:
                     # A deep copy per task: nested records must not be shared with the
                     # gate or with the next task.
                     task.gate_annotations = MappingProxyType(copy.deepcopy(annotations))
+                    from bagel_mcp.sink.publish import capture_metadata
+
+                    owner = capture_metadata.current_owner()
                     produced = task.execute(asof_seconds, lookback)
                     if produced:
+                        capture_metadata.stamp_outputs(produced, owner)
                         self._produced.extend(produced)
                     if task.upload and produced and self.can_upload_artifacts():
                         self._artifacts.extend(produced)

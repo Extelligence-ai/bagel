@@ -402,3 +402,37 @@ def test_wire_timestamp_accepts_z_and_rejects_naive_time() -> None:
     assert timestamp("2026-12-05T00:00:00Z") == timestamp("2026-12-05T00:00:00+00:00")
     with pytest.raises(ValueError, match="timezone"):
         timestamp("2026-12-05T00:00:00")
+
+
+def test_worker_storage_isolated_for_identical_spec_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: process)
+    job = Channel().job
+    first = runtime.Worker(job, tmp_path, tmp_path / "sources.json")
+    second = runtime.Worker({**job, "target_id": "second"}, tmp_path, tmp_path / "sources.json")
+    assert first.root != second.root
+    assert json.loads((first.root / "job.json").read_text())["target_id"] == "target1"
+    assert json.loads((second.root / "job.json").read_text())["target_id"] == "second"
+
+
+def test_artifact_quota_excludes_old_buffers_and_receipts(tmp_path: Path) -> None:
+    from bagel_mcp.sink.publish.delivery.worker import artifact_bytes
+
+    for relative, content in [
+        ("old/cache/buffer", b"x" * 100),
+        ("old/uploads/receipt", b"y" * 100),
+        ("old/artifacts/pipeline/clip", b"abc"),
+        ("new/artifacts/clip", b"defg"),
+    ]:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    assert artifact_bytes(tmp_path) == 7

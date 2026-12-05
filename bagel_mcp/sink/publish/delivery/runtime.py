@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import queue
 import subprocess
@@ -23,7 +24,8 @@ class Worker:
     def __init__(self, job: dict, root: Path | str, sources: Path | str) -> None:
         """Initialize local state and the collaborators owned by this instance."""
         self.job = job
-        self.root = Path(root) / job["digest"]
+        release = hashlib.sha256((job["digest"] + ":" + job["target_id"]).encode()).hexdigest()
+        self.root = Path(root) / release
         self.root.mkdir(parents=True, exist_ok=True)
         manifest = self.root / "job.json"
         manifest.write_text(json.dumps(job))

@@ -1,0 +1,82 @@
+"""Capture-time ownership metadata kept outside uploadable artifact storage."""
+
+import hashlib
+import json
+from pathlib import Path
+
+from bagel_mcp.settings import settings
+from bagel_mcp.sink.publish import FleetNotEnrolledError
+from bagel_mcp.sink.publish.identity import _atomic_write, load_identity
+
+
+def directory() -> Path:
+    """Use persistent device metadata storage, independent of artifact selection."""
+    root = Path(settings.FLEET_DELIVERY_DIRECTORY).parent / "capture-ownership"
+    if root.resolve().is_relative_to(Path(settings.ARTIFACT_DIRECTORY).resolve()):
+        raise ValueError("Capture metadata must remain outside the artifact directory.")
+    return root
+
+
+def current_owner() -> dict | None:
+    """Return a known installation, never infer ownership for unpaired/legacy data."""
+    try:
+        identity = load_identity(Path(settings.FLEET_IDENTITY_DIRECTORY))
+    except (OSError, ValueError, FleetNotEnrolledError):
+        return None
+    installation = getattr(identity, "installation_id", None)
+    if not installation:
+        return None
+    return {
+        "tenant_id": identity.tenant,
+        "robot_id": identity.robot_id,
+        "installation_id": installation,
+    }
+
+
+def fingerprint(path: Path) -> str:
+    """Bind the metadata to the actual recorded bytes."""
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def metadata_path(path: Path) -> Path:
+    """Locate a capture record without placing sidecars in upload sources."""
+    return directory() / (hashlib.sha256(str(path.resolve()).encode()).hexdigest() + ".json")
+
+
+def stamp(path: Path, owner: dict | None) -> None:
+    """Record the owner snapshotted before writing, once output is complete."""
+    path = Path(path)
+    if not path.is_file():
+        return
+    _atomic_write(
+        metadata_path(path),
+        json.dumps({"owner": owner, "sha256": fingerprint(path)}).encode(),
+        mode=0o600,
+    )
+
+
+def recorded_owner(path: Path) -> dict | None:
+    """Unstamped, changed or unknown captures remain local for reconciliation."""
+    try:
+        record = json.loads(metadata_path(path).read_text())
+        if record["sha256"] != fingerprint(path):
+            return None
+        owner = record["owner"]
+        if not isinstance(owner, dict) or not all(
+            owner.get(k) for k in ("tenant_id", "robot_id", "installation_id")
+        ):
+            return None
+        return owner
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def stamp_outputs(paths: list[Path], owner: dict | None) -> None:
+    """Stamp completed output files; unknown ownership invalidates any prior stamp."""
+    for path in paths:
+        if owner is not None or metadata_path(Path(path)).exists():
+            stamp(Path(path), owner)

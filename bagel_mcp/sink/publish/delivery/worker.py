@@ -23,6 +23,18 @@ def emit(value: object) -> None:
     print(json.dumps(value), flush=True)  # noqa: T201 -- structured supervisor protocol
 
 
+def artifact_bytes(releases: Path) -> int:
+    """Count retained capture artifacts, not caches, buffers or upload receipts."""
+    total = 0
+    for path in releases.glob("*/artifacts/**/*"):
+        if path.is_file():
+            try:
+                total += path.stat().st_size
+            except FileNotFoundError:
+                continue
+    return total
+
+
 def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation lifecycle
     """Run the opt-in fleet capture process."""
     parent = os.getppid()
@@ -78,7 +90,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
             with run_lock:
                 before = len(pipeline._produced)
                 try:
-                    used = sum(p.stat().st_size for p in directory.parent.rglob("*") if p.is_file())
+                    used = artifact_bytes(directory.parent)
                     if used >= quota:
                         raise RuntimeError("Local capture storage quota reached.")
                     original(asof)
@@ -117,6 +129,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                             {
                                 "tenant_id": job["tenant_id"],
                                 "robot_id": job["robot_id"],
+                                "installation_id": job["installation_id"],
                             },
                         )
                         artifacts.append(
@@ -130,6 +143,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                         {
                             "type": "execution",
                             "event_id": event_id,
+                            "release_id": directory.name,
                             "digest": job["digest"],
                             "asof": asof,
                             "status": "completed",
