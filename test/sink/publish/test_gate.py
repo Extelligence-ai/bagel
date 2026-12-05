@@ -98,6 +98,11 @@ def test_publish_package_does_not_import_paho_or_cryptography_eagerly(
         or m.startswith("cryptography.")
     ]:
         monkeypatch.delitem(sys.modules, name)
+    # Import also overwrites sink.publish; restoring only sys.modules leaves
+    # dotted lookups using a different package with none of its loaded children.
+    import bagel_mcp.sink
+
+    monkeypatch.delattr(bagel_mcp.sink, "publish")
     monkeypatch.delitem(sys.modules, "bagel_mcp.sink.publish", raising=False)
     importlib.import_module("bagel_mcp.sink.publish")
     assert not any(
@@ -108,3 +113,20 @@ def test_publish_package_does_not_import_paho_or_cryptography_eagerly(
 
 def test_setting_default_is_enabled() -> None:
     assert settings.model_fields["FLEET_ENABLED"].default is True
+
+
+def test_cold_import_check_restores_parent_and_loaded_child() -> None:
+    import bagel_mcp.sink
+    from bagel_mcp.sink.publish import capture_metadata
+
+    original = bagel_mcp.sink.publish
+    with pytest.MonkeyPatch.context() as isolated:
+        test_publish_package_does_not_import_paho_or_cryptography_eagerly(isolated)
+        assert bagel_mcp.sink.publish is not original
+    assert bagel_mcp.sink.publish is original
+    assert sys.modules["bagel_mcp.sink.publish"] is original
+    assert bagel_mcp.sink.publish.capture_metadata is capture_metadata
+    # Exercise the same dotted resolution used by downstream upload fixtures.
+    with pytest.MonkeyPatch.context() as downstream:
+        downstream.setattr("bagel_mcp.sink.publish.capture_metadata.load_identity", lambda _: None)
+        assert capture_metadata.load_identity(None) is None
