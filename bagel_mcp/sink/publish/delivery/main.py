@@ -346,6 +346,12 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
             upload_stop.wait(30)
 
     threading.Thread(target=upload_loop, daemon=True).start()
+    # bagel.query.v1: answer fleet questions within their short deadline, on
+    # their own thread so a slow capture reconcile never delays an answer.
+    from bagel_mcp.sink.publish.delivery.edge_query import QueryLoop
+
+    query_loop = QueryLoop(agent.channel, root, Path(args.sources).resolve())
+    threading.Thread(target=query_loop.run, daemon=True).start()
     stopping = False
 
     def stop(*_: object) -> None:
@@ -381,6 +387,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
                 time.sleep(0.2)
     finally:
         upload_stop.set()
+        query_loop.stopping.set()
         runtime.stop()
         lock.close()
 

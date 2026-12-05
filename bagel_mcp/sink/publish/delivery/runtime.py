@@ -136,12 +136,18 @@ class BagelRuntime:
             # An unreadable configuration permits no new capture, but must not
             # prevent stopping the already running managed capture.
             sources = {}
-        return {
+        inventory = {
             "protocol": 2,
             "runtime": contract.RUNTIME,
             "sources": sources,
             "current_digest": self.digest,
         }
+        from bagel_mcp.sink.publish.delivery import edge_query
+
+        advertised = edge_query.capability(self.sources)
+        if advertised:
+            inventory["capabilities"] = {edge_query.SCHEMA: advertised}
+        return inventory
 
     def prepare(self, job: dict) -> Worker:
         """Build an isolated worker without activating subscriptions."""
