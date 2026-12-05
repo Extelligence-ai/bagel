@@ -102,7 +102,6 @@ def test_install_refuses_when_token_enrolment_commits_first(tmp_path: Path) -> N
     """PR #326 review: the pairing CLI lock does not cover first-boot token
     enrolment, so install must re-check under the shared enrolment lock."""
     import threading
-    import time
 
     pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
     issued = response(pending)
@@ -118,11 +117,20 @@ def test_install_refuses_when_token_enrolment_commits_first(tmp_path: Path) -> N
         except ValueError as exc:
             outcome["error"] = exc
 
-    with identity.enrollment_lock(tmp_path):
+    entered = threading.Event()
+    real_lock = identity.enrollment_lock
+
+    def _signalling_lock(target: object) -> object:
+        entered.set()  # install has validated and is about to take the lock
+        return real_lock(target)
+
+    with real_lock(tmp_path), pytest.MonkeyPatch.context() as mp:
+        mp.setattr(identity, "enrollment_lock", _signalling_lock)
         racer = threading.Thread(target=_racer)
         racer.start()
-        time.sleep(0.5)
-        assert racer.is_alive()
+        assert entered.wait(10)
+        racer.join(timeout=0.3)
+        assert racer.is_alive()  # blocked behind our lock
         for name in ("robot.key", "robot.crt", "ca.crt", "identity.yaml"):
             (tmp_path / name).write_bytes((other / name).read_bytes())
     racer.join(timeout=10)

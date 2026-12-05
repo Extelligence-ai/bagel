@@ -372,13 +372,21 @@ def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
 
     _validate_enroll_payload(status, payload, private_key_pem)
 
+    from filelock import Timeout
+
     directory = pathlib.Path(directory)
-    with enrollment_lock(directory):
-        # Re-checked under the lock: another enrolment (first-boot token or
-        # the pairing CLI) may have committed while this one was in flight.
-        if is_enrolled(directory):
-            raise EnrollmentError(0, "already enrolled; run unenroll_fleet_identity first")
-        return _commit_enrollment(directory, enroll_url, payload, private_key_pem)
+    try:
+        with enrollment_lock(directory):
+            # Re-checked under the lock: another enrolment (first-boot token or
+            # the pairing CLI) may have committed while this one was in flight.
+            if is_enrolled(directory):
+                logging.getLogger(__name__).warning(
+                    "Enrolment response discarded: another enrolment committed first"
+                )
+                raise EnrollmentError(0, "already enrolled; run unenroll_fleet_identity first")
+            return _commit_enrollment(directory, enroll_url, payload, private_key_pem)
+    except Timeout as exc:
+        raise EnrollmentError(0, "identity directory busy: enrolment lock not acquired") from exc
 
 
 def _commit_enrollment(
@@ -656,12 +664,15 @@ def delete_identity(directory: pathlib.Path) -> list[str]:
     if identity_yaml_exists:
         to_delete["identity.yaml"] = identity_path
 
-    for path in to_delete.values():
-        path.unlink(missing_ok=True)
-    # The enrolment lock file is bookkeeping, not identity material: remove
-    # it (a symlink is unlinked, never followed) so the directory can go too.
-    if directory.is_dir():
-        (directory / ENROLL_LOCK_NAME).unlink(missing_ok=True)
+    if to_delete:
+        # Under the enrolment lock, so a delete never interleaves with an
+        # enrolment commit. The lock file itself is left in place: unlinking
+        # a lock another process may hold would let a third process lock a
+        # fresh inode and break mutual exclusion. The rmdir below therefore
+        # leaves the directory behind once anything has ever enrolled there.
+        with enrollment_lock(directory):
+            for path in to_delete.values():
+                path.unlink(missing_ok=True)
     try:
         directory.rmdir()
     except OSError:
@@ -938,16 +949,23 @@ def _cert_matches_key(cert_pem: str, key_pem: bytes) -> bool:
     """
     from cryptography import x509
     from cryptography.exceptions import UnsupportedAlgorithm
-    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        PublicFormat,
+        load_pem_private_key,
+    )
+
+    def _spki(public_key: object) -> bytes:
+        return public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)  # type: ignore[attr-defined]
 
     try:
         cert = x509.load_pem_x509_certificate(cert_pem.encode())
         private_key = load_pem_private_key(key_pem, password=None)
-        cert_public_numbers = cert.public_key().public_numbers()
-        key_public_numbers = private_key.public_key().public_numbers()
+        # SPKI bytes, not public_numbers(): Ed25519/X25519 keys have no
+        # public_numbers(), and must read as a mismatch, not raise.
+        return _spki(cert.public_key()) == _spki(private_key.public_key())
     except (ValueError, TypeError, UnsupportedAlgorithm):
         return False
-    return cert_public_numbers == key_public_numbers
 
 
 def _renew_inner(  # noqa: PLR0911 -- one early return per distinct failure branch, each logged/recorded differently

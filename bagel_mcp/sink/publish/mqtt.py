@@ -462,8 +462,12 @@ class MqttPublisher(Publisher):
             self._suback_reasons[mid] = list(reason_codes)  # type: ignore[call-overload]
             self._suback_cond.notify_all()
 
-    def _subscribe_acked(self, topic: str, options: object) -> None:
-        """Subscribe `topic` and wait for a successful SUBACK.
+    def _subscribe_acked(self, topics: tuple[str, ...], options: object) -> None:
+        """Subscribe `topics` in ONE SUBSCRIBE packet and wait for a successful SUBACK.
+
+        One packet, not one per topic: waiting for each SUBACK before sending
+        the next subscribe would leave a broker round trip in which a live
+        session's publish on a later topic goes unseen by the watch.
 
         Raises:
             PublishError: paho refused the subscribe locally, no SUBACK
@@ -474,10 +478,16 @@ class MqttPublisher(Publisher):
                 live namespace.
 
         """
-        rc, mid = self._client.subscribe(topic, options=options)  # type: ignore[attr-defined]
-        if rc != 0 or mid is None:
-            raise PublishError(f"{topic}: subscribe failed (rc={rc})")
+        topic = ", ".join(topics)
         with self._suback_cond:
+            # Held across subscribe() so the loop thread's on_subscribe cannot
+            # run before a reused mid is cleared from the abandoned set.
+            rc, mid = self._client.subscribe(  # type: ignore[attr-defined]
+                [(name, options) for name in topics]
+            )
+            if rc != 0 or mid is None:
+                raise PublishError(f"{topic}: subscribe failed (rc={rc})")
+            self._abandoned_sub_mids.discard(mid)
             acked = self._suback_cond.wait_for(
                 lambda: mid in self._suback_reasons, timeout=_SUBACK_TIMEOUT_S
             )
@@ -486,7 +496,11 @@ class MqttPublisher(Publisher):
                 self._abandoned_sub_mids.add(mid)
         if not acked:
             raise PublishError(f"{topic}: no SUBACK within {_SUBACK_TIMEOUT_S}s")
-        if not reasons or any(_reason_failed(code) for code in reasons):
+        if (
+            not reasons
+            or len(reasons) != len(topics)
+            or any(_reason_failed(code) for code in reasons)
+        ):
             raise PublishError(f"{topic}: broker refused subscription ({reasons})")
 
     @property
@@ -513,6 +527,7 @@ class MqttPublisher(Publisher):
         try:
             info.wait_for_publish(timeout=timeout_s)
         except Exception as exc:
+            self._puback_reasons.pop(getattr(info, "mid", None), None)
             raise PublishError(f"{topic}: not acknowledged within {timeout_s}s: {exc}") from exc
         if info.rc != 0 or not info.is_published():
             raise PublishError(f"{topic}: publish failed (rc={info.rc})")
@@ -582,7 +597,7 @@ class MqttPublisher(Publisher):
         previous_on_message = self._client.on_message
         self._client.on_message = _on_retained_message
         try:
-            self._subscribe_acked(topic, _paho().SubscribeOptions(qos=1, noLocal=True))
+            self._subscribe_acked((topic,), _paho().SubscribeOptions(qos=1, noLocal=True))
             done.wait(timeout=timeout_s)
         finally:
             self._client.unsubscribe(topic)
@@ -681,8 +696,7 @@ class MqttPublisher(Publisher):
         self._client.on_message = _on_message
         options = _paho().SubscribeOptions(qos=1, noLocal=True, retainHandling=2)
         try:
-            self._subscribe_acked(heartbeat_topic, options)
-            self._subscribe_acked(schema_topic, options)
+            self._subscribe_acked((heartbeat_topic, schema_topic), options)
         except PublishError:
             # An unarmed watch would never fire; fail closed and undo.
             watch.stop()

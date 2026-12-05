@@ -749,12 +749,20 @@ class TestEnrollmentReviewFixes:
             except EnrollmentError as exc:
                 outcome["error"] = exc
 
-        lock = identity_mod.enrollment_lock(directory)
-        with lock:
+        entered = threading.Event()
+        real_lock = identity_mod.enrollment_lock
+
+        def _signalling_lock(target: object) -> object:
+            entered.set()  # racer has passed its pre-check and is about to lock
+            return real_lock(target)
+
+        with real_lock(directory), pytest.MonkeyPatch.context() as mp:
+            mp.setattr(identity_mod, "enrollment_lock", _signalling_lock)
             racer = threading.Thread(target=_racer)
             racer.start()
-            time.sleep(0.5)  # racer reaches the lock, blocked behind us
-            assert racer.is_alive()
+            assert entered.wait(10)
+            racer.join(timeout=0.3)
+            assert racer.is_alive()  # blocked behind our lock
             # The other path (e.g. the pairing CLI) commits while we hold the lock.
             for name in ("robot.key", "robot.crt", "ca.crt", "identity.yaml"):
                 (directory / name).write_bytes((winner_dir / name).read_bytes())
@@ -801,14 +809,73 @@ class TestEnrollmentReviewFixes:
         monkeypatch.setattr(identity_mod, "is_enrolled", _boom)
         identity_mod.maybe_enroll_on_first_boot()  # must not raise
 
-    def test_delete_identity_removes_the_enrolment_lock_file(
+    def test_delete_identity_holds_the_lock_and_keeps_the_lock_file(
         self, fake_server: str, tmp_path: object
     ) -> None:
+        """Unlinking a lock another process may hold breaks mutual exclusion
+        (Codex review), so delete runs under the lock and leaves the file."""
         directory = tmp_path / "identity"
         identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+        outcome: dict[str, object] = {}
+        entered = threading.Event()
+        real_lock = identity_mod.enrollment_lock
+
+        def _signalling_lock(target: object) -> object:
+            entered.set()
+            return real_lock(target)
+
+        def _deleter() -> None:
+            outcome["deleted"] = identity_mod.delete_identity(directory)
+
+        with real_lock(directory):
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(identity_mod, "enrollment_lock", _signalling_lock)
+                deleter = threading.Thread(target=_deleter)
+                deleter.start()
+                assert entered.wait(10)
+                deleter.join(timeout=0.3)
+                assert deleter.is_alive()  # blocked behind our lock
+                assert (directory / "robot.key").exists()
+        deleter.join(timeout=10)
+        assert "robot.key" in outcome["deleted"]
         assert (directory / identity_mod.ENROLL_LOCK_NAME).exists()
-        identity_mod.delete_identity(directory)
-        assert not directory.exists()
+        assert not identity_mod.is_enrolled(directory)
+
+    def test_enroll_lock_timeout_is_an_enrollment_error(
+        self, fake_server: str, tmp_path: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(identity_mod, "_ENROLL_LOCK_TIMEOUT_S", 0.05)
+        directory = tmp_path / "identity"
+        with identity_mod.enrollment_lock(directory):
+            outcome: dict[str, object] = {}
+
+            def _racer() -> None:
+                try:
+                    identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+                except Exception as exc:
+                    outcome["error"] = exc
+
+            racer = threading.Thread(target=_racer)
+            racer.start()
+            racer.join(timeout=10)
+        assert isinstance(outcome["error"], EnrollmentError)
+        assert "busy" in str(outcome["error"])
+
+    def test_ed25519_certificate_is_a_mismatch_not_a_crash(self) -> None:
+        from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            NoEncryption,
+            PrivateFormat,
+        )
+
+        cert_pem, _ = _build_ca_and_robot_cert(
+            "cn", ed25519.Ed25519PrivateKey.generate().public_key()
+        )
+        key_pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
+        )
+        assert identity_mod._cert_matches_key(cert_pem.decode(), key_pem) is False
 
 
 class TestInstallationId:
@@ -1872,7 +1939,7 @@ class TestDeleteIdentity:
     remove what it safely can).
     """
 
-    def test_delete_after_enroll_removes_all_four_files_and_the_empty_directory(
+    def test_delete_after_enroll_removes_all_four_files_and_keeps_only_the_lock(
         self, fake_server: str, tmp_path: object
     ) -> None:
         directory = tmp_path / "identity"
@@ -1882,7 +1949,8 @@ class TestDeleteIdentity:
         deleted = identity_mod.delete_identity(directory)
 
         assert deleted == sorted(["robot.key", "robot.crt", "ca.crt", "identity.yaml"])
-        assert not directory.exists()
+        # Only the enrolment lock file may remain (never unlinked: see delete_identity).
+        assert sorted(x.name for x in directory.iterdir()) == [identity_mod.ENROLL_LOCK_NAME]
 
     def test_delete_after_renewal_and_planted_orphans_removes_versioned_and_orphan_files(
         self, fake_server: str, fake_renew_server: str, tmp_path: object
@@ -1908,7 +1976,8 @@ class TestDeleteIdentity:
         assert "identity.yaml" in deleted
         assert "robot-111.key" in deleted
         assert "ca-222.crt" in deleted
-        assert not directory.exists()
+        # Only the enrolment lock file may remain (never unlinked: see delete_identity).
+        assert sorted(x.name for x in directory.iterdir()) == [identity_mod.ENROLL_LOCK_NAME]
 
     def test_traversal_pointer_raises_and_deletes_nothing(
         self, fake_server: str, tmp_path: object
@@ -1978,7 +2047,8 @@ class TestDeleteIdentity:
 
         assert deleted == sorted(["robot.key", "robot.crt", "ca.crt"])
         assert "identity.yaml" not in deleted
-        assert not directory.exists()
+        # Only the enrolment lock file may remain (never unlinked: see delete_identity).
+        assert sorted(x.name for x in directory.iterdir()) == [identity_mod.ENROLL_LOCK_NAME]
         # Idempotent: nothing left, second call is a clean no-op.
         assert identity_mod.delete_identity(directory) == []
 
@@ -2003,7 +2073,8 @@ class TestDeleteIdentity:
         assert "robot.key" in deleted
         assert "robot.crt" in deleted
         assert "ca.crt" in deleted
-        assert not directory.exists()
+        # Only the enrolment lock file may remain (never unlinked: see delete_identity).
+        assert sorted(x.name for x in directory.iterdir()) == [identity_mod.ENROLL_LOCK_NAME]
 
     def test_never_uses_shutil_rmtree(self, fake_server: str, tmp_path: object) -> None:
         # Belt-and-braces against a future edit reaching for the "easy" full

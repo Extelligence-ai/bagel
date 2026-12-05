@@ -70,6 +70,8 @@ class FakeFleetPaho:
         self.puback_reason: object = 0
         self.suback_reasons: list[int] | None = [1]
         self.subscribe_rc = 0
+        self.subscribe_packets: list[list[str]] = []
+        self.suback_reasons_override: list[int] | None = None
         self._mid = 0
 
     def will_set(self, topic: str, payload: str, qos: int = 0, retain: bool = False) -> None:
@@ -107,13 +109,19 @@ class FakeFleetPaho:
             self.on_publish(self, None, info.mid, self.puback_reason, None)
         return info
 
-    def subscribe(self, topic: str, qos: int = 0, options: object = None) -> tuple[int, int]:
-        self.calls.append(("subscribe", topic, qos, options))
-        self.subscribed_topics.append(topic)
-        self.subscribe_options.append(options)
+    def subscribe(self, topic: object, qos: int = 0, options: object = None) -> tuple[int, int]:
+        pairs = topic if isinstance(topic, list) else [(topic, options)]
+        self.subscribe_packets.append([name for name, _ in pairs])
+        for name, opts in pairs:
+            self.calls.append(("subscribe", name, qos, opts))
+            self.subscribed_topics.append(name)
+            self.subscribe_options.append(opts)
         self._mid += 1
         if self.subscribe_rc == 0 and self.suback_reasons is not None and self.on_subscribe:
-            self.on_subscribe(self, None, self._mid, list(self.suback_reasons), None)
+            reasons = self.suback_reasons * len(pairs)
+            if self.suback_reasons_override is not None:
+                reasons = list(self.suback_reasons_override)
+            self.on_subscribe(self, None, self._mid, reasons, None)
         if self.queued_message is not None and self.on_message is not None:
             self.on_message(self, None, self.queued_message)
         return self.subscribe_rc, self._mid
@@ -428,6 +436,31 @@ class TestBrokerAcks:
             "bagel/v1/acme/r7/heartbeat",
             "bagel/v1/acme/r7/schema",
         ]
+
+    def test_watch_subscribes_both_topics_in_one_packet(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        """No round-trip gap between the heartbeat and schema subscriptions."""
+        p = _publisher()
+        p.connect()
+        p.watch_live_session()
+        assert fake["client"].subscribe_packets == [
+            ["bagel/v1/acme/r7/heartbeat", "bagel/v1/acme/r7/schema"]
+        ]
+
+    def test_watch_partial_suback_refusal_raises(self, fake: dict[str, FakeFleetPaho]) -> None:
+        p = _publisher()
+        p.connect()
+        fake["client"].suback_reasons_override = [1, 0x87]
+        with pytest.raises(PublishError, match="refused subscription"):
+            p.watch_live_session()
+
+    def test_watch_short_suback_reason_list_raises(self, fake: dict[str, FakeFleetPaho]) -> None:
+        p = _publisher()
+        p.connect()
+        fake["client"].suback_reasons_override = [1]
+        with pytest.raises(PublishError, match="refused subscription"):
+            p.watch_live_session()
 
     def test_late_suback_for_abandoned_mid_is_dropped(
         self, fake: dict[str, FakeFleetPaho], monkeypatch: pytest.MonkeyPatch
