@@ -59,12 +59,6 @@ class Agent:
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {"attempts": {}}
         self.channel, self.config, self.runtime_factory = channel, config, runtime_factory
         self.runtimes = {}
-        # A journaled activation must recover before requiring cloud access.
-        if self.state.get("binding"):
-            for app, settings in self.config["applications"].items():
-                self.runtimes[app] = self.runtime_factory(
-                    self.root / app, app, settings, self.state["binding"]
-                )
 
     def save(self) -> None:
         """Persist attempt state before effects or reports."""
@@ -107,18 +101,20 @@ class Agent:
 
     def tick(self) -> None:  # noqa: C901, PLR0912, PLR0915 -- ordered journal/effect state machine
         """Reconcile current identity, local state and the latest authorized attempts."""
-        for runtime in self.runtimes.values():
-            runtime.recover()
         response = self.channel.request("GET", "next")
         ident = response["identity"]
         tenant, robot = self.channel.current_identity()
         if (ident["tenant_id"], ident["robot_id"]) != (tenant, robot):
             raise ValueError("Fleet service returned a different robot identity.")
         binding = {k: ident[k] for k in ("tenant_id", "installation_id", "credential_generation")}
-        if self.state.get("binding") and self.state["binding"] != binding:
+        previous = self.state.get("binding")
+        if previous and any(previous[k] != binding[k] for k in ("tenant_id", "installation_id")):
             raise ValueError(
                 "Installation changed; reconcile local applications before enabling this worker."
             )
+        # Generation fences admissions, not ownership of existing Docker objects.
+        # Retain the original owner labels/prefix across credential replacement.
+        binding = previous or binding
         self.state["binding"] = binding
         self.save()
         for app, config in self.config["applications"].items():

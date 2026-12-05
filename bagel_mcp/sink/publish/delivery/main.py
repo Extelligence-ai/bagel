@@ -172,6 +172,14 @@ class Agent:
             and self._matches(job)
             and contract.digest(contract.validate(job["spec"])) == job["digest"]
         ):
+            response = self.channel.request("GET", "next")
+            ident = response["identity"]
+            if (
+                (ident["tenant_id"], ident["robot_id"]) != self.channel.current_identity()
+                or ident["installation_id"] != job["installation_id"]
+                or (response.get("job") or {}).get("operation") == "stop"
+            ):
+                return
             self.runtime.restore(job)
 
     def deny(self) -> None:
@@ -244,7 +252,10 @@ class Agent:
                 self.runtime.stop()
             self.observe(job, "stopped")
             return
-        if self.runtime.digest == job["digest"]:
+        if (
+            self.runtime.digest == job["digest"]
+            and self.state.get("active", {}).get("target_id") == job["target_id"]
+        ):
             if self.state.get("active", {}).get("target_id") != job["target_id"]:
                 self.observe(job, "applying")
             self.state.update(active=job, desired=job, seen_revision=job["revision"])

@@ -365,3 +365,32 @@ def test_confirmed_stop_heartbeats_do_not_return_to_applying(
     agent.tick()
     Agent(tmp_path, channel, Runtime()).tick()
     assert [r["status"] for r in channel.reports[count:]] == ["stopped", "stopped"]
+
+
+def test_restore_authenticates_installation_before_any_capture_effect(tmp_path: Path) -> None:
+    channel, runtime = Channel(), Runtime()
+    agent = Agent(tmp_path, channel, runtime)
+    agent.tick()
+    channel.identity["installation_id"] = "replacement"
+    restarted_runtime = Runtime()
+    Agent(tmp_path, channel, restarted_runtime).restore()
+    assert not restarted_runtime.calls
+
+
+def test_identical_redeploy_restarts_worker_with_new_provenance(tmp_path: Path) -> None:
+    channel, runtime = Channel(), Runtime()
+    agent = Agent(tmp_path, channel, runtime)
+    agent.tick()
+    channel.job.update(target_id="new-target", revision=2)
+    seen = []
+    prepare = runtime.prepare
+
+    def record(job: dict) -> Runtime:
+        seen.append(job["target_id"])
+        return prepare(job)
+
+    runtime.prepare = record
+    agent.tick()
+    assert seen == ["new-target"]
+    assert agent.state["active"]["target_id"] == "new-target"
+    assert runtime.calls == ["prepare", "activate", "prepare", "activate"]
