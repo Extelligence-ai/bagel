@@ -114,9 +114,16 @@ _ENROLL_LOCK_TIMEOUT_S = 90.0
 # lock and defer to the next tick rather than stall heartbeats.
 _RENEWAL_LOCK_TIMEOUT_S = 2.0
 # Identity directories whose last renewal was deferred because the lock was
-# busy (see ``renewal_deferred``). Guarded by ``_DEFERRED_LOCK``.
+# busy (see ``renewal_deferred``), and per-directory deferral state (back-off
+# and any already-issued certificate awaiting commit). Guarded by
+# ``_DEFERRED_LOCK``.
 _DEFERRED_RENEWALS: set[str] = set()
+_RENEWAL_DEFERRALS: dict[str, "_Deferral"] = {}
 _DEFERRED_LOCK = threading.Lock()
+# Repeated deferrals back off exponentially (monotonic seconds) so a lock
+# that stays busy costs at most one attempt per back-off step.
+_DEFER_BASE_S = 30.0
+_DEFER_MAX_S = 3600.0
 ENROLL_BUSY_REASON = "identity directory busy: another enrolment, renewal or unenrol is running"
 
 # delete_identity()'s pattern-glob sweep: the historical fixed names plus
@@ -894,9 +901,38 @@ def _record_renewal_attempt(identity: Identity, attempt_at: float, baseline: tup
         lock.release()
 
 
-def _mark_renewal_deferred(identity: Identity) -> None:
+@dataclasses.dataclass
+class _Deferral:
+    """Back-off and pending-commit state for one identity directory's renewal."""
+
+    count: int = 0
+    next_try_at: float = 0.0  # time.monotonic()
+    # (baseline fingerprint, new key PEM, validated renew payload) for a
+    # certificate the server already issued but the commit was deferred.
+    pending: tuple | None = None
+
+
+def _mark_renewal_deferred(identity: Identity, pending: tuple | None = None) -> None:
+    """Flag a busy-lock deferral, step the back-off, and keep any issued cert pending."""
+    key = str(identity.key_path.parent)
     with _DEFERRED_LOCK:
-        _DEFERRED_RENEWALS.add(str(identity.key_path.parent))
+        _DEFERRED_RENEWALS.add(key)
+        state = _RENEWAL_DEFERRALS.setdefault(key, _Deferral())
+        state.count += 1
+        delay = min(_DEFER_BASE_S * 2 ** (state.count - 1), _DEFER_MAX_S)
+        state.next_try_at = time.monotonic() + delay
+        if pending is not None:
+            state.pending = pending
+
+
+def _clear_renewal_deferral(key: str) -> None:
+    with _DEFERRED_LOCK:
+        _RENEWAL_DEFERRALS.pop(key, None)
+
+
+def _deferral_flagged(key: str) -> bool:
+    with _DEFERRED_LOCK:
+        return key in _DEFERRED_RENEWALS
 
 
 def renewal_deferred(identity: Identity) -> bool:
@@ -955,9 +991,10 @@ def _commit_renewed_files_locked(
         lock.acquire()
     except LockTimeout:
         logging.getLogger(__name__).info(
-            "Renewal response discarded: identity directory busy; retrying on the next tick"
+            "Renewal commit deferred: identity directory busy; the issued certificate is kept "
+            "and committed on a later tick if the identity is unchanged"
         )
-        _mark_renewal_deferred(identity)
+        _mark_renewal_deferred(identity, pending=(baseline, new_key_pem, payload))
         return None
     try:
         if not _is_current_identity(identity, baseline):
@@ -1250,9 +1287,28 @@ def renew(identity: Identity) -> Identity | None:
     now = time.time()
     baseline: tuple | None = None
     renewal_deferred(identity)  # clear a stale flag from an earlier call
+    key = str(identity.key_path.parent)
+    with _DEFERRED_LOCK:
+        state = _RENEWAL_DEFERRALS.get(key)
+        if state is not None and time.monotonic() < state.next_try_at:
+            # Still backing off after a busy-lock deferral: no POST, no lock.
+            _DEFERRED_RENEWALS.add(key)
+            return None
     try:
         baseline = _identity_fingerprint(identity)
-        return _renew_inner(identity, now, logger, baseline)
+        result = None
+        if state is not None and state.pending is not None and state.pending[0] == baseline:
+            # A certificate the server already issued, held back by a busy
+            # lock: commit it now (no new POST) if the identity is unchanged.
+            _, new_key_pem, payload = state.pending
+            result = _commit_renewed_files_locked(identity, new_key_pem, payload, now, baseline)
+        else:
+            if state is not None:
+                _clear_renewal_deferral(key)  # drop a pending cert for a changed identity
+            result = _renew_inner(identity, now, logger, baseline)
+        if not _deferral_flagged(key):
+            _clear_renewal_deferral(key)
+        return result
     except Exception as exc:  # renew() must never raise -- see docstring
         logger.warning("renewal failed unexpectedly: %s", exc, exc_info=True)
         try:

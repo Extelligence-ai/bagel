@@ -35,6 +35,11 @@ _TRUNCATED_PAYLOAD_MAX_BYTES = 200
 # How long a selftest-side subscribe waits for the broker's SUBACK.
 _SUBACK_TIMEOUT_S = 5.0
 
+# paho rc values after which a PUBACK can still arrive for the message:
+# MQTT_ERR_SUCCESS (0) and MQTT_ERR_NO_CONN (4) -- paho 2.1 keeps a QoS 1
+# publish made while disconnected and resends it after reconnecting.
+_PUBACK_STILL_EXPECTED_RCS = (0, 4)
+
 # Sentinel for "no PUBACK reason recorded for this mid".
 _MISSING_REASON = object()
 
@@ -626,9 +631,11 @@ class MqttPublisher(Publisher):
         Prefers the entry tagged with this very `info` object (so a reader
         that stalled across a 16-bit mid wrap still gets its own reason, not
         a later publish's); falls back to the oldest untagged entry. The mid
-        is parked only when paho actually sent the message (`rc == 0`) and
-        no PUBACK has come yet: after a local failure no PUBACK can arrive,
-        and parking would poison a later reuse of the mid.
+        is parked when a PUBACK can still arrive: the message was sent
+        (`rc == 0`), or paho queued it while disconnected (MQTT_ERR_NO_CONN:
+        paho 2.1 keeps QoS 1 messages and resends them after a reconnect).
+        After any other local failure no PUBACK can arrive, and parking would
+        poison a later reuse of the mid.
         """
         mid = getattr(info, "mid", None)
         with acks.lock:
@@ -642,7 +649,11 @@ class MqttPublisher(Publisher):
                     if not queue:
                         del acks.puback[mid]
                     return entry[1]
-            if mid is not None and getattr(info, "rc", 1) == 0 and not _is_published(info):
+            if (
+                mid is not None
+                and getattr(info, "rc", 1) in _PUBACK_STILL_EXPECTED_RCS
+                and not _is_published(info)
+            ):
                 acks.puback_abandoned.add(mid)
             return _MISSING_REASON
 

@@ -530,8 +530,9 @@ class TestBrokerAcks:
         )
         with pytest.raises(PublishError, match="not acknowledged"):
             p.publish_channels({"v": 1})
-        # A local failure sent nothing, so no PUBACK will come: never park it.
-        assert client.next_info.mid not in p._acks[client].puback_abandoned
+        # NO_CONN (rc 4): paho keeps and later resends the message, so its
+        # late PUBACK is expected and must be dropped when it comes.
+        assert client.next_info.mid in p._acks[client].puback_abandoned
         client.next_info = _DisconnectedInfo(rc=4)
         with pytest.raises(PublishError, match="publish failed"):
             p.publish_channels({"v": 1})
@@ -561,7 +562,7 @@ class TestBrokerAcks:
         p = _publisher()
         p.connect()
         client = fake["client"]
-        client.next_info = FakeMsgInfo(rc=4, published=False)
+        client.next_info = FakeMsgInfo(rc=15, published=False)  # MQTT_ERR_QUEUE_SIZE
         with pytest.raises(PublishError, match="publish failed"):
             p.publish_channels({"v": 1})
         failed_mid = client.next_info.mid
@@ -569,6 +570,28 @@ class TestBrokerAcks:
         # A later publish that reuses this mid still gets its PUBACK.
         p._on_publish(client, None, failed_mid, 0, None)
         assert failed_mid in p._acks[client].puback
+
+    def test_no_conn_publishes_are_cleaned_up_when_resent_after_reconnect(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        """Every publish attempted during an outage (MQTT_ERR_NO_CONN) is
+        resent by paho after the reconnect; each late PUBACK must be dropped,
+        never left in acks.puback."""
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        mids = []
+        for _ in range(3):
+            client.next_info = FakeMsgInfo(rc=4, published=False)
+            with pytest.raises(PublishError):
+                p.publish_channels({"v": 1})
+            mids.append(client.next_info.mid)
+        acks = p._acks[client]
+        assert set(mids) <= acks.puback_abandoned
+        for mid in mids:  # paho resends after reconnecting; PUBACKs arrive
+            p._on_publish(client, None, mid, 0, None)
+        assert acks.puback == {}
+        assert not (set(mids) & acks.puback_abandoned)
 
     def test_late_puback_after_a_timeout_is_dropped(self, fake: dict[str, FakeFleetPaho]) -> None:
         p = _publisher()

@@ -259,6 +259,18 @@ def load_pending(directory: pathlib.Path, pairing_id: str | None = None) -> dict
     return pending
 
 
+def resume_command(pairing_id: str | None) -> str:
+    """Return the resume flags to advise: pinned to ``pairing_id`` when it is known.
+
+    A bare ``--resume`` resumes whatever pairing-pending.json holds, which
+    another asset's attempt may have replaced; naming the pairing ID makes
+    the resume refuse that (see ``load_pending``).
+    """
+    if pairing_id and re.fullmatch(r"pair_[a-f0-9]{32}", pairing_id):
+        return "--resume --pairing-id " + pairing_id
+    return "--resume"
+
+
 def _parse_args() -> argparse.Namespace:
     """Parse and validate the CLI arguments (usage errors exit via argparse)."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -282,6 +294,9 @@ def _parse_args() -> argparse.Namespace:
 def main() -> int:  # noqa: C901 -- explicit CLI lifecycle and recovery branches
     """Run from the same environment and identity volume as the Bagel server."""
     args = _parse_args()
+    pairing_id: str | None = args.pairing_id or (
+        args.code.split(".")[0] if args.code and "." in args.code else None
+    )
     require_fleet()
     directory = pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -302,6 +317,7 @@ def main() -> int:  # noqa: C901 -- explicit CLI lifecycle and recovery branches
                     return 1
             else:
                 pending = prepare(directory, args.url, args.code)
+            pairing_id = pending["request"]["pairing_id"]
             print("Controller ID: " + pending["request"]["discovery"]["controller_id"], flush=True)
             print("Public key SHA-256: " + pending["public_key_sha256"], flush=True)
             print(
@@ -327,16 +343,21 @@ def main() -> int:  # noqa: C901 -- explicit CLI lifecycle and recovery branches
                 if response.get("status") != "awaiting_confirmation":
                     raise ValueError("Unexpected pairing status")
                 time.sleep(3)
-            print("Still pending. Run this module with --resume to retry using the same key.")
+            print(
+                f"Still pending. Run this module with {resume_command(pairing_id)} "
+                "to retry using the same key."
+            )
             return 1
     except KeyboardInterrupt:
-        print("Pairing interrupted. Use --resume to continue with the saved key.")
+        print(
+            f"Pairing interrupted. Use {resume_command(pairing_id)} to continue with the saved key."
+        )
         return 1
     except Exception:
         # Do not echo argparse input, key material, tokens, or remote response bodies.
         print(
             "Pairing could not finish. Check the asset page; "
-            "use --resume after a network interruption."
+            f"use {resume_command(pairing_id)} after a network interruption."
         )
         return 1
 

@@ -258,6 +258,60 @@ def test_pairing_id_without_resume_is_a_usage_error(
         )
 
 
+@pytest.mark.parametrize(
+    ("raised", "expected_prefix"),
+    [(KeyboardInterrupt(), "Pairing interrupted."), (ValueError("denied"), "Pairing could not")],
+)
+def test_recovery_messages_pin_the_pairing_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raised: BaseException,
+    expected_prefix: str,
+) -> None:
+    """Recovery advice names the pairing ID, so following it can never resume
+    another asset's attempt that replaced pairing-pending.json."""
+    from bagel_mcp.settings import settings
+
+    pairing.prepare(tmp_path, "https://fleet.example", CODE)
+
+    def _exchange(_pending: dict) -> dict:
+        raise raised
+
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(pairing, "require_fleet", lambda: None)
+    monkeypatch.setattr(pairing, "exchange", _exchange)
+    monkeypatch.setattr(sys, "argv", ["pairing", "--resume"])  # bare resume
+    assert pairing.main() == 1
+    out = capsys.readouterr().out
+    assert expected_prefix in out
+    assert "--resume --pairing-id " + CODE.split(".")[0] in out
+
+
+def test_fresh_pairing_recovery_message_pins_the_pairing_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _exchange(_pending: dict) -> dict:
+        raise ValueError("denied")
+
+    from bagel_mcp.settings import settings
+
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(pairing, "require_fleet", lambda: None)
+    monkeypatch.setattr(pairing, "exchange", _exchange)
+    monkeypatch.setattr(
+        sys, "argv", ["pairing", "--url", "https://fleet.example", "--code", OTHER_CODE]
+    )
+    assert pairing.main() == 1
+    assert "--resume --pairing-id " + OTHER_CODE.split(".")[0] in capsys.readouterr().out
+
+
+def test_resume_command_without_a_known_id_is_bare() -> None:
+    assert pairing.resume_command(None) == "--resume"
+    assert pairing.resume_command("not-an-id") == "--resume"
+    assert pairing.resume_command("pair_" + "e" * 32) == "--resume --pairing-id pair_" + "e" * 32
+
+
 def test_module_cli_help_does_not_create_identity(tmp_path: Path) -> None:
     identity_dir = tmp_path / "identity"
     result = subprocess.run(  # noqa: S603 -- fixed interpreter/module/arguments

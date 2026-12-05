@@ -983,19 +983,41 @@ class TestFinalReviewLocking:
         assert sent == []
 
     @staticmethod
-    def _during_renewal(monkeypatch: pytest.MonkeyPatch, action: object) -> None:
-        """Run ``action`` once mid-renewal: after the baseline is taken and
-        before the renew POST, so the commit path itself sees the change."""
-        real = identity_mod.generate_key_and_csr
+    def _during_renewal(
+        monkeypatch: pytest.MonkeyPatch, action: object, *, before_post: bool = False
+    ) -> list[object]:
+        """Run ``action`` once AFTER the renew POST succeeded and BEFORE the
+        commit (or, with ``before_post``, just before the POST, for a renew
+        that fails and only records its attempt), and record each commit
+        attempt's result, so tests prove the commit path itself refused."""
+        real_keygen = identity_mod.generate_key_and_csr
+        real_match = identity_mod._cert_matches_key
+        real_commit = identity_mod._commit_renewed_files_locked
         fired: list[bool] = []
+        commits: list[object] = []
+
+        def _match(cert_pem: str, key_pem: bytes) -> bool:
+            if not fired:
+                fired.append(True)
+                action()  # the response is in hand; the commit comes next
+            return real_match(cert_pem, key_pem)
+
+        def _commit(*args: object, **kwargs: object) -> object:
+            result = real_commit(*args, **kwargs)
+            commits.append(result)
+            return result
 
         def _keygen(*args: object, **kwargs: object) -> object:
             if not fired:
                 fired.append(True)
                 action()
-            return real(*args, **kwargs)
+            return real_keygen(*args, **kwargs)
 
-        monkeypatch.setattr(identity_mod, "generate_key_and_csr", _keygen)
+        if before_post:
+            monkeypatch.setattr(identity_mod, "generate_key_and_csr", _keygen)
+        monkeypatch.setattr(identity_mod, "_cert_matches_key", _match)
+        monkeypatch.setattr(identity_mod, "_commit_renewed_files_locked", _commit)
+        return commits
 
     def test_delete_during_renewal_does_not_resurrect_the_identity(
         self,
@@ -1006,8 +1028,9 @@ class TestFinalReviewLocking:
     ) -> None:
         identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-ok")
         directory = identity.key_path.parent
-        self._during_renewal(monkeypatch, lambda: identity_mod.delete_identity(directory))
+        commits = self._during_renewal(monkeypatch, lambda: identity_mod.delete_identity(directory))
         assert identity_mod.renew(identity) is None
+        assert commits == [None]  # the commit path ran and refused
         assert not (directory / "identity.yaml").exists()
         assert not list(directory.glob("robot-*"))
 
@@ -1030,15 +1053,36 @@ class TestFinalReviewLocking:
             identity_mod.delete_identity(directory)
             identity_mod.enroll("installation:inst-new", fake_server, directory)
 
-        self._during_renewal(monkeypatch, _reenrol)
+        commits = self._during_renewal(monkeypatch, _reenrol, before_post=scenario == "renew-500")
 
         assert identity_mod.renew(identity) is None
+        if scenario == "renew-ok":
+            assert commits == [None]  # the commit path ran and refused
         on_disk = identity_mod.load_identity(directory)
         assert on_disk.installation_id == "inst-new"
         assert on_disk.cert_path.name == "robot.crt"
         doc = yaml.safe_load((directory / "identity.yaml").read_text())
         assert "last_renewal_attempt_at" not in doc  # the old renewal wrote nothing
         assert not list(directory.glob("robot-*"))
+
+    @staticmethod
+    def _hold_lock(directory: object) -> tuple[threading.Event, object]:
+        held, release = threading.Event(), threading.Event()
+
+        def _holder() -> None:
+            with identity_mod.enrollment_lock(directory):
+                held.set()
+                release.wait(30)
+
+        thread = threading.Thread(target=_holder)
+        thread.start()
+        assert held.wait(10)
+
+        def _stop() -> None:
+            release.set()
+            thread.join(timeout=10)
+
+        return release, _stop
 
     def test_renewal_with_a_busy_lock_defers_quickly_and_writes_nothing(
         self,
@@ -1048,36 +1092,105 @@ class TestFinalReviewLocking:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The heartbeat thread waits only _RENEWAL_LOCK_TIMEOUT_S, not the
-        enrolment timeout, and leaves everything for a later tick."""
+        enrolment timeout, and writes nothing while the lock is busy."""
         monkeypatch.setattr(identity_mod, "_RENEWAL_LOCK_TIMEOUT_S", 0.2)
         identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-ok")
         directory = identity.key_path.parent
         before = (directory / "identity.yaml").read_bytes()
-        held = threading.Event()
-        release = threading.Event()
-
-        def _holder() -> None:
-            with identity_mod.enrollment_lock(directory):
-                held.set()
-                release.wait(30)
-
-        holder = threading.Thread(target=_holder)
-        holder.start()
+        _, stop = self._hold_lock(directory)
         try:
-            assert held.wait(10)
             started = time.monotonic()
             assert identity_mod.renew(identity) is None
             assert time.monotonic() - started < 10  # well under the 90 s enrol timeout
             assert identity_mod.renewal_deferred(identity) is True
             assert identity_mod.renewal_deferred(identity) is False  # flag is consumed
         finally:
-            release.set()
-            holder.join(timeout=10)
+            stop()
         assert (directory / "identity.yaml").read_bytes() == before
         assert not list(directory.glob("robot-*"))
-        # Next tick: the lock is free and the renewal goes through.
-        assert identity_mod.renew(identity) is not None
-        assert identity_mod.renewal_deferred(identity) is False
+
+    def test_deferred_commit_keeps_the_issued_cert_and_commits_it_without_a_new_post(
+        self,
+        fake_server: str,
+        fake_renew_server: str,
+        tmp_path: object,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(identity_mod, "_RENEWAL_LOCK_TIMEOUT_S", 0.2)
+        identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-ok")
+        directory = identity.key_path.parent
+        _, stop = self._hold_lock(directory)
+        try:
+            assert identity_mod.renew(identity) is None
+        finally:
+            stop()
+        state = identity_mod._RENEWAL_DEFERRALS[str(directory)]
+        issued_cert = state.pending[2]["cert_pem"]
+        posts: list[object] = []
+        real_inner = identity_mod._renew_inner
+        monkeypatch.setattr(
+            identity_mod,
+            "_renew_inner",
+            lambda *a, **k: (posts.append(a), real_inner(*a, **k))[1],
+        )
+        # Before the back-off expires: nothing at all happens.
+        assert identity_mod.renew(identity) is None
+        assert identity_mod.renewal_deferred(identity) is True
+        assert posts == []
+        # Back-off over, lock free: the already-issued cert is committed.
+        state.next_try_at = 0.0
+        renewed = identity_mod.renew(identity)
+        assert renewed is not None
+        assert posts == []  # no second renew POST
+        assert renewed.cert_path.read_text() == issued_cert
+        assert str(directory) not in identity_mod._RENEWAL_DEFERRALS
+
+    def test_pending_cert_is_dropped_when_the_identity_changed(
+        self,
+        fake_server: str,
+        fake_renew_server: str,
+        tmp_path: object,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(identity_mod, "_RENEWAL_LOCK_TIMEOUT_S", 0.2)
+        identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-ok")
+        directory = identity.key_path.parent
+        _, stop = self._hold_lock(directory)
+        try:
+            assert identity_mod.renew(identity) is None
+        finally:
+            stop()
+        identity_mod.delete_identity(directory)
+        identity_mod.enroll("installation:inst-new", fake_server, directory)
+        identity_mod._RENEWAL_DEFERRALS[str(directory)].next_try_at = 0.0
+        assert identity_mod.renew(identity) is None  # stale identity: nothing committed
+        on_disk = identity_mod.load_identity(directory)
+        assert on_disk.installation_id == "inst-new"
+        assert not list(directory.glob("robot-*"))
+
+    def test_repeated_deferrals_back_off_exponentially(
+        self,
+        fake_server: str,
+        fake_renew_server: str,
+        tmp_path: object,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(identity_mod, "_RENEWAL_LOCK_TIMEOUT_S", 0.1)
+        monkeypatch.setattr(identity_mod, "_DEFER_BASE_S", 100.0)
+        identity = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-ok")
+        directory = identity.key_path.parent
+        key = str(directory)
+        _, stop = self._hold_lock(directory)
+        try:
+            delays = []
+            for _ in range(3):
+                assert identity_mod.renew(identity) is None
+                state = identity_mod._RENEWAL_DEFERRALS[key]
+                delays.append(state.next_try_at - time.monotonic())
+                state.next_try_at = 0.0  # let the next tick through to the lock
+        finally:
+            stop()
+        assert [round(d, -1) for d in delays] == [100.0, 200.0, 400.0]
 
     def test_delete_identity_busy_lock_is_a_clear_error(
         self, fake_server: str, tmp_path: object, monkeypatch: pytest.MonkeyPatch
