@@ -17,15 +17,23 @@ class Engine:
     def __init__(self) -> None:
         self.containers = {}
         self.commands = []
+        self.volumes = {}
         self.unhealthy = False
         self.interrupt = False
 
-    def run(self, args: list[str], timeout: int = 300) -> bytes:  # noqa: C901, PLR0911 -- fake Docker command dispatcher
+    def run(self, args: list[str], timeout: int = 300) -> bytes:  # noqa: C901, PLR0911, PLR0912 -- fake Docker command dispatcher
         import json
 
         self.commands.append(args)
         if args[0] == "info":
             return b"linux/arm64"
+        if args[:2] == ["volume", "ls"]:
+            return "\n".join(self.volumes).encode()
+        if args[:2] == ["volume", "inspect"]:
+            return json.dumps([{"Labels": self.volumes[args[2]]}]).encode()
+        if args[:2] == ["volume", "rm"]:
+            del self.volumes[args[2]]
+            return b""
         if args[0] == "pull":
             return b""
         if args[:2] == ["image", "inspect"]:
@@ -42,7 +50,15 @@ class Engine:
             name = args[args.index("--name") + 1]
             sha = next(a.split("=", 1)[1] for a in args if a.startswith("bagel.release="))
             self.containers[name] = {
-                "Config": {"Image": args[-1], "Labels": {"bagel.release": sha}},
+                "Config": {
+                    "Image": args[-1],
+                    "Labels": {
+                        "bagel.release": sha,
+                        "bagel.owner": next(
+                            a.split("=", 1)[1] for a in args if a.startswith("bagel.owner=")
+                        ),
+                    },
+                },
                 "State": {"Running": False, "Health": {"Status": "starting"}},
             }
             return name.encode()
@@ -308,3 +324,94 @@ def test_withdrawn_readiness_after_create_prevents_stopping_the_old_application(
     assert not any(c[0] in ("stop", "start") for c in engine.commands[before:])
     assert app.current() == (PAIR, True)
     assert "transition" in app.state
+
+
+def test_superseded_resources_reclaimed_but_active_and_rollback_preserved(tmp_path: Path) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    prepared = []
+    for n in range(3):
+        item = app.prepare(PAIR, f"target-{n}")
+        item["pair"] = {**PAIR, "model": {"entrypoint": "model.bin"}}
+        item["volume"] = app.prefix + f"-model-{n}"
+        engine.volumes[item["volume"]] = {"bagel.owner": contract.digest(BINDING)}
+        app.activate(item)
+        prepared.append(item)
+    assert prepared[0]["container"] not in engine.containers
+    assert prepared[0]["volume"] not in engine.volumes
+    for item in prepared[1:]:
+        assert item["container"] in engine.containers
+        assert item["volume"] in engine.volumes
+    assert app.state["active"] == prepared[2]
+    assert app.state["previous"] == prepared[1]
+    assert not app.state["retired"]
+    assert not any("prune" in cmd or "-f" in cmd for cmd in engine.commands)
+
+
+def test_retirement_refuses_foreign_or_running_resources_and_shared_volume(tmp_path: Path) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    first = app.prepare(PAIR, "first")
+    first["pair"] = {**PAIR, "model": {"entrypoint": "model.bin"}}
+    first["volume"] = app.prefix + "-model-shared"
+    engine.volumes[first["volume"]] = {"bagel.owner": contract.digest(BINDING)}
+    app.activate(first)
+    second = app.prepare(PAIR, "second")
+    second["pair"] = first["pair"]
+    second["volume"] = first["volume"]
+    app.activate(second)
+    engine.containers[first["container"]]["Config"]["Labels"]["bagel.owner"] = "foreign"
+    app.activate(app.prepare(PAIR, "third"))
+    assert first in app.state["retired"]
+    assert first["container"] in engine.containers
+    engine.containers[first["container"]]["Config"]["Labels"]["bagel.owner"] = contract.digest(
+        BINDING
+    )
+    engine.containers[first["container"]]["State"]["Running"] = True
+    app.cleanup_retired()
+    assert first in app.state["retired"]
+    engine.containers[first["container"]]["State"]["Running"] = False
+    app.cleanup_retired()
+    assert first["container"] not in engine.containers
+    assert first["volume"] in engine.volumes  # Still attached to the supported rollback pair.
+
+
+def test_retirement_failure_is_durable_and_does_not_rollback_new_activation(tmp_path: Path) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    first = app.prepare(PAIR, "first")
+    app.activate(first)
+    app.activate(app.prepare(PAIR, "second"))
+    original = app.run
+
+    def unavailable(args: list[str], timeout: int = 300) -> bytes:
+        if args == ["rm", first["container"]]:
+            raise RuntimeError("daemon unavailable")
+        return original(args, timeout)
+
+    app.run = unavailable
+    third = app.prepare(PAIR, "third")
+    app.activate(third)
+    assert app.state["active"] == third
+    assert first in app.state["retired"]
+    resumed = runtime(tmp_path, engine)
+    assert resumed.state["active"] == third
+    assert first["container"] not in engine.containers
+    assert not resumed.state["retired"]
+
+
+@pytest.mark.parametrize("labels", [None, {}, {"bagel.owner": "another-owner"}])
+def test_retirement_preserves_unverified_volume_ownership(
+    tmp_path: Path, labels: dict | None
+) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    item = app.prepare(PAIR, "obsolete")
+    item["volume"] = app.prefix + "-model-obsolete"
+    engine.volumes[item["volume"]] = labels
+    app.state["retired"] = [item]
+    app.save()
+    app.cleanup_retired()
+    assert item["volume"] in engine.volumes
+    assert app.state["retired"] == [item]
+    assert not any(cmd[:2] == ["volume", "rm"] for cmd in engine.commands)

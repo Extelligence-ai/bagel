@@ -196,7 +196,15 @@ def stage(runtime: DockerRuntime, model: dict, target_id: str, image: str) -> st
         # A prior interrupted staging operation owns only this target's seed.
         if runtime.inspect(seed):
             runtime.run(["rm", seed])
-        runtime.run(["volume", "create", volume])
+        runtime.run(
+            [
+                "volume",
+                "create",
+                "--label",
+                "bagel.owner=" + contract.digest(runtime.binding),
+                volume,
+            ]
+        )
         runtime.run(
             [
                 "create",

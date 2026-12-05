@@ -19,6 +19,10 @@ def test_pipeline_attaches_run_build_labels_without_aws_credentials(
     path = tmp_path / "clip.mcap"
     path.write_bytes(b"clip")
     client = Mock()
+    monkeypatch.setattr(
+        "bagel_mcp.pipeline.tasks.upload.fleet.load_identity",
+        lambda _: SimpleNamespace(tenant="org", robot_id="robot"),
+    )
     monkeypatch.setattr(UploadFilesToFleet, "_connect", lambda _: client)
     provenance = {
         "build_id": "v2",
@@ -206,3 +210,46 @@ def test_signed_storage_url_is_redacted_from_real_httpx_request_logs(
     assert "HTTP Request: PUT https://storage/file?redacted" in caplog.text
     assert "private-id" not in caplog.text
     assert "private-signature" not in caplog.text
+
+
+def test_pipeline_retry_keeps_original_owner_after_repairing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from bagel_mcp.pipeline.tasks.upload import fleet
+    from test.sink.publish.test_identity import _build_ca_and_robot_cert
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_path, cert_path = tmp_path / "robot.key", tmp_path / "robot.crt"
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    current = SimpleNamespace(
+        tenant="tenant-a",
+        robot_id="robot-a",
+        enroll_url="https://fleet.example",
+        key_path=key_path,
+        cert_path=cert_path,
+    )
+    monkeypatch.setattr(fleet, "load_identity", lambda _: current)
+    monkeypatch.setattr(uploads, "load_identity", lambda _: current)
+    post = Mock(side_effect=RuntimeError("network unavailable"))
+    monkeypatch.setattr(httpx.Client, "post", post)
+    path = tmp_path / "capture.mcap"
+    path.write_bytes(b"tenant-a capture")
+    task = UploadFilesToFleet(str(path), "run-a", "simulation")
+    cert_path.write_bytes(_build_ca_and_robot_cert("tenant-a/robot-a", key.public_key())[0])
+    with pytest.raises(RuntimeError, match="network unavailable"):
+        task.execute(0, None)
+    current.tenant, current.robot_id = "tenant-b", "robot-b"
+    cert_path.write_bytes(_build_ca_and_robot_cert("tenant-b/robot-b", key.public_key())[0])
+    with pytest.raises(ValueError, match="another enrollment"):
+        task.execute(0, None)
+    assert post.call_count == 1
+    assert path.read_bytes() == b"tenant-a capture"

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import shutil
 import subprocess
 import tarfile
@@ -192,6 +193,15 @@ class DockerRuntime:
             if not self.inspect(seed):
                 self.run(
                     [
+                        "volume",
+                        "create",
+                        "--label",
+                        "bagel.owner=" + contract.digest(self.binding),
+                        volume,
+                    ]
+                )
+                self.run(
+                    [
                         "create",
                         "--name",
                         seed,
@@ -207,6 +217,7 @@ class DockerRuntime:
             # paths or symlinks to the host. Never execute the model image.
             if self.model_digest(seed) != model["sha256"]:
                 raise ValueError("Model artifact checksum mismatch.")
+            self.run(["rm", seed])
         name = self.prefix + "-" + contract.digest(target_id)[:16]
         return {"container": name, "pair": pair, "volume": volume}
 
@@ -337,20 +348,76 @@ class DockerRuntime:
                 raise ValueError("Robot is no longer ready for activation.")
             self.run(["start", prepared["container"]])
             self.wait_healthy(prepared["container"])
-            committed = {**self.state, "active": prepared, "previous": previous}
-            committed.pop("transition")
-            committed.pop("staged", None)
-            atomic(self.path, committed)
-            self.state = committed
+            self._commit_activation(prepared, previous)
         except Exception:
             self.recover()
             raise
+        self.cleanup_retired()
+
+    def _commit_activation(self, prepared: dict, previous: dict | None) -> None:
+        """Journal obsolete ownership atomically with the new rollback pair."""
+        committed = {**self.state, "active": prepared, "previous": previous}
+        committed.pop("transition")
+        committed.pop("staged", None)
+        retired = self.state.get("previous")
+        if retired and retired["container"] not in {
+            prepared["container"],
+            (previous or {}).get("container"),
+        }:
+            committed["retired"] = [*committed.get("retired", []), retired]
+        atomic(self.path, committed)
+        self.state = committed
+
+    def cleanup_retired(self) -> None:
+        """Reclaim journaled superseded pairs only; keep active and one rollback pair."""
+        if self.state.get("transition"):
+            return
+        preserved = [self.state.get(key) for key in ("active", "previous")]
+        keep_containers = {item["container"] for item in preserved if item}
+        keep_volumes = {item.get("volume") for item in preserved if item}
+        for item in list(self.state.get("retired", [])):
+            name, volume = item["container"], item.get("volume")
+            if name in keep_containers or not name.startswith(self.prefix + "-"):
+                continue
+            try:
+                container = self.inspect(name)
+                if container:
+                    if container["State"]["Running"] or container["Config"].get("Labels", {}).get(
+                        "bagel.owner"
+                    ) != contract.digest(self.binding):
+                        continue
+                    self.run(["rm", name])  # Never force-remove a running container.
+                if not self._reclaim_retired_volume(volume, keep_volumes):
+                    continue
+                cleaned = {**self.state, "retired": [r for r in self.state["retired"] if r != item]}
+                atomic(self.path, cleaned)
+                self.state = cleaned
+            except (RuntimeError, OSError):
+                # Cleanup cannot turn a committed, healthy activation into rollback.
+                logging.warning(
+                    "Superseded application cleanup deferred; ownership journal retained."
+                )
+
+    def _reclaim_retired_volume(self, volume: str | None, preserved: set) -> bool:
+        if not volume or volume in preserved:
+            return True
+        if not volume.startswith(self.prefix + "-model-"):
+            return False
+        names = self.run(["volume", "ls", "--format", "{{.Name}}"]).decode().splitlines()
+        if volume not in names:
+            return True
+        info = json.loads(self.run(["volume", "inspect", volume]))[0]
+        if (info.get("Labels") or {}).get("bagel.owner") != contract.digest(self.binding):
+            return False  # Legacy/unlabelled storage requires operator reconciliation.
+        self.run(["volume", "rm", volume])  # Docker refuses attached storage.
+        return True
 
     def recover(self) -> None:
         """Restore the prior container after interrupted activation without guessing success."""
         transition = self.state.get("transition")
         if not transition:
             self.discard_staged()
+            self.cleanup_retired()
             return
         if not self.ready():
             raise ValueError("Recovery is waiting for local readiness.")

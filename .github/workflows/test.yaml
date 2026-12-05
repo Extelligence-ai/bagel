@@ -306,7 +306,7 @@ jobs:
 
   quality-gate:
     if: always()
-    needs: [docker, host-tests, pip-install, coverage-gate, database-tests]
+    needs: [docker, host-tests, pip-install, coverage-gate, database-tests, fleet-broker, application-installer]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
