@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import signal
+import stat
 import sys
 import threading
 import uuid
@@ -23,27 +24,28 @@ def emit(value: object) -> None:
     print(json.dumps(value), flush=True)  # noqa: T201 -- structured supervisor protocol
 
 
-def artifact_bytes(releases: Path) -> int:
-    """Count managed release storage, including active and unreclaimed source caches."""
+def artifact_bytes(releases: Path, exclude: Path | None = None) -> int:
+    """Count managed files once, omitting an explicitly excluded predecessor cache."""
     total = 0
-    for path in releases.glob("**/*"):
-        if path.is_file():
-            try:
-                total += path.stat().st_size
-            except FileNotFoundError:
-                continue
+    for path in releases.resolve().glob("**/*"):
+        if exclude is not None and path.is_relative_to(exclude):
+            continue
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
     return total
 
 
 def preparation_bytes(releases: Path, predecessor: Path | None = None) -> int:
-    """Admission excludes only the owned cache reclaimed before new subscriptions."""
-    used = artifact_bytes(releases)
+    """Exclude predecessor paths in the same scan; never subtract a racing scan."""
     if predecessor is not None:
         predecessor = predecessor.resolve()
         if predecessor.parent.parent != releases.resolve() or predecessor.name != "cache":
             raise ValueError("Predecessor cache is outside managed releases.")
-        used -= artifact_bytes(predecessor)
-    return used
+    return artifact_bytes(releases, exclude=predecessor)
 
 
 def storage_limits(config: dict, topic_count: int) -> tuple[int, int]:

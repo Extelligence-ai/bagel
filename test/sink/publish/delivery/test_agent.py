@@ -106,6 +106,9 @@ class Runtime:
         self.calls.append("restore")
         self.digest = job["digest"]
 
+    def discard_prepared(self) -> None:
+        self.stop()
+
     def stop(self) -> None:
         self.prepared_stopped = True
 
@@ -208,6 +211,7 @@ def test_failed_activation_restores_previous_worker_and_cleans_failed_restore(
                 raise RuntimeFailureError("activation interrupted")
 
     old, broken, restored = Worker("old"), Worker("new", True), Worker("old")
+    (tmp_path / "sources.json").write_text("{}")
     runtime = BagelRuntime(tmp_path, tmp_path / "sources.json")
     runtime.worker = old
     monkeypatch.setattr(runtime, "prepare", lambda job: restored)
@@ -573,3 +577,75 @@ def test_failed_prepare_keeps_captured_data(
     clip.unlink()
     worker.discard_prepared()
     assert not worker.root.exists()
+
+
+def test_preparation_counts_each_included_file_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.sink.publish.delivery.worker import preparation_bytes
+
+    excluded = tmp_path / "old/cache/buffer"
+    included = tmp_path / "old/artifacts/clip"
+    for path in (excluded, included):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"clip")
+    original = Path.stat
+    counts = []
+
+    def observe(path: Path, *args: object, **kwargs: object) -> object:
+        assert path != excluded  # Excluded cache can grow/rotate without affecting this scan.
+        if path == included:
+            counts.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", observe)
+    assert preparation_bytes(tmp_path, excluded.parent) == 4
+    assert counts == [included]
+
+
+def test_failed_cache_removal_blocks_replacement_and_preserves_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+    process.poll.return_value = 0
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: process)
+    sources = tmp_path / "sources.json"
+    sources.write_text('{"artifact_quota_bytes":4096}')
+    releases = tmp_path / "releases"
+    supervisor = runtime.BagelRuntime(releases, sources)
+    old = runtime.Worker(Channel().job, releases, sources)
+    supervisor.worker = old
+    cache = old.root / "cache/buffer"
+    cache.parent.mkdir()
+    cache.write_bytes(b"x" * 4096)
+    clip = old.root / "artifacts/clip"
+    clip.parent.mkdir()
+    clip.write_bytes(b"retain capture")
+    candidate = runtime.Worker(Channel().job, releases, sources)
+    activate = Mock()
+    monkeypatch.setattr(candidate, "activate", activate)
+    monkeypatch.setattr(runtime.shutil, "rmtree", Mock(side_effect=OSError("removal denied")))
+    monkeypatch.setattr(supervisor, "prepare", Mock(side_effect=RuntimeFailureError("over quota")))
+    with pytest.raises(RuntimeFailureError, match="quota reached after predecessor stop"):
+        supervisor.activate(candidate)
+    activate.assert_not_called()
+    assert supervisor.worker is None
+    assert cache.stat().st_size == 4096
+    assert clip.read_bytes() == b"retain capture"
+
+
+def test_activation_quota_failure_reports_deployment_failed(tmp_path: Path) -> None:
+    class QuotaRuntime(Runtime):
+        def activate(self, prepared: object) -> None:
+            raise RuntimeFailureError("Capture storage quota reached after predecessor stop.")
+
+    channel, runtime = Channel(), QuotaRuntime()
+    Agent(tmp_path, channel, runtime).tick()
+    assert channel.reports[-1]["status"] == "failed"
+    assert "quota" in str(channel.reports[-1])
+    assert runtime.prepared_stopped

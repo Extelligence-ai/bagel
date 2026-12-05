@@ -243,11 +243,26 @@ class BagelRuntime:
             worker.discard_prepared()
             raise
 
+    def check_storage(self) -> None:
+        """Recheck actual occupied bytes after retiring the predecessor cache."""
+        from bagel_mcp.sink.publish.delivery.worker import artifact_bytes
+
+        try:
+            config = json.loads(Path(self.sources).read_text())
+            quota = int(config.get("artifact_quota_bytes", 512 * 1024 * 1024))
+            if quota < 1 or artifact_bytes(Path(self.root)) >= quota:
+                raise RuntimeFailureError("Capture storage quota reached after predecessor stop.")
+        except (OSError, ValueError, TypeError) as exc:
+            raise RuntimeFailureError(
+                "Capture storage could not be checked before activation."
+            ) from exc
+
     def activate(self, prepared: Worker) -> None:
         """Activate the prepared worker and preserve a recoverable previous release."""
         old_job = self.worker.job if self.worker else None
         self.stop()
         try:
+            self.check_storage()
             prepared.activate()
             self.worker = prepared
         except Exception:
@@ -256,6 +271,7 @@ class BagelRuntime:
                 previous = None
                 try:
                     previous = self.prepare(old_job)
+                    self.check_storage()
                     previous.activate()
                     self.worker = previous
                 except Exception:

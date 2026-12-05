@@ -301,7 +301,7 @@ class Agent:
             # the working pipeline. Never activate a now-superseded target.
             latest = self.channel.request("GET", "next")
             if not latest["job"] or latest["job"]["target_id"] != job["target_id"]:
-                prepared.stop()
+                prepared.discard_prepared()
                 return
             if (
                 timestamp(job["expires_at"]) <= timestamp(latest["server_time"])
@@ -317,13 +317,13 @@ class Agent:
             self.observe(job, "active")
         except (ValueError, RuntimeFailureError) as exc:
             if prepared:
-                prepared.stop()
+                prepared.discard_prepared()
             self.state["failed_target"] = job["target_id"]
             self.save()
             self.observe(job, "failed", str(exc))
         except Exception:
             if prepared:
-                prepared.stop()
+                prepared.discard_prepared()
             raise
 
 
