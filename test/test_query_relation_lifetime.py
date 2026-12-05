@@ -6,6 +6,7 @@ many record batches counted 14,336 of 1,500,000 matching rows.
 """
 
 import gc
+import pathlib
 
 import duckdb
 import pytest
@@ -24,10 +25,10 @@ def parquet_files(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
     for i in range(FILES):
         out = folder / f"f{i}.parquet"
         duckdb.sql(
-            f"COPY (SELECT range::DOUBLE + {i * ROWS_PER_FILE} AS ts, "
+            f"SELECT range::DOUBLE + {i * ROWS_PER_FILE} AS ts, "
             "CASE WHEN range % 2 = 0 THEN 'b' ELSE 'k' END AS fruit "
-            f"FROM range({ROWS_PER_FILE})) TO '{out}' (FORMAT parquet)"
-        )
+            f"FROM range({ROWS_PER_FILE})"
+        ).write_parquet(str(out))
         paths.append(str(out))
     return paths
 
@@ -67,3 +68,14 @@ def test_reader_feeds_another_relation_whole(parquet_files: list[str]) -> None:
     del sandboxed
     gc.collect()
     assert copied.aggregate("count(*)").fetchone() == (FILES * ROWS_PER_FILE,)
+
+
+def test_reader_feeds_a_file_write_whole(parquet_files: list[str], tmp_path: pathlib.Path) -> None:
+    """topic_sql's path: sandboxed result -> reader -> ordinary connection -> to_parquet."""
+    sandboxed = query.sql(_source(parquet_files), "data", "SELECT ts FROM data")
+    out = tmp_path / "result.parquet"
+    query.from_arrow(query.reader(sandboxed)).to_parquet(str(out))
+    del sandboxed
+    gc.collect()
+    written = duckdb.sql("SELECT count(*) FROM read_parquet($p)", params={"p": str(out)})
+    assert written.fetchone() == (FILES * ROWS_PER_FILE,)
