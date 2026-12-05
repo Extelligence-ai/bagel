@@ -121,9 +121,11 @@ production install/recovery path remain open.
   the ring's sample and byte caps up to twice their configured value. Past
   that the oldest go anyway, so memory stays bounded even if source time
   stalls. A single sample larger than twice the byte cap is never buffered.
-  Whenever the caps drop a sample inside an event's window (including
-  pre-window samples dropped before the edge occurred), the event reports
-  `window_truncated: true`.
+  When the caps drop a sample inside a pending event's window, that event
+  reports `window_truncated: true`. Samples dropped before the edge occurred
+  are tracked only by the newest dropped timestamp, so a pre-window loss is
+  flagged only while no later drop has happened; an event without the flag
+  can still miss pre-window samples.
 - **Selftest versus a resuming live service.** The selftest refuses to start
   while a live session is connected, watches for one throughout the run, and
   checks the watch immediately before publishing its fixture schema. A live

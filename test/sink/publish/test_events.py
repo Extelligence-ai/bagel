@@ -787,6 +787,43 @@ class TestRingCapProtectsPendingCaptures:
             (10.0, [10.0], True)
         ]
 
+    def test_rate_limited_truncated_edges_leave_no_marks_behind(self) -> None:
+        """Round-5 review (leak repro): an edge marked truncated and then
+        suppressed by the rate limit used to keep its mark forever. Marks are
+        positional with the trigger's pending edges, so none outlive them."""
+        rule = _rule(post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"imu": IMU_STRUCT},
+            max_per_minute=1,
+            ring_max_samples=5,
+            ring_max_bytes=10_000_000,
+        )
+        for i in range(2000):  # flapping predicate, windows always over the 2x cap
+            engine.offer("imu", i * 0.01, {"accel_x": -20.0 if i % 2 else 0.0})
+        state = engine._states[rule.name]
+        assert engine.counters()["suppressed"] > 0
+        assert len(state.pending_truncated) == len(state.trigger.pending) <= 300
+
+    def test_pending_edges_with_the_same_timestamp_keep_separate_marks(self) -> None:
+        """Round-5 review: two pending edges at clamped t=10 must each report
+        their own truncation, not share one mark."""
+        rule = _rule(topic="blob", predicate="blob['accel_x'] < -10", post_seconds=2.0)
+        engine = events.EventEngine(
+            [rule],
+            {"blob": BLOB_STRUCT},
+            max_per_minute=100,
+            ring_max_samples=1000,
+            ring_max_bytes=1000,
+        )
+        engine.offer("blob", 10.0, {"accel_x": -20.0, "note": ""})  # edge 1 @10
+        engine.offer("blob", 9.0, {"accel_x": 0.0, "note": ""})  # clamped to 10
+        engine.offer("blob", 9.5, {"accel_x": -20.0, "note": ""})  # edge 2 @10 (clamped)
+        assert engine._states[rule.name].trigger.pending == (10.0, 10.0)
+        engine.offer("blob", 11.0, {"accel_x": 0.0, "note": "x" * 3000})  # dropped, in both
+        out = engine.offer("blob", 13.0, {"accel_x": 0.0, "note": "x" * 3000})
+        assert [(f.t_event, f.truncated) for f in out] == [(10.0, True), (10.0, True)]
+
     def test_untruncated_capture_has_no_truncated_key(self) -> None:
         rule = _rule(post_seconds=2.0)
         engine = _engine([rule])
@@ -1347,6 +1384,56 @@ class TestEmitterStopAndFailures:
         delivered = [(p["t_start"], p["summary"].get("suppressed")) for _, p in _events_lane(spool)]
         assert delivered == [(1.0, None), (2.0, None), (63.0, 1)]
         assert emitter._engine.suppressed_pending("hard_decel") == 0
+
+    def test_large_batch_at_shutdown_is_spooled_not_dropped(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Round-5 review: the held-queue cap applies after a batch had its
+        chance to append, so a healthy spool takes a batch larger than it."""
+        monkeypatch.setattr(events, "MAX_UNSPOOLED_FIRINGS", 2)
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(post_seconds=100.0)])
+        for i in range(5):
+            emitter._emit_batch(emitter._engine.offer("imu", i * 2.0, {"accel_x": -12.0}))
+            emitter._emit_batch(emitter._engine.offer("imu", i * 2.0 + 1, {"accel_x": 0.0}))
+        assert _events_lane(spool) == []  # all five still waiting on their post window
+        emitter._final_flush()  # one batch of five
+        assert [p["t_start"] for _, p in _events_lane(spool)] == [0.0, 2.0, 4.0, 6.0, 8.0]
+
+    def test_artifact_evicted_by_a_sibling_in_the_same_batch_is_reported(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Round-5 review: when a batch's second MCAP evicts the first before
+        its envelope is appended, the first reports artifact_error."""
+        probe = ArtifactStore(tmp_path / "probe", max_bytes=10 * 1024 * 1024)
+        one = probe.store("p", "e", "imu", IMU_STRUCT, [(1.0, {"accel_x": -12.0})]).stat().st_size
+        store = ArtifactStore(tmp_path / "artifacts", max_bytes=int(one * 1.5))
+        emitter, _queue, spool = _emitter(
+            tmp_path, [_rule(artifact="mcap", post_seconds=5.0)], artifact_store=store
+        )
+        engine = emitter._engine
+        for t, accel in [(1.0, -12.0), (2.0, 0.0), (3.0, -12.0), (4.0, 0.0)]:
+            emitter._emit_batch(engine.offer("imu", t, {"accel_x": accel}))
+        emitter._emit_batch(engine.offer("imu", 20.0, {"accel_x": 0.0}))  # releases both
+        first, second = (p for _, p in _events_lane(spool))
+        assert "artifact" not in first
+        assert first["summary"]["artifact_error"] == (
+            "artifact evicted before the event was delivered"
+        )
+        assert second["artifact"]["kind"] == "mcap"
+
+    def test_every_stalled_event_in_a_batch_counts_as_a_spool_failure(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Round-5 review (P3): a batch of three that stalls on a failing spool
+        counts three, not just the head."""
+        emitter, _queue, spool = _emitter(tmp_path, [_rule(post_seconds=5.0)])
+        spool.append_next = lambda lane, build: (_ for _ in ()).throw(SpoolFullError("full"))
+        engine = emitter._engine
+        for t, accel in [(1.0, -12.0), (2.0, 0.0), (3.0, -12.0), (4.0, 0.0), (5.0, -12.0)]:
+            emitter._emit_batch(engine.offer("imu", t, {"accel_x": accel}))
+        emitter._emit_batch(engine.offer("imu", 20.0, {"accel_x": 0.0}))  # releases three
+        assert len(emitter._unspooled) == 3
+        assert emitter.status_counters()["spool_failures"] == 3
 
     def test_final_flush_hands_counts_back_to_the_engine(self, tmp_path: pathlib.Path) -> None:
         """Round-4 review (P3): events still held at stop are discarded one

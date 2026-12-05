@@ -148,7 +148,14 @@ class _UnspooledFiring:
 class _RuleState:
     """Per-rule mutable state: the trigger, the suppression clock, and counters."""
 
-    __slots__ = ("claimed", "fired_at", "predicate_errors", "suppressed_since_last", "trigger")
+    __slots__ = (
+        "claimed",
+        "fired_at",
+        "pending_truncated",
+        "predicate_errors",
+        "suppressed_since_last",
+        "trigger",
+    )
 
     def __init__(self, rule: EventRule) -> None:
         self.trigger = live.LiveEventTrigger(
@@ -159,6 +166,10 @@ class _RuleState:
         # Part of suppressed_since_last already carried by a released, not yet
         # acknowledged Firing: each suppressed edge belongs to exactly one.
         self.claimed = 0
+        # One flag per edge in `trigger.pending`, same order: whether the size
+        # caps dropped a sample from that edge's window. Positional, so two
+        # pending edges with the same timestamp keep separate marks.
+        self.pending_truncated: deque[bool] = deque()
         self.predicate_errors = 0
 
 
@@ -211,8 +222,6 @@ class EventEngine:
         # Newest timestamp the size caps evicted per topic: a released window
         # reaching back over it is reported as truncated.
         self._size_evicted_max_t: dict[str, float] = {}
-        # Pending edges (by rule name) whose window lost a sample to the caps.
-        self._truncated_pending: dict[str, set[float]] = {}
 
     def offer(self, topic: str, t: float, msg: dict) -> list[Firing]:
         """Feed one sample: append to its topic's ring, evaluate each rule on it.
@@ -292,7 +301,13 @@ class EventEngine:
         for rule in self._rules_by_topic[topic]:
             state = self._states[rule.name]
             hit = self._safe_evaluate(rule, state, topic, msg)
-            for t_event in state.trigger.feed(feed_t, hit):
+            before = len(state.trigger.pending)
+            ready = state.trigger.feed(feed_t, hit)
+            # feed() appends any new edge, then releases from the front.
+            added = len(state.trigger.pending) + len(ready) - before
+            state.pending_truncated.extend([False] * added)
+            flags = [state.pending_truncated.popleft() for _ in ready]
+            for t_event, marked in zip(ready, flags, strict=True):
                 # The sample that RELEASES a pending event -- the first one
                 # `feed()` sees at or after `t_event + post_seconds` -- can
                 # arrive well after that boundary on a sparse/irregular
@@ -301,7 +316,9 @@ class EventEngine:
                 # timestamp -- else the reported duration and captured
                 # window both silently balloon to whenever the confirming
                 # sample happened to arrive.
-                firing = self._release(rule, state, t_event, t_event + rule.post_seconds)
+                firing = self._release(
+                    rule, state, t_event, t_event + rule.post_seconds, marked=marked
+                )
                 if firing is not None:
                     firings.append(firing)
         self._prune_ring(topic, t)
@@ -324,11 +341,13 @@ class EventEngine:
         state = self._states[rule.name]
         last_seen = self._last_seen_t.get(rule.topic)
         firings: list[Firing] = []
-        for t_event in state.trigger.flush():
+        flags = list(state.pending_truncated)
+        state.pending_truncated.clear()
+        for t_event, marked in zip(state.trigger.flush(), flags, strict=True):
             t_end = t_event + rule.post_seconds
             if last_seen is not None:
                 t_end = max(t_event, min(t_end, last_seen))
-            firing = self._release(rule, state, t_event, t_end)
+            firing = self._release(rule, state, t_event, t_end, marked=marked)
             if firing is not None:
                 firings.append(firing)
         return firings
@@ -360,8 +379,6 @@ class EventEngine:
         self._rings[topic].clear()
         self._ring_bytes[topic] = 0
         self._size_evicted_max_t.pop(topic, None)
-        for rule in self._rules_by_topic[topic]:
-            self._truncated_pending.pop(rule.name, None)
         del self._last_seen_t[topic]
         return firings
 
@@ -439,9 +456,10 @@ class EventEngine:
         previous = self._size_evicted_max_t.get(topic)
         self._size_evicted_max_t[topic] = t if previous is None else max(previous, t)
         for rule in self._rules_by_topic[topic]:
-            for t_event in self._states[rule.name].trigger.pending:
+            state = self._states[rule.name]
+            for i, t_event in enumerate(state.trigger.pending):
                 if t_event - rule.pre_seconds <= t <= t_event + rule.post_seconds:
-                    self._truncated_pending.setdefault(rule.name, set()).add(t_event)
+                    state.pending_truncated[i] = True
 
     def _safe_evaluate(self, rule: EventRule, state: _RuleState, topic: str, msg: dict) -> bool:
         struct = self._structs[topic]
@@ -458,8 +476,15 @@ class EventEngine:
             return False
 
     def _release(
-        self, rule: EventRule, state: _RuleState, t_event: float, t_end: float
+        self,
+        rule: EventRule,
+        state: _RuleState,
+        t_event: float,
+        t_end: float,
+        *,
+        marked: bool = False,
     ) -> Firing | None:
+        """Gate, claim and slice one ready edge. `marked`: the caps cut its window."""
         if not self._gate(state, t_event):
             return None
         self._fired += 1
@@ -476,9 +501,7 @@ class EventEngine:
         window = self._window_slice(rule, t_event, t_end)
         start = t_event - rule.pre_seconds
         evicted = self._size_evicted_max_t.get(rule.topic)
-        marked = self._truncated_pending.get(rule.name, set())
-        truncated = (evicted is not None and start <= evicted <= t_end) or t_event in marked
-        marked.discard(t_event)
+        truncated = marked or (evicted is not None and start <= evicted <= t_end)
         return Firing(
             rule=rule,
             t_event=t_event,
@@ -698,6 +721,16 @@ class EventEmitter(threading.Thread):
         for firing in firings:
             self._hold(firing)
         self._retry_unspooled()
+        # The held-queue cap applies only after the batch had its chance to
+        # append: a healthy spool takes any batch, however large.
+        while len(self._unspooled) > MAX_UNSPOOLED_FIRINGS:
+            dropped = self._unspooled.popleft()
+            self._discard(dropped)
+            logger.error(
+                "events[%s]: dropping an unspooled event after %d pending append retries",
+                dropped.firing.rule.name,
+                MAX_UNSPOOLED_FIRINGS,
+            )
 
     def _hold(self, firing: Firing) -> None:
         """Store the artifact (if any) and queue the Firing for the events lane.
@@ -742,14 +775,6 @@ class EventEmitter(threading.Thread):
             held.failed = True
             self._spool_failures += 1
         self._unspooled.append(held)
-        if len(self._unspooled) > MAX_UNSPOOLED_FIRINGS:
-            dropped = self._unspooled.popleft()
-            self._discard(dropped)
-            logger.error(
-                "events[%s]: dropping an unspooled event after %d pending append retries",
-                dropped.firing.rule.name,
-                MAX_UNSPOOLED_FIRINGS,
-            )
 
     def _retry_unspooled(self) -> None:
         """Append held Firings to the events lane, oldest first, until one fails.
@@ -795,7 +820,13 @@ class EventEmitter(threading.Thread):
                 count_failure=not item.failed,
             )
             if not success and isinstance(self._last_append_error, SpoolError | OSError):
-                item.failed = True
+                # Everything still held is stalled behind this append; each
+                # stalled event counts once.
+                for stalled in self._unspooled:
+                    if not stalled.failed:
+                        if stalled is not item:
+                            self._spool_failures += 1
+                        stalled.failed = True
                 return
             self._unspooled.popleft()
             if success:
