@@ -27,6 +27,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -55,9 +57,9 @@ MAX_BODY_BYTES = 32 * 1024 - 512  # the gateway refuses bodies over 32 KiB (413)
 MAX_DEADLINE_SECONDS = 30.0
 TRANSPORT_TIMEOUT = 10.0
 EVAL_MEMORY_LIMIT = "512MB"  # per evaluation; DuckDB spills or fails rather than growing
-POST_MARGIN_SECONDS = 1.0
+POST_MARGIN_SECONDS = 1.0  # evaluation stops this long before the deadline to post
 INTERRUPT_GRACE_SECONDS = 0.5  # keep re-interrupting a timed-out evaluation this long
-INTERRUPT_REPEAT_SECONDS = 0.02  # evaluation stops this long before the deadline to post
+INTERRUPT_REPEAT_SECONDS = 0.02  # pause between those interrupts
 SOURCE_COLUMN = "__bagel_edge_source__"
 
 
@@ -179,7 +181,7 @@ def _iso(epoch: float | None) -> str | None:
     return None if epoch is None else datetime.fromtimestamp(float(epoch), timezone.utc).isoformat()
 
 
-def evaluate(
+def evaluate(  # noqa: PLR0911 -- one return per honest answer status
     request: Json, root: Path | str, queries: Json, cancel: threading.Event | None = None
 ) -> Json:
     """Answer one validated request from local recordings. Never raises."""
@@ -194,6 +196,12 @@ def evaluate(
         if entry is None:
             return _answer(
                 request, "unsupported", errors=[f"{subject['name']} is not indexed on this robot"]
+            )
+        if _COLUMNS_CALL.search(entry["where"]):
+            return _answer(
+                request,
+                "error",
+                errors=["where must name its columns directly; COLUMNS() is not supported"],
             )
         since, until = _parse(window.get("since")), _parse(window.get("until"))
         root = Path(root).resolve()
@@ -214,6 +222,9 @@ def evaluate(
 
 
 _GLOB_CHARS = re.compile(r"([\[\]*?])")
+# Only columns named in `where` are projected, so a COLUMNS() selector would see
+# a narrowed set (or miss the column entirely): refuse it instead of answering wrong.
+_COLUMNS_CALL = re.compile(r"\bcolumns\s*\(", re.IGNORECASE)
 _IDENT_TOKEN = re.compile(r'"((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_]*)')
 
 
@@ -260,9 +271,17 @@ class Scan:
 
     def __init__(self, files: list[Path], entry: Json) -> None:
         """Resolve the projection once from the files' combined schema."""
+        self._alias_dir: Path | None = None
+        try:
+            self._prepare(files, entry)
+        except BaseException:
+            self.close()
+            raise
+
+    def _prepare(self, files: list[Path], entry: Json) -> None:
         from bagel_mcp import query as q
 
-        listing = _sql_list([_literal_path(p) for p in files])
+        listing = _sql_list([_literal_path(self._readable(p, i)) for i, p in enumerate(files)])
         reader = "read_parquet" if all(p.suffix == ".parquet" for p in files) else "read_csv"
         connection = q.connection()
         columns = list(
@@ -281,6 +300,28 @@ class Scan:
             f"SELECT * FROM {reader}({listing}, union_by_name=true, "  # noqa: S608
             f"filename='{self.source_column}')"
         )
+
+    def _readable(self, path: Path, index: int) -> Path:
+        """Return a path DuckDB can open literally.
+
+        DuckDB's glob treats a backslash as a separator/escape, and no escaping
+        makes a name with a backslash and a glob character readable. Such a file is read through
+        a safe-named symlink in a private temporary directory; window sources
+        still resolve to the real file.
+        """
+        if "\\" not in str(path):
+            return path
+        if self._alias_dir is None:
+            self._alias_dir = Path(tempfile.mkdtemp(prefix="bagel-edge-query-"))
+        alias = self._alias_dir / f"f{index}{path.suffix}"
+        alias.symlink_to(path)
+        return alias
+
+    def close(self) -> None:
+        """Remove the private alias directory, if one was needed."""
+        if self._alias_dir is not None:
+            shutil.rmtree(self._alias_dir, ignore_errors=True)
+            self._alias_dir = None
 
     def relation(
         self, columns: list[str] | None = None, *, source: bool = False
@@ -319,8 +360,6 @@ def _count(  # noqa: PLR0913
     complete: bool,
     cancel: threading.Event | None = None,
 ) -> Json:
-    from bagel_mcp import query as q
-
     field = f'"{entry["time_field"]}"'
     bounds = []
     if since is not None:
@@ -334,15 +373,52 @@ def _count(  # noqa: PLR0913
     span_sql = f"SELECT CAST(min({field}) AS DOUBLE), CAST(max({field}) AS DOUBLE) FROM data"  # noqa: S608
     count_sql = f"SELECT count(*) FROM data WHERE {match}"  # noqa: S608
     scan = Scan(files, entry)
+    try:
+        return _count_scan(
+            request,
+            query,
+            entry,
+            files,
+            root,
+            until,
+            complete,
+            cancel,
+            scan,
+            field,
+            match,
+            span_sql,
+            count_sql,
+        )
+    finally:
+        scan.close()
+
+
+def _count_scan(  # noqa: PLR0913
+    request: Json,
+    query: Json,
+    entry: Json,
+    files: list[Path],
+    root: Path,
+    until: datetime | None,
+    complete: bool,
+    cancel: threading.Event | None,
+    scan: Scan,
+    field: str,
+    match: str,
+    span_sql: str,
+    count_sql: str,
+) -> Json:
+    from bagel_mcp import query as q
+
     source_column = scan.source_column
     # Hold each source relation until its result is fetched: a garbage-collected
     # relation silently truncates the stream feeding the sandbox (wrong counts).
-    _check(cancel)
-    # Each relation is held until fetched: a collected relation truncates the stream.
+    # The cancel flag is checked right before each statement starts.
     source = scan.relation([scan.time_column])
-    span = q.sql(source, "data", span_sql).fetchone()
     _check(cancel)
+    span = q.sql(source, "data", span_sql).fetchone()
     source = scan.relation(scan.filter_columns)
+    _check(cancel)
     count = q.sql(source, "data", count_sql).fetchone()[0]
     coverage = {
         "from": _iso(span[0]),
@@ -360,8 +436,8 @@ def _count(  # noqa: PLR0913
             f'SELECT {field}, "{source_column}"{evidence} FROM data '  # noqa: S608
             f"WHERE {match} AND {field} IS NOT NULL ORDER BY 1 LIMIT {limit}"
         )
-        _check(cancel)
         source = scan.relation(source=True)
+        _check(cancel)
         rows = q.sql(source, "data", rows_sql).fetchall()
         for ts, filename, ev in rows:
             source = Path(filename).resolve()

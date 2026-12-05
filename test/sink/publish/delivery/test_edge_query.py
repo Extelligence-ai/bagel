@@ -402,40 +402,96 @@ def test_counts_are_exact_over_many_record_batches(tmp_path: Path) -> None:
 
 
 def test_scan_is_lazy_sql_with_an_inline_literal_file_list(tmp_path: Path) -> None:
-    """No bound parameters: a parameterised relation executes and materialises at
-    build time; the inline list keeps the scan lazy (it streams when consumed)."""
+    """No bound parameters, and nothing is read when a relation is built: a file
+    rewritten after `relation()` is seen with its new contents when streamed."""
     path = tmp_path / "rec" / "[a] b.parquet"
     _write(path, f"({T0}, 'blueberry', true)", "timestamp, fruit, success")
     entry = {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}
     scan = edge_query.Scan([path], entry)
     assert "$" not in scan.sql and "[[]a[]] b.parquet" in scan.sql
     assert edge_query._sql_list(["it's"]) == "['it''s']"  # quotes are doubled, never injected
-    first, second = scan.relation(), scan.relation()
-    assert first.aggregate("count(*)").fetchone() == second.aggregate("count(*)").fetchone() == (1,)
+    built = scan.relation()  # an eager relation would capture one row here
+    rows = ", ".join(f"({T0 + i}, 'blueberry', true)" for i in range(3))
+    _write(path, rows, "timestamp, fruit, success")
+    assert built.aggregate("count(*)").fetchone() == (3,)
+
+
+def _evaluate_threads() -> set[int]:
+    import threading
+
+    return {t.ident for t in threading.enumerate() if t.name == "edge-evaluate" and t.ident}
 
 
 def test_cancel_between_statements_when_no_statement_is_running(
     robot: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The budget ends while no DuckDB statement runs (here: a slow file listing);
-    an interrupt alone would be lost and the slow query would then run in full."""
+    """The budget ends in the gap between two statements (here: a slow bind of the
+    count's relation). An interrupt alone is lost there; the cancel flag checked
+    right before the statement stops the slow count from running at all."""
     import threading
     import time as _time
 
     root, sources = robot
     queries = {"slow": {**QUERIES["blueberry_pick"], "where": SLOW_WHERE}}
-    real_glob = Path.glob
+    real_relation = edge_query.Scan.relation
+    calls = []
 
-    def slow_glob(self: Path, pattern: str):  # noqa: ANN202
-        _time.sleep(1.0)
-        return real_glob(self, pattern)
+    def slow_second_bind(self, columns=None, *, source=False):  # noqa: ANN001, ANN202
+        calls.append(columns)
+        if len(calls) == 2:  # after the span ran, before the count starts
+            _time.sleep(1.0)
+        return real_relation(self, columns, source=source)
 
-    monkeypatch.setattr(Path, "glob", slow_glob)
+    monkeypatch.setattr(edge_query.Scan, "relation", slow_second_bind)
+    before = _evaluate_threads()
     started = _time.monotonic()
     body = edge_query.evaluate_bounded(request("slow"), root, queries, budget=0.3)
     assert body["errors"] == ["evaluation timed out"] and _time.monotonic() - started < 1.5
-    _time.sleep(1.5)  # the listing finishes; the cancel flag must stop the slow query
-    assert not any(t.name == "edge-evaluate" for t in threading.enumerate())
+    ours = [t for t in threading.enumerate() if t.ident in _evaluate_threads() - before]
+    for thread in ours:
+        thread.join(3.0)  # the slow count never starts, so this worker ends promptly
+    assert not any(t.is_alive() for t in ours)
+    assert len(calls) == 2  # the count statement was never issued
+
+
+def test_where_with_columns_selector_is_refused_clearly(robot: tuple[Path, Path]) -> None:
+    root, _ = robot
+    queries = {"b": {**QUERIES["blueberry_pick"], "where": "COLUMNS('^fru') = 'blueberry'"}}
+    body = edge_query.evaluate(request("b"), root, queries)
+    assert body["status"] == "error"
+    assert body["errors"] == ["where must name its columns directly; COLUMNS() is not supported"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "it's.parquet",
+        "back\\slash[1].parquet",
+        "b\\[a].parquet",
+        "new\nline.parquet",
+        "x'] -- .parquet",
+    ],
+)
+def test_awkward_file_names_read_exactly_their_own_file(tmp_path: Path, name: str) -> None:
+    import shutil
+
+    base = tmp_path / "base.parquet"
+    _write(base, f"({T0}, 'blueberry', true)", "timestamp, fruit, success")
+    (tmp_path / "rec").mkdir(exist_ok=True)
+    shutil.copy(base, tmp_path / "rec" / name)
+    rows = ", ".join(f"({T0 + i}, 'blueberry', true)" for i in range(10))
+    _write(tmp_path / "rec" / "plain.parquet", rows, "timestamp, fruit, success")
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    body = edge_query.evaluate(request("b", aggregation="windows"), tmp_path, queries)
+    assert body["status"] == "answered" and body["count"] == 11
+    assert f"rec/{name}" in {w["source"] for w in body["windows"]}
+    assert not list(Path(tempfile_dir()).glob("bagel-edge-query-*"))  # aliases cleaned up
+
+
+def tempfile_dir() -> str:
+    import tempfile
+
+    return tempfile.gettempdir()
 
 
 def test_no_budget_left_means_no_evaluation(robot: tuple[Path, Path]) -> None:
