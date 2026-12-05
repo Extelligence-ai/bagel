@@ -28,7 +28,7 @@ from bagel_mcp.sink.publish.spool import Spool
 
 HEARTBEAT_INTERVAL_S = 30.0
 
-_DISTRIBUTION_NAME = "bagel"
+_DISTRIBUTION_NAME = "bagel-mcp"
 
 _VERSION_LINE_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
 

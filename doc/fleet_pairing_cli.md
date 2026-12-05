@@ -15,8 +15,34 @@ service before confirming the pairing. The CLI refuses an already enrolled
 controller; replacement remains an explicit fleet operation. Do not copy codes,
 private keys, or pending request files into shared logs or reports.
 
-This port includes the CLI only. It does not register `/fleet/connect` or any
-browser pairing routes. A fleet service that offers both a browser setup link
-and an advanced terminal command must use the terminal option with this build.
-The browser link requires a separately supported browser-setup build; changing
-its module name cannot supply those missing HTTP routes.
+## Browser setup
+
+An installer can enable the local browser flow with
+`FLEET_PAIRING_UI_ENABLED=true` and the trusted `FLEET_ENROLL_URL`. Publish the
+server port on loopback only, for example `127.0.0.1:8000:8000` in Docker. Do not
+expose this unauthenticated local setup service on a network interface.
+
+The fleet portal opens `/fleet/connect#code=PAIRING_CODE` on that local server.
+The user clicks **Connect this Bagel**, compares the fingerprint on the portal,
+and approves there. Bagel creates the key, polls for approval, installs the
+certificate, and reloads the existing stream configuration, using the same
+durable pending request as the CLI. The page removes the fragment from history,
+keeps no secret in browser storage, and requires an explicit click before
+starting. The start endpoint accepts no service URL from the browser; it always
+uses the installer-configured enrollment service.
+
+Routes (registered only when enabled, and only for `localhost`, `127.0.0.1` or
+`::1` Host headers):
+
+- `GET /fleet/connect`: setup page carrying a per-process CSRF token in
+  `<meta name="bagel-csrf">`.
+- `GET /fleet/connect/status`: public state (`ready`, `connecting`, `retrying`,
+  `awaiting_confirmation`, `connected`, `enrolled`, `paused`, `error`), the fleet
+  service hostname, the public-key fingerprint and, once connected,
+  `streams_reloaded`. Never the pairing token or private key.
+- `POST /fleet/connect/start`: same-origin JSON `{"code": ...}` or
+  `{"resume": true}` with the `X-Bagel-CSRF` header.
+
+The worker keeps going when the tab closes, and a pending attempt resumes on
+server restart. An already enrolled controller cannot be overwritten. Remote
+claiming is not implemented.
