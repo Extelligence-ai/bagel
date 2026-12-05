@@ -840,8 +840,8 @@ class TestPendingMarks:
         marks.add(10.0, 2)  # two edges at the same timestamp
         marks.add(20.0, 1)
         marks.add(30.0, 1)
-        marks.mark(19.0, 21.0)
-        marks.mark(9.0, 11.0)
+        marks.mark(20.0, 1.0, 1.0)  # windows [t_event - 1, t_event + 1]
+        marks.mark(10.0, 1.0, 1.0)
         assert len(marks) == 4
         assert marks.take(2) == [True, True]
         assert marks.take(2) == [True, False]
@@ -849,20 +849,69 @@ class TestPendingMarks:
 
     def test_stalled_clock_marking_is_not_quadratic(self) -> None:
         """Round-6 review: with every pending edge at one stalled timestamp,
-        each eviction used to walk all of them."""
+        each eviction used to walk all of them. Count the key evaluations the
+        bisections make instead of timing: logarithmic per mark, not linear."""
+        calls = {"n": 0}
+        real_bisect_left, real_bisect_right = events.bisect.bisect_left, events.bisect.bisect_right
+
+        def counting(real):  # noqa: ANN001, ANN202 -- test shim
+            def wrapped(a, x, lo=0, hi=None, *, key=None):  # noqa: ANN001, ANN202
+                def counted_key(e):  # noqa: ANN001, ANN202
+                    calls["n"] += 1
+                    return key(e) if key is not None else e
+
+                return real(a, x, lo, len(a) if hi is None else hi, key=counted_key)
+
+            return wrapped
+
         marks = events._PendingMarks()
-        start = time.perf_counter()
-        for _ in range(50_000):
-            marks.add(10.0, 1)
-            marks.mark(8.0, 12.0)
-        assert marks.take(50_000) == [True] * 50_000
-        assert time.perf_counter() - start < 2.0
+        n = 20_000
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(events.bisect, "bisect_left", counting(real_bisect_left))
+            mp.setattr(events.bisect, "bisect_right", counting(real_bisect_right))
+            for _ in range(n):
+                marks.add(10.0, 1)
+                marks.mark(10.0, 2.0, 2.0)
+        assert marks.take(n) == [True] * n
+        # ~3 bisections of <= log2(n)+1 steps each per mark; linear would be ~n^2.
+        assert calls["n"] < n * 3 * 20
+
+    def test_boundary_sample_is_marked_exactly_as_the_window_slices_it(self) -> None:
+        """Round-7 review: 64.23 - 0.9 rounds to 63.330000000000005, so the
+        capture excludes a sample at 63.33; the mark must agree (the old
+        bound t + pre = 64.23 included it)."""
+        marks = events._PendingMarks()
+        marks.add(64.23, 1)
+        marks.mark(63.33, 0.9, 0.0)
+        assert 64.23 - 0.9 > 63.33  # the slice leaves this sample out
+        assert marks.take(1) == [False]
+
+        marks = events._PendingMarks()
+        marks.add(64.23, 1)
+        marks.mark(64.23 - 0.9, 0.9, 0.0)  # exactly the window start: kept and marked
+        assert marks.take(1) == [True]
+
+    def test_marks_match_the_window_test_on_random_floats(self) -> None:
+        import random
+
+        rng = random.Random(7)  # noqa: S311 -- deterministic test data
+        for _ in range(500):
+            pre, post = round(rng.uniform(0, 5), 1), round(rng.uniform(0, 5), 1)
+            times = sorted(round(rng.uniform(0, 100), 2) for _ in range(20))
+            marks = events._PendingMarks()
+            for t_event in times:
+                marks.add(t_event, 1)
+            dropped = [round(rng.uniform(0, 100), 2) for _ in range(5)]
+            for t in dropped:
+                marks.mark(t, pre, post)
+            expected = [any(te - pre <= t <= te + post for t in dropped) for te in times]
+            assert marks.take(len(times)) == expected
 
     def test_compaction_keeps_ids_aligned(self) -> None:
         marks = events._PendingMarks()
         for i in range(300):
             marks.add(float(i), 1)
-        marks.mark(250.0, 250.0)
+        marks.mark(250.0, 0.0, 0.0)
         assert marks.take(200) == [False] * 200  # compacts the mirror list
         assert marks.take(100) == [False] * 50 + [True] + [False] * 49
 

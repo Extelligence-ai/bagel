@@ -161,13 +161,14 @@ class _PendingMarks:
     pending edges with the same timestamp keep separate marks.
     """
 
-    __slots__ = ("_base", "_head", "_intervals", "_times")
+    __slots__ = ("_base", "_head", "_intervals", "_iv_head", "_times")
 
     def __init__(self, times: list[float] | None = None) -> None:
         self._times: list[float] = list(times or [])
         self._head = 0  # index in _times of the oldest pending edge
         self._base = 0  # edge id of _times[0]
         self._intervals: list[list[int]] = []  # sorted, disjoint [first, last] ids
+        self._iv_head = 0  # index of the first interval still covering a pending edge
 
     def __len__(self) -> int:
         return len(self._times) - self._head
@@ -176,16 +177,24 @@ class _PendingMarks:
         """Record `count` new pending edges at `t_event`."""
         self._times.extend([t_event] * count)
 
-    def mark(self, earliest: float, latest: float) -> None:
-        """Mark every pending edge with `earliest <= t_event <= latest`."""
-        lo = bisect.bisect_left(self._times, earliest, self._head)
-        hi = bisect.bisect_right(self._times, latest, self._head) - 1
+    def mark(self, t: float, pre_seconds: float, post_seconds: float) -> None:
+        """Mark every pending edge whose window holds `t`.
+
+        Uses exactly the window test the capture uses --
+        `t_event - pre_seconds <= t <= t_event + post_seconds` -- as the
+        bisection key (both sides are monotone in `t_event`), so float
+        rounding cannot mark a sample the window slice leaves out, or skip
+        one it keeps.
+        """
+        times = self._times
+        lo = bisect.bisect_left(times, t, self._head, key=lambda e: e + post_seconds)
+        hi = bisect.bisect_right(times, t, self._head, key=lambda e: e - pre_seconds) - 1
         if lo > hi:
             return
         new = [lo + self._base, hi + self._base]
         intervals = self._intervals
-        i = bisect.bisect_left(intervals, new[0], key=lambda iv: iv[0])
-        if i > 0 and intervals[i - 1][1] >= new[0] - 1:
+        i = bisect.bisect_left(intervals, new[0], self._iv_head, key=lambda iv: iv[0])
+        if i > self._iv_head and intervals[i - 1][1] >= new[0] - 1:
             i -= 1
         j = i
         while j < len(intervals) and intervals[j][0] <= new[1] + 1:
@@ -199,14 +208,17 @@ class _PendingMarks:
         intervals = self._intervals
         for offset in range(count):
             edge = self._base + self._head + offset
-            while intervals and intervals[0][1] < edge:
-                del intervals[0]
-            flags.append(bool(intervals) and intervals[0][0] <= edge)
+            while self._iv_head < len(intervals) and intervals[self._iv_head][1] < edge:
+                self._iv_head += 1
+            flags.append(self._iv_head < len(intervals) and intervals[self._iv_head][0] <= edge)
         self._head += count
         if self._head > _MARKS_COMPACT_AFTER and 2 * self._head > len(self._times):
             del self._times[: self._head]
             self._base += self._head
             self._head = 0
+        if self._iv_head > _MARKS_COMPACT_AFTER and 2 * self._iv_head > len(intervals):
+            del intervals[: self._iv_head]
+            self._iv_head = 0
         return flags
 
 
@@ -545,9 +557,7 @@ class EventEngine:
         self._size_evicted_max_t[topic] = t if previous is None else max(previous, t)
         for rule in self._rules_by_topic[topic]:
             # Edges whose window [t_event - pre, t_event + post] contains t.
-            self._states[rule.name].pending_truncated.mark(
-                t - rule.post_seconds, t + rule.pre_seconds
-            )
+            self._states[rule.name].pending_truncated.mark(t, rule.pre_seconds, rule.post_seconds)
 
     def _safe_evaluate(self, rule: EventRule, state: _RuleState, topic: str, msg: dict) -> bool:
         struct = self._structs[topic]
