@@ -195,7 +195,7 @@ def stage(runtime: DockerRuntime, model: dict, target_id: str, image: str) -> st
         runtime.save()  # Persist cleanup ownership before any Docker storage effect.
         # A prior interrupted staging operation owns only this target's seed.
         if runtime.inspect(seed):
-            runtime.run(["rm", seed])
+            raise ValueError("Unexpected existing model staging container.")
         runtime.run(
             [
                 "volume",
@@ -205,11 +205,14 @@ def stage(runtime: DockerRuntime, model: dict, target_id: str, image: str) -> st
                 volume,
             ]
         )
+        runtime.verify_volume_owner(volume)
         runtime.run(
             [
                 "create",
                 "--name",
                 seed,
+                "--label",
+                "bagel.owner=" + contract.digest(runtime.binding),
                 "--network",
                 "none",
                 "--mount",

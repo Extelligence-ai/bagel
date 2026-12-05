@@ -171,6 +171,8 @@ class DockerRuntime:
         """Stage verified artifacts without interrupting the current application."""
         contract.validate_state(pair)
         self.discard_staged()
+        if self.state.get("staged"):
+            raise ValueError("Unverified staging resources require operator reconciliation.")
         inspected = self.pull(pair["software"]["image"])
         check = inspected.get("Config", {}).get("Healthcheck", {}).get("Test", [])
         if not check or check[0] == "NONE":
@@ -211,6 +213,7 @@ class DockerRuntime:
                     volume,
                 ]
             )
+            self.verify_volume_owner(volume)
             self.run(
                 [
                     "create",
@@ -233,6 +236,12 @@ class DockerRuntime:
             self.discard_staged()
             raise
         return volume
+
+    def verify_volume_owner(self, volume: str) -> None:
+        """Refuse a name collision before attaching or writing model storage."""
+        info = json.loads(self.run(["volume", "inspect", volume]))[0]
+        if (info.get("Labels") or {}).get("bagel.owner") != contract.digest(self.binding):
+            raise ValueError("Model volume ownership mismatch.")
 
     @staticmethod
     def copy_model(archive: BinaryIO, seed: str) -> None:
@@ -460,11 +469,18 @@ class DockerRuntime:
             return
         preserved = [self.state.get(key) for key in ("active", "previous")]
         if not any(item and item.get("volume") == staged["volume"] for item in preserved):
-            if self.inspect(staged["seed"]):
+            if not staged["seed"].startswith(self.prefix + "-model-"):
+                return
+            seed = self.inspect(staged["seed"])
+            if seed:
+                labels = seed["Config"].get("Labels") or {}
+                if seed["State"]["Running"] or labels.get("bagel.owner") != contract.digest(
+                    self.binding
+                ):
+                    return
                 self.run(["rm", staged["seed"]])
-            names = self.run(["volume", "ls", "--format", "{{.Name}}"]).decode().splitlines()
-            if staged["volume"] in names:
-                self.run(["volume", "rm", staged["volume"]])
+            if not self._reclaim_retired_volume(staged["volume"], set()):
+                return
         cleaned = {**self.state}
         cleaned.pop("staged")
         atomic(self.path, cleaned)

@@ -166,26 +166,24 @@ def test_lzma_zip_is_rejected_before_decompression() -> None:
 def test_staging_recovery_removes_abandoned_volume_but_preserves_running_models(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from test.sink.publish.applications.test_application_runtime import Engine, runtime
+    from bagel_mcp.sink.publish.applications import contract
+    from test.sink.publish.applications.test_application_runtime import BINDING, Engine, runtime
 
-    app = runtime(tmp_path, Engine())
-    commands = []
-
-    def run(args: list[str], **kwargs: object) -> bytes:
-        commands.append(args)
-        return b"orphan\n" if args[:2] == ["volume", "ls"] else b""
-
-    monkeypatch.setattr(app, "run", run)
-    app.state["staged"] = {"volume": "orphan", "seed": "seed"}
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    volume = app.prefix + "-model-orphan"
+    seed = volume + "-seed"
+    engine.volumes[volume] = {"bagel.owner": contract.digest(BINDING)}
+    app.state["staged"] = {"volume": volume, "seed": seed}
     app.save()
     app.recover()
-    assert ["volume", "rm", "orphan"] in commands
+    assert ["volume", "rm", volume] in engine.commands
     assert "staged" not in app.state
-    commands.clear()
-    app.state.update(staged={"volume": "orphan", "seed": "seed"}, active={"volume": "orphan"})
+    engine.commands.clear()
+    app.state.update(staged={"volume": volume, "seed": seed}, active={"volume": volume})
     app.discard_staged()
-    assert ["volume", "rm", "orphan"] not in commands
-    assert app.state["active"]["volume"] == "orphan"
+    assert ["volume", "rm", volume] not in engine.commands
+    assert app.state["active"]["volume"] == volume
 
 
 @pytest.mark.parametrize("field,value", [(10, 65535), (12, 2 * 1024 * 1024)])

@@ -461,3 +461,27 @@ def test_null_container_labels_leave_cleanup_pending_after_commit(tmp_path: Path
     assert app.state["active"] == third
     assert first in app.state["retired"]
     assert first["container"] in engine.containers
+
+
+def test_staging_collision_after_journaling_never_removes_foreign_resources(tmp_path: Path) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    original = app.run
+
+    def collide(args: list[str], timeout: int = 300) -> bytes:
+        if args[:2] == ["volume", "create"]:
+            volume = args[-1]
+            engine.volumes[volume] = {"bagel.owner": "foreign"}
+            engine.containers[volume + "-seed"] = {
+                "Config": {"Labels": {"bagel.owner": "foreign"}},
+                "State": {"Running": False},
+            }
+            raise RuntimeError("concurrent resource collision")
+        return original(args, timeout)
+
+    app.run = collide
+    with pytest.raises(RuntimeError):
+        app._stage_oci({"uri": "oci://" + IMAGE, "sha256": "b" * 64}, "collision")
+    assert engine.volumes and engine.containers
+    assert "staged" in app.state
+    assert not any(cmd[0] == "rm" or cmd[:2] == ["volume", "rm"] for cmd in engine.commands)
