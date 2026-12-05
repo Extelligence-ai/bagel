@@ -413,3 +413,56 @@ def test_metadata_write_failure_keeps_local_output_and_quarantines_upload(
     assert task.quarantined == 1
     assert path.read_bytes() == b"local output"
     send.assert_not_called()
+
+
+def test_failed_restamp_never_reuses_old_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "clip"
+    path.write_bytes(b"same bytes")
+    owner = {"tenant_id": "a", "robot_id": "r", "installation_id": "i"}
+    capture_metadata.stamp(path, owner)
+    path.write_bytes(b"same bytes")
+    monkeypatch.setattr(capture_metadata, "_atomic_write", Mock(side_effect=OSError("full")))
+    capture_metadata.stamp_outputs([path], {**owner, "tenant_id": "b"})
+    assert capture_metadata.recorded_owner(path) is None
+
+
+def test_unreadable_file_does_not_abort_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad, good = tmp_path / "bad", tmp_path / "good"
+    good.write_bytes(b"clip")
+    owner = {"tenant_id": "a", "robot_id": "r", "installation_id": "i"}
+    capture_metadata.stamp(good, owner)
+    monkeypatch.setattr(capture_metadata, "current_owner", lambda: owner)
+    task = UploadFilesToFleet(str(tmp_path), "run", "sim")
+    monkeypatch.setattr(task, "_source_files", lambda: [(bad, "bad"), (good, "good")])
+    client = Mock()
+    monkeypatch.setattr("bagel_mcp.pipeline.tasks.upload.fleet.UploadClient", lambda *a: client)
+    task.execute(0, None)
+    assert task.quarantined == 1
+    assert client.upload.call_count == 1
+
+
+def test_missing_local_file_recovers_confirmed_remote_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "releases"
+    release = root / "release"
+    release.mkdir(parents=True)
+    path = release / "clip"
+    path.write_bytes(b"clip")
+    owner = {"tenant_id": "a", "robot_id": "r", "installation_id": "i"}
+    uploads.enqueue(release, path, {"run_id": "run", "origin": "sim"}, owner)
+    path.unlink()
+    monkeypatch.setattr(
+        uploads,
+        "load_identity",
+        lambda _: SimpleNamespace(tenant="a", robot_id="r", installation_id="i"),
+    )
+    request = Mock(side_effect=[{"upload_id": "remote", "confirmed": False}, {"status": "queued"}])
+    monkeypatch.setattr(uploads.UploadClient, "request", request)
+    assert uploads.flush_pending(root, tmp_path / "identity")["uploaded"] == 1
+    assert request.call_args.args == ("confirm", {"upload_id": "remote"})
+    assert len(list(release.glob("uploads/*.confirmed"))) == 1

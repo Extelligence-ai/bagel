@@ -48,7 +48,12 @@ class UploadFilesToFleet(base.UploadFilesTask):
                 )
             ):
                 continue
-            with path.open("rb") as source:
+            try:
+                opened = path.open("rb")
+            except OSError:
+                quarantined += 1
+                continue
+            with opened as source:
                 owner = capture_metadata.recorded_owner(path, source)
                 if owner is None or owner != current:
                     quarantined += 1

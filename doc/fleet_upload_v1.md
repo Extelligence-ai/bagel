@@ -28,3 +28,16 @@ receipts across worker stops and process restarts. Enrollment mismatches retain
 files locally. Successful confirmation renames the receipt to `.confirmed`;
 source artifacts remain under the existing disk quota. Failed receipts rotate
 behind unattempted work. No new credential or customer terminal step is required.
+
+Capture ownership stamps also bind the local file version (device, inode,
+modification and change timestamps). Byte-identical rewrites cannot reuse a prior
+installation stamp when a replacement stamp fails. Previous-format stamps lack
+this version and are conservatively quarantined until reconciled; they are not
+automatically attributed to the current enrollment. Failed stamp writes remove
+the prior stamp before replacement. Unreadable sources are counted as quarantined
+without stopping other files in the batch.
+
+A durable upload receipt whose source file was moved or removed can still request
+server confirmation of an existing immutable object. The server verifies checksum,
+size, metadata and installation ownership; if that verification fails, the local
+receipt is retained for retry and no success is reported.

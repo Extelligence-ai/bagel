@@ -197,7 +197,18 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
                 raise ValueError("Upload artifact escaped its managed release.")
             from bagel_mcp.sink.publish.capture_metadata import fingerprint
 
-            with path.open("rb") as source:
+            try:
+                source = path.open("rb")
+            except FileNotFoundError:
+                # The immutable remote object may exist after a lost PUT/confirm
+                # response. Confirm verifies its checksum, size and ownership.
+                client = UploadClient(directory, record["owner"])
+                grant = client.request("presigned", record["manifest"])
+                client.request("confirm", {"upload_id": grant["upload_id"]})
+                receipt.rename(receipt.with_suffix(".confirmed"))
+                uploaded += 1
+                continue
+            with source:
                 if fingerprint(path, source) != record["manifest"]["sha256"]:
                     quarantined += 1
                     raise ValueError("Capture bytes changed; retained locally.")

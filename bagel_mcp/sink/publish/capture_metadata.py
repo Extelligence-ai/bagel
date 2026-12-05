@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 from typing import BinaryIO
 
@@ -58,18 +59,41 @@ def stamp(path: Path, owner: dict | None) -> None:
     path = Path(path)
     if not path.is_file():
         return
+    record_path = metadata_path(path)
+    # Never leave a previous enrollment stamp valid if replacement fails.
+    record_path.unlink(missing_ok=True)
+    with path.open("rb") as source:
+        record = {
+            "owner": owner,
+            "sha256": fingerprint(path, source),
+            "file_version": file_version(source),
+        }
     _atomic_write(
-        metadata_path(path),
-        json.dumps({"owner": owner, "sha256": fingerprint(path)}).encode(),
+        record_path,
+        json.dumps(record).encode(),
         mode=0o600,
     )
 
 
+def file_version(source: BinaryIO) -> list[int]:
+    """Distinguish byte-identical rewrites when metadata storage is unavailable."""
+    stat = os.fstat(source.fileno())
+    return [stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
 def recorded_owner(path: Path, source: BinaryIO | None = None) -> dict | None:
     """Unstamped, changed or unknown captures remain local for reconciliation."""
+    if source is None:
+        try:
+            with path.open("rb") as opened:
+                return recorded_owner(path, opened)
+        except OSError:
+            return None
     try:
         record = json.loads(metadata_path(path).read_text())
-        if record["sha256"] != fingerprint(path, source):
+        if record.get("file_version") != file_version(source) or record["sha256"] != fingerprint(
+            path, source
+        ):
             return None
         owner = record["owner"]
         if not isinstance(owner, dict) or not all(
