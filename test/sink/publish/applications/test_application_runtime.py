@@ -27,6 +27,11 @@ class Engine:
         self.commands.append(args)
         if args[0] == "info":
             return b"linux/arm64"
+        if args[:2] == ["volume", "create"]:
+            self.volumes[args[-1]] = {
+                "bagel.owner": args[args.index("--label") + 1].split("=", 1)[1]
+            }
+            return args[-1].encode()
         if args[:2] == ["volume", "ls"]:
             return "\n".join(self.volumes).encode()
         if args[:2] == ["volume", "inspect"]:
@@ -48,7 +53,7 @@ class Engine:
             return json.dumps([self.containers[args[2]]]).encode()
         if args[0] == "create":
             name = args[args.index("--name") + 1]
-            sha = next(a.split("=", 1)[1] for a in args if a.startswith("bagel.release="))
+            sha = next((a.split("=", 1)[1] for a in args if a.startswith("bagel.release=")), "")
             self.containers[name] = {
                 "Config": {
                     "Image": args[-1],
@@ -415,3 +420,44 @@ def test_retirement_preserves_unverified_volume_ownership(
     assert item["volume"] in engine.volumes
     assert app.state["retired"] == [item]
     assert not any(cmd[:2] == ["volume", "rm"] for cmd in engine.commands)
+
+
+@pytest.mark.parametrize("failure", ["checksum", "read", "crash"])
+def test_oci_staging_failure_is_reclaimed_without_touching_active(
+    tmp_path: Path, failure: str
+) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    app.activate(app.prepare(PAIR, "active"))
+    active = app.state["active"]
+    model = {"uri": "oci://" + IMAGE, "sha256": "b" * 64}
+
+    def digest(seed: str) -> str:
+        if failure == "read":
+            raise RuntimeError("read failed")
+        if failure == "crash":
+            raise KeyboardInterrupt("power loss")
+        return "wrong"
+
+    app.model_digest = digest
+    with pytest.raises((ValueError, RuntimeError, KeyboardInterrupt)):
+        app._stage_oci(model, "candidate")
+    recovered = runtime(tmp_path, engine)
+    assert recovered.state["active"] == active
+    assert list(engine.containers) == [active["container"]]
+    assert not engine.volumes
+    assert "staged" not in recovered.state
+
+
+def test_null_container_labels_leave_cleanup_pending_after_commit(tmp_path: Path) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    first = app.prepare(PAIR, "first")
+    app.activate(first)
+    app.activate(app.prepare(PAIR, "second"))
+    engine.containers[first["container"]]["Config"]["Labels"] = None
+    third = app.prepare(PAIR, "third")
+    app.activate(third)
+    assert app.state["active"] == third
+    assert first in app.state["retired"]
+    assert first["container"] in engine.containers

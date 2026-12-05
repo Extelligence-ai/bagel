@@ -186,40 +186,53 @@ class DockerRuntime:
                 raise ValueError(
                     "This installer accepts models as OCI images containing /model/model.bin."
                 )
-            image = model["uri"][6:]
-            self.pull(image)
-            volume = self.prefix + "-model-" + contract.digest(model)[:20]
-            seed = volume + "-seed"
-            if not self.inspect(seed):
-                self.run(
-                    [
-                        "volume",
-                        "create",
-                        "--label",
-                        "bagel.owner=" + contract.digest(self.binding),
-                        volume,
-                    ]
-                )
-                self.run(
-                    [
-                        "create",
-                        "--name",
-                        seed,
-                        "--network",
-                        "none",
-                        "--mount",
-                        f"type=volume,src={volume},dst=/model",
-                        image,
-                        "/never-executed",
-                    ]
-                )
-            # Docker cp streams a tar archive. Read the member without extracting
-            # paths or symlinks to the host. Never execute the model image.
+            volume = self._stage_oci(model, target_id)
+        name = self.prefix + "-" + contract.digest(target_id)[:16]
+        return {"container": name, "pair": pair, "volume": volume}
+
+    def _stage_oci(self, model: dict, target_id: str) -> str:
+        """Journal target-specific model staging before creating Docker resources."""
+        image = model["uri"][6:]
+        self.pull(image)
+        volume = self.prefix + "-model-" + contract.digest(target_id)[:20]
+        seed = volume + "-seed"
+        names = self.run(["volume", "ls", "--format", "{{.Name}}"]).decode().splitlines()
+        if volume in names or self.inspect(seed):
+            raise ValueError("Unexpected existing resources for model staging.")
+        self.state["staged"] = {"volume": volume, "seed": seed}
+        self.save()
+        try:
+            self.run(
+                [
+                    "volume",
+                    "create",
+                    "--label",
+                    "bagel.owner=" + contract.digest(self.binding),
+                    volume,
+                ]
+            )
+            self.run(
+                [
+                    "create",
+                    "--name",
+                    seed,
+                    "--label",
+                    "bagel.owner=" + contract.digest(self.binding),
+                    "--network",
+                    "none",
+                    "--mount",
+                    f"type=volume,src={volume},dst=/model",
+                    image,
+                    "/never-executed",
+                ]
+            )
             if self.model_digest(seed) != model["sha256"]:
                 raise ValueError("Model artifact checksum mismatch.")
             self.run(["rm", seed])
-        name = self.prefix + "-" + contract.digest(target_id)[:16]
-        return {"container": name, "pair": pair, "volume": volume}
+        except Exception:
+            self.discard_staged()
+            raise
+        return volume
 
     @staticmethod
     def copy_model(archive: BinaryIO, seed: str) -> None:
@@ -382,9 +395,9 @@ class DockerRuntime:
             try:
                 container = self.inspect(name)
                 if container:
-                    if container["State"]["Running"] or container["Config"].get("Labels", {}).get(
-                        "bagel.owner"
-                    ) != contract.digest(self.binding):
+                    if container["State"]["Running"] or (
+                        container["Config"].get("Labels") or {}
+                    ).get("bagel.owner") != contract.digest(self.binding):
                         continue
                     self.run(["rm", name])  # Never force-remove a running container.
                 if not self._reclaim_retired_volume(volume, keep_volumes):
