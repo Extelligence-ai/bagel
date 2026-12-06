@@ -125,12 +125,12 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
   on real data. After the first touch, idle frames differ from the no-contact
   reference about as much as touches do: markers sit slightly displaced, and the
   outdoor light leaking through the gel changes. Contact enters once and rarely
-  leaves. A development exploration on the 4 dev trials (never on the reported test
-  trials) checked how well the contact score separates labelled touch frames from
-  the rest. Across `k_sigma` 4/8/16 and `open_ksize` 5/15/31, the ROC AUC ranged from
-  0.33 to 0.93, and the idle median sat near the touch 10th percentile at every
-  setting, so no threshold separates them. A temporal-difference cue (mean absolute
-  change between consecutive frames) scored AUC 0.90 to 0.94 on the same trials.
+  leaves. A development exploration on 2 of the 4 dev trials (never on the reported
+  test trials) checked how well the contact score separates labelled touch frames
+  from the rest. Across `k_sigma` 4/8/16 and `open_ksize` 5/15/31, the ROC AUC ranged
+  from 0.33 to 0.93, and the idle and touch score distributions overlapped heavily at
+  every setting, so no threshold separates them cleanly. A temporal-difference cue (mean absolute
+  change between consecutive frames) scored AUC 0.90 and 0.94 on the same two trials.
   That would be a design change (a second, motion-based contact cue, or marker
   tracking), so it is left out here. The defaults were not changed.
 - **Recall/precision on Touch and Go are not evidence of good detection.** Recall
