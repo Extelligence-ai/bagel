@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import time
 from http import HTTPStatus
 from pathlib import Path
@@ -176,11 +177,28 @@ def enqueue(root: Path, path: Path, provenance: dict, owner: dict) -> None:
     )
 
 
+def _pending_receipts(root: Path) -> list[Path]:
+    candidates = []
+    for receipt in root.glob("*/uploads/*.json"):
+        try:
+            candidates.append((receipt.stat().st_mtime, receipt))
+        except FileNotFoundError:
+            continue
+    return [path for _, path in sorted(candidates)]
+
+
+def _rotate_receipt(receipt: Path) -> None:
+    try:
+        os.utime(receipt, None)  # Unlike touch, never recreate a renamed receipt.
+    except FileNotFoundError:
+        pass
+
+
 def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
     """Retry durable capture receipts across worker stops and agent restarts."""
     identity = load_identity(directory)
     uploaded, quarantined = 0, 0
-    for receipt in sorted(root.glob("*/uploads/*.json"), key=lambda p: p.stat().st_mtime)[:limit]:
+    for receipt in _pending_receipts(root)[:limit]:
         try:
             record = json.loads(receipt.read_text())
             installation = getattr(identity, "installation_id", None)
@@ -225,7 +243,7 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
         except Exception as exc:
             # Rotate failed receipts behind work not yet attempted. A poisoned
             # capture or a previous enrollment must not starve later files.
-            receipt.touch()
+            _rotate_receipt(receipt)
             log.warning("Capture upload pending (%s); receipt retained", type(exc).__name__)
 
     if quarantined:

@@ -6,7 +6,7 @@ import logging
 import pathlib
 from collections.abc import Iterator, Mapping
 from enum import Enum
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import Any, ClassVar
 
 import boto3
@@ -24,6 +24,30 @@ from bagel_mcp.source.context import SourceContext
 SECOND = 1
 MINUTE = 60 * SECOND
 HOUR = 60 * MINUTE
+
+
+def _capture_owner() -> tuple[ModuleType | None, dict | None]:
+    if not settings.FLEET_ENABLED:
+        return None, None
+    metadata = None
+    try:
+        from bagel_mcp.sink.publish import capture_metadata
+
+        metadata = capture_metadata
+        return metadata, metadata.current_owner()
+    except Exception:
+        logging.warning("Capture owner unavailable; fleet upload stays quarantined.")
+        return metadata, None
+
+
+def _stamp_capture_outputs(
+    metadata: ModuleType | None, paths: list[pathlib.Path], owner: dict | None
+) -> None:
+    if metadata is not None:
+        try:
+            metadata.stamp_outputs(paths, owner)
+        except Exception:
+            logging.warning("Capture stamp unavailable; outputs retained locally.")
 
 
 class MissingRequiredKeyError(Exception):
@@ -580,13 +604,11 @@ class Pipeline:
                     # A deep copy per task: nested records must not be shared with the
                     # gate or with the next task.
                     task.gate_annotations = MappingProxyType(copy.deepcopy(annotations))
-                    from bagel_mcp.sink.publish import capture_metadata
-
-                    owner = capture_metadata.current_owner()
+                    metadata, owner = _capture_owner()
                     produced = task.execute(asof_seconds, lookback)
                     if produced:
-                        capture_metadata.stamp_outputs(produced, owner)
                         self._produced.extend(produced)
+                        _stamp_capture_outputs(metadata, produced, owner)
                     if task.upload and produced and self.can_upload_artifacts():
                         self._artifacts.extend(produced)
                 self.summary.succeeded += 1

@@ -476,3 +476,96 @@ def test_missing_local_file_recovers_confirmed_remote_capture(
     assert request.call_args_list[1].args == ("confirm", {"upload_id": "remote"})
     assert len(list(release.glob("uploads/*.confirmed"))) == int(receipt_state is True)
     assert len(list(release.glob("uploads/*.json"))) == int(receipt_state is not True)
+
+
+@pytest.mark.parametrize("failure", ["owner", "stamp", "disabled"])
+def test_capture_metadata_failure_preserves_ordinary_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from bagel_mcp.pipeline.base import Pipeline
+    from bagel_mcp.settings import settings
+
+    path = tmp_path / "local-output.mcap"
+    owner = {"tenant_id": "old", "robot_id": "r", "installation_id": "old"}
+    path.write_bytes(b"previous")
+    capture_metadata.stamp(path, owner)
+
+    def fail(*args: object) -> None:
+        raise RuntimeError("metadata unavailable")
+
+    if failure == "disabled":
+        monkeypatch.setattr(settings, "FLEET_ENABLED", False)
+        monkeypatch.setattr(
+            capture_metadata, "current_owner", lambda: pytest.fail("disabled stamp")
+        )
+    else:
+        monkeypatch.setattr(
+            capture_metadata, "current_owner" if failure == "owner" else "stamp_outputs", fail
+        )
+
+    class Capture:
+        upload = False
+
+        def execute(self, *args: object) -> list[Path]:
+            path.write_bytes(b"new local output")
+            return [path]
+
+    pipeline = Pipeline(
+        "local",
+        "site",
+        "robot",
+        str(tmp_path),
+        False,
+        SimpleNamespace(topic="sensor"),
+        [],
+        [(Capture(), None)],
+        False,
+    )
+    pipeline.run_at(1)
+    assert pipeline.summary.succeeded == 1
+    assert path in pipeline._produced
+    assert path.read_bytes() == b"new local output"
+    assert capture_metadata.recorded_owner(path) is None
+
+
+def test_fleet_upload_respects_disabled_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish import FleetDisabledError
+
+    monkeypatch.setattr(settings, "FLEET_ENABLED", False)
+    monkeypatch.setattr(uploads.UploadClient, "upload", lambda *args: pytest.fail("uploaded"))
+    with pytest.raises(FleetDisabledError):
+        UploadFilesToFleet(str(tmp_path), "run", "simulation").execute(0, None)
+
+
+def test_receipt_disappearing_during_scan_is_not_recreated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "releases"
+    receipt = root / "release" / "uploads" / "receipt.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text("{}")
+    monkeypatch.setattr(uploads, "load_identity", lambda _: SimpleNamespace(installation_id="i"))
+    original = Path.read_text
+
+    def renamed(path: Path, *args: object, **kwargs: object) -> str:
+        if path == receipt:
+            path.rename(path.with_suffix(".confirmed"))
+            raise FileNotFoundError("confirmed concurrently")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", renamed)
+    uploads.flush_pending(root, tmp_path)
+    assert not receipt.exists()
+    assert receipt.with_suffix(".confirmed").read_bytes() == b"{}"
+
+
+def test_receipt_disappearing_before_stat_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = tmp_path / "release" / "uploads" / "missing.json"
+    monkeypatch.setattr(uploads, "load_identity", lambda _: SimpleNamespace(installation_id="i"))
+    monkeypatch.setattr(Path, "glob", lambda *args: iter([receipt]))
+    assert uploads.flush_pending(tmp_path, tmp_path) == {"uploaded": 0, "quarantined": 0}
