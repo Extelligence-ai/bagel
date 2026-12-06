@@ -48,6 +48,16 @@ def atomic(path: Path | str, value: object) -> None:
         os.close(directory)
 
 
+def timestamp(value: str) -> datetime:
+    """Parse an aware wire timestamp, including RFC3339 Z on Python 3.10."""
+    if not isinstance(value, str):
+        raise ValueError("Timestamp must be a timezone-aware string.")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("Timestamp must include a timezone.")
+    return parsed
+
+
 class Channel:
     """Authenticated control transport using the existing fleet identity."""
 
@@ -174,6 +184,14 @@ class Agent:
             and self._matches(job)
             and contract.digest(contract.validate(job["spec"])) == job["digest"]
         ):
+            response = self.channel.request("GET", "next")
+            ident = response["identity"]
+            if (
+                (ident["tenant_id"], ident["robot_id"]) != self.channel.current_identity()
+                or ident["installation_id"] != job["installation_id"]
+                or (response.get("job") or {}).get("operation") == "stop"
+            ):
+                return
             self.runtime.restore(job)
 
     def deny(self) -> None:
@@ -246,9 +264,10 @@ class Agent:
                 self.runtime.stop()
             self.observe(job, "stopped")
             return
-        if self.runtime.digest == job["digest"]:
-            if self.state.get("active", {}).get("target_id") != job["target_id"]:
-                self.observe(job, "applying")
+        if (
+            self.runtime.digest == job["digest"]
+            and self.state.get("active", {}).get("target_id") == job["target_id"]
+        ):
             self.state.update(active=job, desired=job, seen_revision=job["revision"])
             self.save()
             self.observe(job, "active")
@@ -265,8 +284,8 @@ class Agent:
         self.save()  # desired journal precedes every effect
         prepared = None
         try:
-            now = datetime.fromisoformat(response["server_time"])
-            expired = datetime.fromisoformat(job["expires_at"]) <= now
+            now = timestamp(response["server_time"])
+            expired = timestamp(job["expires_at"]) <= now
             known_active = self.state.get("active", {}).get("target_id") == job["target_id"]
             if expired and not known_active:
                 self.observe(
@@ -284,11 +303,10 @@ class Agent:
             # the working pipeline. Never activate a now-superseded target.
             latest = self.channel.request("GET", "next")
             if not latest["job"] or latest["job"]["target_id"] != job["target_id"]:
-                prepared.stop()
+                prepared.discard_prepared()
                 return
             if (
-                datetime.fromisoformat(job["expires_at"])
-                <= datetime.fromisoformat(latest["server_time"])
+                timestamp(job["expires_at"]) <= timestamp(latest["server_time"])
                 and not known_active
             ):
                 raise ValueError("Admission deadline expired during preparation.")
@@ -301,14 +319,24 @@ class Agent:
             self.observe(job, "active")
         except (ValueError, RuntimeFailureError) as exc:
             if prepared:
-                prepared.stop()
+                prepared.discard_prepared()
             self.state["failed_target"] = job["target_id"]
             self.save()
             self.observe(job, "failed", str(exc))
         except Exception:
             if prepared:
-                prepared.stop()
+                prepared.discard_prepared()
             raise
+
+
+def reconcile_once(agent: Agent, runtime: BagelRuntime) -> None:
+    """Retry recovery without preventing authoritative stop/replacement polling."""
+    if runtime.digest is None:
+        try:
+            agent.restore()
+        except Exception as exc:
+            log.warning("Capture recovery unavailable: %s", type(exc).__name__)
+    agent.tick()
 
 
 def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and recovery
@@ -372,7 +400,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
             log.warning("Prior capture could not be restored: %s", type(exc).__name__)
         while not stopping:
             try:
-                agent.tick()
+                reconcile_once(agent, runtime)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code == HTTPStatus.FORBIDDEN:
                     agent.deny()

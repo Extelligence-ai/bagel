@@ -62,8 +62,10 @@ jobs:
   # Fleet streaming is opt-in per image (BAGEL_FLEET build arg). Build the
   # opt-out variant of one image per Dockerfile and probe the gate inside the
   # container, so the opt-out path cannot regress silently: the iot image must
-  # keep its MQTT client (the iot extra ships it), while a ros2 image built
-  # without the fleet extra must fail the gate with the typed error.
+  # keep its MQTT client (the iot extra ships it) and still pass the gate, since
+  # every image's upload extra already brings cryptography; a ros2 image built
+  # without the fleet extra has no MQTT client and must fail the gate with the
+  # typed error.
   build-fleet-optout:
     runs-on: ubuntu-latest
     timeout-minutes: 45

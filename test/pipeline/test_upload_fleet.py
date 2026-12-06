@@ -10,7 +10,16 @@ import httpx
 import pytest
 
 from bagel_mcp.pipeline.tasks.upload.fleet import UploadFilesToFleet
-from bagel_mcp.sink.publish import uploads
+from bagel_mcp.sink.publish import capture_metadata, uploads
+
+
+@pytest.fixture(autouse=True)
+def isolated_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bagel_mcp.settings import settings
+
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path / "identity"))
+    monkeypatch.setattr(settings, "ARTIFACT_DIRECTORY", str(tmp_path / "artifacts"))
+    monkeypatch.setattr(settings, "FLEET_DELIVERY_DIRECTORY", str(tmp_path / "delivery"))
 
 
 def test_pipeline_attaches_run_build_labels_without_aws_credentials(
@@ -19,7 +28,12 @@ def test_pipeline_attaches_run_build_labels_without_aws_credentials(
     path = tmp_path / "clip.mcap"
     path.write_bytes(b"clip")
     client = Mock()
-    monkeypatch.setattr(UploadFilesToFleet, "_connect", lambda _: client)
+    monkeypatch.setattr(
+        "bagel_mcp.sink.publish.capture_metadata.load_identity",
+        lambda _: SimpleNamespace(tenant="org", robot_id="robot", installation_id="install"),
+    )
+    monkeypatch.setattr("bagel_mcp.pipeline.tasks.upload.fleet.UploadClient", lambda *args: client)
+    capture_metadata.stamp(path, capture_metadata.current_owner())
     provenance = {
         "build_id": "v2",
         "anomaly_labels": [{"label": "stall", "t_start": 1, "t_end": 2}],
@@ -66,12 +80,12 @@ def test_pending_survives_failure_restart_and_never_moves_to_other_org(
     release.mkdir(parents=True)
     artifact = release / "clip.mcap"
     artifact.write_bytes(b"clip")
-    owner = {"tenant_id": "org-1", "robot_id": "robot-1"}
+    owner = {"tenant_id": "org-1", "robot_id": "robot-1", "installation_id": "install-1"}
     uploads.enqueue(release, artifact, {"run_id": "run-1", "origin": "real"}, owner)
     receipts = list(release.glob("uploads/*.json"))
     assert len(receipts) == 1
     assert json.loads(receipts[0].read_text())["owner"] == owner
-    identity = SimpleNamespace(tenant="other-org", robot_id="robot-1")
+    identity = SimpleNamespace(tenant="other-org", robot_id="robot-1", installation_id="install-1")
     monkeypatch.setattr(uploads, "load_identity", lambda _: identity)
     send = Mock(side_effect=RuntimeError("offline"))
     monkeypatch.setattr(uploads.UploadClient, "upload", send)
@@ -206,3 +220,259 @@ def test_signed_storage_url_is_redacted_from_real_httpx_request_logs(
     assert "HTTP Request: PUT https://storage/file?redacted" in caplog.text
     assert "private-id" not in caplog.text
     assert "private-signature" not in caplog.text
+
+
+def test_pipeline_retry_keeps_original_owner_after_repairing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from bagel_mcp.pipeline.tasks.upload import fleet
+    from test.sink.publish.test_identity import _build_ca_and_robot_cert
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_path, cert_path = tmp_path / "robot.key", tmp_path / "robot.crt"
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    current = SimpleNamespace(
+        installation_id="install-a",
+        tenant="tenant-a",
+        robot_id="robot-a",
+        enroll_url="https://fleet.example",
+        key_path=key_path,
+        cert_path=cert_path,
+    )
+    monkeypatch.setattr(capture_metadata, "load_identity", lambda _: current)
+    monkeypatch.setattr(uploads, "load_identity", lambda _: current)
+    post = Mock(side_effect=RuntimeError("network unavailable"))
+    monkeypatch.setattr(httpx.Client, "post", post)
+    path = tmp_path / "capture.mcap"
+    path.write_bytes(b"tenant-a capture")
+    monkeypatch.setattr(fleet.settings, "ARTIFACT_DIRECTORY", str(tmp_path / "artifacts"))
+    capture_metadata.stamp(path, capture_metadata.current_owner())
+    task = UploadFilesToFleet(str(path), "run-a", "simulation")
+    cert_path.write_bytes(_build_ca_and_robot_cert("tenant-a/robot-a", key.public_key())[0])
+    with pytest.raises(RuntimeError, match="network unavailable"):
+        task.execute(0, None)
+    current.tenant, current.robot_id = "tenant-b", "robot-b"
+    cert_path.write_bytes(_build_ca_and_robot_cert("tenant-b/robot-b", key.public_key())[0])
+    retry = UploadFilesToFleet(str(path), "run-a", "simulation")
+    retry.execute(0, None)
+    assert retry.quarantined == 1
+    assert post.call_count == 1
+    assert path.read_bytes() == b"tenant-a capture"
+
+
+def test_unpaired_upload_task_construction_does_not_load_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load = Mock(side_effect=ValueError("not paired"))
+    monkeypatch.setattr("bagel_mcp.sink.publish.capture_metadata.load_identity", load)
+    UploadFilesToFleet("clip.mcap", "unpaired-run", "simulation")
+    load.assert_not_called()
+
+
+def test_capture_before_first_upload_keeps_recorded_owner_and_reused_run_is_independent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identity = SimpleNamespace(tenant="a", robot_id="robot", installation_id="install-a")
+    monkeypatch.setattr(capture_metadata, "load_identity", lambda _: identity)
+    first = tmp_path / "first.mcap"
+    first.write_bytes(b"old capture")
+    capture_metadata.stamp(first, capture_metadata.current_owner())
+    identity.tenant, identity.installation_id = "b", "install-b"
+    second = tmp_path / "second.mcap"
+    second.write_bytes(b"new capture")
+    capture_metadata.stamp(second, capture_metadata.current_owner())
+    send = Mock()
+    monkeypatch.setattr(uploads.UploadClient, "upload", send)
+    task = UploadFilesToFleet(str(tmp_path), "same-run", "simulation")
+    task.execute(0, None)
+    assert task.quarantined == 1
+    assert send.call_count == 1
+    assert send.call_args.args[0] == second
+    assert first.read_bytes() == b"old capture"
+    assert not any("capture-ownership" in str(call.args[0]) for call in send.call_args_list)
+
+
+def test_unstamped_or_modified_capture_is_quarantined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity = SimpleNamespace(tenant="a", robot_id="r", installation_id="i")
+    monkeypatch.setattr(capture_metadata, "load_identity", lambda _: identity)
+    path = tmp_path / "clip.mcap"
+    path.write_bytes(b"before")
+    task = UploadFilesToFleet(str(path), "run", "simulation")
+    send = Mock()
+    monkeypatch.setattr(uploads.UploadClient, "upload", send)
+    task.execute(0, None)
+    assert task.quarantined == 1
+    capture_metadata.stamp(path, capture_metadata.current_owner())
+    path.write_bytes(b"changed")
+    task.execute(0, None)
+    assert task.quarantined == 1
+    send.assert_not_called()
+
+
+def test_pipeline_stamps_identity_from_before_capture_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.pipeline.base import Pipeline
+
+    identity = SimpleNamespace(tenant="a", robot_id="r", installation_id="old")
+    monkeypatch.setattr(capture_metadata, "load_identity", lambda _: identity)
+    path = tmp_path / "clip.mcap"
+
+    class Capture:
+        upload = False
+
+        def execute(self, *args: object) -> list[Path]:
+            path.write_bytes(b"recorded under A")
+            identity.tenant, identity.installation_id = "b", "replacement"
+            return [path]
+
+    pipeline = Pipeline(
+        "capture",
+        "site",
+        "robot",
+        str(tmp_path),
+        False,
+        SimpleNamespace(topic="sensor"),
+        [],
+        [(Capture(), None)],
+        False,
+    )
+    pipeline.run_at(1)
+    assert capture_metadata.recorded_owner(path) == {
+        "tenant_id": "a",
+        "robot_id": "r",
+        "installation_id": "old",
+    }
+    send = Mock()
+    monkeypatch.setattr(uploads.UploadClient, "upload", send)
+    task = UploadFilesToFleet(str(path), "run", "simulation")
+    task.execute(0, None)
+    assert task.quarantined == 1
+    send.assert_not_called()
+
+
+def test_path_replacement_after_verification_cannot_change_uploaded_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity = SimpleNamespace(tenant="a", robot_id="r", installation_id="i")
+    monkeypatch.setattr(capture_metadata, "load_identity", lambda _: identity)
+    path = tmp_path / "capture.mcap"
+    path.write_bytes(b"tenant-a capture")
+    capture_metadata.stamp(path, capture_metadata.current_owner())
+    sent = []
+
+    def request(self: object, operation: str, payload: dict) -> dict:
+        if operation == "presigned":
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"tenant-b replacement")
+            replacement.replace(path)
+            return {
+                "confirmed": False,
+                "url": "https://storage.example/file",
+                "headers": {},
+                "upload_id": "one",
+            }
+        return {"confirmed": True}
+
+    def put(self: object, url: str, **kwargs: object) -> httpx.Response:
+        sent.append(kwargs["content"].read())
+        return httpx.Response(200)
+
+    monkeypatch.setattr(uploads.UploadClient, "request", request)
+    monkeypatch.setattr(httpx.Client, "put", put)
+    UploadFilesToFleet(str(path), "run", "simulation").execute(0, None)
+    assert sent == [b"tenant-a capture"]
+    assert path.read_bytes() == b"tenant-b replacement"
+
+
+def test_metadata_write_failure_keeps_local_output_and_quarantines_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity = SimpleNamespace(tenant="a", robot_id="r", installation_id="i")
+    monkeypatch.setattr(capture_metadata, "load_identity", lambda _: identity)
+    monkeypatch.setattr(capture_metadata, "_atomic_write", Mock(side_effect=OSError("read only")))
+    path = tmp_path / "local.mcap"
+    path.write_bytes(b"local output")
+    capture_metadata.stamp_outputs([path], capture_metadata.current_owner())
+    task = UploadFilesToFleet(str(path), "run", "simulation")
+    send = Mock()
+    monkeypatch.setattr(uploads.UploadClient, "upload", send)
+    task.execute(0, None)
+    assert task.quarantined == 1
+    assert path.read_bytes() == b"local output"
+    send.assert_not_called()
+
+
+def test_failed_restamp_never_reuses_old_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "clip"
+    path.write_bytes(b"same bytes")
+    owner = {"tenant_id": "a", "robot_id": "r", "installation_id": "i"}
+    capture_metadata.stamp(path, owner)
+    path.write_bytes(b"same bytes")
+    monkeypatch.setattr(capture_metadata, "_atomic_write", Mock(side_effect=OSError("full")))
+    capture_metadata.stamp_outputs([path], {**owner, "tenant_id": "b"})
+    assert capture_metadata.recorded_owner(path) is None
+
+
+def test_unreadable_file_does_not_abort_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad, good = tmp_path / "bad", tmp_path / "good"
+    good.write_bytes(b"clip")
+    owner = {"tenant_id": "a", "robot_id": "r", "installation_id": "i"}
+    capture_metadata.stamp(good, owner)
+    monkeypatch.setattr(capture_metadata, "current_owner", lambda: owner)
+    task = UploadFilesToFleet(str(tmp_path), "run", "sim")
+    monkeypatch.setattr(task, "_source_files", lambda: [(bad, "bad"), (good, "good")])
+    client = Mock()
+    monkeypatch.setattr("bagel_mcp.pipeline.tasks.upload.fleet.UploadClient", lambda *a: client)
+    task.execute(0, None)
+    assert task.quarantined == 1
+    assert client.upload.call_count == 1
+
+
+@pytest.mark.parametrize("receipt_state", [True, False, None, "true"])
+def test_missing_local_file_recovers_confirmed_remote_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receipt_state: object
+) -> None:
+    root = tmp_path / "releases"
+    release = root / "release"
+    release.mkdir(parents=True)
+    path = release / "clip"
+    path.write_bytes(b"clip")
+    owner = {"tenant_id": "a", "robot_id": "r", "installation_id": "i"}
+    uploads.enqueue(release, path, {"run_id": "run", "origin": "sim"}, owner)
+    path.unlink()
+    monkeypatch.setattr(
+        uploads,
+        "load_identity",
+        lambda _: SimpleNamespace(tenant="a", robot_id="r", installation_id="i"),
+    )
+    request = Mock(
+        side_effect=[
+            {"upload_id": "remote", "confirmed": False},
+            {"status": "queued"},
+            {"upload_id": "remote", "confirmed": receipt_state},
+        ]
+    )
+    monkeypatch.setattr(uploads.UploadClient, "request", request)
+    assert uploads.flush_pending(root, tmp_path / "identity")["uploaded"] == int(
+        receipt_state is True
+    )
+    assert request.call_args_list[1].args == ("confirm", {"upload_id": "remote"})
+    assert len(list(release.glob("uploads/*.confirmed"))) == int(receipt_state is True)
+    assert len(list(release.glob("uploads/*.json"))) == int(receipt_state is not True)

@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import signal
+import stat
 import sys
 import threading
 import uuid
@@ -21,6 +22,43 @@ from bagel_mcp.sink.publish.delivery import contract
 def emit(value: object) -> None:
     """Write one JSON supervisor event to stdout."""
     print(json.dumps(value), flush=True)  # noqa: T201 -- structured supervisor protocol
+
+
+def artifact_bytes(releases: Path, exclude: Path | None = None) -> int:
+    """Count managed files once, omitting an explicitly excluded predecessor cache."""
+    total = 0
+    for path in releases.resolve().glob("**/*"):
+        if exclude is not None and path.is_relative_to(exclude):
+            continue
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
+    return total
+
+
+def preparation_bytes(releases: Path, predecessor: Path | None = None) -> int:
+    """Exclude predecessor paths in the same scan; never subtract a racing scan."""
+    if predecessor is not None:
+        predecessor = predecessor.resolve()
+        if predecessor.parent.parent != releases.resolve() or predecessor.name != "cache":
+            raise ValueError("Predecessor cache is outside managed releases.")
+    return artifact_bytes(releases, exclude=predecessor)
+
+
+def storage_limits(config: dict, topic_count: int) -> tuple[int, int]:
+    """Validate the same live buffer allocation used by capture accounting.
+
+    Each topic rotates between current and overflow JSONL files. This reserves
+    their configured capacity, not an upper bound on serialized output size.
+    """
+    buffer = int(config.get("buffer_bytes_per_topic", 16 * 1024 * 1024))
+    quota = int(config.get("artifact_quota_bytes", 512 * 1024 * 1024))
+    if not 1 <= buffer <= 128 * 1024 * 1024 or quota <= 2 * buffer * topic_count:
+        raise ValueError("Capture quota must exceed both live buffer segments for all topics.")
+    return buffer, quota
 
 
 def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation lifecycle
@@ -54,13 +92,12 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
     # Per-process settings prevent different revisions sharing source buffers.
     settings.CACHE_DIRECTORY = str(directory / "cache")
     settings.ARTIFACT_DIRECTORY = str(directory / "artifacts")
-    settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES = int(
-        config.get("buffer_bytes_per_topic", 16 * 1024 * 1024)
-    )
+    settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES, quota = storage_limits(config, len(spec["topics"]))
     settings.SINK_TOTAL_BUFFER_BYTES = settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES * 8
-    quota = int(config.get("artifact_quota_bytes", 512 * 1024 * 1024))
-    if quota < 1 or not 1 <= settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES <= 128 * 1024 * 1024:
-        raise ValueError("Invalid local storage limits.")
+    predecessor_arg = next(iter(sys.argv[4:]), "")
+    predecessor = Path(predecessor_arg) if predecessor_arg else None
+    if preparation_bytes(directory.parent, predecessor) >= quota:
+        raise ValueError("Retained release storage already reaches the capture quota.")
     sink = module.provide(
         "bagel_mcp.sink." + source["sink"],
         {"host": source["host"], "port": source["port"], **source.get("args", {})},
@@ -78,7 +115,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
             with run_lock:
                 before = len(pipeline._produced)
                 try:
-                    used = sum(p.stat().st_size for p in directory.parent.rglob("*") if p.is_file())
+                    used = artifact_bytes(directory.parent)
                     if used >= quota:
                         raise RuntimeError("Local capture storage quota reached.")
                     original(asof)
@@ -117,6 +154,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                             {
                                 "tenant_id": job["tenant_id"],
                                 "robot_id": job["robot_id"],
+                                "installation_id": job["installation_id"],
                             },
                         )
                         artifacts.append(
@@ -130,6 +168,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                         {
                             "type": "execution",
                             "event_id": event_id,
+                            "release_id": directory.name,
                             "digest": job["digest"],
                             "asof": asof,
                             "status": "completed",
@@ -141,6 +180,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                         {
                             "type": "execution",
                             "event_id": uuid.uuid4().hex,
+                            "release_id": directory.name,
                             "digest": job["digest"],
                             "asof": asof,
                             "status": "failed",
@@ -151,7 +191,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                     pipeline._produced.clear()
 
         pipeline.run_at = capture
-        emit({"type": "ready", "digest": job["digest"]})
+        emit({"type": "ready", "digest": job["digest"], "quota_bytes": quota})
         if sys.stdin.readline().strip() != "activate":
             return
         # Subscribe the cadence topic last so all capture buffers exist first.

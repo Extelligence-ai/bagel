@@ -732,6 +732,67 @@ class TestIdentityWiring:
         assert service.status()["cert_expires_at"] == "2027-09-05T00:00:00Z"
         assert service._last_renewal_attempt_at is not None
 
+    def test_busy_lock_deferral_retries_on_the_next_tick(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A renewal deferred on a busy identity lock must not start the
+        24 h back-off: the very next heartbeat tick tries again."""
+        old_identity = _fake_identity(tmp_path, expires_at="2026-09-05T00:00:00Z")  # due
+        new_identity = dataclasses.replace(old_identity, expires_at="2027-09-05T00:00:00Z")
+        calls: list[Identity] = []
+        deferred: list[bool] = []
+
+        def fake_renew(identity: Identity) -> Identity | None:
+            calls.append(identity)
+            if len(calls) == 1:
+                deferred.append(True)  # the identity lock was busy
+                return None
+            return new_identity
+
+        def fake_renewal_deferred(_identity: Identity) -> bool:
+            return bool(deferred and deferred.pop())
+
+        monkeypatch.setattr(service_mod, "renew", fake_renew)
+        monkeypatch.setattr(service_mod, "renewal_deferred", fake_renewal_deferred)
+        service = FleetService(
+            sink=FakeSink({}),
+            streams=_imu_streams(),
+            publisher=FakePublisher(),
+            spool=Spool(tmp_path / "spool"),
+            identity=old_identity,
+        )
+
+        service._renewal_check()  # deferred
+        assert service._last_renewal_attempt_at is None
+        service._renewal_check()  # next tick: real should_attempt_renewal says due again
+
+        assert len(calls) == 2
+        assert service._identity is new_identity
+
+    def test_failed_renewal_still_backs_off(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        old_identity = _fake_identity(tmp_path, expires_at="2026-09-05T00:00:00Z")  # due
+        calls: list[Identity] = []
+
+        def fake_renew(identity: Identity) -> None:
+            calls.append(identity)  # a genuine failure: no deferral marked
+
+        monkeypatch.setattr(service_mod, "renew", fake_renew)
+        service = FleetService(
+            sink=FakeSink({}),
+            streams=_imu_streams(),
+            publisher=FakePublisher(),
+            spool=Spool(tmp_path / "spool"),
+            identity=old_identity,
+        )
+
+        service._renewal_check()
+        service._renewal_check()
+
+        assert len(calls) == 1  # daily back-off holds after a real failure
+        assert service._last_renewal_attempt_at is not None
+
     def test_renewal_check_skips_when_not_due(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

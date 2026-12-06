@@ -68,7 +68,10 @@ _control_lock = threading.Lock()
 
 
 def _fleet_installed() -> bool:
-    """Whether the optional `fleet` extra (paho-mqtt) is importable.
+    """Whether the optional `fleet` extra (paho-mqtt and cryptography) is importable.
+
+    Mirrors `require_fleet()`: paho alone is not enough, since a pip install
+    with only the iot extra has it without cryptography.
 
     Uses `find_spec`, not an actual import: `fleet_status()` must answer
     without ever eagerly importing paho (unlike `require_fleet()`, which
@@ -84,7 +87,9 @@ def _fleet_installed() -> bool:
     than propagating.
     """
     try:
-        return importlib.util.find_spec("paho.mqtt") is not None
+        return all(
+            importlib.util.find_spec(name) is not None for name in ("paho.mqtt", "cryptography")
+        )
     except (ModuleNotFoundError, ValueError):
         return False
 
@@ -297,7 +302,14 @@ def unenroll_identity() -> dict:
                 startup.set_fleet_service(None)
         deleted = identity.delete_identity(pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY))
         streams_removed = _persist_streams(None)
-        return {"deleted": deleted, "streams_removed": streams_removed, "service": "stopped"}
+        return {
+            "deleted": deleted,
+            "streams_removed": streams_removed,
+            "service": "stopped",
+            "applications": "Existing application containers and rollback data are retained. "
+            "Fleet application reconciliation requires a valid enrolled identity; "
+            "stop applications through the local operator if required.",
+        }
 
 
 def stream_topics(channels: list[dict] | None, events: list[dict] | None) -> dict:

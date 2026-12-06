@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import shutil
 import subprocess
 import tarfile
@@ -170,6 +171,8 @@ class DockerRuntime:
         """Stage verified artifacts without interrupting the current application."""
         contract.validate_state(pair)
         self.discard_staged()
+        if self.state.get("staged"):
+            raise ValueError("Unverified staging resources require operator reconciliation.")
         inspected = self.pull(pair["software"]["image"])
         check = inspected.get("Config", {}).get("Healthcheck", {}).get("Test", [])
         if not check or check[0] == "NONE":
@@ -185,30 +188,60 @@ class DockerRuntime:
                 raise ValueError(
                     "This installer accepts models as OCI images containing /model/model.bin."
                 )
-            image = model["uri"][6:]
-            self.pull(image)
-            volume = self.prefix + "-model-" + contract.digest(model)[:20]
-            seed = volume + "-seed"
-            if not self.inspect(seed):
-                self.run(
-                    [
-                        "create",
-                        "--name",
-                        seed,
-                        "--network",
-                        "none",
-                        "--mount",
-                        f"type=volume,src={volume},dst=/model",
-                        image,
-                        "/never-executed",
-                    ]
-                )
-            # Docker cp streams a tar archive. Read the member without extracting
-            # paths or symlinks to the host. Never execute the model image.
-            if self.model_digest(seed) != model["sha256"]:
-                raise ValueError("Model artifact checksum mismatch.")
+            volume = self._stage_oci(model, target_id)
         name = self.prefix + "-" + contract.digest(target_id)[:16]
         return {"container": name, "pair": pair, "volume": volume}
+
+    def _stage_oci(self, model: dict, target_id: str) -> str:
+        """Journal target-specific model staging before creating Docker resources."""
+        image = model["uri"][6:]
+        self.pull(image)
+        volume = self.prefix + "-model-" + contract.digest(target_id)[:20]
+        seed = volume + "-seed"
+        names = self.run(["volume", "ls", "--format", "{{.Name}}"]).decode().splitlines()
+        if volume in names or self.inspect(seed):
+            raise ValueError("Unexpected existing resources for model staging.")
+        self.state["staged"] = {"volume": volume, "seed": seed}
+        self.save()
+        try:
+            self.run(
+                [
+                    "volume",
+                    "create",
+                    "--label",
+                    "bagel.owner=" + contract.digest(self.binding),
+                    volume,
+                ]
+            )
+            self.verify_volume_owner(volume)
+            self.run(
+                [
+                    "create",
+                    "--name",
+                    seed,
+                    "--label",
+                    "bagel.owner=" + contract.digest(self.binding),
+                    "--network",
+                    "none",
+                    "--mount",
+                    f"type=volume,src={volume},dst=/model",
+                    image,
+                    "/never-executed",
+                ]
+            )
+            if self.model_digest(seed) != model["sha256"]:
+                raise ValueError("Model artifact checksum mismatch.")
+            self.run(["rm", seed])
+        except Exception:
+            self.discard_staged()
+            raise
+        return volume
+
+    def verify_volume_owner(self, volume: str) -> None:
+        """Refuse a name collision before attaching or writing model storage."""
+        info = json.loads(self.run(["volume", "inspect", volume]))[0]
+        if (info.get("Labels") or {}).get("bagel.owner") != contract.digest(self.binding):
+            raise ValueError("Model volume ownership mismatch.")
 
     @staticmethod
     def copy_model(archive: BinaryIO, seed: str) -> None:
@@ -337,20 +370,76 @@ class DockerRuntime:
                 raise ValueError("Robot is no longer ready for activation.")
             self.run(["start", prepared["container"]])
             self.wait_healthy(prepared["container"])
-            committed = {**self.state, "active": prepared, "previous": previous}
-            committed.pop("transition")
-            committed.pop("staged", None)
-            atomic(self.path, committed)
-            self.state = committed
+            self._commit_activation(prepared, previous)
         except Exception:
             self.recover()
             raise
+        self.cleanup_retired()
+
+    def _commit_activation(self, prepared: dict, previous: dict | None) -> None:
+        """Journal obsolete ownership atomically with the new rollback pair."""
+        committed = {**self.state, "active": prepared, "previous": previous}
+        committed.pop("transition")
+        committed.pop("staged", None)
+        retired = self.state.get("previous")
+        if retired and retired["container"] not in {
+            prepared["container"],
+            (previous or {}).get("container"),
+        }:
+            committed["retired"] = [*committed.get("retired", []), retired]
+        atomic(self.path, committed)
+        self.state = committed
+
+    def cleanup_retired(self) -> None:
+        """Reclaim journaled superseded pairs only; keep active and one rollback pair."""
+        if self.state.get("transition"):
+            return
+        preserved = [self.state.get(key) for key in ("active", "previous")]
+        keep_containers = {item["container"] for item in preserved if item}
+        keep_volumes = {item.get("volume") for item in preserved if item}
+        for item in list(self.state.get("retired", [])):
+            name, volume = item["container"], item.get("volume")
+            if name in keep_containers or not name.startswith(self.prefix + "-"):
+                continue
+            try:
+                container = self.inspect(name)
+                if container:
+                    if container["State"]["Running"] or (
+                        container["Config"].get("Labels") or {}
+                    ).get("bagel.owner") != contract.digest(self.binding):
+                        continue
+                    self.run(["rm", name])  # Never force-remove a running container.
+                if not self._reclaim_retired_volume(volume, keep_volumes):
+                    continue
+                cleaned = {**self.state, "retired": [r for r in self.state["retired"] if r != item]}
+                atomic(self.path, cleaned)
+                self.state = cleaned
+            except (RuntimeError, OSError):
+                # Cleanup cannot turn a committed, healthy activation into rollback.
+                logging.warning(
+                    "Superseded application cleanup deferred; ownership journal retained."
+                )
+
+    def _reclaim_retired_volume(self, volume: str | None, preserved: set) -> bool:
+        if not volume or volume in preserved:
+            return True
+        if not volume.startswith(self.prefix + "-model-"):
+            return False
+        names = self.run(["volume", "ls", "--format", "{{.Name}}"]).decode().splitlines()
+        if volume not in names:
+            return True
+        info = json.loads(self.run(["volume", "inspect", volume]))[0]
+        if (info.get("Labels") or {}).get("bagel.owner") != contract.digest(self.binding):
+            return False  # Legacy/unlabelled storage requires operator reconciliation.
+        self.run(["volume", "rm", volume])  # Docker refuses attached storage.
+        return True
 
     def recover(self) -> None:
         """Restore the prior container after interrupted activation without guessing success."""
         transition = self.state.get("transition")
         if not transition:
             self.discard_staged()
+            self.cleanup_retired()
             return
         if not self.ready():
             raise ValueError("Recovery is waiting for local readiness.")
@@ -380,15 +469,34 @@ class DockerRuntime:
             return
         preserved = [self.state.get(key) for key in ("active", "previous")]
         if not any(item and item.get("volume") == staged["volume"] for item in preserved):
-            if self.inspect(staged["seed"]):
+            if not staged["seed"].startswith(self.prefix + "-model-"):
+                self.retain_unverified_staging(staged)
+                return
+            seed = self.inspect(staged["seed"])
+            if seed:
+                labels = seed["Config"].get("Labels") or {}
+                if seed["State"]["Running"] or labels.get("bagel.owner") != contract.digest(
+                    self.binding
+                ):
+                    self.retain_unverified_staging(staged)
+                    return
                 self.run(["rm", staged["seed"]])
-            names = self.run(["volume", "ls", "--format", "{{.Name}}"]).decode().splitlines()
-            if staged["volume"] in names:
-                self.run(["volume", "rm", staged["volume"]])
+            if not self._reclaim_retired_volume(staged["volume"], set()):
+                self.retain_unverified_staging(staged)
+                return
         cleaned = {**self.state}
         cleaned.pop("staged")
         atomic(self.path, cleaned)
         self.state = cleaned
+
+    def retain_unverified_staging(self, staged: dict) -> None:
+        """Keep legacy/foreign resources for operators without blocking new targets."""
+        retained = [*self.state.get("retained_staging", []), staged]
+        cleaned = {**self.state, "retained_staging": retained}
+        cleaned.pop("staged", None)
+        atomic(self.path, cleaned)
+        self.state = cleaned
+        logging.warning("Unverified model staging retained for operator reconciliation.")
 
     def _restore_previous(self, previous: dict | None) -> dict | None:
         """Restore a confirmed fallback, distinguishing failed health from daemon failure."""

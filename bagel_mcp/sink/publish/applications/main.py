@@ -8,7 +8,6 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
 
@@ -17,7 +16,7 @@ import httpx
 from bagel_mcp.sink.publish.applications import contract
 from bagel_mcp.sink.publish.applications.runtime import DockerRuntime
 from bagel_mcp.sink.publish.delivery.main import Channel as CaptureChannel
-from bagel_mcp.sink.publish.delivery.main import atomic
+from bagel_mcp.sink.publish.delivery.main import atomic, timestamp
 
 log = logging.getLogger("fleet-applications")
 
@@ -59,12 +58,6 @@ class Agent:
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {"attempts": {}}
         self.channel, self.config, self.runtime_factory = channel, config, runtime_factory
         self.runtimes = {}
-        # A journaled activation must recover before requiring cloud access.
-        if self.state.get("binding"):
-            for app, settings in self.config["applications"].items():
-                self.runtimes[app] = self.runtime_factory(
-                    self.root / app, app, settings, self.state["binding"]
-                )
 
     def save(self) -> None:
         """Persist attempt state before effects or reports."""
@@ -107,32 +100,47 @@ class Agent:
 
     def tick(self) -> None:  # noqa: C901, PLR0912, PLR0915 -- ordered journal/effect state machine
         """Reconcile current identity, local state and the latest authorized attempts."""
-        for runtime in self.runtimes.values():
-            runtime.recover()
         response = self.channel.request("GET", "next")
         ident = response["identity"]
         tenant, robot = self.channel.current_identity()
         if (ident["tenant_id"], ident["robot_id"]) != (tenant, robot):
             raise ValueError("Fleet service returned a different robot identity.")
         binding = {k: ident[k] for k in ("tenant_id", "installation_id", "credential_generation")}
-        if self.state.get("binding") and self.state["binding"] != binding:
+        previous = self.state.get("binding")
+        if previous and any(previous[k] != binding[k] for k in ("tenant_id", "installation_id")):
             raise ValueError(
                 "Installation changed; reconcile local applications before enabling this worker."
             )
+        # Generation fences admissions, not ownership of existing Docker objects.
+        # Retain the original owner labels/prefix across credential replacement.
+        binding = previous or binding
         self.state["binding"] = binding
         self.save()
+        unavailable = set()
         for app, config in self.config["applications"].items():
-            if app not in self.runtimes:
-                self.runtimes[app] = self.runtime_factory(self.root / app, app, config, binding)
-            self.runtimes[app].model_download = getattr(self.channel, "model_download", None)
-            self.runtimes[app].recover()
-            self.channel.request(
-                "POST",
-                "inventory",
-                {"application": app, "inventory": self.runtimes[app].inventory()},
-            )
+            try:
+                if app not in self.runtimes:
+                    self.runtimes[app] = self.runtime_factory(self.root / app, app, config, binding)
+                self.runtimes[app].model_download = getattr(self.channel, "model_download", None)
+                self.runtimes[app].recover()
+                inventory = self.runtimes[app].inventory()
+            except (OSError, ValueError, RuntimeError):
+                unavailable.add(app)
+                log.warning("Application recovery unavailable; preserving its journal.")
+                continue
+            try:
+                self.channel.request(
+                    "POST", "inventory", {"application": app, "inventory": inventory}
+                )
+            except httpx.HTTPError:
+                unavailable.add(app)
+                log.warning(
+                    "Application inventory unavailable; other applications continue reconciliation."
+                )
         for job in response["jobs"]:
             app = job["application"]
+            if app in unavailable:
+                continue
             runtime = self.runtimes.get(app)
             if runtime is None:
                 self.observe(job, "rejected", None, "Application is not locally configured.")
@@ -188,9 +196,7 @@ class Agent:
                 )
                 continue
             try:
-                if datetime.fromisoformat(job["expires_at"]) <= datetime.fromisoformat(
-                    response["server_time"]
-                ):
+                if timestamp(job["expires_at"]) <= timestamp(response["server_time"]):
                     raise ValueError("Activation admission expired.")
                 if contract.digest(runtime.inventory()) != job["expected_inventory"]:
                     raise ValueError("Robot state changed since preview; create a new rollout.")
@@ -214,11 +220,12 @@ class Agent:
                 self.channel.request(
                     "POST", "inventory", {"application": app, "inventory": runtime.inventory()}
                 )
-                self.observe(job, "applying", current)
+                if not attempt.get("admitted"):
+                    self.observe(job, "applying", current)
                 attempt["started"] = True
                 self.save()
                 runtime.activate(prepared, recovery=bool(job.get("rollback_of")))
-            except (ValueError, RuntimeError) as exc:
+            except (ValueError, RuntimeError, KeyError, TypeError) as exc:
                 if hasattr(runtime, "discard_staged"):
                     runtime.discard_staged()
                 attempt["started"] = True
@@ -269,7 +276,7 @@ def main() -> None:
         while True:
             try:
                 agent.tick()
-            except (httpx.HTTPError, OSError, ValueError, RuntimeError):
+            except (httpx.HTTPError, OSError, ValueError, RuntimeError, KeyError, TypeError):
                 # Do not echo URLs, local secrets or server bodies. Current robot
                 # applications keep running; failed authorization cannot admit work.
                 log.warning(

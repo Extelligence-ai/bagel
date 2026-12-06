@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import logging
 import queue
+import shutil
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 log = logging.getLogger("fleet-agent")
@@ -23,30 +27,52 @@ class RuntimeFailureError(RuntimeError):
 class Worker:
     """One isolated native capture runtime with an acknowledgment channel."""
 
-    def __init__(self, job: dict, root: Path | str, sources: Path | str) -> None:
+    def __init__(
+        self, job: dict, root: Path | str, sources: Path | str, predecessor: Path | None = None
+    ) -> None:
         """Initialize local state and the collaborators owned by this instance."""
         self.job = job
-        self.root = Path(root) / job["digest"]
+        self._cache_cleaned = False
+        self._discarded = False
+        self.quota: int | None = None
+        # Every incarnation gets its own root, including same-target recovery.
+        release = hashlib.sha256(
+            json.dumps(
+                [job["target_id"], job.get("credential_generation"), uuid.uuid4().hex]
+            ).encode()
+        ).hexdigest()
+        self.root = Path(root) / release
         self.root.mkdir(parents=True, exist_ok=True)
+        self._lease = (self.root / "worker.lock").open("a")
+        fcntl.flock(self._lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         manifest = self.root / "job.json"
         manifest.write_text(json.dumps(job))
         self.events = queue.Queue(maxsize=100)
         self.last_execution = {}
         # Share the supervisor session so forced server shutdown also kills workers.
-        self.process = subprocess.Popen(  # noqa: S603 -- fixed worker module and local paths
-            [
-                sys.executable,
-                "-m",
-                "bagel_mcp.sink.publish.delivery.worker",
-                str(manifest),
-                str(sources),
-                str(self.root),
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
+        try:
+            self.process = subprocess.Popen(  # noqa: S603 -- fixed worker module and local paths
+                [
+                    sys.executable,
+                    "-m",
+                    "bagel_mcp.sink.publish.delivery.worker",
+                    str(manifest),
+                    str(sources),
+                    str(self.root),
+                    str(predecessor) if predecessor is not None else "",
+                ],
+                pass_fds=(self._lease.fileno(),),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except Exception:
+            self._lease.close()
+            (self.root / "job.json").unlink(missing_ok=True)
+            (self.root / "worker.lock").unlink(missing_ok=True)
+            self.root.rmdir()
+            raise
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self) -> None:
@@ -77,6 +103,11 @@ class Worker:
                     "Bagel preparation or activation failed: " + event.get("error", "unknown")
                 )
             if event.get("type") == kind and event.get("digest") == self.job["digest"]:
+                if kind == "ready":
+                    quota = event.get("quota_bytes")
+                    if type(quota) is not int or quota < 1:
+                        raise RuntimeFailureError("Prepared worker did not report a valid quota.")
+                    self.quota = quota
                 return
         raise RuntimeFailureError(
             "Bagel did not acknowledge " + kind + " within the activation deadline."
@@ -100,6 +131,49 @@ class Worker:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(timeout=5)
+        if not self._cache_cleaned and self.process.poll() is not None:
+            self._cache_cleaned = True
+            cache = self.root / "cache"
+            try:
+                manifest = json.loads((self.root / "job.json").read_text())
+                if manifest == self.job and not cache.is_symlink():
+                    shutil.rmtree(cache)  # Only this terminated worker's transient source cache.
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                logging.warning("Stopped capture cache retained after cleanup failure.")
+            finally:
+                if getattr(self, "_lease", None):
+                    self._lease.close()
+
+    def discard_prepared(self) -> None:
+        """Remove a failed, stopped preparation only when it contains no capture data."""
+        if self._discarded:
+            return
+        self.stop()
+        if self.process.poll() is None:
+            return
+        try:
+            if json.loads((self.root / "job.json").read_text()) != self.job:
+                return
+            entries = list(self.root.rglob("*"))
+            if any(path.is_symlink() for path in entries):
+                return
+            if any(
+                path.is_file() and path not in {self.root / "job.json", self.root / "worker.lock"}
+                for path in entries
+            ):
+                return
+            for directory in sorted(
+                (p for p in entries if p.is_dir()), key=lambda p: len(p.parts), reverse=True
+            ):
+                directory.rmdir()  # Empty preparation directories only; never capture files.
+            (self.root / "job.json").unlink()
+            (self.root / "worker.lock").unlink(missing_ok=True)
+            self.root.rmdir()
+            self._discarded = True
+        except (OSError, ValueError):
+            logging.warning("Failed preparation retained for local reconciliation.")
 
 
 class BagelRuntime:
@@ -109,6 +183,7 @@ class BagelRuntime:
         """Initialize local state and the collaborators owned by this instance."""
         self.root, self.sources = root, sources
         self.worker = None
+        self.reclaim_caches()
 
     @property
     def digest(self) -> str | None:
@@ -155,34 +230,74 @@ class BagelRuntime:
             log.warning("Edge query capability unavailable; inventory sent without it")
         return inventory
 
+    def reclaim_caches(self) -> None:
+        """Reclaim only journaled caches whose owner and child released their lease."""
+        for manifest in Path(self.root).glob("*/job.json"):
+            root = manifest.parent
+            cache, lease = root / "cache", root / "worker.lock"
+            if root.is_symlink() or cache.is_symlink() or not lease.is_file() or lease.is_symlink():
+                continue  # Legacy roots without a lease require operator reconciliation.
+            try:
+                job = json.loads(manifest.read_text())
+                if not job.get("target_id") or not job.get("digest"):
+                    continue
+                with lease.open("r+") as handle:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    shutil.rmtree(cache)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                logging.warning("Orphan capture cache retained after cleanup failure.")
+
     def prepare(self, job: dict) -> Worker:
         """Build an isolated worker without activating subscriptions."""
-        worker = Worker(job, self.root, self.sources)
+        self.reclaim_caches()
+        predecessor = self.worker.root / "cache" if self.worker else None
+        worker = Worker(job, self.root, self.sources, predecessor)
         try:
             worker.wait("ready")
             return worker
         except Exception:
-            worker.stop()
+            worker.discard_prepared()
             raise
+
+    def check_storage(self, quota: int | None) -> None:
+        """Recheck actual occupied bytes after retiring the predecessor cache."""
+        from bagel_mcp.sink.publish.delivery.worker import artifact_bytes
+
+        try:
+            if type(quota) is not int or quota < 1:
+                raise RuntimeFailureError("Prepared worker did not report a valid quota.")
+            if artifact_bytes(Path(self.root)) >= quota:
+                raise RuntimeFailureError("Capture storage quota reached after predecessor stop.")
+        except (OSError, ValueError, TypeError) as exc:
+            raise RuntimeFailureError(
+                "Capture storage could not be checked before activation."
+            ) from exc
 
     def activate(self, prepared: Worker) -> None:
         """Activate the prepared worker and preserve a recoverable previous release."""
         old_job = self.worker.job if self.worker else None
         self.stop()
         try:
+            self.check_storage(prepared.quota)
             prepared.activate()
             self.worker = prepared
         except Exception:
-            prepared.stop()
+            prepared.discard_prepared()
             if old_job:
                 previous = None
                 try:
                     previous = self.prepare(old_job)
+                    self.check_storage(previous.quota)
                     previous.activate()
                     self.worker = previous
                 except Exception:
                     if previous:
-                        previous.stop()
+                        previous.discard_prepared()
                     self.worker = None
             raise
 

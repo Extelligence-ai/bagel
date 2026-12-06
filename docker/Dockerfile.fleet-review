@@ -1,12 +1,18 @@
+# check=skip=InvalidDefaultArgInFrom
 # Review image: the complete fleet branch source over its cached platform image.
 # Refuse a dependency mismatch instead of silently borrowing another runtime.
-ARG BAGEL_BASE=bagel-fleet-delivery:review
+# BAGEL_BASE has no default: it must name the cached platform image, never this
+# build's own output tag, so a rebuild cannot layer onto the previous review image.
+ARG BAGEL_BASE
 FROM ${BAGEL_BASE}
 USER 0
 WORKDIR /home/ubuntu/runtime
 COPY pyproject.toml uv.lock /tmp/fleet-review-dependencies/
 RUN cmp pyproject.toml /tmp/fleet-review-dependencies/pyproject.toml && \
     cmp uv.lock /tmp/fleet-review-dependencies/uv.lock
+# COPY merges into an existing directory and never deletes, so remove the base
+# image's source first: modules this branch removed or renamed must not survive.
+RUN rm -rf ./bagel_mcp ./doc
 COPY --chown=ubuntu:ubuntu bagel_mcp ./bagel_mcp
 COPY --chown=ubuntu:ubuntu doc ./doc
 ARG BAGEL_VCS_REF=""

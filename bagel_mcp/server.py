@@ -37,6 +37,7 @@ from bagel_mcp.settings import settings
 from bagel_mcp.sink import startup
 from bagel_mcp.sink.publish import control as fleet_control
 from bagel_mcp.sink.publish import identity as fleet_identity
+from bagel_mcp.sink.publish import pairing_ui
 from bagel_mcp.sink.publish.delivery import service as fleet_delivery
 from bagel_mcp.source.context import SourceContext
 
@@ -2014,6 +2015,10 @@ def star_hint_once() -> None:
         marker.touch()
     except OSError:
         pass  # read-only cache: the hint repeats, which is harmless
+
+
+# Opt-in (FLEET_PAIRING_UI_ENABLED): /fleet/connect browser pairing routes.
+pairing_ui.register(server)
 
 
 def main(argv: list[str] | None = None) -> None:

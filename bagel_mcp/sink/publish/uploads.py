@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import logging
 import time
 from http import HTTPStatus
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import urlsplit
 
 from bagel_mcp.sink.publish.identity import _atomic_write, load_identity
@@ -67,6 +69,11 @@ class UploadClient:
         require_fleet()
         identity = load_identity(self.directory)
         expected = self.owner or {"tenant_id": identity.tenant, "robot_id": identity.robot_id}
+        if "installation_id" in expected and (
+            not expected["installation_id"]
+            or expected["installation_id"] != getattr(identity, "installation_id", None)
+        ):
+            raise ValueError("Upload belongs to another installation; retained locally.")
         certificate = identity.cert_path.read_text()
         cert = x509.load_pem_x509_certificate(certificate.encode())
         cn = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
@@ -104,7 +111,7 @@ class UploadClient:
                 raise RuntimeError(f"Fleet upload {operation} refused: HTTP {response.status_code}")
             return response.json()
 
-    def upload(self, path: Path, manifest: dict) -> dict:
+    def upload(self, path: Path, manifest: dict, source: BinaryIO | None = None) -> dict:
         """Retry safely after lost PUT/confirm responses; S3 verifies the bytes."""
         import httpx
 
@@ -112,10 +119,14 @@ class UploadClient:
         if not grant["confirmed"]:
             if urlsplit(grant["url"]).scheme != "https":
                 raise ValueError("Fleet upload destination must use HTTPS.")
-            with path.open("rb") as source, httpx.Client(trust_env=False, timeout=120) as client:
+            with (
+                path.open("rb") if source is None else contextlib.nullcontext(source) as stream,
+                httpx.Client(trust_env=False, timeout=120) as client,
+            ):
+                stream.seek(0)
                 response = client.put(
                     grant["url"],
-                    content=source,
+                    content=stream,
                     headers={**grant["headers"], "Content-Length": str(manifest["size_bytes"])},
                 )
                 # A lost successful response leaves an immutable object. Confirm
@@ -125,18 +136,20 @@ class UploadClient:
         return self.request("confirm", {"upload_id": grant["upload_id"]})
 
 
-def manifest_for(path: Path, filename: str, provenance: dict) -> dict:
+def manifest_for(
+    path: Path, filename: str, provenance: dict, source: BinaryIO | None = None
+) -> dict:
     """Bind content, relative path, and capture provenance into one manifest."""
-    sha = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            sha.update(block)
-    return {
-        **provenance,
-        "filename": filename,
-        "sha256": sha.hexdigest(),
-        "size_bytes": path.stat().st_size,
-    }
+    from bagel_mcp.sink.publish.capture_metadata import fingerprint
+
+    if source is None:
+        with path.open("rb") as opened:
+            return manifest_for(path, filename, provenance, opened)
+    sha = fingerprint(path, source)
+    source.seek(0, 2)
+    size = source.tell()
+    source.seek(0)
+    return {**provenance, "filename": filename, "sha256": sha, "size_bytes": size}
 
 
 def enqueue(root: Path, path: Path, provenance: dict, owner: dict) -> None:
@@ -145,6 +158,9 @@ def enqueue(root: Path, path: Path, provenance: dict, owner: dict) -> None:
     root = root.resolve()
     if not path.is_relative_to(root):
         raise ValueError("Upload artifact must remain inside its managed release.")
+    from bagel_mcp.sink.publish import capture_metadata
+
+    capture_metadata.stamp(path, owner)
     manifest = manifest_for(path, path.name, provenance)
     key = hashlib.sha256(canonical(manifest).encode()).hexdigest()
     _atomic_write(
@@ -160,23 +176,60 @@ def enqueue(root: Path, path: Path, provenance: dict, owner: dict) -> None:
     )
 
 
-def flush_pending(root: Path, directory: Path, limit: int = 8) -> None:
+def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
     """Retry durable capture receipts across worker stops and agent restarts."""
     identity = load_identity(directory)
+    uploaded, quarantined = 0, 0
     for receipt in sorted(root.glob("*/uploads/*.json"), key=lambda p: p.stat().st_mtime)[:limit]:
         try:
             record = json.loads(receipt.read_text())
-            if record["owner"] != {"tenant_id": identity.tenant, "robot_id": identity.robot_id}:
+            installation = getattr(identity, "installation_id", None)
+            if not installation or record["owner"] != {
+                "tenant_id": identity.tenant,
+                "robot_id": identity.robot_id,
+                "installation_id": installation,
+            }:
+                quarantined += 1
                 raise ValueError("Capture belongs to another enrollment; retained locally.")
             release = receipt.parent.parent.resolve()
             path = (release / record["path"]).resolve()
             if not path.is_relative_to(release):
                 raise ValueError("Upload artifact escaped its managed release.")
-            UploadClient(directory, record["owner"]).upload(path, record["manifest"])
+            from bagel_mcp.sink.publish.capture_metadata import fingerprint
+
+            try:
+                source = path.open("rb")
+            except FileNotFoundError:
+                # The immutable remote object may exist after a lost PUT/confirm
+                # response. Confirm verifies its checksum, size and ownership.
+                client = UploadClient(directory, record["owner"])
+                grant = client.request("presigned", record["manifest"])
+                if grant.get("confirmed") is not True:
+                    client.request("confirm", {"upload_id": grant["upload_id"]})
+                    grant = client.request("presigned", record["manifest"])
+                if grant.get("confirmed") is not True:
+                    raise RuntimeError("Remote capture is not explicitly confirmed.") from None
+                receipt.rename(receipt.with_suffix(".confirmed"))
+                uploaded += 1
+                continue
+            with source:
+                if fingerprint(path, source) != record["manifest"]["sha256"]:
+                    quarantined += 1
+                    raise ValueError("Capture bytes changed; retained locally.")
+                UploadClient(directory, record["owner"]).upload(
+                    path, record["manifest"], source=source
+                )
             # Retain the receipt for local audit, but never resend confirmed work.
             receipt.rename(receipt.with_suffix(".confirmed"))
+            uploaded += 1
         except Exception as exc:
             # Rotate failed receipts behind work not yet attempted. A poisoned
             # capture or a previous enrollment must not starve later files.
             receipt.touch()
             log.warning("Capture upload pending (%s); receipt retained", type(exc).__name__)
+
+    if quarantined:
+        log.warning(
+            "Capture upload scan: %d quarantined locally; no ownership inferred", quarantined
+        )
+    return {"uploaded": uploaded, "quarantined": quarantined}

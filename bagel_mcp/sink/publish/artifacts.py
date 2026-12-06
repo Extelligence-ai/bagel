@@ -207,17 +207,24 @@ class ArtifactStore:
         same-second write racing an older file's forged/rolled-back mtime,
         or any other mtime-luck coincidence). mtime ordering picks the
         oldest only among the REMAINING files. Missing-file races (a
-        concurrent evictor or collector) are tolerated via
-        ``missing_ok=True``.
+        concurrent evictor or collector) are tolerated at both the ``stat``
+        that orders candidates and the ``unlink`` (``missing_ok=True``).
         """
         while True:
             stats = self.stats()
             if stats["bytes"] <= self._max_bytes:
                 return
-            candidates = [p for p in self._root.glob("*.mcap") if p != exclude]
+            candidates: list[tuple[float, pathlib.Path]] = []
+            for path in self._root.glob("*.mcap"):
+                if path == exclude:
+                    continue
+                try:
+                    candidates.append((path.stat().st_mtime, path))
+                except FileNotFoundError:
+                    continue  # removed between glob and stat; stats() will drop it too
             if not candidates:
                 return
-            oldest = min(candidates, key=lambda p: p.stat().st_mtime)
+            _, oldest = min(candidates, key=lambda c: c[0])
             oldest.unlink(missing_ok=True)
 
     def stats(self) -> dict[str, int]:

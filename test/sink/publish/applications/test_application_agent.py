@@ -15,6 +15,7 @@ from test.sink.publish.applications.test_application_runtime import BINDING, PAI
 
 class Channel:
     def __init__(self) -> None:
+        self.binding = dict(BINDING)
         self.jobs = []
         self.reports = []
         self.inventory = None
@@ -36,7 +37,7 @@ class Channel:
             response.raise_for_status()
         if route == "next":
             return {
-                "identity": {**BINDING, "robot_id": "robot1", "asset_id": "asset1"},
+                "identity": {**self.binding, "robot_id": "robot1", "asset_id": "asset1"},
                 "server_time": self.time.isoformat(),
                 "jobs": self.jobs,
             }
@@ -149,7 +150,7 @@ def test_interrupted_attempt_is_not_silently_reapplied(tmp_path: Path) -> None:
     assert len([c for c in engine.commands if c[0] == "create"]) == 1
 
 
-def test_restart_recovers_previous_pair_before_network_authorization(tmp_path: Path) -> None:
+def test_restart_recovers_previous_pair_only_after_network_authorization(tmp_path: Path) -> None:
     agent, channel, engine = provision(tmp_path)
     agent.tick()
     previous = deepcopy(PAIR)
@@ -175,9 +176,14 @@ def test_restart_recovers_previous_pair_before_network_authorization(tmp_path: P
     restarted = Agent(
         agent.root, channel, agent.config, lambda *args: DockerRuntime(*args, run=engine.run)
     )
-    assert restarted.runtimes["inspection"].current() == (previous, True)
+    before = deepcopy(engine.containers)
+    assert not restarted.runtimes
     with pytest.raises(httpx.HTTPStatusError):
         restarted.tick()
+    assert engine.containers == before
+    channel.deny = False
+    restarted.tick()
+    assert restarted.runtimes["inspection"].current() == (previous, True)
     assert sum(c["State"]["Running"] for c in engine.containers.values()) == 1
 
 
@@ -259,3 +265,87 @@ def test_explicit_recovery_replaces_an_unhealthy_matching_pair_once(tmp_path: Pa
     agent.tick()
     assert channel.reports[-1]["status"] == "active"
     assert len([c for c in engine.commands if c[0] == "create"]) == 2
+
+
+def test_generation_rotation_preserves_running_resources_and_reconciles(tmp_path: Path) -> None:
+    agent, channel, engine = provision(tmp_path)
+    agent.tick()
+    before = deepcopy(engine.containers)
+    channel.binding["credential_generation"] = 2
+    restarted = Agent(agent.root, channel, agent.config, agent.runtime_factory)
+    assert not restarted.runtimes
+    restarted.tick()
+    assert engine.containers == before
+    assert channel.reports[-1]["status"] == "healthy"
+
+
+def test_new_installation_cannot_recover_stale_application_before_authorization(
+    tmp_path: Path,
+) -> None:
+    agent, channel, engine = provision(tmp_path)
+    agent.tick()
+    channel.binding["installation_id"] = "replacement"
+    before = list(engine.commands)
+    restarted = Agent(agent.root, channel, agent.config, agent.runtime_factory)
+    assert engine.commands == before
+    with pytest.raises(ValueError, match="Installation changed"):
+        restarted.tick()
+    assert engine.commands == before
+
+
+def test_one_unavailable_application_does_not_block_other_inventory(tmp_path: Path) -> None:
+    agent, channel, engine = provision(tmp_path)
+    agent.config["applications"]["unavailable"] = agent.config["applications"]["inspection"]
+    factory = agent.runtime_factory
+
+    def isolated(root: Path, name: str, config: dict, binding: dict) -> DockerRuntime:
+        if name == "unavailable":
+            raise RuntimeError("daemon unavailable")
+        return factory(root, name, config, binding)
+
+    agent.runtime_factory = isolated
+    agent.tick()
+    assert channel.reports[-1]["status"] == "healthy"
+    assert "unavailable" not in agent.runtimes
+    assert any(c["State"]["Running"] for c in engine.containers.values())
+
+
+def test_lost_admission_ack_does_not_send_second_applying_sequence(tmp_path: Path) -> None:
+    agent, channel, _ = provision(tmp_path)
+    channel.lose_status = "applying"
+    with pytest.raises(httpx.ConnectError):
+        agent.tick()
+    admitted = [r for r in channel.reports if r["status"] == "applying"][-1]
+    agent.tick()
+    retries = [r for r in channel.reports if r["status"] == "applying"]
+    assert retries == [admitted, admitted]  # Exact outbox replay, no new admission.
+    assert channel.reports[-1]["status"] == "healthy"
+
+
+@pytest.mark.parametrize("expires", ["2099-01-01", None, "invalid"])
+def test_malformed_admission_time_cannot_activate(tmp_path: Path, expires: str | None) -> None:
+    agent, channel, engine = provision(tmp_path)
+    channel.jobs[0]["expires_at"] = expires
+    agent.tick()
+    assert channel.reports[-1]["status"] == "failed"
+    assert not engine.containers
+
+
+def test_inventory_outage_for_one_app_does_not_block_other_recovery(tmp_path: Path) -> None:
+    agent, channel, _ = provision(tmp_path)
+    channel.jobs = []
+    agent.config["applications"]["second"] = agent.config["applications"]["inspection"]
+    request = channel.request
+    seen = []
+
+    def outage(method: str, route: str, body: dict | None = None) -> dict:
+        if route == "inventory":
+            seen.append(body["application"])
+            if body["application"] == "inspection":
+                raise httpx.ConnectError("inventory unavailable")
+        return request(method, route, body)
+
+    channel.request = outage
+    agent.tick()
+    assert seen == ["inspection", "second"]
+    assert set(agent.runtimes) == {"inspection", "second"}

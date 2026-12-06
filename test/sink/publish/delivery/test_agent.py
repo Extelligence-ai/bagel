@@ -106,6 +106,9 @@ class Runtime:
         self.calls.append("restore")
         self.digest = job["digest"]
 
+    def discard_prepared(self) -> None:
+        self.stop()
+
     def stop(self) -> None:
         self.prepared_stopped = True
 
@@ -196,15 +199,20 @@ def test_failed_activation_restores_previous_worker_and_cleans_failed_restore(
     class Worker:
         def __init__(self, name: str, fail: bool = False) -> None:
             self.job, self.fail, self.stopped = {"digest": name}, fail, False
+            self.quota = 512 * 1024 * 1024
 
         def stop(self) -> None:
             self.stopped = True
+
+        def discard_prepared(self) -> None:
+            self.stop()
 
         def activate(self) -> None:
             if self.fail:
                 raise RuntimeFailureError("activation interrupted")
 
     old, broken, restored = Worker("old"), Worker("new", True), Worker("old")
+    (tmp_path / "sources.json").write_text("{}")
     runtime = BagelRuntime(tmp_path, tmp_path / "sources.json")
     runtime.worker = old
     monkeypatch.setattr(runtime, "prepare", lambda job: restored)
@@ -365,3 +373,337 @@ def test_confirmed_stop_heartbeats_do_not_return_to_applying(
     agent.tick()
     Agent(tmp_path, channel, Runtime()).tick()
     assert [r["status"] for r in channel.reports[count:]] == ["stopped", "stopped"]
+
+
+def test_restore_authenticates_installation_before_any_capture_effect(tmp_path: Path) -> None:
+    channel, runtime = Channel(), Runtime()
+    agent = Agent(tmp_path, channel, runtime)
+    agent.tick()
+    channel.identity["installation_id"] = "replacement"
+    restarted_runtime = Runtime()
+    Agent(tmp_path, channel, restarted_runtime).restore()
+    assert not restarted_runtime.calls
+
+
+def test_identical_redeploy_restarts_worker_with_new_provenance(tmp_path: Path) -> None:
+    channel, runtime = Channel(), Runtime()
+    agent = Agent(tmp_path, channel, runtime)
+    agent.tick()
+    channel.job.update(target_id="new-target", revision=2)
+    seen = []
+    prepare = runtime.prepare
+
+    def record(job: dict) -> Runtime:
+        seen.append(job["target_id"])
+        return prepare(job)
+
+    runtime.prepare = record
+    agent.tick()
+    assert seen == ["new-target"]
+    assert agent.state["active"]["target_id"] == "new-target"
+    assert runtime.calls == ["prepare", "activate", "prepare", "activate"]
+
+
+def test_wire_timestamp_accepts_z_and_rejects_naive_time() -> None:
+    from bagel_mcp.sink.publish.delivery.main import timestamp
+
+    assert timestamp("2026-12-05T00:00:00Z") == timestamp("2026-12-05T00:00:00+00:00")
+    with pytest.raises(ValueError, match="timezone"):
+        timestamp("2026-12-05T00:00:00")
+
+
+def test_worker_storage_isolated_for_identical_spec_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: process)
+    job = Channel().job
+    first = runtime.Worker(job, tmp_path, tmp_path / "sources.json")
+    second = runtime.Worker({**job, "target_id": "second"}, tmp_path, tmp_path / "sources.json")
+    assert first.root != second.root
+    assert json.loads((first.root / "job.json").read_text())["target_id"] == "target1"
+    assert json.loads((second.root / "job.json").read_text())["target_id"] == "second"
+
+
+def test_storage_quota_includes_buffers_and_receipts(tmp_path: Path) -> None:
+    from bagel_mcp.sink.publish.delivery.worker import artifact_bytes
+
+    for relative, content in [
+        ("old/cache/buffer", b"x" * 100),
+        ("old/uploads/receipt", b"y" * 100),
+        ("old/artifacts/pipeline/clip", b"abc"),
+        ("new/artifacts/clip", b"defg"),
+    ]:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    assert artifact_bytes(tmp_path) == 207
+
+
+def test_restore_failure_still_polls_authoritative_stop(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery.main import reconcile_once
+
+    agent = Mock()
+    agent.restore.side_effect = RuntimeError("prior source unavailable")
+    reconcile_once(agent, Runtime())
+    agent.tick.assert_called_once()
+
+
+def test_stopped_worker_reclaims_only_own_cache_once(tmp_path: Path) -> None:
+    import json
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery.runtime import Worker
+
+    worker = object.__new__(Worker)
+    worker.root, worker.job, worker._cache_cleaned = tmp_path, Channel().job, False
+    worker.process = Mock()
+    worker.process.poll.return_value = 0
+    (tmp_path / "job.json").write_text(json.dumps(worker.job))
+    for name in ("cache", "artifacts", "uploads"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "keep").write_bytes(b"data")
+    worker.stop()
+    assert not (tmp_path / "cache").exists()
+    assert (tmp_path / "artifacts/keep").read_bytes() == b"data"
+    assert (tmp_path / "uploads/keep").read_bytes() == b"data"
+    (tmp_path / "cache").mkdir()  # A later recovery may use the same target again.
+    (tmp_path / "cache/new").write_bytes(b"new worker")
+    worker.stop()
+    assert (tmp_path / "cache/new").exists()
+
+
+def test_recovery_roots_and_orphan_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    def spawn(*args: object, **kwargs: object) -> Mock:
+        process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+        process.poll.return_value = 0
+        return process
+
+    monkeypatch.setattr(runtime.subprocess, "Popen", spawn)
+    job = Channel().job
+    first = runtime.Worker(job, tmp_path, tmp_path / "sources.json")
+    second = runtime.Worker(job, tmp_path, tmp_path / "sources.json")
+    assert first.root != second.root
+    for worker in (first, second):
+        (worker.root / "cache").mkdir()
+        (worker.root / "cache/data").write_bytes(b"owned")
+    supervisor = runtime.BagelRuntime(tmp_path, tmp_path / "sources.json")
+    assert (second.root / "cache/data").exists()  # Locked, even if mocked process is dead.
+    first.stop()
+    assert (second.root / "cache/data").exists()
+    second._lease.close()  # Simulate supervisor/child crash releasing the kernel lease.
+    supervisor.reclaim_caches()
+    assert not (second.root / "cache").exists()
+    assert (second.root / "job.json").exists()
+
+
+def test_storage_admission_accounts_for_both_buffer_segments() -> None:
+    from bagel_mcp.sink.publish.delivery.worker import storage_limits
+
+    with pytest.raises(ValueError, match="both live buffer"):
+        storage_limits({"buffer_bytes_per_topic": 128 * 1024**2}, 8)
+    with pytest.raises(ValueError, match="both live buffer"):
+        storage_limits({"buffer_bytes_per_topic": 1024, "artifact_quota_bytes": 4096}, 2)
+    assert storage_limits({"buffer_bytes_per_topic": 1024, "artifact_quota_bytes": 4097}, 2) == (
+        1024,
+        4097,
+    )
+
+
+def test_failed_prepare_does_not_leak_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+    process.poll.return_value = 1
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: process)
+    supervisor = runtime.BagelRuntime(tmp_path, tmp_path / "sources")
+    for _ in range(3):
+        with pytest.raises(RuntimeFailureError):
+            supervisor.prepare(Channel().job)
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setattr(runtime.subprocess, "Popen", Mock(side_effect=OSError("spawn failed")))
+    with pytest.raises(OSError, match="spawn failed"):
+        supervisor.prepare(Channel().job)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_handoff_admission_excludes_only_predecessor_cache(tmp_path: Path) -> None:
+    from bagel_mcp.sink.publish.delivery.worker import artifact_bytes, preparation_bytes
+
+    for relative in ("old/cache/buffer", "old/artifacts/clip", "new/cache/buffer"):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 100)
+    assert artifact_bytes(tmp_path) == 300
+    assert preparation_bytes(tmp_path, tmp_path / "old/cache") == 200
+    with pytest.raises(ValueError, match="outside"):
+        preparation_bytes(tmp_path, tmp_path.parent / "foreign/cache")
+
+
+def test_failed_prepare_keeps_captured_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+    process.poll.return_value = 1
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: process)
+    worker = runtime.Worker(Channel().job, tmp_path, tmp_path / "sources")
+    (worker.root / "artifacts").mkdir()
+    clip = worker.root / "artifacts/clip"
+    clip.write_bytes(b"preserve")
+    worker.discard_prepared()
+    assert clip.read_bytes() == b"preserve"
+    clip.unlink()
+    worker.discard_prepared()
+    assert not worker.root.exists()
+
+
+def test_preparation_counts_each_included_file_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.sink.publish.delivery.worker import preparation_bytes
+
+    excluded = tmp_path / "old/cache/buffer"
+    included = tmp_path / "old/artifacts/clip"
+    for path in (excluded, included):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"clip")
+    original = Path.stat
+    counts = []
+
+    def observe(path: Path, *args: object, **kwargs: object) -> object:
+        assert path != excluded  # Excluded cache can grow/rotate without affecting this scan.
+        if path == included:
+            counts.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", observe)
+    assert preparation_bytes(tmp_path, excluded.parent) == 4
+    assert counts == [included]
+
+
+def test_failed_cache_removal_blocks_replacement_and_preserves_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+    process.poll.return_value = 0
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: process)
+    sources = tmp_path / "sources.json"
+    sources.write_text('{"artifact_quota_bytes":4096}')
+    releases = tmp_path / "releases"
+    supervisor = runtime.BagelRuntime(releases, sources)
+    old = runtime.Worker(Channel().job, releases, sources)
+    supervisor.worker = old
+    cache = old.root / "cache/buffer"
+    cache.parent.mkdir()
+    cache.write_bytes(b"x" * 4096)
+    clip = old.root / "artifacts/clip"
+    clip.parent.mkdir()
+    clip.write_bytes(b"retain capture")
+    candidate = runtime.Worker(Channel().job, releases, sources)
+    candidate.quota = 4096
+    activate = Mock()
+    monkeypatch.setattr(candidate, "activate", activate)
+    monkeypatch.setattr(runtime.shutil, "rmtree", Mock(side_effect=OSError("removal denied")))
+    monkeypatch.setattr(supervisor, "prepare", Mock(side_effect=RuntimeFailureError("over quota")))
+    with pytest.raises(RuntimeFailureError, match="quota reached after predecessor stop"):
+        supervisor.activate(candidate)
+    activate.assert_not_called()
+    assert supervisor.worker is None
+    assert cache.stat().st_size == 4096
+    assert clip.read_bytes() == b"retain capture"
+
+
+def test_activation_quota_failure_reports_deployment_failed(tmp_path: Path) -> None:
+    class QuotaRuntime(Runtime):
+        def activate(self, prepared: object) -> None:
+            raise RuntimeFailureError("Capture storage quota reached after predecessor stop.")
+
+    channel, runtime = Channel(), QuotaRuntime()
+    Agent(tmp_path, channel, runtime).tick()
+    assert channel.reports[-1]["status"] == "failed"
+    assert "quota" in str(channel.reports[-1])
+    assert runtime.prepared_stopped
+
+
+@pytest.mark.parametrize("retained,edited,allowed", [(1024, 8192, False), (4096, 512, True)])
+def test_activation_uses_worker_ready_quota_despite_config_edit(
+    tmp_path: Path, retained: int, edited: int, allowed: bool
+) -> None:
+    import json
+    import queue
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery.runtime import BagelRuntime, Worker
+
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    (releases / "retained-clip").write_bytes(b"x" * 2048)
+    sources = tmp_path / "sources.json"
+    sources.write_text(json.dumps({"artifact_quota_bytes": edited}))
+    prepared = object.__new__(Worker)
+    prepared.job = Channel().job
+    prepared.process = Mock()
+    prepared.process.poll.return_value = None
+    prepared.events = queue.Queue()
+    prepared.events.put(
+        {"type": "ready", "digest": prepared.job["digest"], "quota_bytes": retained}
+    )
+    prepared.wait("ready")
+    assert prepared.quota == retained
+    prepared.activate = Mock()
+    prepared.discard_prepared = Mock()
+    runtime = BagelRuntime(releases, sources)
+    if allowed:
+        runtime.activate(prepared)
+        prepared.activate.assert_called_once()
+    else:
+        with pytest.raises(RuntimeFailureError, match="quota reached"):
+            runtime.activate(prepared)
+        prepared.activate.assert_not_called()
+        prepared.discard_prepared.assert_called_once()
+
+
+def test_repeated_discard_is_quiet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import io
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    process = Mock(stdout=io.StringIO(""), stdin=io.StringIO())
+    process.poll.return_value = 1
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: process)
+    worker = runtime.Worker(Channel().job, tmp_path, tmp_path / "sources")
+    worker.discard_prepared()
+    worker.discard_prepared()
+    assert not worker.root.exists()
+    assert "retained" not in caplog.text
