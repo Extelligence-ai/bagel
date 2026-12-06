@@ -39,6 +39,9 @@ class TactileLog(Protocol):
     def iter_frames(self, topics: list[str]) -> Iterator[TactileImage]:
         """Yield decoded frames of ``topics`` in recorded order."""
 
+    def message_count(self, topic: str) -> int:
+        """Return the number of messages on ``topic`` (from the log's index)."""
+
     def write_reduced(
         self,
         output: pathlib.Path,
@@ -89,6 +92,19 @@ class McapLog:
                 if schema is not None and schema.name in TACTILE_TYPES:
                     topics[channel.topic] = schema.name
         return topics
+
+    def message_count(self, topic: str) -> int:
+        """Return the number of messages on ``topic`` (from the files' statistics)."""
+        total = 0
+        for mcap_file in self.mcap_files:
+            with open(mcap_file, "rb") as stream:
+                summary = make_reader(stream).get_summary()
+            if summary is None or summary.statistics is None:
+                continue
+            for channel_id, count in summary.statistics.channel_message_counts.items():
+                if summary.channels[channel_id].topic == topic:
+                    total += count
+        return total
 
     def iter_frames(self, topics: list[str]) -> Iterator[TactileImage]:
         """Yield frames per file in log-time order, files in order."""
@@ -167,6 +183,10 @@ class BagLog:
         return {
             t.name: t.type_name for t in self.reader.info.topics if t.type_name in TACTILE_TYPES
         }
+
+    def message_count(self, topic: str) -> int:
+        """Return the number of messages on ``topic`` (from the bag's metadata)."""
+        return self.reader.info.topic(topic).message_count
 
     def iter_frames(self, topics: list[str]) -> Iterator[TactileImage]:
         """Yield frames in recorded time order."""
