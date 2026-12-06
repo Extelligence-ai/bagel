@@ -194,12 +194,27 @@ def _check_stored(unit: _Unit, calibration: Calibration, n_taxels: int) -> None:
         )
 
 
-def _start_detector(unit: _Unit, store: CalibrationStore, recalibrate: bool) -> None:
+def _start_detector(
+    unit: _Unit,
+    store: CalibrationStore,
+    recalibrate: bool,
+    stored: Calibration | None = None,
+) -> None:
+    """Start the unit's detector on ``stored``, else one store lookup, else a new baseline.
+
+    Exactly one lookup decides: a caller that already loaded the calibration passes it
+    as ``stored``, so a concurrent save between two lookups cannot turn "reuse" into
+    "calibrate from an empty buffer".
+    """
     n_taxels = int(unit.buffer[0].values.shape[0]) if unit.buffer else None
-    calibration = None if recalibrate else store.load(unit.sensor_id)
+    calibration = stored
+    if calibration is None and not recalibrate:
+        calibration = store.load(unit.sensor_id)
     if calibration is not None:
         _check_stored(unit, calibration, n_taxels or int(calibration.reference.shape[0]))
         logging.info("Reusing stored tactile calibration for %s", unit.sensor_id)
+    elif not unit.buffer:
+        raise RuntimeError(f"taxel sensor {unit.sensor_id!r}: no stored calibration and no frames")
     else:
         sizes = {f.values.shape for f in unit.buffer}
         if len(sizes) != 1:
@@ -304,8 +319,9 @@ def _detect(
             model = claim.mapping.sensor_model
             unit = _Unit(sensor_id, model, finger_id, config.for_unit(model, sensor_id))  # type: ignore[arg-type]
             units[key] = unit
-            if not recalibrate and store.load(sensor_id) is not None:
-                _start_detector(unit, store, recalibrate=False)
+            stored = None if recalibrate else store.load(sensor_id)  # the one lookup
+            if stored is not None:
+                _start_detector(unit, store, recalibrate=False, stored=stored)
         _feed(unit, frame, store, recalibrate)
     for unit in units.values():  # streams shorter than the search window
         if unit.detector is None and unit.buffer:

@@ -259,3 +259,35 @@ def test_export_is_the_calibration_used_even_if_the_store_changes_meanwhile(
         np.testing.assert_array_equal(exported, reference)
         assert rows[sid]["reference_frame_path"] is None  # taxel: no image
     assert all(p.exists() for p in written) and len(written) == 4  # 2 arrays x 2 units
+
+
+def test_one_store_lookup_decides_reuse(tmp_path: pathlib.Path) -> None:
+    """A load that misses mid-save (the store's rename gap) must not crash the analysis.
+
+    The stored baseline is found once; any later lookup for the same unit returns
+    None, as a concurrent save's directory swap could. With two lookups the second
+    miss used to send the unit to "calibrate" with an empty frame buffer.
+    """
+    from bagel_mcp.tactile.calibration import CalibrationStore
+    from bagel_mcp.tactile.config import SensorMapping, TactileConfig
+    from bagel_mcp.tactile.logs import McapLog
+    from bagel_mcp.tactile.taxel_analyze import analyze_taxels, resolve_taxel_topics
+
+    log = McapLog([synth.XELA_FIXTURE])
+    topics = resolve_taxel_topics(
+        sorted(log.topic_types()), [SensorMapping.model_validate(s) for s in XELA_SENSORS]
+    )
+    first = analyze_taxels(log, topics, TactileConfig.load(), CalibrationStore(tmp_path))
+
+    seen: set[str] = set()
+
+    class GappyStore(CalibrationStore):
+        def load(self, sensor_id: str):  # noqa: ANN202 -- test double
+            if sensor_id in seen:
+                return None  # the gap between final.rename(retired) and staging.rename(final)
+            seen.add(sensor_id)
+            return super().load(sensor_id)
+
+    again = analyze_taxels(log, topics, TactileConfig.load(), GappyStore(tmp_path))
+    assert again.calibration.equals(first.calibration)  # reused, not recomputed
+    assert again.events.equals(first.events)
