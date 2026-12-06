@@ -752,18 +752,23 @@ def list_pipeline_capabilities(include_unavailable: bool = False) -> list[dict[s
         "windows, and returns event timestamps, intervals, total seconds, and kept "
         "seconds/fraction. Report these results and obtain user confirmation before executing "
         "the reduction with run_pipeline or run_pipeline_batch. Does not predict output byte "
-        "size."
+        "size. For tactile sensors (GelSight Mini, DIGIT), pass `tactile` instead of "
+        "event_topic/predicate/pre_seconds: the arguments of the "
+        "bagel_mcp.pipeline.tasks.reduce.tactile task (`sensors` plus options). It reports, per "
+        "sensor, frames kept and dropped, contact/slip/release event counts, idle fraction and "
+        "whether a stored calibration would be reused or a new one created."
     ),
     annotations=mcp_compat.tool_annotations(read_only=True, idempotent=True),
 )
 def preview_pipeline(  # noqa: PLR0913
     path: str,
-    event_topic: str,
-    predicate: str,
-    pre_seconds: float,
+    event_topic: str | None = None,
+    predicate: str | None = None,
+    pre_seconds: float | None = None,
     post_seconds: float = 0.0,
     debounce_seconds: float = 0.0,
     args: dict[str, Any] | None = None,
+    tactile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Preview the reduction that a pipeline would perform, without writing anything.
 
@@ -783,6 +788,10 @@ def preview_pipeline(  # noqa: PLR0913
             closer events are coalesced. Defaults to 0.0.
         args (dict[str, Any] | None, optional): Additional constructor arguments used to
             create the `SourceFactory` and `TopicRegistry`.
+        tactile (dict[str, Any] | None, optional): Dry-run the tactile reduce task instead
+            of a predicate reduction: the `bagel_mcp.pipeline.tasks.reduce.tactile` task
+            arguments (`sensors` plus options). Replaces `event_topic`, `predicate` and
+            `pre_seconds`; returns a per-sensor report (see `bagel_mcp.tactile.preview`).
 
     Returns:
         dict[str, Any]: A summary with `event_count`, `events` (timestamps), `intervals`
@@ -799,6 +808,14 @@ def preview_pipeline(  # noqa: PLR0913
 
     """
     path = expand_user(path)
+    if tactile is not None:
+        if event_topic is not None or predicate is not None:
+            raise ValueError("Pass either `tactile` or event_topic/predicate, not both")
+        from bagel_mcp.tactile.preview import preview_tactile  # needs the tactile extra
+
+        return preview_tactile(path, tactile, args)
+    if event_topic is None or predicate is None or pre_seconds is None:
+        raise ValueError("preview_pipeline needs event_topic, predicate and pre_seconds")
     source = SourceContext.build(path, args)
     bounds = source.bounds()
     relation = source.dataset.to_duckdb(source.factory, source.registry, [event_topic])
