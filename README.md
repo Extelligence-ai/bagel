@@ -434,31 +434,65 @@ depends entirely on your workload.
 
 Vision-based tactile sensors (GelSight Mini, DIGIT) are a supported modality, in beta. Bagel
 reads their image topics (`sensor_msgs/Image` or `CompressedImage`) from MCAP, ROS 1
-`.bag` or ROS 2 `.db3` recordings, calibrates each unit against a no-contact reference, detects
-contact (noise-scaled difference with hysteresis) and slip (optical flow inside the
-contact), and keeps only the frames around those events. Ask for it in plain words:
-*"keep contact and slip events, drop idle frames"*. Detection is deterministic and
-every threshold is in config; no learned model is involved.
+`.bag` or ROS 2 `.db3` recordings, calibrates each unit against a no-contact
+reference, detects contact (noise-scaled difference with hysteresis) and slip
+(optical flow inside the contact), and keeps only the frames around those events.
+Ask for it in plain words: *"keep contact and slip events, drop idle frames"*.
+Detection is deterministic and every threshold is in config; no learned model is
+involved.
+
+Try it from a clean checkout, no download (the sample is a small **synthetic**
+fixture: rendered gel frames, not sensor data):
 
 ```bash
-uv sync --extra tactile                       # or: docker compose run --service-ports ros2-jazzy-tactile
-# map each tactile topic to its sensor model and unit in the pipeline file, then:
-uv run bagel-run pipelines/tactile_reduce.yaml --verbose
-# out: the reduced log in the input's format (same topics and message types) plus
-#      tactile_frames / tactile_events / tactile_calibration .parquet
+git clone https://github.com/Extelligence-ai/bagel.git && cd bagel
+uv sync --extra tactile                                                    # or the ros2-jazzy-tactile image
+uv run python -m bagel_mcp.tactile preview pipelines/tactile_reduce.yaml   # dry run: writes nothing
+uv run bagel-run pipelines/tactile_reduce.yaml --verbose                   # reduced log + 3 Parquet tables
+ls ~/.bagel/artifacts/pipeline=tactile_reduce/task=reduce_tactile/*/*/*/*/
 ```
 
-The reduced log keeps the input's format, topics, message types and bytes, so it opens in
-the same viewers. The bundled example runs on a small **synthetic** fixture
-(rendered frames, not sensor data). Thresholds, how each default was chosen, and the
-known failure modes (lighting drift, gel wear, marker gels, unit-to-unit variance)
-are in [bagel_mcp/tactile/NOTES.md](./bagel_mcp/tactile/NOTES.md).
+The reduced log keeps the input's format, topics, message types and bytes, so it
+opens in the same viewers. For your own sensor (finding the topic, mapping it to
+`sensor_model` + `sensor_id`, checking the calibration, tuning) see
+[Bring your own tactile sensor](./doc/runbooks/tactile_sensors.md). Thresholds, how
+each default was chosen, and the known failure modes are in
+[bagel_mcp/tactile/NOTES.md](./bagel_mcp/tactile/NOTES.md).
 
-**Benchmark: not yet measured.** The byte-level benchmark on public datasets
-(YCB-Slide, Touch and Go: idle fraction, frame and byte reduction raw / zstd / H.264,
-contact recall) is in progress, and its committed script output will appear here.
-Until then there are no tactile reduction numbers to quote: how much a log shrinks
-depends on how much of it is idle.
+**Benchmark** (script output, copied from
+[benchmarks/results/tactile_reduction.md](./benchmarks/results/tactile_reduction.md);
+reproduce with `uv run --with gdown python benchmarks/tactile_reduction.py`). Input is
+raw `sensor_msgs/Image` rgb8 in MCAP; every byte number is that encoding.
+
+| Dataset | Sensor | Split | Logs | Frames | Idle (detector) | Idle (labels) | Frame red. | Raw MCAP in → out | Raw red. | zstd MCAP in → out | zstd red. | H.264 full → kept | H.264 red. | Recall | Precision | Frames/s |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| touch_and_go | gelsight_mini | test | 12 | 38,225 | 1.6 % | 80.8 % | 1.3 % | 35,234.9 MB → 34,763.0 MB | 1.3 % | 9,419.9 MB → 9,333.3 MB | 0.9 % | 60.9 MB → 60.6 MB | 0.5 % | 100.0 % | 93.8 % | 26.2 |
+| ycb_slide | digit | all | 10 | 36,599 | 3.8 % | n/a | 3.5 % | 8,437.1 MB → 8,145.7 MB | 3.5 % | 6,058.6 MB → 5,850.5 MB | 3.4 % | 9.6 MB → 9.4 MB | 2.2 % | n/a | n/a | 111.0 |
+
+Read the idle fractions first. **These results show the current detector does not
+yet deliver the edge-reduce win on real data:**
+
+- **YCB-Slide** (DIGIT, real logs) is one long sliding contact per log after a short
+  approach, so there is little idle data to drop (3.8 % idle by the detector) and
+  the reduction is small. It has no per-frame contact labels, so there's no recall.
+- **Touch and Go** (GelSight with printed markers, handheld outdoors): 80.8 % of
+  frames fall outside its labelled touch runs. That is an **upper bound** on idle,
+  because the labels mark touches annotated with a material and are not exhaustive
+  per-frame contact annotations. The detector sees only 1.6 % idle: contact starts
+  in the first second or two of each trial and rarely ends (1-2 contact events
+  against dozens of labelled touches). The 100 % recall and 93.8 % precision follow
+  from that, and the results file flags them as degenerate. Six of the twelve test
+  trials are measured on their first 6,000 frames only (see the JSON).
+- **Why contact never ends is an open question**, still being diagnosed on the dev
+  split. Three candidate causes: (a) a touched reference, where the
+  lowest-variance calibration window picks a held press; (b) a self-locking exit:
+  leaving contact needs the score below `off_thresh` (0.5 % of the image) for 3
+  frames, and drift compensation only updates the reference outside contact;
+  (c) marker and lighting drift of the gel after the first touch. The results JSON
+  records each trial's calibration window, its labelled touch frames and the first
+  contact frame, to help decide.
+- No thresholds were tuned on the reported trials. Details and the open problems
+  are in [NOTES.md](./bagel_mcp/tactile/NOTES.md#benchmark-findings).
 
 ### ✅ Supported Data Formats
 

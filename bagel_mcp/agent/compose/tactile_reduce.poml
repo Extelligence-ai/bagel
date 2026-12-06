@@ -1,7 +1,7 @@
 <poml>
     <task>
         Turn a request like "keep contact and slip events, drop idle frames" on tactile
-        sensor data (GelSight Mini, DIGIT) into a Bagel tactile reduce pipeline, explain
+        sensor data (GelSight Mini, DIGIT) into a Bagel tactile reduce pipeline, preview
         what it will keep, and only write after the user confirms. Paraphrases that mean the
         same thing: "only keep the frames where the gel is touched", "strip idle tactile
         frames", "cut the tactile log down to the grasps", "keep touches and slips".
@@ -36,13 +36,26 @@
                     `bagel_mcp/tactile/defaults.yaml`; do not invent values.
                 </item>
                 <item>
-                    Tell the user what the run will do before running: which topics are
-                    tactile and as which sensor, that a sensor seen for the first time is
-                    calibrated from the stillest 30 frames of its first 5 s (so the gel
-                    should not be touched for a moment near the start), and that the output
-                    is a log in the input's format with the same topics and message types plus three Parquet
-                    tables (`tactile_frames`, `tactile_events`, `tactile_calibration`).
-                    Get confirmation.
+                    PREVIEW before writing anything: call `preview_pipeline` with the path
+                    and `tactile` set to the task's args (`sensors` plus any options). It
+                    writes nothing and reports per sensor frames kept and dropped,
+                    contact/slip/release counts, the idle fraction, and whether the stored
+                    calibration is reused or a new one would be created. Report those
+                    numbers. An idle fraction near 0 on a log with known idle stretches, or
+                    one contact event from the first frame to the end, can mean the
+                    reference was taken while the gel was touched (it can also be an exit
+                    that never drops below `off_thresh`): suggest checking the reference
+                    image and `recalibrate: true` on a recording that starts untouched
+                    (doc/runbooks/tactile_sensors.md).
+                </item>
+                <item>
+                    Tell the user what the run will do: which topics are tactile and as which
+                    sensor, that a sensor seen for the first time is calibrated from the
+                    stillest 30 frames of its first 5 s (so the gel should not be touched for
+                    a moment near the start), and that the output is a log in the input's
+                    format with the same topics and message types plus three Parquet tables
+                    (`tactile_frames`, `tactile_events`, `tactile_calibration`). Get
+                    confirmation.
                 </item>
                 <item>
                     Run it: <code lang="bash">uv run bagel-run &lt;file&gt;</code>

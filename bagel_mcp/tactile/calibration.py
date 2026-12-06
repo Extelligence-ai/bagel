@@ -44,6 +44,9 @@ class Calibration:
     noise_sigma_path: str = ""
     # Settings the arrays depend on (preprocessing, noise floor); checked on reuse.
     settings: dict = field(default_factory=dict)
+    # Index of the first reference frame within the unit's stream (a diagnostic: lets a
+    # reviewer check the reference window against known idle or touched frames).
+    window_start_index: int | None = None
 
     def row(self) -> dict:
         """Return the table row (paths, not arrays)."""
@@ -124,14 +127,23 @@ class CalibrationStore:
         if not (directory / "calibration.json").exists():
             return None
         with self._lock(sensor_id):
-            meta_file = directory / "calibration.json"
-            if not meta_file.exists():
-                return None
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            if meta.get("sensor_id") != sensor_id:
-                return None  # never reuse another unit's baseline
-            meta["reference"] = np.load(directory / "reference.npy", allow_pickle=False)
-            meta["noise_sigma"] = np.load(directory / "noise_sigma.npy", allow_pickle=False)
+            return self.read(sensor_id)
+
+    def read(self, sensor_id: str) -> Calibration | None:
+        """Read a stored calibration without taking the lock (no file is created).
+
+        ``load`` wraps this in the per-unit lock; the dry run calls it directly so a
+        preview never writes, not even a lock file.
+        """
+        directory = self.directory(sensor_id)
+        meta_file = directory / "calibration.json"
+        if not meta_file.exists():
+            return None
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        if meta.get("sensor_id") != sensor_id:
+            return None  # never reuse another unit's baseline
+        meta["reference"] = np.load(directory / "reference.npy", allow_pickle=False)
+        meta["noise_sigma"] = np.load(directory / "noise_sigma.npy", allow_pickle=False)
         return Calibration(**meta)
 
     def save(self, calibration: Calibration) -> Calibration:
@@ -206,6 +218,7 @@ def calibrate(  # noqa: PLR0913
     window = frames[start : start + n_reference_frames]
     reference, sigma, global_sigma = baseline(window, sigma_floor)
     return Calibration(
+        window_start_index=int(start),
         sensor_id=sensor_id,
         sensor_model=sensor_model,
         sensor_kind=sensor_kind,

@@ -94,8 +94,14 @@ class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
         self._recalibrate = recalibrate
         self._per_sensor_windows = per_sensor_windows
 
-    def analyze(self) -> tuple[TactileLog, dict, TactileAnalysis]:
-        """Open the log, map its tactile topics and run detection (no output written)."""
+    def analyze(
+        self, store: CalibrationStore | None = None
+    ) -> tuple[TactileLog, dict, TactileAnalysis]:
+        """Open the log, map its tactile topics and run detection (no output written).
+
+        ``store`` defaults to the calibration store under the artifact directory; the
+        dry run passes one that never writes.
+        """
         log = open_log(self.factory.build())
         sensors = resolve_topics(sorted(log.image_topics()), self._mappings)
         self._config.check_overrides([s.sensor_id for s in sensors.values()])
@@ -103,7 +109,7 @@ class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
             log,
             sensors,
             self._config,
-            calibration_store(),
+            store or calibration_store(),
             recalibrate=self._recalibrate,
             pre_seconds=self._pre_seconds,
             post_seconds=self._post_seconds,
