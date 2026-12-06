@@ -459,7 +459,31 @@ opens in the same viewers. For your own sensor (finding the topic, mapping it to
 each default was chosen, and the known failure modes are in
 [bagel_mcp/tactile/NOTES.md](./bagel_mcp/tactile/NOTES.md).
 
-BENCHMARK_SECTION
+**Benchmark** (script output, copied from
+[benchmarks/results/tactile_reduction.md](./benchmarks/results/tactile_reduction.md);
+reproduce with `uv run --with gdown python benchmarks/tactile_reduction.py`). Input is
+raw `sensor_msgs/Image` rgb8 in MCAP; every byte number is that encoding.
+
+| Dataset | Sensor | Split | Logs | Frames | Idle (detector) | Idle (labels) | Frame red. | Raw MCAP in → out | Raw red. | zstd MCAP in → out | zstd red. | H.264 full → kept | H.264 red. | Recall | Precision | Frames/s |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| touch_and_go | gelsight_mini | test | 12 | 38,225 | 1.6 % | 80.8 % | 1.3 % | 35,234.9 MB → 34,763.0 MB | 1.3 % | 9,419.9 MB → 9,333.3 MB | 0.9 % | 60.9 MB → 60.6 MB | 0.5 % | 100.0 % | 93.8 % | 26.2 |
+| ycb_slide | digit | all | 10 | 36,599 | 3.8 % | n/a | 3.5 % | 8,437.1 MB → 8,145.7 MB | 3.5 % | 6,058.6 MB → 5,850.5 MB | 3.4 % | 9.6 MB → 9.4 MB | 2.2 % | n/a | n/a | 111.0 |
+
+Read the idle fractions first. **These results show the current detector does not
+yet deliver the edge-reduce win on real data:**
+
+- **YCB-Slide** (DIGIT, real logs) is one long sliding contact per log after a short
+  approach, so there is little idle data to drop (3.8 % idle by the detector) and
+  the reduction is small. It has no per-frame contact labels, so there's no recall.
+- **Touch and Go** (GelSight with printed markers, handheld outdoors) has real idle
+  periods: 80.8 % of frames fall outside its labelled touches. The detector sees only
+  1.6 % idle. After the first touch, the idle gel no longer matches its no-contact
+  reference (marker shift, ambient light), so contact rarely ends. The 100 % recall
+  and 93.8 % precision follow from that: a few long contact events overlap every
+  labelled touch. They are not evidence of good detection. Six of the twelve test
+  trials are measured on their first 6,000 frames only (see the JSON).
+- No thresholds were tuned on the reported trials. The failure analysis and the open
+  problems are in [NOTES.md](./bagel_mcp/tactile/NOTES.md#benchmark-findings).
 
 ### ✅ Supported Data Formats
 
