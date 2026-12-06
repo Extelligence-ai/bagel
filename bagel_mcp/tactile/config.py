@@ -17,9 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DEFAULTS_FILE = pathlib.Path(__file__).with_name("defaults.yaml")
 
-# vision: camera-based gels (GelSight, DIGIT). taxel: per-cell pressure arrays
-# (planned; the event, hysteresis and calibration-storage code already takes
-# scalar streams so a taxel adapter can feed it).
+# vision: camera-based gels (GelSight, DIGIT). taxel: per-cell 3-axis arrays (XELA
+# uSkin, Contactile PapillArray); see TaxelModelConfig.
 SensorKind = Literal["vision", "taxel"]
 
 
@@ -101,6 +100,68 @@ class ModelConfig(_Strict):
     contact: ContactConfig
     slip: SlipConfig
     drift: DriftConfig
+
+
+class TaxelSourceConfig(_Strict):
+    """Which message layout a taxel model reads and which per-taxel signal it uses.
+
+    ``xela_sensstream``: XELA ROS server ``SensStream`` (one message carries every
+    sensor on the bus, told apart by ``sensor_pos``); ``signal: taxels`` reads the raw
+    per-taxel x, y, z, ``signal: forces`` the server's calculated forces (empty unless
+    the server computes them). ``papillarray_sensorstate``: Contactile
+    ``SensorState``, one message per sensor; ``signal: force`` reads per-pillar
+    fX/fY/fZ (N), ``signal: displacement`` dX/dY/dZ (mm). Z is the normal axis.
+    """
+
+    format: Literal["xela_sensstream", "papillarray_sensorstate"]
+    signal: Literal["taxels", "forces", "force", "displacement"]
+
+    @model_validator(mode="after")
+    def _signal_fits(self) -> TaxelSourceConfig:
+        allowed = {
+            "xela_sensstream": {"taxels", "forces"},
+            "papillarray_sensorstate": {"force", "displacement"},
+        }[self.format]
+        if self.signal not in allowed:
+            raise ValueError(f"signal for {self.format} must be one of {sorted(allowed)}")
+        return self
+
+
+class TaxelContactConfig(_Strict):
+    """Per-taxel activity and the contact hysteresis (score = active taxels / taxels)."""
+
+    k_sigma: float = Field(gt=0)
+    on_thresh: float = Field(gt=0, le=1)
+    off_thresh: float = Field(ge=0, le=1)
+    m_on: int = Field(gt=0)
+    m_off: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> TaxelContactConfig:
+        if self.off_thresh > self.on_thresh:
+            raise ValueError("off_thresh must not exceed on_thresh")
+        return self
+
+
+class TaxelSlipConfig(_Strict):
+    """Slip from the rate of change of shear over the contact taxels."""
+
+    window_frames: int = Field(gt=0)  # m: shear change measured over this many frames
+    rate_thresh: float = Field(ge=0)  # signal units per second
+    m_slip: int = Field(gt=0)
+
+
+class TaxelModelConfig(_Strict):
+    """All thresholds for one taxel sensor model (or one unit after overrides).
+
+    Taxel counts and layouts are never configured: they come from each message.
+    """
+
+    sensor_kind: Literal["taxel"]
+    source: TaxelSourceConfig
+    calibration: CalibrationConfig
+    contact: TaxelContactConfig
+    slip: TaxelSlipConfig
 
 
 class SensorMapping(_Strict):
@@ -189,13 +250,18 @@ class TactileConfig:
         """Configured sensor models."""
         return sorted(self._models)
 
-    def model(self, sensor_model: str) -> ModelConfig:
-        """Return the defaults for a sensor model."""
+    def model(self, sensor_model: str) -> ModelConfig | TaxelModelConfig:
+        """Return the defaults for a sensor model (taxel blocks validate as taxel)."""
         if sensor_model not in self._models:
             raise ValueError(
                 f"Unknown sensor_model {sensor_model!r}; configured: {self.model_names}"
             )
-        return ModelConfig.model_validate(self._models[sensor_model])
+        return _validate(self._models[sensor_model])
+
+    @property
+    def override_ids(self) -> list[str]:
+        """The sensor_ids that have per-unit overrides."""
+        return sorted(self._overrides)
 
     def check_overrides(self, sensor_ids: list[str]) -> None:
         """Refuse per-unit overrides keyed by a sensor_id no mapped sensor has."""
@@ -206,11 +272,21 @@ class TactileConfig:
                 f"{sorted(sensor_ids)}"
             )
 
-    def for_unit(self, sensor_model: str, sensor_id: str) -> ModelConfig:
+    def kind(self, sensor_model: str) -> SensorKind:
+        """Return the sensor kind of a configured model."""
+        return self.model(sensor_model).sensor_kind
+
+    def for_unit(self, sensor_model: str, sensor_id: str) -> ModelConfig | TaxelModelConfig:
         """Return the model defaults with this unit's overrides applied."""
         self.model(sensor_model)
         merged = _deep_merge(self._models[sensor_model], self._overrides.get(sensor_id, {}))
-        return ModelConfig.model_validate(merged)
+        return _validate(merged)
+
+
+def _validate(block: dict[str, Any]) -> ModelConfig | TaxelModelConfig:
+    if block.get("sensor_kind") == "taxel":
+        return TaxelModelConfig.model_validate(block)
+    return ModelConfig.model_validate(block)
 
 
 class ResolvedSensor(BaseModel):

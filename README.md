@@ -506,6 +506,18 @@ yet deliver the edge-reduce win on real data:**
 - No thresholds were tuned on the reported trials. Details and the open problems
   are in [NOTES.md](./bagel_mcp/tactile/NOTES.md#benchmark-findings).
 
+Taxel sensors (**XELA uSkin**, **Contactile PapillArray**) use their own task,
+`bagel_mcp.pipeline.tasks.reduce.tactile_taxels`, with the same calibration by
+`sensor_id`, events table and reduction, and a `tactile_taxel_frames` table. It needs
+no extra and reads MCAP, ROS 1 `.bag` and ROS 2 `.db3` through the same readers: the
+vendors' custom message types decode from the definitions stored in the log. Each
+taxel gets its own no-contact baseline; contact is a noise-scaled normal threshold
+with hysteresis, slip the rate of change of shear on the contact taxels, and the sensor's own contact and slip flags are recorded beside Bagel's. See
+`pipelines/tactile_taxels_reduce.yaml` (runs on a **synthetic** fixture) and the taxel
+section of the notes. The taxel thresholds are provisional, and no taxel reduction
+numbers exist yet: the benchmark above covers the camera sensors, and one on real
+taxel recordings is pending.
+
 ### ✅ Supported Data Formats
 
 | Industry     | Formats                        |
