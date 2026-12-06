@@ -119,10 +119,13 @@ class CalibrationStore:
         return filelock.FileLock(str(self.directory(sensor_id)) + ".lock")
 
     def load(self, sensor_id: str) -> Calibration | None:
-        """Return the stored calibration for ``sensor_id``, or None."""
+        """Return the stored calibration for ``sensor_id``, or None.
+
+        The existence check happens under the per-unit lock: ``save`` briefly removes
+        the unit's directory while swapping in a new one, and a check outside the lock
+        could see that gap and report "no calibration".
+        """
         directory = self.directory(sensor_id)
-        if not (directory / "calibration.json").exists():
-            return None
         with self._lock(sensor_id):
             meta_file = directory / "calibration.json"
             if not meta_file.exists():

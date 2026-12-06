@@ -115,3 +115,29 @@ def test_store_directories_are_distinct_and_inside_the_root(tmp_path: pathlib.Pa
     for d in dirs:
         assert d.parent == tmp_path
         assert d.name not in ("..", ".")
+
+
+def test_load_waits_out_a_concurrent_save_instead_of_seeing_the_gap(
+    tmp_path: pathlib.Path,
+) -> None:
+    """save() briefly removes the unit's directory; load() must not report "none" then."""
+    import threading
+
+    store = CalibrationStore(tmp_path)
+    cal = calibrate(
+        np.zeros((5, 3)), sensor_id="gap", sensor_model="m", sensor_kind="taxel",
+        method="median_first_n", n_reference_frames=5, sigma_floor=0.0,
+    )  # fmt: skip
+    store.save(cal)
+    final = store.directory("gap")
+    retired = final.with_name(final.name + ".retired")
+    result: list = []
+    with store._lock("gap"):  # a save in progress, inside its swap window
+        final.rename(retired)
+        reader = threading.Thread(target=lambda: result.append(store.load("gap")))
+        reader.start()
+        reader.join(timeout=0.5)
+        assert reader.is_alive(), "load must wait for the lock, not check outside it"
+        retired.rename(final)
+    reader.join(timeout=5)
+    assert result and result[0] is not None and result[0].sensor_id == "gap"

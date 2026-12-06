@@ -75,9 +75,13 @@ def _calibration_settings(config: ModelConfig) -> dict:
     }
 
 
-def _start_detector(unit: _Unit, store: CalibrationStore, recalibrate: bool) -> None:
+def _start_detector(unit: _Unit, store: CalibrationStore, calibration: Calibration | None) -> None:
+    """Start detection with a stored calibration, or calibrate from the buffered frames.
+
+    The caller looks the stored calibration up once; looking it up again here could
+    disagree with the first lookup (another run saving in between).
+    """
     sensor = unit.sensor
-    calibration = None if recalibrate else store.load(sensor.sensor_id)
     if calibration is not None:
         expected = {"sensor_model": sensor.sensor_model, **_calibration_settings(unit.config)}
         stored = {"sensor_model": calibration.sensor_model, **calibration.settings}
@@ -90,6 +94,8 @@ def _start_detector(unit: _Unit, store: CalibrationStore, recalibrate: bool) -> 
             )
         logging.info("Reusing stored tactile calibration for %s", sensor.sensor_id)
     else:
+        if not unit.buffer:
+            raise RuntimeError(f"no frames to calibrate {sensor.sensor_id!r} from")
         cal = unit.config.calibration
         stack = np.stack([preprocess(f.gray, unit.config) for f in unit.buffer])
         calibration = calibrate(
@@ -180,8 +186,9 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
                 f"sensor {unit.sensor.sensor_id!r} is {unit.config.sensor_kind!r}; only "
                 "vision (camera) tactile sensors are supported"
             )
-        if not recalibrate and store.load(unit.sensor.sensor_id) is not None:
-            _start_detector(unit, store, recalibrate=False)
+        stored = None if recalibrate else store.load(unit.sensor.sensor_id)
+        if stored is not None:
+            _start_detector(unit, store, stored)
 
     for frame in log.iter_frames(sorted(units)):
         unit = units[frame.topic]
@@ -190,7 +197,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
             continue
         unit.buffer.append(frame)
         if _calibration_ready(unit):
-            _start_detector(unit, store, recalibrate)
+            _start_detector(unit, store, None)
             for buffered in unit.buffer:
                 _measure(unit, buffered)
             unit.buffer.clear()
@@ -202,7 +209,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
                 unit.sensor.topic,
                 len(unit.buffer),
             )
-            _start_detector(unit, store, recalibrate)
+            _start_detector(unit, store, None)
             for buffered in unit.buffer:
                 _measure(unit, buffered)
             unit.buffer.clear()

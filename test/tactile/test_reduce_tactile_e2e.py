@@ -317,3 +317,26 @@ def test_export_is_the_calibration_used_even_if_the_store_changes_meanwhile(
         np.testing.assert_array_equal(exported, reference)
         assert (base.parent / rows[sid]["reference_frame_path"]).exists()
     assert all(p.exists() for p in written)
+
+
+def test_analysis_looks_each_stored_calibration_up_once(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.tactile.analyze import analyze
+    from bagel_mcp.tactile.calibration import CalibrationStore
+    from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
+    from bagel_mcp.tactile.logs import McapLog
+
+    log = McapLog([FIXTURE])
+    sensors = resolve_topics(
+        sorted(log.image_topics()), [SensorMapping.model_validate(s) for s in SENSORS]
+    )
+    store = CalibrationStore(tmp_path)
+    analyze(log, sensors, TactileConfig.load(), store)  # creates the calibrations
+    calls: list[str] = []
+    original = CalibrationStore.load
+    monkeypatch.setattr(
+        CalibrationStore, "load", lambda self, sid: calls.append(sid) or original(self, sid)
+    )
+    analyze(log, sensors, TactileConfig.load(), store)
+    assert sorted(calls) == sorted(s.sensor_id for s in sensors.values())
