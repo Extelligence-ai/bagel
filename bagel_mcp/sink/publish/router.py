@@ -207,6 +207,12 @@ class StreamRouter(threading.Thread):
 
     INITIAL_BACKOFF_S = 1.0
     MAX_BACKOFF_S = 60.0
+    # Wall-clock budget for one tick's replay pass. The live queue is only
+    # drained between passes, so an unbounded pass over a post-outage
+    # backlog would let the bounded drop-oldest queue overflow and lose
+    # fresh samples (full review 10161ab4). Checked after each publish, so a
+    # pass always makes progress (at least one record) however small this is.
+    PUMP_BUDGET_S = 0.5
 
     def __init__(
         self,
@@ -327,15 +333,20 @@ class StreamRouter(threading.Thread):
                 self._spool.append_next("channels", lambda seq, batch=batch: {**batch, "seq": seq})
         self._pump(now)
 
-    def _pump_lane(self, lane: str, publish: Callable[[dict], None], now: float) -> bool:
+    def _pump_lane(
+        self, lane: str, publish: Callable[[dict], None], now: float, deadline: float
+    ) -> bool:
         """Publish one lane's spooled backlog, in that lane's seq order, acking as it goes.
 
         Returns True if the lane's pending backlog was fully drained, or the
         stop signal cut the loop short (see `_pump`'s docstring on that not
         being a failure -- the remaining records simply stay spooled for
         next time). Returns False on the first `PublishError`, having
-        already flipped the router offline and scheduled a retry -- `_pump`
-        uses False to skip the next lane this tick, leaving it untouched.
+        already flipped the router offline and scheduled a retry, or once
+        the pass's `deadline` (`time.monotonic()`) has passed after a
+        publish -- `_pump` uses False to skip the next lane this tick,
+        leaving it untouched, and the next tick resumes from this lane after
+        draining the live queue.
         """
         for seq, payload in self._spool.pending(lane):
             if self._stop_event.is_set():
@@ -347,6 +358,8 @@ class StreamRouter(threading.Thread):
                 self._schedule_retry(now)
                 return False
             self._spool.ack(lane, seq)
+            if time.monotonic() >= deadline:
+                return False
         return True
 
     def _pump(self, now: float) -> None:
@@ -374,6 +387,10 @@ class StreamRouter(threading.Thread):
         publish pass on a connection that only just came up, past
         `join(5)`'s deadline -- this closes that stop/reconnect race at its
         narrowest point.
+
+        The whole pass is bounded by `PUMP_BUDGET_S`: a post-outage backlog
+        replays over several ticks, with the live queue drained between
+        them, instead of in one pass that starves the bounded queue.
         """
         if self._stop_event.is_set():
             return
@@ -383,13 +400,15 @@ class StreamRouter(threading.Thread):
             self._reconnect(now)
             if not self._online:
                 return
+        # Started after any reconnect, so a slow connect() does not eat it.
+        deadline = time.monotonic() + self.PUMP_BUDGET_S
         for lane, publish in (
             ("events", self._publisher.publish_event),
             ("channels", self._publisher.publish_channels),
         ):
             if self._stop_event.is_set():
                 return
-            if not self._pump_lane(lane, publish, now):
+            if not self._pump_lane(lane, publish, now, deadline):
                 return
 
     def _reconnect(self, now: float) -> None:

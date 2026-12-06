@@ -465,7 +465,10 @@ def run_selftest(  # noqa: PLR0913, PLR0915 -- fused #214 hardening + step-8 pro
             if watch is not None:
                 watch.stop()  # type: ignore[attr-defined]
             publisher.close()
-        except Exception:
+        except BaseException:
+            # BaseException, not Exception: a Ctrl-C (KeyboardInterrupt)
+            # mid-run must still ack the synthetic records away, or the real
+            # service later replays them as robot telemetry.
             if last_channels_seq is not None:
                 spool.ack("channels", last_channels_seq)
             if last_events_seq is not None:

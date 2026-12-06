@@ -495,7 +495,7 @@ class EventEngine:
         }
 
     def _append_to_ring(self, topic: str, t: float, msg: dict) -> None:
-        approx_bytes = len(json.dumps(msg))
+        approx_bytes = _approx_bytes(msg)
         if approx_bytes > RING_HARD_CAP_FACTOR * self._ring_max_bytes:
             # It could never fit: keep the ring (and every pending capture in
             # it) and record this sample as the one that was dropped.
@@ -652,6 +652,22 @@ class EventEngine:
     ) -> list[tuple[float, dict]]:
         start = t_event - rule.pre_seconds
         return [(t, msg) for t, msg, _ in self._rings[rule.topic] if start <= t <= t_end]
+
+
+def _approx_bytes(msg: dict) -> int:
+    """Approximate a sample's ring footprint by its JSON length, never raising.
+
+    Tap values come straight from source decoders and are not guaranteed to
+    be JSON-native (bytes, datetime, Decimal, numpy scalars). A bare
+    `json.dumps` raising here would escape `EventEngine.offer` and kill the
+    `EventEmitter` thread (events and health reports stop), so non-JSON
+    values are sized by their `str()` instead, and anything `json.dumps`
+    still refuses (a circular reference) falls back to `repr()`.
+    """
+    try:
+        return len(json.dumps(msg, default=str))
+    except (TypeError, ValueError, RecursionError):
+        return len(repr(msg))
 
 
 def build_event_payload(  # noqa: PLR0913 -- envelope fields are keyword-only

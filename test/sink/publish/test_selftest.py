@@ -148,6 +148,30 @@ class TestRunSelftest:
         assert pub.event_calls == []
         assert pub.close_calls == 0
 
+    @pytest.mark.parametrize("lane", ["channels", "events"])
+    def test_ctrl_c_mid_run_still_acks_the_fixture_away(
+        self, tmp_path: pathlib.Path, lane: str
+    ) -> None:
+        """Full review 10161ab4: cleanup caught only `Exception`, so a Ctrl-C
+        after an append but before its ack left the synthetic record in the
+        real spool, later replayed by the service as robot telemetry."""
+        from bagel_mcp.sink.publish.selftest import run_selftest
+
+        pub = FakePublisher()
+        method = "publish_channels" if lane == "channels" else "publish_event"
+
+        def interrupted(_payload: dict) -> None:
+            raise KeyboardInterrupt
+
+        setattr(pub, method, interrupted)
+        spool = Spool(tmp_path / "spool")
+
+        with pytest.raises(KeyboardInterrupt):
+            run_selftest(pub, spool, batches=2, interval_s=0.0)
+
+        assert list(spool.pending("channels")) == []
+        assert list(spool.pending("events")) == []
+
     def test_seqs_continue_from_preseeded_spool(self, tmp_path: pathlib.Path) -> None:
         from bagel_mcp.sink.publish.selftest import run_selftest
 
