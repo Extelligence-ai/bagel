@@ -25,6 +25,7 @@ def test_recipe_walks_mapping_confirm_run() -> None:
     for step in (
         "describe_data_source",
         "list_pipeline_capabilities",
+        "preview_pipeline",
         "bagel_mcp.pipeline.tasks.reduce.tactile",
         "sensor_id",
         "gelsight_mini",
