@@ -20,6 +20,8 @@ _NEEDS = {
     "test_reduce_tactile_taxels_bags.py": ("rosbags",),
     "test_vision.py": ("cv2",),
     "test_preview.py": ("cv2",),
+    "test_cli.py": ("cv2",),
+    "test_converters.py": ("cv2",),
 }
 _HERE = pathlib.Path(__file__).parent
 _MISSING = {
