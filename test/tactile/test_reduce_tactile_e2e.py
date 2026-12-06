@@ -285,3 +285,35 @@ def test_reuse_is_refused_when_calibration_method_changes() -> None:
     _run()
     with pytest.raises(ValueError, match="method"):
         _run(model_overrides={"digit": {"calibration": {"method": "median_first_n"}}})
+
+
+def test_export_is_the_calibration_used_even_if_the_store_changes_meanwhile(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Another run replacing the stored calibration mid-run must not leak into this export."""
+    import numpy as np
+
+    from bagel_mcp.pipeline.tasks.reduce.tactile import (
+        ReduceTactile,
+        calibration_store,
+    )
+
+    task = ReduceTactile(sensors=SENSORS)
+    task.setup(path=str(FIXTURE))
+    _log, _sensors, result = task.analyze()
+    used = {sid: cal.reference.copy() for sid, cal in result.calibrations.items()}
+    # A concurrent run recalibrates the same units between analysis and export.
+    store = calibration_store()
+    for cal in result.calibrations.values():
+        replacement = store.load(cal.sensor_id)
+        replacement.reference = replacement.reference + 50.0
+        replacement.created_at_ns += 1
+        store.save(replacement)
+    base = tmp_path / "run"
+    written = ReduceTactile._calibration_copies(base, result)
+    rows = {r["sensor_id"]: r for r in result.calibration.to_pylist()}
+    for sid, reference in used.items():
+        exported = np.load(base.parent / rows[sid]["reference_array_path"])
+        np.testing.assert_array_equal(exported, reference)
+        assert (base.parent / rows[sid]["reference_frame_path"]).exists()
+    assert all(p.exists() for p in written)

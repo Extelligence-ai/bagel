@@ -14,14 +14,14 @@ from __future__ import annotations
 
 import logging
 import pathlib
-import shutil
 from collections.abc import Iterator
 from typing import Any
 
+import numpy as np
 import pyarrow.parquet as pq
 
 try:
-    import cv2  # noqa: F401 -- fail at import with the right install hint
+    import cv2  # fail at import with the right install hint
 except ModuleNotFoundError as error:  # name=None: keep di.module's generic `cv` hint out
     raise ModuleNotFoundError(
         "bagel_mcp.pipeline.tasks.reduce.tactile needs OpenCV. Install it with: pip install "
@@ -147,27 +147,35 @@ class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
 
     @staticmethod
     def _calibration_copies(base_path: pathlib.Path, result: TactileAnalysis) -> list[pathlib.Path]:
-        """Copy each unit's reference files next to the output; point the table at them.
+        """Write each unit's reference files next to the output; point the table at them.
 
-        The canonical calibration stays in the store for reuse; the copies make the
-        output self-contained, and the table's paths are file names relative to it.
+        Written from the calibration this analysis detected against (held in memory),
+        never copied from the store: another run sharing the sensor_id may replace the
+        stored calibration in the meantime. The canonical calibration stays in the
+        store for reuse; the table's paths are file names relative to the output.
         """
         store = calibration_store()
-        copies: list[pathlib.Path] = []
+        written: list[pathlib.Path] = []
         rows = result.calibration.to_pylist()
         for row in rows:
-            for column in ("reference_frame_path", "reference_array_path", "noise_sigma_path"):
-                if not row[column]:
-                    continue
-                source = store.root / row[column]
-                target = base_path.with_name(
-                    f"{base_path.name}.{store.directory(row['sensor_id']).name}.{source.name}"
-                )
-                shutil.copyfile(source, target)
-                copies.append(target)
+            calibration = result.calibrations[row["sensor_id"]]
+            prefix = f"{base_path.name}.{store.directory(row['sensor_id']).name}"
+            arrays = {
+                "reference_array_path": ("reference.npy", calibration.reference),
+                "noise_sigma_path": ("noise_sigma.npy", calibration.noise_sigma),
+            }
+            for column, (suffix, array) in arrays.items():
+                target = base_path.with_name(f"{prefix}.{suffix}")
+                np.save(target, array)
+                written.append(target)
                 row[column] = target.name
+            if row["reference_frame_path"]:
+                target = base_path.with_name(f"{prefix}.reference.png")
+                cv2.imwrite(str(target), np.clip(calibration.reference, 0, 255).astype(np.uint8))
+                written.append(target)
+                row["reference_frame_path"] = target.name
         result.calibration = schema.table(rows, schema.TACTILE_CALIBRATION)
-        return copies
+        return written
 
 
 def calibration_store() -> CalibrationStore:

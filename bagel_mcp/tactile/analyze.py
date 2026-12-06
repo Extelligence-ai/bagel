@@ -45,6 +45,8 @@ class TactileAnalysis:
     kept_windows: dict[str, list[tuple[int, int]]]  # sensor_id -> merged windows (ns)
     kept_frames: set[tuple[str, int]]  # (topic, frame_index) to keep in the reduced log
     log_times: dict[tuple[str, int], int]  # (topic, frame_index) -> MCAP log time
+    # sensor_id -> the calibration (arrays included) this pass detected against.
+    calibrations: dict[str, Calibration] = field(default_factory=dict)
 
 
 def _calibration_ready(unit: _Unit) -> bool:
@@ -208,6 +210,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
     frame_rows: list[dict] = []
     event_rows: list[dict] = []
     calibration_rows: list[dict] = []
+    used: dict[str, Calibration] = {}
     windows: dict[str, list[tuple[int, int]]] = {}
     next_event_id = 0
     for topic in sorted(units):
@@ -215,6 +218,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
         rows = unit.rows
         if unit.calibration is not None:
             calibration_rows.append(unit.calibration.row())
+            used[unit.sensor.sensor_id] = unit.calibration
         timestamps = [r["timestamp_ns"] for r in rows]
         found = ev.extract_events(
             timestamps,
@@ -263,6 +267,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
         frames=schema.table(frame_rows, schema.TACTILE_FRAMES),
         events=schema.table(event_rows, schema.TACTILE_EVENTS),
         calibration=schema.table(calibration_rows, schema.TACTILE_CALIBRATION),
+        calibrations=used,
         kept_windows=windows,
         kept_frames=kept,
         log_times=log_times,
