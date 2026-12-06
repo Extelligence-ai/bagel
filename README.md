@@ -430,9 +430,9 @@ writes a 2.1 GB bag down to 161 MB. These figures are illustrative demo output, 
 a measured benchmark: the ratio is event-window duration over total duration, so it
 depends entirely on your workload.
 
-### Tactile data
+### Tactile data (beta)
 
-Vision-based tactile sensors (GelSight Mini, DIGIT) are a supported modality. Bagel
+Vision-based tactile sensors (GelSight Mini, DIGIT) are a supported modality, in beta. Bagel
 reads their image topics (`sensor_msgs/Image` or `CompressedImage`) from MCAP, ROS 1
 `.bag` or ROS 2 `.db3` recordings, calibrates each unit against a no-contact reference, detects
 contact (noise-scaled difference with hysteresis) and slip (optical flow inside the

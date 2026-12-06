@@ -43,7 +43,8 @@ TACTILE_EVENTS = pa.schema(
         pa.field("event_type", pa.string(), nullable=False),  # contact | slip | release
         pa.field("t_start_ns", pa.int64(), nullable=False),
         pa.field("t_end_ns", pa.int64(), nullable=False),
-        pa.field("peak_contact_area_px", pa.int32(), nullable=False),
+        # Pixels, so vision only; null for sensors without an image (taxel).
+        pa.field("peak_contact_area_px", pa.int32()),
         pa.field("peak_flow_mag", pa.float32()),
         pa.field("n_frames", pa.int32(), nullable=False),
     ]

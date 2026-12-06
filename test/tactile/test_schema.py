@@ -25,7 +25,7 @@ def test_round_trip_all_tables(tmp_path: pathlib.Path) -> None:
         [
             {
                 "event_id": 0, "sensor_id": "D1", "sensor_kind": "vision", "event_type": "release",
-                "t_start_ns": 1, "t_end_ns": 2, "peak_contact_area_px": 0, "peak_flow_mag": None,
+                "t_start_ns": 1, "t_end_ns": 2, "peak_contact_area_px": None, "peak_flow_mag": None,
                 "n_frames": 0,
             }
         ],
@@ -59,3 +59,4 @@ def test_frames_table_is_vision_only_and_shared_tables_carry_sensor_kind() -> No
     assert "sensor_kind" in schema.TACTILE_EVENTS.names
     assert "sensor_kind" in schema.TACTILE_CALIBRATION.names
     assert schema.TACTILE_CALIBRATION.field("reference_frame_path").nullable
+    assert schema.TACTILE_EVENTS.field("peak_contact_area_px").nullable  # null for taxel
