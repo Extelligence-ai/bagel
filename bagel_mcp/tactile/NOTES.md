@@ -101,8 +101,10 @@ hysteresis state machine and dense optical flow.
 
 ## Taxel sensors (XELA uSkin, Contactile PapillArray)
 
-Task: `bagel_mcp.pipeline.tasks.reduce.tactile_taxels` (no OpenCV, no extra). It
-shares calibration storage by `sensor_id`, the hysteresis and event extraction, the
+Task: `bagel_mcp.pipeline.tasks.reduce.tactile_taxels` (no OpenCV, no extra). Dry
+run: `preview_pipeline(path, tactile={sensors: [...]})` with taxel models, the same
+call and report as the camera dry run (`bagel_mcp/tactile/dryrun.py`); it writes
+nothing, calibrations included. The task shares calibration storage by `sensor_id`, the hysteresis and event extraction, the
 padded windows, `tactile_events` and `tactile_calibration` with the camera path; its
 per-frame table is `tactile_taxel_frames`. Recipe: `compose/tactile_taxels_reduce`.
 

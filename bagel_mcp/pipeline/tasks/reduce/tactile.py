@@ -31,7 +31,7 @@ except ModuleNotFoundError as error:  # name=None: keep di.module's generic `cv`
 from bagel_mcp.di import module
 from bagel_mcp.pipeline import base, mcap_raw, messages
 from bagel_mcp.tactile.analyze import TactileAnalysis, analyze
-from bagel_mcp.tactile.calibration import calibration_store, copy_beside
+from bagel_mcp.tactile.calibration import CalibrationStore, calibration_store, copy_beside
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
 from bagel_mcp.tactile.logs import McapLog, TactileLog, open_log
 

@@ -25,7 +25,7 @@ import pyarrow.parquet as pq
 
 from bagel_mcp.di import module
 from bagel_mcp.pipeline import base, messages
-from bagel_mcp.tactile.calibration import calibration_store, copy_beside
+from bagel_mcp.tactile.calibration import CalibrationStore, calibration_store, copy_beside
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig
 from bagel_mcp.tactile.logs import TactileLog, open_log
 from bagel_mcp.tactile.taxel_analyze import (
@@ -94,15 +94,21 @@ class ReduceTactileTaxels(base.ArtifactMixin, messages.TopicMessageMixin, base.T
         self._recalibrate = recalibrate
         self._per_sensor_windows = per_sensor_windows
 
-    def analyze(self) -> tuple[TactileLog, dict[str, TaxelTopic], TaxelAnalysis]:
-        """Open the log, map its taxel topics and run detection (no output written)."""
+    def analyze(
+        self, store: CalibrationStore | None = None
+    ) -> tuple[TactileLog, dict[str, TaxelTopic], TaxelAnalysis]:
+        """Open the log, map its taxel topics and run detection (no output written).
+
+        ``store`` defaults to the calibration store under the artifact directory; the
+        dry run passes one that never writes.
+        """
         log = open_log(self.factory.build())
         topics = resolve_taxel_topics(sorted(log.topic_types()), self._mappings)
         result = analyze_taxels(
             log,
             topics,
             self._config,
-            calibration_store(),
+            store or calibration_store(),
             recalibrate=self._recalibrate,
             pre_seconds=self._pre_seconds,
             post_seconds=self._post_seconds,

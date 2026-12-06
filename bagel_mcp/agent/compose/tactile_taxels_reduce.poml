@@ -2,7 +2,7 @@
     <task>
         Turn a request like "keep contact and slip events, drop idle frames" on taxel tactile
         data (XELA uSkin, Contactile PapillArray) into a Bagel taxel tactile reduce pipeline,
-        explain what it will keep, and only write after the user confirms. Paraphrases that
+        preview what it detects and keeps, and only write after the user confirms. Paraphrases that
         mean the same thing: "drop the idle XELA frames", "only keep the grasps in the
         PapillArray data", "cut the tactile skin log down to the touches".
         For camera-based gels (GelSight, DIGIT) use `compose/tactile_reduce` instead.
@@ -39,21 +39,37 @@
                     not invent values.
                 </item>
                 <item>
-                    Tell the user what the run will do before running: which topics are
-                    tactile and as which sensor, that a sensor seen for the first time is
-                    calibrated per taxel from the stillest stretch of its first 5 s (so it
-                    should not be touched for a moment near the start), that the sensor's
-                    own contact and slip flags are recorded beside Bagel's and never used in
-                    their place, and that the output is an MCAP with the same topics and
-                    message types (same format as the input) plus three Parquet tables (`tactile_taxel_frames`,
-                    `tactile_events`, `tactile_calibration`). Get confirmation.
+                    PREVIEW before asking for confirmation: call `preview_pipeline` with the
+                    path and `tactile` set to the task's args (`sensors` with the taxel
+                    models plus any options; the taxel models route it to this task's dry
+                    run). It runs the same detection, writes nothing, and takes about as
+                    long as the run's analysis. Report what it actually found, per sensor
+                    (one per XELA `sensor_pos`): the detected contact/slip/release events
+                    (`detected_events`, with start and end seconds), frames kept and
+                    dropped, the idle fraction, and whether the stored calibration is
+                    `reused` or one `would_create` (a first-time sensor is calibrated per
+                    taxel from the stillest stretch of its first 5 s, so it should be
+                    untouched for a moment near the start). Also report `kept_seconds` of
+                    `total_seconds`. An idle fraction near 0 on a log with known idle
+                    stretches, or one contact from the first frame to the end, is a warning
+                    sign: the baseline may have been taken while the sensor was touched.
+                    Suggest `recalibrate: true` on a recording that starts untouched
+                    (bagel_mcp/tactile/NOTES.md, taxel failure modes).
                 </item>
                 <item>
-                    Run it: <code lang="bash">uv run bagel-run &lt;file&gt;</code> (no
-                    extra needed). Report from the output, not from estimates: events per
-                    sensor, messages kept out of the total, and the idle fraction (frames
-                    outside any contact). Point the user at the reduced MCAP and the Parquet
-                    tables, which `query_messages` can read.
+                    Only now ask for confirmation, stating what the run will write: a log in
+                    the input's format with the same topics and message types, reduced to
+                    the previewed messages, plus three Parquet tables
+                    (`tactile_taxel_frames`, `tactile_events`, `tactile_calibration`). Say
+                    that the sensor's own contact and slip flags are recorded beside
+                    Bagel's and never used in their place. Do not run before the user
+                    confirms.
+                </item>
+                <item>
+                    After confirmation, run it: <code lang="bash">uv run bagel-run &lt;file&gt;</code>
+                    (no extra needed). Report from the output, not from estimates: events
+                    per sensor and messages kept out of the total. Point the user at the
+                    reduced log and the Parquet tables, which `query_messages` can read.
                 </item>
             </list>
         </stepwise-instructions>

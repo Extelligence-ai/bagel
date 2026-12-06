@@ -303,6 +303,7 @@ def test_taxel_recipe_is_discovered_and_example_uses_the_task() -> None:
         "{sensor_pos}",
         "idle fraction",
         "never used in",
+        "preview_pipeline",
     ):
         assert step in text, step
     example = pathlib.Path("pipelines/tactile_taxels_reduce.yaml")
@@ -310,3 +311,16 @@ def test_taxel_recipe_is_discovered_and_example_uses_the_task() -> None:
         return
     config = yaml.safe_load(example.read_text("utf-8"))
     assert config["tasks"][0]["module"] == "bagel_mcp.pipeline.tasks.reduce.tactile_taxels"
+
+
+def test_taxel_recipe_previews_and_confirms_before_writing() -> None:
+    """Preview-first reduction (AGENTS.md): dry run, report, confirm, then run."""
+    text = pathlib.Path("bagel_mcp/agent/compose/tactile_taxels_reduce.poml").read_text("utf-8")
+    preview = text.index("call `preview_pipeline`")
+    report = text.index("detected_events")
+    kept = text.index("kept_seconds")
+    confirm = text.index("Only now ask for confirmation")
+    run = text.index("bagel-run")
+    assert preview < report < confirm < run
+    assert preview < kept < confirm
+    assert "calibration" in text[preview:confirm]
