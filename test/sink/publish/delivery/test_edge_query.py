@@ -722,7 +722,7 @@ def test_query_identity_change_before_post_discards_answer(
 ) -> None:
     from types import SimpleNamespace
 
-    from bagel_mcp.sink.publish.delivery.main import QueryIdentityChangedError
+    from bagel_mcp.sink.publish.delivery.edge_query import QueryIdentityChangedError
 
     root, sources = robot
     _stamp_all(root, owners["tenant-a"])
@@ -741,3 +741,21 @@ def test_query_identity_change_before_post_discards_answer(
     loop = edge_query.QueryLoop(gateway, root, sources)
     assert loop.poll_once() == 0
     assert not loop.answered and not gateway.answers
+
+
+def test_post_lock_timeout_is_bounded_and_does_not_abort_batch(robot: tuple[Path, Path]) -> None:
+    import time
+    from types import SimpleNamespace
+
+    from filelock import Timeout
+
+    root, sources = robot
+    loop = edge_query.QueryLoop(SimpleNamespace(), root, sources)
+
+    def request(*args: object, **kwargs: object) -> None:
+        raise Timeout("fixture-enrollment-lock")
+
+    try:
+        assert not loop._post({}, time.monotonic() + 0.02, SimpleNamespace(request=request))
+    finally:
+        loop.pool.shutdown()

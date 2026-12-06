@@ -36,6 +36,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+
+class QueryIdentityChangedError(Exception):
+    """Discard an answer whose pinned enrollment is no longer current."""
+
+
 if TYPE_CHECKING:
     import duckdb
 
@@ -727,8 +732,6 @@ class QueryLoop:
         """Post until accepted or refused, each attempt bounded by the time left."""
         import httpx
 
-        from bagel_mcp.sink.publish.delivery.main import QueryIdentityChangedError
-
         while not self.stopping.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -746,7 +749,7 @@ class QueryLoop:
                 ):  # 409 final; 400/403 won't improve
                     log.warning("Edge answer refused: HTTP %s", exc.response.status_code)
                     return True
-            except httpx.HTTPError:
+            except (httpx.HTTPError, TimeoutError):
                 pass
             self.stopping.wait(min(0.5, max(0.0, deadline - time.monotonic())))
         return False

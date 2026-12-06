@@ -712,14 +712,18 @@ def test_repeated_discard_is_quiet(
 def test_query_channel_never_reloads_new_certificate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     from bagel_mcp.sink.publish import identity as identity_module
-    from bagel_mcp.sink.publish.delivery.main import Channel, QueryIdentityChangedError
+    from bagel_mcp.sink.publish.delivery.edge_query import QueryIdentityChangedError
+    from bagel_mcp.sink.publish.delivery.main import Channel
 
     path = tmp_path / "identity.yaml"
-    path.write_text("owner A")
+    path.write_text(json.dumps({"tenant": "A", "robot_id": "r", "installation_id": "ia"}))
+    for filename in ("ca.crt", "robot.crt", "robot.key"):
+        (tmp_path / filename).write_bytes(b"fixture")
     monkeypatch.setattr(
         identity_module,
         "load_identity",
@@ -731,18 +735,135 @@ def test_query_channel_never_reloads_new_certificate(
     monkeypatch.setattr(channel, "config", config)
     pinned = channel.snapshot()
     observed = []
-    real_client = httpx.Client
+    real_client = httpx.AsyncClient
 
-    def client(**kwargs: object) -> httpx.Client:
+    def client(**kwargs: object) -> httpx.AsyncClient:
         observed.append(kwargs["verify"])
         return real_client(
             transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))
         )
 
-    monkeypatch.setattr(httpx, "Client", client)
+    monkeypatch.setattr(httpx, "AsyncClient", client)
     pinned.request("GET", "queries")
-    path.write_text("owner B")
+    path.write_text(json.dumps({"tenant": "B", "robot_id": "r", "installation_id": "ib"}))
     with pytest.raises(QueryIdentityChangedError):
         pinned.request("POST", "queries/answer", {})
     assert observed == [context_a]
     assert config.call_count == 1
+
+
+def test_query_slow_https_total_deadline_releases_enrollment_lock(tmp_path: Path) -> None:  # noqa: PLR0915 -- complete isolated HTTPS/lock fixture
+    """A slow drip must not monopolize enrollment or extend the total budget."""
+    import datetime
+    import ipaddress
+    import json
+    import ssl
+    import subprocess
+    import sys
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from bagel_mcp.sink.publish.delivery.main import Channel
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), False
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+        .sign(key, hashes.SHA256())
+    )
+    for filename in ("ca.crt", "robot.crt"):
+        (tmp_path / filename).write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    (tmp_path / "robot.key").write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    entered = threading.Event()
+
+    class Slow(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            entered.set()
+            try:
+                for _ in range(100):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    time.sleep(0.08)
+            except (OSError, ssl.SSLError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tmp_path / "robot.crt", tmp_path / "robot.key")
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # Alternate filename must supply BOTH ownership and TLS, not canonical yaml.
+    path = tmp_path / "alternate.yaml"
+    value = {
+        "tenant": "a",
+        "robot_id": "r",
+        "installation_id": "i",
+        "renew_url": f"https://127.0.0.1:{server.server_port}",
+    }
+    path.write_text(json.dumps(value))
+    pinned = Channel(path).snapshot()
+    # Renewal bookkeeping/format changes do not change owner/TLS fingerprint.
+    path.write_text(json.dumps({**value, "last_renewal_attempt_at": "later"}, indent=2))
+    errors = []
+
+    def request() -> None:
+        try:
+            pinned.request("POST", "queries/answer", {}, timeout=0.7)
+        except Exception as exc:
+            errors.append(exc)
+
+    start = time.monotonic()
+    worker = threading.Thread(target=request)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        process = subprocess.run(  # noqa: S603 -- fixed interpreter and test-only lock probe
+            [
+                sys.executable,
+                "-c",
+                "from bagel_mcp.sink.publish.identity import enrollment_lock; import sys; "
+                "lock=enrollment_lock(sys.argv[1],timeout=.3); lock.acquire(); lock.release()",
+                str(tmp_path),
+            ],
+            check=False,
+            capture_output=True,
+            timeout=2,
+        )
+        assert process.returncode == 0, process.stderr
+        worker.join(2)
+        assert not worker.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], TimeoutError)
+        assert time.monotonic() - start < 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(2)
