@@ -434,31 +434,32 @@ depends entirely on your workload.
 
 Vision-based tactile sensors (GelSight Mini, DIGIT) are a supported modality, in beta. Bagel
 reads their image topics (`sensor_msgs/Image` or `CompressedImage`) from MCAP, ROS 1
-`.bag` or ROS 2 `.db3` recordings, calibrates each unit against a no-contact reference, detects
-contact (noise-scaled difference with hysteresis) and slip (optical flow inside the
-contact), and keeps only the frames around those events. Ask for it in plain words:
-*"keep contact and slip events, drop idle frames"*. Detection is deterministic and
-every threshold is in config; no learned model is involved.
+`.bag` or ROS 2 `.db3` recordings, calibrates each unit against a no-contact
+reference, detects contact (noise-scaled difference with hysteresis) and slip
+(optical flow inside the contact), and keeps only the frames around those events.
+Ask for it in plain words: *"keep contact and slip events, drop idle frames"*.
+Detection is deterministic and every threshold is in config; no learned model is
+involved.
+
+Try it from a clean checkout, no download (the sample is a small **synthetic**
+fixture: rendered gel frames, not sensor data):
 
 ```bash
-uv sync --extra tactile                       # or: docker compose run --service-ports ros2-jazzy-tactile
-# map each tactile topic to its sensor model and unit in the pipeline file, then:
-uv run bagel-run pipelines/tactile_reduce.yaml --verbose
-# out: the reduced log in the input's format (same topics and message types) plus
-#      tactile_frames / tactile_events / tactile_calibration .parquet
+git clone https://github.com/Extelligence-ai/bagel.git && cd bagel
+uv sync --extra tactile                                                    # or the ros2-jazzy-tactile image
+uv run python -m bagel_mcp.tactile preview pipelines/tactile_reduce.yaml   # dry run: writes nothing
+uv run bagel-run pipelines/tactile_reduce.yaml --verbose                   # reduced log + 3 Parquet tables
+ls ~/.bagel/artifacts/pipeline=tactile_reduce/task=reduce_tactile/*/*/*/*/
 ```
 
-The reduced log keeps the input's format, topics, message types and bytes, so it opens in
-the same viewers. The bundled example runs on a small **synthetic** fixture
-(rendered frames, not sensor data). Thresholds, how each default was chosen, and the
-known failure modes (lighting drift, gel wear, marker gels, unit-to-unit variance)
-are in [bagel_mcp/tactile/NOTES.md](./bagel_mcp/tactile/NOTES.md).
+The reduced log keeps the input's format, topics, message types and bytes, so it
+opens in the same viewers. For your own sensor (finding the topic, mapping it to
+`sensor_model` + `sensor_id`, checking the calibration, tuning) see
+[Bring your own tactile sensor](./doc/runbooks/tactile_sensors.md). Thresholds, how
+each default was chosen, and the known failure modes are in
+[bagel_mcp/tactile/NOTES.md](./bagel_mcp/tactile/NOTES.md).
 
-**Benchmark: not yet measured.** The byte-level benchmark on public datasets
-(YCB-Slide, Touch and Go: idle fraction, frame and byte reduction raw / zstd / H.264,
-contact recall) is in progress, and its committed script output will appear here.
-Until then there are no tactile reduction numbers to quote: how much a log shrinks
-depends on how much of it is idle.
+BENCHMARK_SECTION
 
 ### ✅ Supported Data Formats
 
