@@ -11,7 +11,10 @@ from typing import Any
 
 from bagel_mcp.pipeline.tasks.reduce.tactile import ReduceTactile, calibration_store
 from bagel_mcp.tactile.calibration import Calibration, CalibrationStore
+from bagel_mcp.tactile.events import merge_windows
 from bagel_mcp.tactile.logs import BagLog, McapLog
+
+SECOND_NS = 1_000_000_000
 
 
 class DryRunCalibrationStore(CalibrationStore):
@@ -25,7 +28,7 @@ class DryRunCalibrationStore(CalibrationStore):
 
     def load(self, sensor_id: str) -> Calibration | None:
         """Return the stored calibration, noting that it would be reused."""
-        calibration = super().load(sensor_id)
+        calibration = self.read(sensor_id)  # no lock: a dry run creates no files
         if calibration is not None:
             self.reused.add(sensor_id)
         return calibration
@@ -70,9 +73,18 @@ def preview_tactile(
         kept = sum((f["source_topic"], f["frame_index"]) in result.kept_frames for f in mine)
         in_contact = sum(f["contact_state"] for f in mine)
         counts = {"contact": 0, "slip": 0, "release": 0}
+        detected = []
         for event in events:
             if event["sensor_id"] == sensor.sensor_id:
                 counts[event["event_type"]] += 1
+                detected.append(
+                    {
+                        "type": event["event_type"],
+                        "start_seconds": event["t_start_ns"] / SECOND_NS,
+                        "end_seconds": event["t_end_ns"] / SECOND_NS,
+                    }
+                )
+        windows = result.kept_windows.get(sensor.sensor_id, [])
         total = len(mine)
         report.append(
             {
@@ -85,12 +97,20 @@ def preview_tactile(
                 "kept_fraction": round(kept / total, 4) if total else 0.0,
                 "idle_fraction": round(1 - in_contact / total, 4) if total else 0.0,
                 "events": counts,
+                "detected_events": detected,
+                "event_window_seconds": round(sum(b - a for a, b in windows) / SECOND_NS, 3),
                 "calibration": "reused" if sensor.sensor_id in store.reused else "would_create",
             }
         )
     total = sum(r["frames_total"] for r in report)
     kept = sum(r["frames_kept"] for r in report)
+    stamps = [f["timestamp_ns"] for f in frames]
+    span = (max(stamps) - min(stamps)) / SECOND_NS if stamps else 0.0
+    union = merge_windows(*result.kept_windows.values())
+    kept_seconds = sum(b - a for a, b in union) / SECOND_NS
     return {
+        "kept_seconds": round(min(kept_seconds, span), 3),
+        "total_seconds": round(span, 3),
         "sensors": report,
         "frames_total": total,
         "frames_kept": kept,

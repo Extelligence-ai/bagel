@@ -125,16 +125,28 @@ class CalibrationStore:
         the unit's directory while swapping in a new one, and a check outside the lock
         could see that gap and report "no calibration".
         """
-        directory = self.directory(sensor_id)
         with self._lock(sensor_id):
-            meta_file = directory / "calibration.json"
-            if not meta_file.exists():
-                return None
+            return self.read(sensor_id)
+
+    def read(self, sensor_id: str) -> Calibration | None:
+        """Read a stored calibration without the lock, creating no file.
+
+        For the dry run, which must not write (a lock file is a write). Without the
+        lock it can land in ``save``'s directory swap and see no calibration; the dry
+        run then reports ``would_create`` for that sensor. That is a report of a
+        moment in which another run is saving that unit, nothing is written, and a
+        second preview shows ``reused``. Real runs use ``load``.
+        """
+        directory = self.directory(sensor_id)
+        meta_file = directory / "calibration.json"
+        try:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
             if meta.get("sensor_id") != sensor_id:
                 return None  # never reuse another unit's baseline
             meta["reference"] = np.load(directory / "reference.npy", allow_pickle=False)
             meta["noise_sigma"] = np.load(directory / "noise_sigma.npy", allow_pickle=False)
+        except FileNotFoundError:
+            return None  # none stored, or mid-swap (see above)
         return Calibration(**meta)
 
     def save(self, calibration: Calibration) -> Calibration:

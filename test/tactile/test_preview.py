@@ -30,6 +30,10 @@ def test_tactile_dry_run_reports_per_sensor_and_writes_nothing() -> None:
         assert sensor["frames_kept"] + sensor["frames_dropped"] == sensor["frames_total"]
         assert 0 < sensor["idle_fraction"] < 1
     assert report["output_format"] == "mcap"
+    assert 0 < report["kept_seconds"] < report["total_seconds"]
+    digit = by_id["DIGIT-D20001"]
+    assert [e["type"] for e in digit["detected_events"]] == ["contact", "slip", "release"]
+    assert digit["event_window_seconds"] > 0
     assert report["written"] == []
 
 
@@ -40,7 +44,11 @@ def test_dry_run_matches_the_real_run_and_sees_stored_calibrations() -> None:
     frames = pq.read_table(
         next(p for p in produced if p.name.endswith("tactile_frames.parquet")), partitioning=None
     )
+    for lock in pathlib.Path(settings.ARTIFACT_DIRECTORY).rglob("*.lock"):
+        lock.unlink()  # left by the real run's save; the dry run must not recreate them
+    before = _files()
     report = server.preview_pipeline(str(synthetic.FIXTURE), tactile={"sensors": SENSORS})
+    assert _files() == before, "reusing a calibration must not create lock or other files"
     assert all(s["calibration"] == "reused" for s in report["sensors"])
     assert report["frames_total"] == frames.num_rows
 

@@ -25,6 +25,7 @@ def test_recipe_walks_mapping_confirm_run() -> None:
     for step in (
         "describe_data_source",
         "list_pipeline_capabilities",
+        "preview_pipeline",
         "bagel_mcp.pipeline.tasks.reduce.tactile",
         "sensor_id",
         "gelsight_mini",
@@ -81,3 +82,16 @@ def test_only_the_tactile_service_builds_tactile_and_ci_tests_it() -> None:
     workflows = pathlib.Path(".github/workflows")
     for workflow in ("docker-build.yaml", "publish.yaml", "test.yaml"):
         assert SERVICE in (workflows / workflow).read_text(encoding="utf-8"), workflow
+
+
+def test_recipe_previews_and_confirms_before_writing() -> None:
+    """Preview-first reduction (AGENTS.md): dry run, report, confirm, then run."""
+    text = RECIPE.read_text(encoding="utf-8")
+    preview = text.index("call `preview_pipeline`")
+    report = text.index("detected_events")
+    kept = text.index("kept_seconds")
+    confirm = text.index("Only now ask for confirmation")
+    run = text.index("bagel-run")
+    assert preview < report < confirm < run
+    assert preview < kept < confirm
+    assert "calibration" in text[preview:confirm]

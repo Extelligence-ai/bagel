@@ -756,7 +756,9 @@ def list_pipeline_capabilities(include_unavailable: bool = False) -> list[dict[s
         "event_topic/predicate/pre_seconds: the arguments of the "
         "bagel_mcp.pipeline.tasks.reduce.tactile task (`sensors` plus options). It reports, per "
         "sensor, frames kept and dropped, contact/slip/release event counts, idle fraction and "
-        "whether a stored calibration would be reused or a new one created."
+        "whether a stored calibration would be reused or a new one created, plus the detected "
+        "events and kept seconds. The tactile dry run runs the full detection, so it takes "
+        "about as long as the run's analysis."
     ),
     annotations=mcp_compat.tool_annotations(read_only=True, idempotent=True),
 )
