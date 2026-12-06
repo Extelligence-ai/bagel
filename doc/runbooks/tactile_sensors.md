@@ -1,0 +1,186 @@
+# Bring your own tactile sensor (GelSight Mini, DIGIT)
+
+From a recording of your own sensor to a reduced log that keeps only touches and
+slips. Every command below runs from a checkout; the outputs shown are what they
+print on the committed **synthetic** fixture
+(`test/tactile/fixtures/synthetic_tactile.mcap`: rendered gel frames, not sensor
+data). Swap in your own log path.
+
+Setup: `uv sync --extra tactile` (add `--extra ros` for `.bag` / `.db3` input), or
+the `ros2-jazzy-tactile` Docker image. Thresholds and how each default was chosen:
+[bagel_mcp/tactile/NOTES.md](../../bagel_mcp/tactile/NOTES.md).
+
+## 1. Find your tactile topics
+
+Bagel reads `sensor_msgs/Image` and `sensor_msgs/CompressedImage` from MCAP, ROS 1
+`.bag` and ROS 2 `.db3` recordings. List the image topics and what the data says
+about them:
+
+```bash
+uv run python -m bagel_mcp.tactile topics test/tactile/fixtures/synthetic_tactile.mcap
+```
+
+```json
+[
+  {
+    "topic": "/digit/image_raw",
+    "type": "sensor_msgs/msg/Image",
+    "frames": 210,
+    "width": 48,
+    "height": 36,
+    "encoding": "rgb8",
+    "rate_hz": 30.0
+  },
+  {
+    "topic": "/gelsight/image/compressed",
+    "type": "sensor_msgs/msg/CompressedImage",
+    "frames": 175,
+    "width": 64,
+    "height": 48,
+    "encoding": "jpeg",
+    "rate_hz": 25.0
+  }
+]
+```
+
+Resolution, encoding and rate come from the data; nothing about them is configured.
+Other cameras show up here too. Bagel never guesses which topics are tactile: only
+the topics you map in step 2 are treated as tactile.
+
+## 2. Map each topic to a sensor model and unit
+
+Copy `pipelines/tactile_reduce.yaml` and edit `path` and `sensors`:
+
+```yaml
+tasks:
+  - module: bagel_mcp.pipeline.tasks.reduce.tactile
+    args:
+      sensors:
+        - topic: /digit/image_raw
+          sensor_model: digit          # digit | gelsight_mini
+          sensor_id: DIGIT-D20001      # the unit's serial: keys its stored calibration
+        - topic: /gelsight/image/compressed
+          sensor_model: gelsight_mini
+          sensor_id: GS-MINI-2412
+          finger_id: right             # optional
+```
+
+- One entry per unit. Two topics must never share a `sensor_id`, because they would
+  share one calibration; Bagel refuses that.
+- Several fingers with one naming scheme: use
+  `topic_regex: "/digit_(?P<side>left|right)/image_raw"` with
+  `sensor_id: "digit_{side}"`.
+- A mapping that matches no image topic in the log is an error, not a silent no-op.
+  So is an `overrides` entry for a `sensor_id` you didn't map.
+
+## 3. Dry run, then run
+
+The dry run reports what would be kept, and writes nothing:
+
+```bash
+uv run python -m bagel_mcp.tactile preview my_tactile.yaml
+```
+
+```json
+{
+  "sensors": [
+    {
+      "sensor_id": "DIGIT-D20001",
+      "sensor_model": "digit",
+      "topic": "/digit/image_raw",
+      "frames_total": 210,
+      "frames_kept": 151,
+      "frames_dropped": 59,
+      "kept_fraction": 0.719,
+      "idle_fraction": 0.6667,
+      "events": {"contact": 1, "slip": 1, "release": 1},
+      "calibration": "would_create"
+    },
+    ...
+  ],
+  "frames_total": 385,
+  "frames_kept": 277,
+  "kept_fraction": 0.7195,
+  "output_format": "mcap",
+  "drop_other_topics": false,
+  "written": []
+}
+```
+
+From an MCP client, the same report comes from
+`preview_pipeline(path, tactile={"sensors": [...]})`. In the fixture, DIGIT keeps
+more frames than its own events cover: by default the kept windows of all sensors
+are united, so a grasp seen by one finger keeps the other finger's frames for the
+same span (`per_sensor_windows: true` turns that off).
+
+Then run it:
+
+```bash
+uv run bagel-run my_tactile.yaml --verbose
+```
+
+```text
+INFO:root:Saved tactile calibration for DIGIT-D20001 (lowest_variance_window, 30 frames, sigma 0.285) to ~/.bagel/artifacts/tactile_calibration/DIGIT-D20001-adc72b5bde93ee41
+INFO:root:Saved tactile calibration for GS-MINI-2412 (lowest_variance_window, 30 frames, sigma 0.316) to ~/.bagel/artifacts/tactile_calibration/GS-MINI-2412-950c1a059ace0863
+INFO:root:Reduce tactile: 6 event(s) on 2 sensor(s); kept 277 of 385 tactile frames; wrote ~/.bagel/artifacts/pipeline=tactile_reduce/.../1700000006.907.mcap
+```
+
+Next to the reduced log you get `tactile_frames`, `tactile_events` and
+`tactile_calibration` as Parquet, plus each unit's `reference.png`,
+`reference.npy` and `noise_sigma.npy`. The reduced log has the input's format
+(MCAP, `.bag` or ROS 2 bag) and the same topics and message types.
+
+## 4. Check that calibration came out clean
+
+Each unit's no-contact reference is built the first time Bagel sees its
+`sensor_id`: from the stillest 30 consecutive frames in the first 5 s of the
+stream. Later runs reuse it. **The gel must be untouched for about a second near
+the start of the recording you calibrate from.**
+
+How to spot a bad reference:
+
+- Open the `reference.png` written next to the output. It should look like the bare
+  gel. An imprint, an edge or a finger shadow in it means the gel was touched while
+  the reference was taken.
+- In the dry run, `idle_fraction` near 0 on a recording you know has idle periods,
+  or a single `contact` event that starts at the first frames and never releases.
+  The detector then reads every idle frame as "different from the reference".
+- Touches reading as releases (contact during the stretch where nothing touched the
+  gel) are the same problem the other way round.
+
+The committed benchmark shows the second symptom on real data
+([results](../../benchmarks/results/tactile_reduction.md)): on Touch and Go's
+handheld marker gels, contact stays on for most of each log, because the idle gel
+drifts away from its reference after the first touch.
+
+How to recalibrate:
+
+- Rerun with `recalibrate: true` on a recording that starts with the gel untouched.
+- If the stream is guaranteed to start idle, `model_overrides: {digit: {calibration:
+  {method: median_first_n}}}` takes the first 30 frames, without searching.
+- Changing anything the reference depends on (sensor model, calibration method,
+  N, T, `sigma_floor`, `blur_ksize`) makes Bagel refuse the stored calibration
+  until you pass `recalibrate: true`. So does a changed frame size.
+
+## 5. Tune when detection is noisy or misses touches
+
+Start from the dry run's per-sensor numbers and change one thing at a time, per
+unit (`overrides`, keyed by `sensor_id`) or per model (`model_overrides`):
+
+```yaml
+      overrides:
+        DIGIT-D20001:
+          contact: {k_sigma: 5.0, on_thresh: 0.02}
+```
+
+| Symptom | Try |
+| --- | --- |
+| Contact events with nothing touching (noise, lighting flicker) | Raise `contact.k_sigma` (4 → 5-6), or `contact.open_ksize` (5 → 7-9) to remove specks, or `contact.on_thresh`. |
+| Contact chatters on and off during one touch | Widen the gap between `on_thresh` and `off_thresh`, or raise `m_off`. |
+| Light touches missed | Lower `contact.on_thresh` (0.01 → 0.005) and `off_thresh` with it, or lower `k_sigma`. |
+| Touch onsets clipped | Lower `m_on`, or raise `reduction.pre_seconds` (`pre_seconds:` on the task). |
+| Slip never or always flagged | `slip.slip_thresh` is in pixels per frame and provisional. Look at `flow_mag_mean` in `tactile_frames` during known slides and holds, and put the threshold between them. Retune after any frame-rate or resolution change. |
+| Slow lighting drift over a long session | `drift: {enabled: true}` (EMA update on idle frames, each update logged), or recalibrate per session. |
+
+Then rerun the dry run and compare `frames_kept`, the event counts and
+`idle_fraction` with what you know about the recording.
