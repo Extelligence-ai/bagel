@@ -150,9 +150,10 @@ How to spot a bad reference:
 
 The committed benchmark shows the second symptom on real data
 ([results](../../benchmarks/results/tactile_reduction.md)): on Touch and Go's
-handheld marker gels, contact stays on for most of each log. Whether that is a
-touched reference, an exit that never drops below `off_thresh`, or gel drift is
-still being diagnosed (see NOTES.md, "Benchmark findings").
+handheld marker gels, contact stays on for most of each log. There the cause is
+mostly drift of the idle gel away from its reference over tens of seconds, not a
+touched reference (see NOTES.md, "Benchmark findings"), so recalibrating doesn't
+fix it.
 
 How to recalibrate:
 

@@ -466,8 +466,16 @@ raw `sensor_msgs/Image` rgb8 in MCAP; every byte number is that encoding.
 
 | Dataset | Sensor | Split | Logs | Frames | Idle (detector) | Idle (labels) | Frame red. | Raw MCAP in → out | Raw red. | zstd MCAP in → out | zstd red. | H.264 full → kept | H.264 red. | Recall | Precision | Frames/s |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| touch_and_go | gelsight_mini | test | 12 | 38,225 | 1.6 % | 80.8 % | 1.3 % | 35,234.9 MB → 34,763.0 MB | 1.3 % | 9,419.9 MB → 9,333.3 MB | 0.9 % | 60.9 MB → 60.6 MB | 0.5 % | 100.0 % | 93.8 % | 26.2 |
-| ycb_slide | digit | all | 10 | 36,599 | 3.8 % | n/a | 3.5 % | 8,437.1 MB → 8,145.7 MB | 3.5 % | 6,058.6 MB → 5,850.5 MB | 3.4 % | 9.6 MB → 9.4 MB | 2.2 % | n/a | n/a | 111.0 |
+| touch_and_go | gelsight_mini | test | 12 | 38,225 | 1.6 % | 80.8 % | 1.3 % | 35,234.9 MB → 34,763.0 MB | 1.3 % | 9,419.9 MB → 9,333.3 MB | 0.9 % | 60.9 MB → 60.6 MB | 0.5 % | 100.0 % ⚠ | 93.8 % ⚠ | 22.5 |
+| ycb_slide | digit | all | 10 | 36,599 | 3.8 % | n/a | 3.5 % | 8,437.1 MB → 8,145.7 MB | 3.5 % | 6,058.6 MB → 5,850.5 MB | 3.4 % | 9.6 MB → 9.4 MB | 2.2 % | n/a | n/a | 101.2 |
+
+⚠ touch_and_go (test): recall/precision are degenerate, not evidence of good detection: 16 detected contact events for 266 labelled touches; detector idle 1.6% vs label idle 80.8%.
+
+Provenance: the results file names the commit and the git tree hashes the numbers
+came from. The review fixes since then touched calibration storage, export and the
+dry run only; the detection code (`vision.py`, `events.py`, `images.py`, `logs.py`,
+`config.py`, `defaults.yaml`) is unchanged, and the benchmark recalibrates every log,
+so the numbers still describe this code.
 
 Read the idle fractions first. **These results show the current detector does not
 yet deliver the edge-reduce win on real data:**
@@ -483,14 +491,18 @@ yet deliver the edge-reduce win on real data:**
   against dozens of labelled touches). The 100 % recall and 93.8 % precision follow
   from that, and the results file flags them as degenerate. Six of the twelve test
   trials are measured on their first 6,000 frames only (see the JSON).
-- **Why contact never ends is an open question**, still being diagnosed on the dev
-  split. Three candidate causes: (a) a touched reference, where the
-  lowest-variance calibration window picks a held press; (b) a self-locking exit:
-  leaving contact needs the score below `off_thresh` (0.5 % of the image) for 3
-  frames, and drift compensation only updates the reference outside contact;
-  (c) marker and lighting drift of the gel after the first touch. The results JSON
-  records each trial's calibration window, its labelled touch frames and the first
-  contact frame, to help decide.
+- **Why contact never ends.** Three candidate causes were checked on the dev split
+  only: (a) a touched reference, where the calibration window picks a held press;
+  (b) a self-locking exit (score must stay below `off_thresh` to leave contact);
+  (c) drift of the gel's idle appearance (light, markers) after the reference is
+  taken. The evidence points to **(c)**. A reference taken from a known-idle window
+  only holds for about 10 s, after which idle frames score like touches. Swapping in
+  such a clean reference barely helps, so (a) is minor. After a labelled release the
+  score is 11-48× `off_thresh`, not marginally above it, so the exit rule isn't what
+  locks contact on (b). The results JSON's per-trial diagnostics agree: the
+  calibration window is touch-free in 10 of 12 test trials, and contact starts at
+  the first labelled touch. The fix, a time-local baseline with a motion cue, is a
+  separate change.
 - No thresholds were tuned on the reported trials. Details and the open problems
   are in [NOTES.md](./bagel_mcp/tactile/NOTES.md#benchmark-findings).
 
