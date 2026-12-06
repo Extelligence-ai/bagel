@@ -43,12 +43,22 @@ def frame_files(log_dir: pathlib.Path, sim: bool) -> list[pathlib.Path]:
     return sorted(files, key=lambda p: int(_NUMBER.findall(p.stem)[-1]))
 
 
-def convert(log_dir: pathlib.Path, output: pathlib.Path, sim: bool, start_ns: int) -> int:
-    """Write the MCAP; return the number of frames."""
+def convert(
+    log_dir: pathlib.Path,
+    output: pathlib.Path,
+    sim: bool,
+    start_ns: int,
+    compression: CompressionType = CompressionType.NONE,
+) -> int:
+    """Write the MCAP; return the number of frames.
+
+    ``compression`` only changes the MCAP chunk compression (the benchmark keeps its
+    scratch copies zstd-compressed to save disk); messages are identical.
+    """
     files = frame_files(log_dir, sim)
     output.parent.mkdir(parents=True, exist_ok=True)
     with open(output, "wb") as stream:
-        writer = Writer(stream, compression=CompressionType.NONE)
+        writer = Writer(stream, compression=compression)
         schema = writer.register_msgdef("sensor_msgs/msg/Image", images.ROS2_IMAGE_MSGDEF)
         for i, path in enumerate(files):
             bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)

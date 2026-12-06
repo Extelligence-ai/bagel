@@ -7,8 +7,10 @@ One command, from a clean checkout:
 
 It downloads the public datasets (YCB-Slide real logs, Touch and Go trials) into
 ``--data-dir``, converts each log to MCAP with the converters in ``examples/tactile``
-(``sensor_msgs/Image`` rgb8, uncompressed MCAP), runs Bagel's tactile reduction on it,
-and writes ``benchmarks/results/tactile_reduction.{json,md}``.
+(``sensor_msgs/Image`` rgb8), runs Bagel's tactile reduction on it, and writes
+``benchmarks/results/tactile_reduction.{json,md}``. Scratch copies are kept
+zstd-compressed and every byte size is measured by serializing the MCAP with the same
+writer into a byte counter, so a 40 GB raw log never touches the disk.
 
 Reported per dataset and sensor, always next to the idle fraction:
 - idle fraction (detector: frames never in contact; Touch and Go also by its labels)
@@ -30,6 +32,7 @@ import datetime
 import hashlib
 import html
 import importlib.util
+import io
 import itertools
 import json
 import pathlib
@@ -53,11 +56,11 @@ from mcap.writer import CompressionType, Writer
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from bagel_mcp.pipeline.tasks.reduce.tactile import kept_records  # noqa: E402
+from bagel_mcp.pipeline import mcap_raw  # noqa: E402
 from bagel_mcp.tactile.analyze import analyze  # noqa: E402
 from bagel_mcp.tactile.calibration import CalibrationStore  # noqa: E402
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics  # noqa: E402
-from bagel_mcp.tactile.images import image_topics  # noqa: E402
+from bagel_mcp.tactile.logs import McapLog  # noqa: E402
 
 _EXAMPLES = REPO / "examples" / "tactile"
 
@@ -163,30 +166,49 @@ def fetch_tag(data_dir: pathlib.Path, n_trials: int) -> tuple[list[pathlib.Path]
 # ---- measurement ----------------------------------------------------------------
 
 
-def _rewrite(records: object, output: pathlib.Path, compression: CompressionType) -> int:
-    """Write raw records to an MCAP with the given chunk compression; return bytes."""
-    with open(output, "wb") as stream:
-        writer = Writer(stream, compression=compression)
-        writer.start()
-        schemas: dict[int, int] = {}
-        channels: dict[int, int] = {}
-        for schema, channel, message in records:
-            if schema is not None and schema.id not in schemas:
-                schemas[schema.id] = writer.register_schema(
-                    schema.name, schema.encoding, schema.data
-                )
-            if channel.id not in channels:
-                channels[channel.id] = writer.register_channel(
-                    channel.topic,
-                    channel.message_encoding,
-                    schemas.get(schema.id, 0) if schema else 0,
-                    dict(channel.metadata),
-                )
-            writer.add_message(
-                channels[channel.id], message.log_time, message.data, message.publish_time
+class _ByteCounter(io.RawIOBase):
+    """A write-only sink that only counts bytes (no disk for multi-GB rewrites)."""
+
+    def __init__(self) -> None:
+        self.size = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: bytes) -> int:
+        self.size += len(data)
+        return len(data)
+
+    def tell(self) -> int:
+        return self.size
+
+
+def _mcap_bytes(records: object, compression: CompressionType) -> int:
+    """Size of an MCAP of these raw records with the given chunk compression.
+
+    The file is serialized exactly as it would be written (same writer, chunk size
+    and compression), into a byte counter instead of onto disk.
+    """
+    stream = _ByteCounter()
+    writer = Writer(stream, compression=compression)
+    writer.start()
+    schemas: dict[int, int] = {}
+    channels: dict[int, int] = {}
+    for schema, channel, message in records:
+        if schema is not None and schema.id not in schemas:
+            schemas[schema.id] = writer.register_schema(schema.name, schema.encoding, schema.data)
+        if channel.id not in channels:
+            channels[channel.id] = writer.register_channel(
+                channel.topic,
+                channel.message_encoding,
+                schemas.get(schema.id, 0) if schema else 0,
+                dict(channel.metadata),
             )
-        writer.finish()
-    return output.stat().st_size
+        writer.add_message(
+            channels[channel.id], message.log_time, message.data, message.publish_time
+        )
+    writer.finish()
+    return stream.size
 
 
 def _h264_bytes(frames: Iterator[np.ndarray], fps: float, output: pathlib.Path) -> int | None:
@@ -280,26 +302,21 @@ def measure(  # noqa: PLR0913
 ) -> LogResult:
     """Reduce one converted log and take every measurement."""
     files = [mcap_file]
+    log = McapLog(files)
     sensors = resolve_topics(
-        sorted(image_topics(files)),
+        sorted(log.image_topics()),
         [SensorMapping(topic_regex=".*", sensor_model=sensor_model, sensor_id=f"{dataset}")],
     )
     store = CalibrationStore(work / "calibration")
     started = time.perf_counter()
     # Each log is calibrated on its own stream (no cross-log reuse): the units differ.
-    result = analyze(files, sensors, TactileConfig.load(), store, recalibrate=True)
-    raw_out = _rewrite(
-        kept_records(files, sensors, result), work / "out_raw.mcap", CompressionType.NONE
-    )
+    result = analyze(log, sensors, TactileConfig.load(), store, recalibrate=True)
+    raw_out = _mcap_bytes(log.records(sensors, result), CompressionType.NONE)
     elapsed = time.perf_counter() - started
 
-    from bagel_mcp.pipeline import mcap_raw
-
-    raw_in = mcap_file.stat().st_size
-    zstd_in = _rewrite(mcap_raw.iter_raw_messages(files), work / "in.mcap", CompressionType.ZSTD)
-    zstd_out = _rewrite(
-        kept_records(files, sensors, result), work / "out.mcap", CompressionType.ZSTD
-    )
+    raw_in = _mcap_bytes(mcap_raw.iter_raw_messages(files), CompressionType.NONE)
+    zstd_in = _mcap_bytes(mcap_raw.iter_raw_messages(files), CompressionType.ZSTD)
+    zstd_out = _mcap_bytes(log.records(sensors, result), CompressionType.ZSTD)
 
     frames = result.frames.to_pylist()
     stamps = [f["timestamp_ns"] for f in frames]
@@ -332,6 +349,8 @@ def measure(  # noqa: PLR0913
         analysis_seconds=round(elapsed, 3),
     )
     if label_runs is not None:
+        # Only runs that start inside the measured frames count (long trials are capped).
+        label_runs = [(a, min(b, len(frames) - 1)) for a, b in label_runs if a < len(frames)]
         # Event-level match: a labelled run is detected when any of its frames is in
         # contact; a detected contact event is correct when it overlaps a labelled run.
         state = [f["contact_state"] for f in frames]
@@ -340,9 +359,7 @@ def measure(  # noqa: PLR0913
             in_label[start : end + 1] = True
         log.label_frames = int(in_label.sum())
         log.labelled_events = len(label_runs)
-        log.labelled_events_detected = sum(
-            any(state[start : end + 1]) for start, end in label_runs if start < len(state)
-        )
+        log.labelled_events_detected = sum(any(state[start : end + 1]) for start, end in label_runs)
         index_of = {f["timestamp_ns"]: i for i, f in enumerate(frames)}
         log.detected_events_matching_labels = sum(
             bool(in_label[index_of[e["t_start_ns"]] : index_of[e["t_end_ns"]] + 1].any())
@@ -517,6 +534,13 @@ def main() -> None:
     parser.add_argument("--ycb-objects", default=",".join(YCB_REAL_FILES))
     parser.add_argument("--tag-trials", type=int, default=16)
     parser.add_argument(
+        "--max-trial-frames",
+        type=int,
+        default=6000,
+        help="Measure at most this many frames of a Touch and Go trial (some run for tens of "
+        "minutes); capped trials are marked in the results.",
+    )
+    parser.add_argument(
         "--split",
         default="test",
         choices=["test", "dev", "all"],
@@ -542,7 +566,10 @@ def main() -> None:
             }
             for d in dirs:
                 mcap_file = work / "log.mcap"
-                ycb.convert(d, mcap_file, sim=False, start_ns=1_600_000_000_000_000_000)
+                ycb.convert(
+                    d, mcap_file, sim=False, start_ns=1_600_000_000_000_000_000,
+                    compression=CompressionType.ZSTD,
+                )  # fmt: skip
                 logs.append(
                     measure(
                         "ycb_slide", f"{d.parent.name}/{d.name}", "all", mcap_file, "digit", work
@@ -556,13 +583,18 @@ def main() -> None:
                 "drive_folder_id": TAG_ROOT_FOLDER,
                 "label_txt_sha256": _sha256(labels),
                 "trials": {t.name: ("dev" if i % 4 == 0 else "test") for i, t in enumerate(trials)},
+                "max_trial_frames": args.max_trial_frames,
             }
             for i, trial in enumerate(trials):
                 split = "dev" if i % 4 == 0 else "test"
                 if args.split not in ("all", split):
                     continue
                 mcap_file = work / "log.mcap"
-                tag.convert(trial, mcap_file)
+                n = tag.convert(
+                    trial, mcap_file, max_frames=args.max_trial_frames,
+                    compression=CompressionType.ZSTD,
+                )  # fmt: skip
+                capped = n < tag.frame_count(trial)
                 logs.append(
                     measure(
                         "touch_and_go",
@@ -574,6 +606,7 @@ def main() -> None:
                         label_runs=_label_runs(labels, trial.name),
                     )
                 )
+                logs[-1].extra["capped_at_frames"] = n if capped else None
                 print(json.dumps(asdict(logs[-1])))  # noqa: T201
 
     env = environment()
