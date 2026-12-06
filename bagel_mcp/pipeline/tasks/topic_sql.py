@@ -45,7 +45,7 @@ class TopicSqlQuery(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
         )
         result = query.sql(relation, self._topic, self._statement)
         # The sandbox can't write files; write the result from the ordinary connection.
-        result = query.from_arrow(result.fetch_arrow_reader())
+        result = query.copy(result)
 
         output_file = self.artifact_path(asof_seconds, f".{self._output_format.value}")
 

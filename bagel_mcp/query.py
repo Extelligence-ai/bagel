@@ -8,6 +8,7 @@ sources such as Postgres need.
 """
 
 import threading
+import weakref
 from typing import cast
 
 import duckdb
@@ -52,9 +53,48 @@ def from_arrow(table: object) -> duckdb.DuckDBPyRelation:
     return connection().from_arrow(table)
 
 
+def _keep(*_sources: duckdb.DuckDBPyRelation) -> None:
+    """Do nothing: a finalizer's arguments are what its relation keeps alive."""
+
+
+def hold(
+    relation: duckdb.DuckDBPyRelation, *sources: duckdb.DuckDBPyRelation
+) -> duckdb.DuckDBPyRelation:
+    """Keep `sources` alive for as long as `relation` exists, and return `relation`.
+
+    A relation garbage-collected while another relation still streams from its Arrow
+    reader ends that stream early without an error: a temporary such as
+    `sql(conn.sql(...), ...)` counted 14,336 of 1,500,000 rows (EXT-56). The reference
+    lives in a finalizer, so no Python runs per batch (a Python generator in the
+    stream deadlocks writes such as `to_parquet`).
+    """
+    weakref.finalize(relation, _keep, *sources)
+    return relation
+
+
+def _output() -> duckdb.DuckDBPyConnection:
+    """Return this thread's connection for writing streamed results."""
+    if not hasattr(_local, "output"):
+        _local.output = duckdb.connect()
+    return cast(duckdb.DuckDBPyConnection, _local.output)
+
+
+def copy(relation: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
+    """Stream a relation into a connection that can write files, holding the source.
+
+    The copy lives on its own connection, not `connection()`: a sandboxed result still
+    streams from `connection()`, and a write on that same connection would wait on
+    itself once the stream needs another batch (a deadlock on multi-batch inputs).
+    """
+    return hold(_output().from_arrow(relation.fetch_arrow_reader()), relation)
+
+
 def untrusted(relation: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
-    """Stream a relation into the sandbox, where untrusted SQL text may be applied to it."""
-    return sandbox().from_arrow(relation.fetch_arrow_reader())
+    """Stream a relation into the sandbox, where untrusted SQL text may be applied to it.
+
+    Every relation derived from the result keeps the source alive as well; see `hold`.
+    """
+    return hold(sandbox().from_arrow(relation.fetch_arrow_reader()), relation)
 
 
 def check_select(statement: str) -> None:
@@ -77,11 +117,12 @@ def sql(relation: duckdb.DuckDBPyRelation, topic: str, statement: str) -> duckdb
     DuckDB's global connection.
     """
     check_select(statement)
-    return untrusted(relation).query(topic, statement)
+    return hold(untrusted(relation).query(topic, statement), relation)
 
 
 def predicate_hits(
     relation: duckdb.DuckDBPyRelation, ts_column: str, predicate: str
 ) -> duckdb.DuckDBPyRelation:
     """Evaluate an untrusted boolean predicate per row, in the sandbox, as (ts, hit)."""
-    return untrusted(relation).project(f"{ts_column} AS ts, ({predicate}) AS hit").order("ts")
+    hits = untrusted(relation).project(f"{ts_column} AS ts, ({predicate}) AS hit").order("ts")
+    return hold(hits, relation)
