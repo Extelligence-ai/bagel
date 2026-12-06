@@ -32,6 +32,7 @@ notice was added, and are not a complete dependency inventory:
 | asammdf | 7.4.5 / 8.7.2 | LGPLv3+ | automotive (8.x), ros1 image (7.x) |
 | python-can | 4.6.1 | LGPL-3.0-only | automotive |
 | paho-mqtt | 2.1.0 | EPL-2.0 OR BSD-3-Clause | iot |
+| opencv-python-headless | 4.10.0.84 | Apache-2.0; the wheel bundles FFmpeg (LGPL-2.1+) and other libraries under their own licenses | tactile (ros2-jazzy-tactile image) |
 
 Before redistributing a built image, review the licenses and corresponding
 source requirements of its actual installed packages, including base-image

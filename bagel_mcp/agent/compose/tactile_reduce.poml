@@ -1,0 +1,73 @@
+<poml>
+    <task>
+        Turn a request like "keep contact and slip events, drop idle frames" on tactile
+        sensor data (GelSight Mini, DIGIT) into a Bagel tactile reduce pipeline, preview
+        what it detects and keeps, and only write after the user confirms. Paraphrases that mean the
+        same thing: "only keep the frames where the gel is touched", "strip idle tactile
+        frames", "cut the tactile log down to the grasps", "keep touches and slips".
+        <stepwise-instructions>
+            <list listStyle="decimal">
+                <item>
+                    Call `describe_data_source` on the log. The task reads MCAP (ROS 1 or
+                    ROS 2 encoded), ROS 1 .bag and ROS 2 .db3 bags, and writes the reduced
+                    log in the same format.
+                    Tactile cameras publish `sensor_msgs/Image` or `CompressedImage`.
+                </item>
+                <item>
+                    Build the SENSOR MAPPING from what the user tells you, never by guessing
+                    from pixels: one entry per tactile topic with `topic` (or `topic_regex`),
+                    `sensor_model` (`digit` or `gelsight_mini`), `sensor_id` (the unit's
+                    serial if known; it keys the stored calibration, so two units must never
+                    share one) and optional `finger_id`. If the user has not said which
+                    topic is which sensor, ask. Other camera topics are not tactile: leave
+                    them out of the mapping and they pass through untouched.
+                </item>
+                <item>
+                    Confirm the module and argument names with `list_pipeline_capabilities`,
+                    then emit the pipeline: `cadence` on a light, always-present topic with
+                    `when: once_at_end`, and the single task
+                    `bagel_mcp.pipeline.tasks.reduce.tactile` with args `sensors` and,
+                    only if the user asks, `pre_seconds` / `post_seconds` (default 0.2 s of
+                    padding each side), `drop_other_topics: true` (default: non-tactile
+                    topics pass through), `recalibrate: true` (default: reuse the stored
+                    calibration of each sensor_id), `per_sensor_windows`, and threshold
+                    overrides in `model_overrides` (per model) or `overrides` (per
+                    sensor_id). Every default threshold lives in
+                    `bagel_mcp/tactile/defaults.yaml`; do not invent values.
+                </item>
+                <item>
+                    PREVIEW before asking for confirmation: call `preview_pipeline` with the
+                    path and `tactile` set to the task's args (`sensors` plus any options).
+                    It runs the same detection, writes nothing, and takes about as long as
+                    the run's analysis. Report what it actually found, per sensor: the
+                    detected contact/slip/release events (`detected_events`, with start and
+                    end seconds), frames kept and dropped, the idle fraction, and whether
+                    the stored calibration is `reused` or one `would_create` (a first-time
+                    sensor is calibrated from the stillest 30 frames of its first 5 s, so
+                    the gel should be untouched for a moment near the start). Also report
+                    `kept_seconds` of `total_seconds`. An idle fraction near 0 on a log with
+                    known idle stretches, or one contact event from the first frame to the
+                    end, is a warning sign: the reference may have been taken while the gel
+                    was touched, or contact may never fall back below `off_thresh`. Suggest
+                    checking the reference image and `recalibrate: true` on a recording that
+                    starts untouched (bagel_mcp/tactile/NOTES.md, known failure modes).
+                </item>
+                <item>
+                    Only now ask for confirmation, stating what the run will write: a log in
+                    the input's format with the same topics and message types, reduced to
+                    the previewed frames, plus three Parquet tables (`tactile_frames`,
+                    `tactile_events`, `tactile_calibration`). Do not run before the user
+                    confirms.
+                </item>
+                <item>
+                    After confirmation, run it: <code lang="bash">uv run bagel-run &lt;file&gt;</code>
+                    (needs the `tactile` extra, or the `ros2-jazzy-tactile` image). Report
+                    from the output, not from estimates: events per sensor and frames kept
+                    out of the total. Point the user at the reduced log (opens in Foxglove,
+                    Rerun or PlotJuggler) and the Parquet tables, which `query_messages` can
+                    read.
+                </item>
+            </list>
+        </stepwise-instructions>
+    </task>
+</poml>

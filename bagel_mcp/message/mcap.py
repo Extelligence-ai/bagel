@@ -26,11 +26,32 @@ from bagel_mcp.topic.base import UnsupportedEncodingError
 NANOSECOND = 1
 SECOND = 1_000_000_000 * NANOSECOND
 
+# Kept for importers; ``decoder_for`` no longer uses these process-wide instances
+# (they cache by file-local schema id, see ``_decoder_for_schema``).
 DECODER_FACTORIES = [
     Ros1DecoderFactory(),
     Ros2DecoderFactory(),
     ProtobufDecoderFactory(),
 ]
+
+
+@functools.lru_cache(maxsize=512)
+def _decoder_for_schema(
+    message_encoding: str, name: str, encoding: str, data: bytes
+) -> Callable[[bytes], object] | None:
+    """Build (once per schema content) a decoder from the first factory that handles it.
+
+    The factories cache decoders by schema *id*, which MCAP only makes unique within
+    one file, so a process-wide factory decodes a second file's schema 1 with the
+    first file's decoder. Keying the cache by the schema's content and asking fresh
+    factories avoids that; within a file the decoders are the same as before.
+    """
+    schema = Schema(id=0, name=name, encoding=encoding, data=data)
+    for factory_type in (Ros1DecoderFactory, Ros2DecoderFactory, ProtobufDecoderFactory):
+        decoder = factory_type().decoder_for(message_encoding, schema)
+        if decoder is not None:
+            return decoder
+    return None
 
 
 def decoder_for(schema: Schema | None, channel: Channel) -> Callable[[bytes], object]:
@@ -44,8 +65,10 @@ def decoder_for(schema: Schema | None, channel: Channel) -> Callable[[bytes], ob
         if _is_copper_schema(schema):
             return _copper_json_decoder(schema)
         return json.loads
-    for factory in DECODER_FACTORIES:
-        decoder = factory.decoder_for(channel.message_encoding, schema)
+    if schema is not None:
+        decoder = _decoder_for_schema(
+            channel.message_encoding, schema.name, schema.encoding, bytes(schema.data)
+        )
         if decoder is not None:
             return decoder
     raise UnsupportedEncodingError(
