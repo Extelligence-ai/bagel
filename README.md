@@ -274,6 +274,7 @@ Pick the service that matches your environment:
 | `ros2-kilted`     | ROS2 Kilted (latest)    |
 | `ros2-jazzy`      | ROS2 Jazzy              |
 | `ros2-jazzy-jev`  | ROS2 Jazzy + on-robot decision model (GPU, beta) |
+| `ros2-jazzy-tactile` | ROS2 Jazzy + tactile sensors (GelSight Mini, DIGIT) |
 | `ros2-iron`       | ROS2 Iron               |
 | `ros2-humble`     | ROS2 Humble             |
 | `ros1-noetic`     | ROS1 Noetic             |
@@ -428,6 +429,36 @@ before and after every deceleration harder than −10 m/s²"*. The preview detec
 writes a 2.1 GB bag down to 161 MB. These figures are illustrative demo output, not
 a measured benchmark: the ratio is event-window duration over total duration, so it
 depends entirely on your workload.
+
+### Tactile data (beta)
+
+Vision-based tactile sensors (GelSight Mini, DIGIT) are a supported modality, in beta. Bagel
+reads their image topics (`sensor_msgs/Image` or `CompressedImage`) from MCAP, ROS 1
+`.bag` or ROS 2 `.db3` recordings, calibrates each unit against a no-contact reference, detects
+contact (noise-scaled difference with hysteresis) and slip (optical flow inside the
+contact), and keeps only the frames around those events. Ask for it in plain words:
+*"keep contact and slip events, drop idle frames"*. Detection is deterministic and
+every threshold is in config; no learned model is involved.
+
+```bash
+uv sync --extra tactile                       # or: docker compose run --service-ports ros2-jazzy-tactile
+# map each tactile topic to its sensor model and unit in the pipeline file, then:
+uv run bagel-run pipelines/tactile_reduce.yaml --verbose
+# out: the reduced log in the input's format (same topics and message types) plus
+#      tactile_frames / tactile_events / tactile_calibration .parquet
+```
+
+The reduced log keeps the input's format, topics, message types and bytes, so it opens in
+the same viewers. The bundled example runs on a small **synthetic** fixture
+(rendered frames, not sensor data). Thresholds, how each default was chosen, and the
+known failure modes (lighting drift, gel wear, marker gels, unit-to-unit variance)
+are in [bagel_mcp/tactile/NOTES.md](./bagel_mcp/tactile/NOTES.md).
+
+**Benchmark: not yet measured.** The byte-level benchmark on public datasets
+(YCB-Slide, Touch and Go: idle fraction, frame and byte reduction raw / zstd / H.264,
+contact recall) is in progress, and its committed script output will appear here.
+Until then there are no tactile reduction numbers to quote: how much a log shrinks
+depends on how much of it is idle.
 
 ### ✅ Supported Data Formats
 

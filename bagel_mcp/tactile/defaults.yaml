@@ -1,0 +1,75 @@
+# Default thresholds for vision-based tactile sensors, one block per sensor model.
+# Every number the tactile detector uses lives here; nothing is hardcoded in code.
+# Resolution and frame rate are never configured: they are read from the data.
+# How each default was chosen, and where it fails: bagel_mcp/tactile/NOTES.md.
+#
+# Per-unit overrides go in the pipeline's `overrides:` argument, keyed by
+# sensor_id, with the same nested keys (e.g. {D20001: {contact: {k_sigma: 5}}}).
+models:
+  digit:
+    sensor_kind: vision
+    calibration:
+      method: lowest_variance_window # or median_first_n (stream start known idle)
+      n_reference_frames: 30
+      search_seconds: 5.0 # lowest_variance_window searches the first T seconds
+      max_search_frames: 1000 # and never buffers more frames than this
+      sigma_floor: 2.0 # gray levels; per-pixel noise below this is clamped up
+    preprocess:
+      blur_ksize: 5 # odd Gaussian kernel, 0 disables
+    contact:
+      k_sigma: 4.0 # a pixel is active when |frame - reference| > k * sigma_pixel
+      open_ksize: 5 # morphological open (elliptical kernel), 0 disables
+      on_thresh: 0.01 # contact_score = active area / (width * height)
+      off_thresh: 0.005
+      m_on: 2
+      m_off: 3
+    slip:
+      slip_thresh: 0.5 # mean flow magnitude in the contact region, pixels/frame
+      m_slip: 2
+      farneback:
+        pyr_scale: 0.5
+        levels: 3
+        winsize: 15
+        iterations: 3
+        poly_n: 5
+        poly_sigma: 1.2
+    drift:
+      enabled: false
+      alpha: 0.01
+  gelsight_mini:
+    sensor_kind: vision
+    calibration:
+      method: lowest_variance_window
+      n_reference_frames: 30
+      search_seconds: 5.0
+      max_search_frames: 1000
+      sigma_floor: 2.0
+    preprocess:
+      blur_ksize: 5
+    contact:
+      k_sigma: 4.0
+      open_ksize: 5
+      on_thresh: 0.01
+      off_thresh: 0.005
+      m_on: 2
+      m_off: 3
+    slip:
+      slip_thresh: 0.5
+      m_slip: 2
+      farneback:
+        pyr_scale: 0.5
+        levels: 3
+        winsize: 15
+        iterations: 3
+        poly_n: 5
+        poly_sigma: 1.2
+    drift:
+      enabled: false
+      alpha: 0.01
+runtime:
+  # Farneback output varies with OpenCV's thread count; pin it for determinism.
+  opencv_threads: 1
+reduction:
+  # Frames kept before / after every contact or slip event.
+  pre_seconds: 0.2
+  post_seconds: 0.2
