@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import duckdb
 import httpx
@@ -61,7 +62,7 @@ def every_file_owned(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
         monkeypatch.setattr(
             edge_query,
             "owned_by_current_enrolment",
-            lambda files, cancel=None, identity=None: (
+            lambda files, cancel=None, identity=None, owner=None: (
                 {p: edge_query._version(p) for p in files},
                 False,
             ),
@@ -182,6 +183,17 @@ class Gateway:
 
     def __init__(self, queries: list, answer_codes: tuple = ()) -> None:
         self.queries, self.answers, self.codes = queries, [], list(answer_codes)
+
+    def snapshot(self) -> SimpleNamespace:
+        """Simulate one pinned gateway enrollment."""
+        from types import SimpleNamespace
+
+        owner = edge_query._owner(getattr(self, "identity", None)) or {
+            "tenant_id": "fixture",
+            "robot_id": "fixture",
+            "installation_id": "fixture",
+        }
+        return SimpleNamespace(owner=dict(owner), request=self.request)
 
     def request(
         self, method: str, route: str, body: dict | None = None, timeout: float = 10
@@ -676,3 +688,56 @@ def test_format_check_applies_to_the_files_actually_scanned(
     body = edge_query.evaluate(request("b"), tmp_path, queries)
     assert body["status"] == "answered" and body["count"] == 1
     assert body["coverage"]["complete"] is False
+
+
+def test_query_evaluation_keeps_polled_owner_in_shared_root(
+    robot: tuple[Path, Path], owners: dict
+) -> None:
+    """C2/C3: changing disk owner must not redirect evaluation to its recordings."""
+    root, sources = robot
+    _stamp_all(root, owners["tenant-a"])
+    gateway = Gateway([request()])
+    snapshot = gateway.snapshot
+    original = gateway.request
+
+    def change_after_poll(
+        method: str, route: str, body: dict | None = None, timeout: float = 10
+    ) -> dict:
+        response = original(method, route, body, timeout)
+        if method == "GET":
+            owners["current"] = owners["tenant-b"]
+        return response
+
+    gateway.request = change_after_poll
+    pinned = snapshot()
+    pinned.request = change_after_poll
+    gateway.snapshot = lambda: pinned
+    loop = edge_query.QueryLoop(gateway, root, sources)
+    assert loop.poll_once() == 1
+    assert gateway.answers[0]["count"] == 4  # evaluation stays A, never current B
+
+
+def test_query_identity_change_before_post_discards_answer(
+    robot: tuple[Path, Path], owners: dict
+) -> None:
+    from types import SimpleNamespace
+
+    from bagel_mcp.sink.publish.delivery.main import QueryIdentityChangedError
+
+    root, sources = robot
+    _stamp_all(root, owners["tenant-a"])
+    gateway = Gateway([request()])
+
+    def request_pinned(
+        method: str, route: str, body: dict | None = None, timeout: float = 10
+    ) -> dict:
+        if method == "POST":
+            raise QueryIdentityChangedError("replaced")
+        return gateway.request(method, route, body, timeout)
+
+    gateway.snapshot = lambda: SimpleNamespace(
+        owner=dict(owners["tenant-a"]), request=request_pinned
+    )
+    loop = edge_query.QueryLoop(gateway, root, sources)
+    assert loop.poll_once() == 0
+    assert not loop.answered and not gateway.answers

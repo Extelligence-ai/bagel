@@ -39,6 +39,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 if TYPE_CHECKING:
     import duckdb
 
+    from bagel_mcp.sink.publish.delivery.main import QueryChannel
+
 Json = dict[str, Any]
 
 log = logging.getLogger("fleet-edge-query")
@@ -181,12 +183,13 @@ def _iso(epoch: float | None) -> str | None:
     return None if epoch is None else datetime.fromtimestamp(float(epoch), timezone.utc).isoformat()
 
 
-def evaluate(  # noqa: PLR0911 -- one return per honest answer status
+def evaluate(  # noqa: PLR0911, PLR0913 -- explicit pinned owner and honest answer statuses
     request: Json,
     root: Path | str,
     queries: Json,
     cancel: threading.Event | None = None,
     identity: Path | None = None,
+    owner: Json | None = None,
 ) -> Json:
     """Answer one validated request from local recordings. Never raises."""
     try:
@@ -217,6 +220,7 @@ def evaluate(  # noqa: PLR0911 -- one return per honest answer status
             ),
             cancel,
             identity,
+            owner,
         )
         _check(cancel)
         if not owned:
@@ -298,7 +302,10 @@ def _foreign(owner: object) -> bool:
 
 
 def owned_by_current_enrolment(
-    files: list[Path], cancel: threading.Event | None = None, identity: Path | None = None
+    files: list[Path],
+    cancel: threading.Event | None = None,
+    identity: Path | None = None,
+    owner: Json | None = None,
 ) -> tuple[dict[Path, list[int]], bool]:
     """Keep only recordings stamped for the current enrolment.
 
@@ -311,7 +318,7 @@ def owned_by_current_enrolment(
     stamped for another installation are skipped silently. Nothing is answered
     while the robot has no known installation.
     """
-    current = _owner(identity)
+    current = owner if owner is not None else _owner(identity)
     if current is None:
         return {}, False
     owned, unattributed = {}, False
@@ -588,14 +595,22 @@ def valid_request(request: object) -> bool:
 class Channel(Protocol):
     """The delivery agent's authenticated mTLS control transport."""
 
+    def snapshot(self) -> QueryChannel:
+        """Pin enrollment and TLS for one query poll batch."""
+
     def request(
         self, method: str, route: str, body: Json | None = None, timeout: float = TRANSPORT_TIMEOUT
     ) -> Json:
         """Exchange one bounded control request."""
 
 
-def evaluate_bounded(
-    request: Json, root: Path | str, queries: Json, budget: float, identity: Path | None = None
+def evaluate_bounded(  # noqa: PLR0913 -- preserve public identity path plus explicit query owner
+    request: Json,
+    root: Path | str,
+    queries: Json,
+    budget: float,
+    identity: Path | None = None,
+    owner: Json | None = None,
 ) -> Json:
     """Run `evaluate` with a time budget.
 
@@ -619,7 +634,7 @@ def evaluate_bounded(
             q.connection().execute(f"SET memory_limit = '{EVAL_MEMORY_LIMIT}'")
         except Exception as exc:
             log.warning("Edge query memory limit not applied: %s", type(exc).__name__)
-        holder["body"] = evaluate(request, root, queries, cancel, identity)
+        holder["body"] = evaluate(request, root, queries, cancel, identity, owner)
 
     worker = threading.Thread(target=run, name="edge-evaluate", daemon=True)
     worker.start()
@@ -662,13 +677,16 @@ class QueryLoop:
         identity = getattr(channel, "identity", None)
         self.identity = Path(identity) if identity is not None else None
         self.stopping = threading.Event()
-        self.answered: set[str] = set()
-        self.deadlines: dict[str, float] = {}  # query_id -> monotonic deadline, from first sight
+        self.answered: set[tuple] = set()
+        self.deadlines: dict[tuple, float] = {}  # query_id -> monotonic deadline, from first sight
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="edge-answer")
 
     def poll_once(self) -> int:
         """Fetch, answer and post pending queries concurrently; returns how many were answered."""
-        response = self.channel.request("GET", "queries")
+        channel = self.channel.snapshot()
+        owner = dict(channel.owner)
+        scope = tuple(owner[k] for k in ("tenant_id", "robot_id", "installation_id"))
+        response = channel.request("GET", "queries")
         received = time.monotonic()
         queries = load_queries(self.sources)
         jobs = []
@@ -676,11 +694,16 @@ class QueryLoop:
             if not valid_request(request):
                 log.warning("Dropping malformed edge query")
                 continue
-            qid = request["query_id"]
+            qid = (scope, request["query_id"])
             deadline = self.deadlines.setdefault(qid, local_deadline(request, received))
             if qid in self.answered or deadline <= time.monotonic():
                 continue
-            jobs.append((qid, self.pool.submit(self._answer_one, request, queries, deadline)))
+            jobs.append(
+                (
+                    qid,
+                    self.pool.submit(self._answer_one, request, queries, deadline, channel, owner),
+                )
+            )
         done = 0
         for qid, job in jobs:  # each job ends by its own deadline, so none blocks the others
             if job.result():
@@ -692,25 +715,31 @@ class QueryLoop:
         self.deadlines = {k: v for k, v in self.deadlines.items() if v > now - 60}
         return done
 
-    def _answer_one(self, request: Json, queries: Json, deadline: float) -> bool:
+    def _answer_one(
+        self, request: Json, queries: Json, deadline: float, channel: QueryChannel, owner: Json
+    ) -> bool:
         remaining = deadline - time.monotonic()
         budget = remaining - min(POST_MARGIN_SECONDS, remaining / 4)  # leave time to post
-        body = evaluate_bounded(request, self.root, queries, budget, self.identity)
-        return self._post(fit(body), deadline)
+        body = evaluate_bounded(request, self.root, queries, budget, self.identity, owner)
+        return self._post(fit(body), deadline, channel)
 
-    def _post(self, body: Json, deadline: float) -> bool:
+    def _post(self, body: Json, deadline: float, channel: QueryChannel) -> bool:
         """Post until accepted or refused, each attempt bounded by the time left."""
         import httpx
+
+        from bagel_mcp.sink.publish.delivery.main import QueryIdentityChangedError
 
         while not self.stopping.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
             try:
-                self.channel.request(
+                channel.request(
                     "POST", "queries/answer", body, timeout=min(TRANSPORT_TIMEOUT, remaining)
                 )
                 return True
+            except QueryIdentityChangedError:
+                return False
             except httpx.HTTPStatusError as exc:
                 if (
                     exc.response.status_code < FIRST_SERVER_ERROR

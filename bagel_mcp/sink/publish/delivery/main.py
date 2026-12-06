@@ -110,12 +110,69 @@ class Channel:
             response.raise_for_status()
             return response.json()
 
+    def snapshot(self) -> QueryChannel:
+        """Pin one query exchange to an enrollment and already-loaded TLS context."""
+        from bagel_mcp.sink.publish.identity import enrollment_lock, load_identity
+
+        with enrollment_lock(self.identity.parent):
+            document = self.identity.read_bytes()
+            enrolled = load_identity(self.identity.parent)
+            if not enrolled.installation_id:
+                raise ValueError("Query requires a known installation.")
+            _, url, context = self.config()
+            owner = {
+                "tenant_id": enrolled.tenant,
+                "robot_id": enrolled.robot_id,
+                "installation_id": enrolled.installation_id,
+            }
+            return QueryChannel(self.identity, document, owner, url, context)
+
     def current_identity(self) -> tuple[str, str]:
         """Read the existing enrollment document through the fleet identity loader."""
         from bagel_mcp.sink.publish.identity import load_identity
 
         value = load_identity(self.identity.parent)
         return value.tenant, value.robot_id
+
+
+class QueryIdentityChangedError(Exception):
+    """Discard a query whose pinned enrollment is no longer on disk."""
+
+
+class QueryChannel:
+    """Immutable query credentials; never reload a new enrollment for an answer."""
+
+    def __init__(
+        self, identity: Path, document: bytes, owner: dict, url: str, context: ssl.SSLContext
+    ) -> None:
+        """Retain the enrollment document and its loaded TLS context."""
+        self.identity, self.document, self.owner = identity, document, owner
+        self.url, self.context = url, context
+
+    def request(
+        self, method: str, route: str, body: dict | None = None, timeout: float = 10
+    ) -> dict:
+        """Send with pinned credentials only while the enrollment is unchanged."""
+        from bagel_mcp.sink.publish.identity import enrollment_lock
+
+        # The existing commit lock prevents replacement between validation and send.
+        # Network time is bounded; TLS context already owns the original cert/key.
+        with enrollment_lock(self.identity.parent):
+            try:
+                current = self.identity.read_bytes()
+            except OSError as exc:
+                raise QueryIdentityChangedError("Query enrollment disappeared.") from exc
+            if current != self.document:
+                raise QueryIdentityChangedError("Query enrollment changed.")
+            with httpx.Client(verify=self.context, trust_env=False, timeout=timeout) as client:
+                response = client.request(
+                    method,
+                    self.url + "/v1/control/" + route,
+                    json=body,
+                    headers={"X-Capture-Protocol": "2"},
+                )
+                response.raise_for_status()
+                return response.json()
 
 
 class Agent:

@@ -707,3 +707,42 @@ def test_repeated_discard_is_quiet(
     worker.discard_prepared()
     assert not worker.root.exists()
     assert "retained" not in caplog.text
+
+
+def test_query_channel_never_reloads_new_certificate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from bagel_mcp.sink.publish import identity as identity_module
+    from bagel_mcp.sink.publish.delivery.main import Channel, QueryIdentityChangedError
+
+    path = tmp_path / "identity.yaml"
+    path.write_text("owner A")
+    monkeypatch.setattr(
+        identity_module,
+        "load_identity",
+        lambda _: SimpleNamespace(tenant="A", robot_id="r", installation_id="ia"),
+    )
+    context_a = object()
+    channel = Channel(path)
+    config = Mock(return_value=({}, "https://control", context_a))
+    monkeypatch.setattr(channel, "config", config)
+    pinned = channel.snapshot()
+    observed = []
+    real_client = httpx.Client
+
+    def client(**kwargs: object) -> httpx.Client:
+        observed.append(kwargs["verify"])
+        return real_client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+        )
+
+    monkeypatch.setattr(httpx, "Client", client)
+    pinned.request("GET", "queries")
+    path.write_text("owner B")
+    with pytest.raises(QueryIdentityChangedError):
+        pinned.request("POST", "queries/answer", {})
+    assert observed == [context_a]
+    assert config.call_count == 1
