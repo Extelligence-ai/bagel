@@ -1,0 +1,223 @@
+"""End to end on the committed SYNTHETIC taxel fixtures: MCAP in, reduced MCAP + Parquet out.
+
+XELA (ROS 2, two sensors on one topic) and PapillArray (ROS 2 port layout through the
+pipeline; the ROS 1 MCAP through the analysis directly, because the pipeline engine's
+cadence step does not read ``ros1msg`` MCAP schemas; ROS 1 .bag and ROS 2 .db3 input is
+in test_reduce_tactile_taxels_bags.py). The fixtures are
+modelled, not recorded (test/tactile/synthetic_taxels.py): these tests check
+behavior against the model's ground truth, and the kept fractions they see are not
+reduction numbers for real sensors. No OpenCV needed.
+"""
+
+import pathlib
+
+import pyarrow.parquet as pq
+import pytest
+from mcap.reader import make_reader
+
+from bagel_mcp.pipeline import base
+from bagel_mcp.tactile import schema
+from test.tactile import synthetic_taxels as synth
+
+SECOND = synth.SECOND
+XELA_SENSORS = [
+    {
+        "topic": "/xServTopic",
+        "sensor_model": "xela_uskin",
+        "sensor_id": "XELA-L-{sensor_pos}",
+        "finger_id": "left",
+    }
+]
+PAPILLARRAY_SENSORS = [
+    {"topic": "/hub_0/sensor_0", "sensor_model": "papillarray", "sensor_id": "PTS-0042"}
+]
+
+
+def _run(fixture: pathlib.Path, sensors: list[dict], **args: object) -> dict[str, pathlib.Path]:
+    config = {
+        "name": "tactile_taxels",
+        "site": "lab",
+        "asset": "gripper",
+        "path": str(fixture),
+        "allow_failure": False,
+        "cadence": {"topic": "/robot/status", "when": "once_at_end"},
+        "tasks": [
+            {
+                "module": "bagel_mcp.pipeline.tasks.reduce.tactile_taxels",
+                "args": {"sensors": sensors, **args},
+            }
+        ],
+    }
+    produced = base.Pipeline.build(config).run_all()
+    out = {p.name.split(".")[-2]: p for p in produced if p.suffix == ".parquet"}
+    out["mcap"] = produced[0]  # the reduced log comes first
+    return out
+
+
+def _messages(path: pathlib.Path) -> list[tuple[str, str, str, int, bytes]]:
+    with open(path, "rb") as stream:
+        return [
+            (channel.topic, schema.name, channel.message_encoding, message.log_time, message.data)
+            for schema, channel, message in make_reader(stream).iter_messages(log_time_order=True)
+        ]
+
+
+def _at(seconds: float) -> int:
+    return synth.START_NS + round(seconds * SECOND)
+
+
+def _check_events(events: list[dict], sensor_id: str, phase: synth.Phase) -> None:
+    mine = [e for e in events if e["sensor_id"] == sensor_id]
+    assert all(e["sensor_kind"] == "taxel" for e in mine)
+    contacts = [e for e in mine if e["event_type"] == "contact"]
+    slips = [e for e in mine if e["event_type"] == "slip"]
+    releases = [e for e in mine if e["event_type"] == "release"]
+    assert len(contacts) == 1 and len(releases) == 1, sensor_id
+    contact = contacts[0]
+    assert _at(phase.press) <= contact["t_start_ns"] <= _at(phase.hold)
+    assert _at(phase.release) <= contact["t_end_ns"] <= _at(phase.lifted + 0.1)
+    # The first slip is the slide; it starts within 0.1 s of the tangential load.
+    assert slips, sensor_id
+    assert _at(phase.slide) <= slips[0]["t_start_ns"] <= _at(phase.slide + 0.1)
+    assert slips[0]["t_end_ns"] <= _at(phase.slide_end + 0.15)
+    # Known limitation (NOTES.md): shear unloading during release also reads as slip.
+    for slip in slips[1:]:
+        assert slip["t_start_ns"] >= _at(phase.release)
+    for slip in slips:
+        assert contact["t_start_ns"] <= slip["t_start_ns"] <= slip["t_end_ns"]
+        assert slip["t_end_ns"] <= contact["t_end_ns"]
+        assert slip["peak_shear_rate"] > 0
+    assert contact["peak_contact_taxels"] > 0 and contact["peak_contact_area_px"] == 0
+    assert contact["peak_flow_mag"] is None
+
+
+def test_xela_two_sensors_on_one_topic() -> None:
+    out = _run(synth.XELA_FIXTURE, XELA_SENSORS)
+    assert set(out) == {"mcap", "tactile_taxel_frames", "tactile_events", "tactile_calibration"}
+    assert out["mcap"].suffix == ".mcap"
+    frames_table = pq.read_table(out["tactile_taxel_frames"], partitioning=None)
+    assert frames_table.schema.equals(schema.TACTILE_TAXEL_FRAMES)
+    assert pq.read_table(out["tactile_events"], partitioning=None).schema.equals(
+        schema.TACTILE_EVENTS
+    )
+    frames = frames_table.to_pylist()
+    n_messages = int(synth.DURATION_S * synth.XELA_HZ)
+    assert len(frames) == 2 * n_messages
+    assert {f["sensor_id"] for f in frames} == {"XELA-L-1", "XELA-L-2"}
+    assert {f["finger_id"] for f in frames} == {"left"}
+    assert {f["n_taxels"] for f in frames} == {16}
+    assert all(f["vendor_contact"] is None and f["vendor_slip"] is None for f in frames)
+    events = pq.read_table(out["tactile_events"], partitioning=None).to_pylist()
+    for pos, phase in synth.XELA_PHASES.items():
+        _check_events(events, f"XELA-L-{pos}", phase)
+    assert len({e["event_id"] for e in events}) == len(events)
+
+    source, reduced = _messages(synth.XELA_FIXTURE), _messages(out["mcap"])
+    assert set(reduced) <= set(source)  # raw copies: same topic, schema, encoding, bytes
+    assert {m[:3] for m in reduced} == {m[:3] for m in source}
+    status = [m for m in source if m[0] == "/robot/status"]
+    assert [m for m in reduced if m[0] == "/robot/status"] == status
+    tactile_out = [m for m in reduced if m[0] == "/xServTopic"]
+    assert 0 < len(tactile_out) < n_messages
+    # Idle stretch before the first press is dropped; the slide of sensor 1 is kept.
+    times = {m[3] for m in tactile_out}
+    assert _at(1.0) not in times and _at(2.7) in times
+
+
+def test_papillarray_with_vendor_flags_beside_ours() -> None:
+    out = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
+    frames = pq.read_table(out["tactile_taxel_frames"], partitioning=None).to_pylist()
+    assert len(frames) == int(synth.DURATION_S * synth.PAPILLARRAY_HZ)
+    assert {f["n_taxels"] for f in frames} == {9}
+    events = pq.read_table(out["tactile_events"], partitioning=None).to_pylist()
+    _check_events(events, "PTS-0042", synth.PAPILLARRAY_PHASE)
+    # Vendor flags are recorded, and our flags are computed independently of them.
+    assert any(f["vendor_slip"] for f in frames) and any(f["slip_flag"] for f in frames)
+    disagree = [f for f in frames if f["vendor_contact"] != f["contact_state"]]
+    assert disagree, "ours must not be a copy of the vendor's contact flag"
+    hold = next(f for f in frames if f["timestamp_ns"] >= _at(2.5))
+    assert hold["contact_state"] and hold["vendor_contact"]
+    assert hold["normal_force_max"] == pytest.approx(synth.PAPILLARRAY_PRESS, abs=0.05)
+    assert hold["vendor_time_ns"] == 2_500_000_000
+
+
+def test_calibration_reused_by_sensor_id_and_recalibrate() -> None:
+    first_out = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
+    first = pq.read_table(first_out["tactile_calibration"], partitioning=None).to_pylist()
+    second = pq.read_table(
+        _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)["tactile_calibration"],
+        partitioning=None,
+    ).to_pylist()
+    assert first == second  # loaded, not recomputed
+    row = first[0]
+    assert row["sensor_kind"] == "taxel" and row["reference_frame_path"] is None
+    # The baseline is copied next to the output; the table names the copy.
+    assert (first_out["mcap"].parent / row["reference_array_path"]).exists()
+    third = pq.read_table(
+        _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS, recalibrate=True)[
+            "tactile_calibration"
+        ],
+        partitioning=None,
+    ).to_pylist()
+    assert third[0]["created_at_ns"] > row["created_at_ns"]
+    with pytest.raises(ValueError, match="recalibrate"):
+        _run(
+            synth.PAPILLARRAY_ROS2_FIXTURE,
+            PAPILLARRAY_SENSORS,
+            model_overrides={"papillarray": {"source": {"signal": "displacement"}}},
+        )
+
+
+def test_one_id_for_two_xela_sensors_is_refused() -> None:
+    sensors = [{"topic": "/xServTopic", "sensor_model": "xela_uskin", "sensor_id": "XELA"}]
+    with pytest.raises(ValueError, match="sensor_pos"):
+        _run(synth.XELA_FIXTURE, sensors)
+
+
+def test_drop_other_topics_and_unmapped_log() -> None:
+    out = _run(synth.XELA_FIXTURE, XELA_SENSORS, drop_other_topics=True)
+    assert {m[0] for m in _messages(out["mcap"])} == {"/xServTopic"}
+    with pytest.raises(ValueError, match="match no topic"):
+        _run(
+            synth.XELA_FIXTURE,
+            [{"topic": "/nope", "sensor_model": "xela_uskin", "sensor_id": "x"}],
+        )
+
+
+def test_ros1_papillarray_analysis_matches_ros2(tmp_path: pathlib.Path) -> None:
+    from bagel_mcp.tactile.calibration import CalibrationStore
+    from bagel_mcp.tactile.config import SensorMapping, TactileConfig
+    from bagel_mcp.tactile.logs import McapLog
+    from bagel_mcp.tactile.taxel_analyze import analyze_taxels, resolve_taxel_topics
+
+    mappings = [SensorMapping.model_validate(s) for s in PAPILLARRAY_SENSORS]
+    results = []
+    for i, fixture in enumerate((synth.PAPILLARRAY_FIXTURE, synth.PAPILLARRAY_ROS2_FIXTURE)):
+        log = McapLog([fixture])
+        topics = resolve_taxel_topics(sorted(log.topic_types()), mappings)
+        store = CalibrationStore(tmp_path / str(i))
+        results.append(analyze_taxels(log, topics, TactileConfig.load(), store))
+    ros1, ros2 = results
+    _check_events(ros1.events.to_pylist(), "PTS-0042", synth.PAPILLARRAY_PHASE)
+    # Same modelled values in both encodings -> the same frames and events.
+    assert ros1.frames.equals(ros2.frames)
+    assert ros1.events.equals(ros2.events)
+    assert ros1.kept_frames == ros2.kept_frames
+
+
+def test_detection_is_repeatable(tmp_path: pathlib.Path) -> None:
+    from bagel_mcp.tactile.calibration import CalibrationStore
+    from bagel_mcp.tactile.config import SensorMapping, TactileConfig
+    from bagel_mcp.tactile.logs import McapLog
+    from bagel_mcp.tactile.taxel_analyze import analyze_taxels, resolve_taxel_topics
+
+    log = McapLog([synth.XELA_FIXTURE])
+    topics = resolve_taxel_topics(
+        sorted(log.topic_types()), [SensorMapping.model_validate(s) for s in XELA_SENSORS]
+    )
+    runs = [
+        analyze_taxels(log, topics, TactileConfig.load(), CalibrationStore(tmp_path / str(i)))
+        for i in range(2)
+    ]
+    assert runs[0].frames.equals(runs[1].frames)
+    assert runs[0].events.equals(runs[1].events)

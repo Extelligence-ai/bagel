@@ -12,8 +12,9 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-IMAGE_TYPES = {"sensor_msgs/msg/Image", "sensor_msgs/Image"}
-COMPRESSED_TYPES = {"sensor_msgs/msg/CompressedImage", "sensor_msgs/CompressedImage"}
+from bagel_mcp.tactile.msgtypes import COMPRESSED_TYPES, IMAGE_TYPES
+
+__all__ = ["COMPRESSED_TYPES", "IMAGE_TYPES"]  # re-exported; defined without OpenCV
 
 # encoding -> (dtype, channels, cv2 conversion to gray or None)
 _RAW: dict[str, tuple[str, int, int | None]] = {

@@ -8,9 +8,11 @@ from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topic
 
 def test_defaults_cover_both_models_with_sensor_kind() -> None:
     config = TactileConfig.load()
-    assert config.model_names == ["digit", "gelsight_mini"]
-    for name in config.model_names:
+    assert config.model_names == ["digit", "gelsight_mini", "papillarray", "xela_uskin"]
+    for name in ("digit", "gelsight_mini"):
         assert config.model(name).sensor_kind == "vision"
+    for name in ("papillarray", "xela_uskin"):
+        assert config.model(name).sensor_kind == "taxel"
     assert config.pre_seconds == pytest.approx(0.2)
     assert config.post_seconds == pytest.approx(0.2)
 

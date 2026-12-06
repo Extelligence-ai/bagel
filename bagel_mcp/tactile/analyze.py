@@ -152,6 +152,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
     pre_seconds: float | None = None,
     post_seconds: float | None = None,
     per_sensor_windows: bool = False,
+    event_ids: ev.EventIds | None = None,
 ) -> TactileAnalysis:
     """Calibrate (or reuse calibrations), detect, extract events and plan kept frames.
 
@@ -166,6 +167,8 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
         per_sensor_windows: Keep each sensor's frames only inside its own events. By
             default the windows of all sensors are united, so a grasp seen by one
             finger keeps the other finger's frames for the same span.
+        event_ids: Shared ``event_id`` allocator (default: a new one starting at 0),
+            so events of several analyses can share one table.
 
     """
     present = log.image_topics()
@@ -219,7 +222,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
     calibration_rows: list[dict] = []
     used: dict[str, Calibration] = {}
     windows: dict[str, list[tuple[int, int]]] = {}
-    next_event_id = 0
+    ids = event_ids or ev.EventIds()
     for topic in sorted(units):
         unit = units[topic]
         rows = unit.rows
@@ -235,11 +238,11 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
             [r["flow_mag_mean"] for r in rows],
             unit.config.contact.m_off,
         )
-        contact_ids: list[tuple[int, ev.Event]] = []
-        for event in found:
+        numbered = ev.number_events(found, timestamps, pre_ns, post_ns, ids)
+        for event_id, event in numbered.events:
             event_rows.append(
                 {
-                    "event_id": next_event_id,
+                    "event_id": event_id,
                     "sensor_id": unit.sensor.sensor_id,
                     "sensor_kind": unit.config.sensor_kind,
                     "event_type": event.event_type,
@@ -250,14 +253,9 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
                     "n_frames": event.n_frames,
                 }
             )
-            if event.event_type == "contact":
-                contact_ids.append((next_event_id, event))
-            next_event_id += 1
-        for row, event_id in zip(
-            rows, ev.assign_event_ids(timestamps, contact_ids, pre_ns, post_ns), strict=True
-        ):
+        for row, event_id in zip(rows, numbered.frame_event_ids, strict=True):
             row["event_id"] = event_id
-        windows[unit.sensor.sensor_id] = ev.padded_windows(found, pre_ns, post_ns)
+        windows[unit.sensor.sensor_id] = numbered.windows
         frame_rows.extend(rows)
 
     united = ev.merge_windows(*windows.values())
