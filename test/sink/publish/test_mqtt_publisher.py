@@ -5,6 +5,7 @@ import gc
 import importlib
 import json
 import sys
+import threading
 import types
 import weakref
 
@@ -746,6 +747,36 @@ class TestClientLifetime:
         gc.collect()
         assert publisher_ref() is None
         assert ("loop_stop",) in new.calls  # the replacement was still torn down
+
+    def test_connect_waits_for_an_in_progress_close(self, fake: dict[str, FakeFleetPaho]) -> None:
+        """connect() and close() each swap the client and its finalizer, so a
+        reconnect must not interleave with a close blocked on its stop beat."""
+        p = _publisher()
+        p.connect()
+        old = fake["client"]
+        in_close, release = threading.Event(), threading.Event()
+
+        class _BlockingInfo(FakeMsgInfo):
+            def wait_for_publish(self, timeout: float | None = None) -> None:
+                in_close.set()
+                release.wait(5)
+
+        old.next_info = _BlockingInfo()
+        closer = threading.Thread(target=p.close)
+        closer.start()
+        assert in_close.wait(5)
+        connector = threading.Thread(target=p.connect)
+        connector.start()
+        connector.join(0.3)
+        assert connector.is_alive()  # blocked behind close()
+        release.set()
+        closer.join(5)
+        connector.join(5)
+        new = fake["client"]
+        assert new is not old and p._client is new
+        registered = p._finalizer.peek()
+        assert registered is not None and registered[2][0] is new
+        del registered
 
     def test_connected_reads_the_client_once(self, fake: dict[str, FakeFleetPaho]) -> None:
         """connect() clears _client before building the replacement; a status

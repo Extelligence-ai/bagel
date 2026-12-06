@@ -5,6 +5,7 @@ package's no-eager-import invariant; require_fleet() remains the gate.
 """
 
 import collections
+import functools
 import json
 import logging
 import threading
@@ -254,6 +255,22 @@ def _weak_callback(method: object) -> object:
     return _callback
 
 
+def _serialized(method: object) -> object:
+    """Run a client-lifecycle method under the publisher's lifecycle lock.
+
+    connect(), close() and disconnect_without_publishing() each swap
+    ``_client`` and the finalizer; interleaved, one could retire or disarm
+    the client the other just installed.
+    """
+
+    @functools.wraps(method)
+    def _locked(self: "MqttPublisher", *args: object, **kwargs: object) -> object:
+        with self._lifecycle:
+            return method(self, *args, **kwargs)
+
+    return _locked
+
+
 def _drop_callbacks(client: object) -> None:
     """Detach this publisher's callbacks from a client it no longer owns."""
     for name in ("on_disconnect", "on_publish", "on_subscribe"):
@@ -379,6 +396,7 @@ class MqttPublisher(Publisher):
         # replaced client's state goes with it.
         self._acks: weakref.WeakKeyDictionary[object, _AckState] = weakref.WeakKeyDictionary()
         self._finalizer = weakref.finalize(self, _finalize, None)
+        self._lifecycle = threading.RLock()
 
     def set_tls(
         self,
@@ -410,6 +428,7 @@ class MqttPublisher(Publisher):
             "keyfile": tls_keyfile,
         }
 
+    @_serialized
     def connect(self) -> None:
         """Build the paho client, arm the last-will, and connect.
 
@@ -419,7 +438,8 @@ class MqttPublisher(Publisher):
         (connect() is idempotent-with-replacement).
         """
         require_fleet()
-        if self._client is not None:
+        previous = self._client
+        if previous is not None:
             # Same _closing gate as close(): tearing down the prior client
             # here is our own doing, not an unexpected drop. If the prior
             # client's socket is still live (e.g. we are replacing it after
@@ -428,10 +448,10 @@ class MqttPublisher(Publisher):
             # must not count as a reconnect.
             self._closing = True
             try:
-                _finalize(self._client)
+                _finalize(previous)
             finally:
                 self._closing = False
-            self._retire_client(self._client)
+            self._retire_client(previous)
             self._client = None
         paho = _paho()
         client = paho.Client(
@@ -487,9 +507,9 @@ class MqttPublisher(Publisher):
     def _retire_client(self, client: object) -> None:
         """Release a torn-down client: no finalizer or callback keeps it reachable.
 
-        Detaches the finalizer only while it still targets ``client``: a
-        connect() that overlapped this teardown may already have registered
-        its replacement's finalizer, which must stay armed.
+        Detaches the finalizer only while it still targets ``client``, so a
+        replacement's finalizer is never disarmed. Callers hold
+        ``_lifecycle``.
         """
         registered = self._finalizer.peek()
         if registered is not None and registered[2] and registered[2][0] is client:
@@ -865,6 +885,7 @@ class MqttPublisher(Publisher):
             raise
         return watch
 
+    @_serialized
     def disconnect_without_publishing(self) -> None:
         """Tear down the connection WITHOUT publishing a clean-stop heartbeat.
 
@@ -898,6 +919,7 @@ class MqttPublisher(Publisher):
             self._closing = False
             self._retire_client(client)
 
+    @_serialized
     def close(self, reason: str = "stopped") -> None:
         """Publish a clean-stop heartbeat (best-effort) then stop and disconnect.
 
