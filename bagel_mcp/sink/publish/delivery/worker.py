@@ -118,7 +118,10 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                     used = artifact_bytes(directory.parent)
                     if used >= quota:
                         raise RuntimeError("Local capture storage quota reached.")
-                    original(asof)
+                    job_owner = {
+                        key: job.get(key) for key in ("tenant_id", "robot_id", "installation_id")
+                    }
+                    original(asof, capture_owner=job_owner)
                     artifacts = []
                     event_id = uuid.uuid4().hex
                     from bagel_mcp.sink.publish.provenance import build_provenance
@@ -156,6 +159,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                                 "robot_id": job["robot_id"],
                                 "installation_id": job["installation_id"],
                             },
+                            already_stamped=True,
                         )
                         artifacts.append(
                             {

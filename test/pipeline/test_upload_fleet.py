@@ -569,3 +569,58 @@ def test_receipt_disappearing_before_stat_is_skipped(
     monkeypatch.setattr(uploads, "load_identity", lambda _: SimpleNamespace(installation_id="i"))
     monkeypatch.setattr(Path, "glob", lambda *args: iter([receipt]))
     assert uploads.flush_pending(tmp_path, tmp_path) == {"uploaded": 0, "quarantined": 0}
+
+
+@pytest.mark.parametrize(
+    "job_owner", [{"tenant_id": "a", "robot_id": "r", "installation_id": "ia"}, None, {}]
+)
+def test_managed_capture_first_stamp_uses_job_not_new_disk_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, job_owner: dict | None
+) -> None:
+    from bagel_mcp.pipeline.base import Pipeline
+    from bagel_mcp.sink.publish.delivery import edge_query
+
+    disk_owner = {"tenant_id": "b", "robot_id": "r", "installation_id": "ib"}
+    monkeypatch.setattr(capture_metadata, "current_owner", lambda: disk_owner)
+    output = tmp_path / "record.parquet"
+    seen = []
+    actual_stamp = capture_metadata.stamp
+
+    def stamp(path: Path, owner: dict | None) -> None:
+        seen.append(owner)
+        actual_stamp(path, owner)
+        # Observe the first stamp before upload enqueue can run, sharing query root.
+        assert edge_query.owned_by_current_enrolment([path])[0] == {}
+
+    monkeypatch.setattr(capture_metadata, "stamp", stamp)
+
+    class Capture:
+        upload = False
+
+        def execute(self, *args: object) -> list[Path]:
+            output.write_bytes(b"captured under old job")
+            return [output]
+
+    pipeline = Pipeline(
+        "managed",
+        "site",
+        "r",
+        str(tmp_path),
+        False,
+        SimpleNamespace(topic="sensor"),
+        [],
+        [(Capture(), None)],
+        False,
+    )
+    pipeline.run_at(1, capture_owner=job_owner)
+    assert pipeline.summary.succeeded == 1
+    if job_owner:
+        assert seen == [job_owner]
+        uploads.enqueue(
+            tmp_path, output, {"run_id": "r", "origin": "sim"}, job_owner, already_stamped=True
+        )
+        assert seen == [job_owner]  # enqueue must never restamp
+    else:
+        assert capture_metadata.recorded_owner(output) is None
+        with pytest.raises(ValueError, match="quarantined"):
+            uploads.enqueue(tmp_path, output, {}, disk_owner, already_stamped=True)

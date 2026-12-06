@@ -153,7 +153,9 @@ def manifest_for(
     return {**provenance, "filename": filename, "sha256": sha, "size_bytes": size}
 
 
-def enqueue(root: Path, path: Path, provenance: dict, owner: dict) -> None:
+def enqueue(
+    root: Path, path: Path, provenance: dict, owner: dict, *, already_stamped: bool = False
+) -> None:
     """Persist a capture receipt before reporting completion to the supervisor."""
     path = path.resolve()
     root = root.resolve()
@@ -161,7 +163,14 @@ def enqueue(root: Path, path: Path, provenance: dict, owner: dict) -> None:
         raise ValueError("Upload artifact must remain inside its managed release.")
     from bagel_mcp.sink.publish import capture_metadata
 
-    capture_metadata.stamp(path, owner)
+    if already_stamped:
+        if (
+            not all(owner.get(k) for k in ("tenant_id", "robot_id", "installation_id"))
+            or capture_metadata.recorded_owner(path) != owner
+        ):
+            raise ValueError("Managed capture ownership is missing or changed; upload quarantined.")
+    else:
+        capture_metadata.stamp(path, owner)
     manifest = manifest_for(path, path.name, provenance)
     key = hashlib.sha256(canonical(manifest).encode()).hexdigest()
     _atomic_write(
