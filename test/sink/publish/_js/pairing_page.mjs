@@ -1,5 +1,6 @@
 // Run pairing_ui.js against a minimal DOM stub. Usage:
 //   node pairing_page.mjs <script> <hash> <status-json> <actions-json>
+// status-json: one status, or a list served one per poll (the last repeats).
 // actions: "connect" | "resume" | "tick". Prints a JSON report on stdout.
 import fs from "node:fs";
 import vm from "node:vm";
@@ -10,7 +11,8 @@ const el = id => (elements[id] ??= {id, hidden: ["connect", "resume", "restart",
 const requests = [];
 let replaced = null;
 let pending = null; // the next scheduled status poll
-const status = JSON.parse(statusJson);
+const statuses = [].concat(JSON.parse(statusJson));
+let status = statuses[0];
 const context = {
   document: {getElementById: el, querySelector: () => ({content: "csrf"})},
   location: {hash, pathname: "/fleet/connect"},
@@ -19,6 +21,7 @@ const context = {
   setTimeout: callback => { pending = callback; return 0; },
   fetch: async (url, options = {}) => {
     requests.push({url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null});
+    if (url.endsWith("/status")) status = statuses.length > 1 ? statuses.shift() : statuses[0];
     const body = url.endsWith("/status") ? status : {...status, status: "connecting"};
     return {ok: true, status: 200, json: async () => body};
   },

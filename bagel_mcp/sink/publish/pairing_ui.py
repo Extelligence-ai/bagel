@@ -103,6 +103,10 @@ class BrowserPairing:
                 self.worker = threading.Thread(target=self._run, args=(pending, lock), daemon=True)
                 self.worker.start()
                 return dict(self.state)
+            except (KeyError, TypeError, AttributeError) as exc:
+                # A hand-edited or truncated pairing-pending.json of the wrong shape.
+                lock.release()
+                raise ValueError("The saved pairing attempt is unreadable.") from exc
             except Exception:
                 lock.release()
                 raise
@@ -260,6 +264,9 @@ def register(server: object) -> BrowserPairing | None:  # noqa: C901 -- small, s
         except (FleetDisabledError, FleetNotInstalledError) as exc:
             # Never take the MCP server down over pairing; the attempt stays saved.
             log.warning("Saved fleet pairing attempt not resumed: %s", exc)
-        except (ValueError, OSError, Timeout, RuntimeError):
-            pass  # Setup remains available for an explicit retry.
+        except Exception as exc:
+            # Never take the MCP server down over pairing; setup remains
+            # available for an explicit retry. Only the type is
+            # logged: exception strings may carry pairing secrets.
+            log.warning("Saved fleet pairing attempt not resumed (%s).", type(exc).__name__)
     return manager

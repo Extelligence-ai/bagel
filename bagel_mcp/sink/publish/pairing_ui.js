@@ -55,8 +55,10 @@ function show(s) {
   const same = s.pairing_id === pairingId;
   el("resume").hidden = !(stalled && pairingId && (same || !handoff));
   el("restart").hidden = !(stalled && !pairingId);
-  if (stalled && same) el("connect").hidden = true;
-  if (!["ready", "paused", "error"].includes(s.status)) el("connect").hidden = el("review").hidden = true;
+  // Derived from each status, so Connect comes back once another attempt that
+  // hid it stalls (this link's code is already gone from the address bar).
+  const idle = ["ready", "paused", "error"].includes(s.status);
+  el("connect").hidden = el("review").hidden = !(handoff && idle) || (stalled && same);
   if (s.status === "connected") {
     handoff = null;
     el("intro").textContent = s.streams_reloaded ? "Existing data streams have been reloaded. Check your fleet page for live data." : "Your identity is ready. Data streaming still needs attention in the controller configuration.";
