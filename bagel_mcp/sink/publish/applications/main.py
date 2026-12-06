@@ -270,6 +270,7 @@ class Agent:
                     or assigned is None
                     or assigned["desired_digest"] != job["desired_digest"]
                     or assigned["status"] != "applying"
+                    or assigned.get("admission_authorized") is not True
                     or timestamp(assigned["expires_at"]) <= timestamp(fresh["server_time"])
                 ):
                     raise ValueError("Activation admission expired or changed during staging.")

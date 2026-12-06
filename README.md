@@ -266,6 +266,10 @@ git clone https://github.com/Extelligence-ai/bagel.git && cd bagel
 docker compose run --service-ports ros2-kilted
 ```
 
+For enrolled fleet operation, provision persistent state and add
+`-f compose.yaml -f compose.fleet.yaml` as described in the
+[fleet storage runbook](doc/runbooks/fleet_state_storage.md).
+
 > [!TIP]
 > Port 8000 already in use? Set `MCP_SERVER_PORT` to something else, for example
 > `MCP_SERVER_PORT=8100 docker compose run --service-ports ros2-kilted`, and use
