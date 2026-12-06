@@ -8,12 +8,13 @@ reference for people to look at.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import pathlib
 import re
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
@@ -37,12 +38,15 @@ class Calibration:
     reference_frame_path: str | None = None
     reference_array_path: str = ""
     noise_sigma_path: str = ""
+    # Settings the arrays depend on (preprocessing, noise floor); checked on reuse.
+    settings: dict = field(default_factory=dict)
 
     def row(self) -> dict:
         """Return the table row (paths, not arrays)."""
         row = asdict(self)
         row.pop("reference")
         row.pop("noise_sigma")
+        row.pop("settings")
         return row
 
 
@@ -96,8 +100,15 @@ class CalibrationStore:
         self.root = pathlib.Path(root)
 
     def directory(self, sensor_id: str) -> pathlib.Path:
-        """Return the directory holding one unit's calibration."""
-        return self.root / _SAFE_ID.sub("_", sensor_id)
+        """Return the directory holding one unit's calibration.
+
+        A readable prefix plus a hash of the complete id: ids that sanitize alike
+        (``a/b``, ``a_b``) get different directories, and no id (``..``, ``/x``) can
+        name a path outside the store.
+        """
+        digest = hashlib.sha256(sensor_id.encode("utf-8")).hexdigest()[:16]
+        prefix = _SAFE_ID.sub("_", sensor_id).strip(".")[:48] or "sensor"
+        return self.root / f"{prefix}-{digest}"
 
     def load(self, sensor_id: str) -> Calibration | None:
         """Return the stored calibration for ``sensor_id``, or None."""
@@ -127,7 +138,7 @@ class CalibrationStore:
             png = directory / "reference.png"
             cv2.imwrite(str(png), np.clip(calibration.reference, 0, 255).astype(np.uint8))
             calibration.reference_frame_path = str(png)
-        meta = calibration.row()
+        meta = {**calibration.row(), "settings": calibration.settings}
         (directory / "calibration.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         logging.info(
             "Saved tactile calibration for %s (%s, %d frames, sigma %.3f) to %s",

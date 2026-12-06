@@ -206,3 +206,60 @@ def test_detection_is_repeatable(tmp_path: pathlib.Path) -> None:
     ]
     assert runs[0].frames.equals(runs[1].frames)
     assert runs[0].events.equals(runs[1].events)
+
+
+def test_mcap_directory_with_colliding_channel_ids(tmp_path: pathlib.Path) -> None:
+    from bagel_mcp.pipeline import mcap_raw
+
+    directory = tmp_path / "split_log"
+    directory.mkdir()
+    records = list(mcap_raw.iter_raw_messages([FIXTURE]))
+    # Each file numbers its channels from 1, so ids collide across the two files.
+    mcap_raw.write_raw_messages(
+        directory / "a.mcap", (r for r in records if r[1].topic != "/digit/image_raw")
+    )
+    mcap_raw.write_raw_messages(
+        directory / "b.mcap", (r for r in records if r[1].topic == "/digit/image_raw")
+    )
+    config = {
+        "name": "tactile_reduce",
+        "site": "lab",
+        "asset": "gripper",
+        "path": str(directory),
+        "allow_failure": False,
+        "cadence": {"topic": "/robot/status", "when": "once_at_end"},
+        "tasks": [
+            {"module": "bagel_mcp.pipeline.tasks.reduce.tactile", "args": {"sensors": SENSORS}}
+        ],
+    }
+    produced = base.Pipeline.build(config).run_all()
+    reduced = _messages(next(p for p in produced if p.suffix == ".mcap"))
+    source = _messages(FIXTURE)
+    assert {m[:3] for m in reduced} == {m[:3] for m in source}  # topic <-> schema intact
+    assert set(reduced) <= set(source)
+    assert any(m[0] == "/digit/image_raw" for m in reduced)
+
+
+def test_reusing_a_calibration_with_changed_preprocessing_is_refused() -> None:
+    _run()
+    with pytest.raises(ValueError, match="recalibrate"):
+        _run(model_overrides={"digit": {"preprocess": {"blur_ksize": 3}}})
+    _run(model_overrides={"digit": {"preprocess": {"blur_ksize": 3}}}, recalibrate=True)
+
+
+def test_calibration_search_stops_at_its_time_limit(tmp_path: pathlib.Path) -> None:
+    from bagel_mcp.tactile.analyze import analyze
+    from bagel_mcp.tactile.calibration import CalibrationStore
+    from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
+    from bagel_mcp.tactile.images import image_topics
+
+    files = [FIXTURE]
+    sensors = resolve_topics(
+        sorted(image_topics(files)), [SensorMapping.model_validate(s) for s in SENSORS]
+    )
+    # 0.5 s at 30 fps is 15 frames, fewer than n_reference_frames=30: the window
+    # must stop at 0.5 s instead of waiting for 30 frames.
+    config = TactileConfig.load(model_overrides={"digit": {"calibration": {"search_seconds": 0.5}}})
+    result = analyze(files, sensors, config, CalibrationStore(tmp_path))
+    rows = {r["sensor_id"]: r for r in result.calibration.to_pylist()}
+    assert rows["DIGIT-D20001"]["n_reference_frames"] == 16  # frames 0..15 span 0.5 s

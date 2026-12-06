@@ -11,6 +11,7 @@ Foxglove, Rerun or PlotJuggler. ``tactile_frames``, ``tactile_events`` and
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import pathlib
 from collections.abc import Iterator
@@ -143,20 +144,44 @@ class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
         return outputs
 
 
+def _with_global_ids(mcap_files: list[pathlib.Path]) -> Iterator[mcap_raw.RawRecord]:
+    """Raw records of every file, with schema and channel ids unique across files.
+
+    MCAP ids are file-local, and ``mcap_raw.write_raw_messages`` registers schemas and
+    channels by id, so a directory whose files reuse an id for a different topic would
+    otherwise be written under the wrong channel.
+    """
+    schema_ids: dict[tuple[int, int], int] = {}
+    channel_ids: dict[tuple[int, int], int] = {}
+    for file_index, mcap_file in enumerate(mcap_files):
+        for source_schema, source_channel, message in mcap_raw.iter_raw_messages([mcap_file]):
+            schema = None
+            if source_schema is not None:
+                key = (file_index, source_schema.id)
+                schema_ids.setdefault(key, len(schema_ids) + 1)
+                schema = dataclasses.replace(source_schema, id=schema_ids[key])
+            key = (file_index, source_channel.id)
+            channel_ids.setdefault(key, len(channel_ids) + 1)
+            channel = dataclasses.replace(
+                source_channel, id=channel_ids[key], schema_id=schema.id if schema else 0
+            )
+            yield schema, channel, message
+
+
 def kept_records(
     mcap_files: list[pathlib.Path],
     sensors: dict,
     result: TactileAnalysis,
     drop_other_topics: bool = False,
 ) -> Iterator[mcap_raw.RawRecord]:
-    """Yield the raw records of the reduced log, in log-time order.
+    """Yield the raw records of the reduced log (per file in log-time order, files in order).
 
     Tactile frames are kept when the analysis kept them; other topics pass through
     unless ``drop_other_topics``. Frames are matched by (topic, frame index), checked
     against the log time recorded during analysis.
     """
     counters: dict[str, int] = {}
-    for record in mcap_raw.iter_raw_messages(mcap_files):
+    for record in _with_global_ids(mcap_files):
         topic = record[1].topic
         if topic not in sensors:
             if not drop_other_topics:

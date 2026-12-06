@@ -51,29 +51,45 @@ def _calibration_ready(unit: _Unit) -> bool:
     cal = unit.config.calibration
     if cal.method == "median_first_n":
         return len(unit.buffer) >= cal.n_reference_frames
+    # The search never extends past the first T seconds; with fewer than N frames in
+    # that span (a low frame rate), the window is all of them.
     span = unit.buffer[-1].timestamp_ns - unit.buffer[0].timestamp_ns
-    return span >= cal.search_seconds * SECOND_NS and len(unit.buffer) >= cal.n_reference_frames
+    return span >= cal.search_seconds * SECOND_NS
+
+
+def _calibration_settings(config: ModelConfig) -> dict:
+    """Return the settings a stored reference depends on (changing one invalidates it)."""
+    return {
+        "blur_ksize": config.preprocess.blur_ksize,
+        "sigma_floor": config.calibration.sigma_floor,
+    }
 
 
 def _start_detector(unit: _Unit, store: CalibrationStore, recalibrate: bool) -> None:
     sensor = unit.sensor
     calibration = None if recalibrate else store.load(sensor.sensor_id)
     if calibration is not None:
+        if calibration.settings != _calibration_settings(unit.config):
+            raise ValueError(
+                f"The stored calibration of {sensor.sensor_id!r} was made with "
+                f"{calibration.settings}, but the current settings are "
+                f"{_calibration_settings(unit.config)}; rerun with recalibrate: true"
+            )
         logging.info("Reusing stored tactile calibration for %s", sensor.sensor_id)
     else:
         cal = unit.config.calibration
         stack = np.stack([preprocess(f.gray, unit.config) for f in unit.buffer])
-        calibration = store.save(
-            calibrate(
-                stack,
-                sensor_id=sensor.sensor_id,
-                sensor_model=sensor.sensor_model,
-                sensor_kind=unit.config.sensor_kind,
-                method=cal.method,
-                n_reference_frames=cal.n_reference_frames,
-                sigma_floor=cal.sigma_floor,
-            )
+        calibration = calibrate(
+            stack,
+            sensor_id=sensor.sensor_id,
+            sensor_model=sensor.sensor_model,
+            sensor_kind=unit.config.sensor_kind,
+            method=cal.method,
+            n_reference_frames=cal.n_reference_frames,
+            sigma_floor=cal.sigma_floor,
         )
+        calibration.settings = _calibration_settings(unit.config)
+        calibration = store.save(calibration)
     unit.calibration = calibration
     unit.detector = VisionDetector(unit.config, calibration)
 

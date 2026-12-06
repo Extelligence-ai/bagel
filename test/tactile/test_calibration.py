@@ -105,3 +105,13 @@ def test_sanitized_id_collision_is_not_reused(tmp_path: pathlib.Path) -> None:
 def test_ema_update() -> None:
     out = ema_update(np.zeros((2, 2), np.float32), np.full((2, 2), 100.0), alpha=0.01)
     assert np.allclose(out, 1.0)
+
+
+def test_store_directories_are_distinct_and_inside_the_root(tmp_path: pathlib.Path) -> None:
+    store = CalibrationStore(tmp_path)
+    ids = ["a/b", "a_b", "..", ".", "/etc/passwd", "D20001"]
+    dirs = [store.directory(i) for i in ids]
+    assert len(set(dirs)) == len(ids)
+    for d in dirs:
+        assert d.parent == tmp_path
+        assert d.name not in ("..", ".")
