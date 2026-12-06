@@ -177,7 +177,7 @@ class QueryChannel:
         with enrollment_lock(self.identity.parent, timeout=max(0, timeout)):
             try:
                 _, current = query_identity(self.identity)
-            except (OSError, ValueError, TypeError, AttributeError) as exc:
+            except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
                 raise QueryIdentityChangedError("Query enrollment unavailable.") from exc
             if current != self.fingerprint:
                 raise QueryIdentityChangedError("Query enrollment changed.")
@@ -201,7 +201,11 @@ class QueryChannel:
         async def bounded() -> dict:
             return await asyncio.wait_for(exchange(), timeout=remaining)
 
-        return asyncio.run(bounded())
+        try:
+            return asyncio.run(bounded())
+        except asyncio.TimeoutError as exc:
+            # Python 3.10 uses a distinct asyncio exception; callers catch built-in.
+            raise TimeoutError("Query request deadline elapsed.") from exc
 
 
 class Agent:

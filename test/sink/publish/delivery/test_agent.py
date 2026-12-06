@@ -750,6 +750,10 @@ def test_query_channel_never_reloads_new_certificate(
         pinned.request("POST", "queries/answer", {})
     assert observed == [context_a]
     assert config.call_count == 1
+    path.write_text("tenant: [unterminated")
+    with pytest.raises(QueryIdentityChangedError):
+        pinned.request("POST", "queries/answer", {})
+    assert observed == [context_a]
 
 
 def test_query_slow_https_total_deadline_releases_enrollment_lock(tmp_path: Path) -> None:  # noqa: PLR0915 -- complete isolated HTTPS/lock fixture
