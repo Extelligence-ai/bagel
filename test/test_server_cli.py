@@ -113,6 +113,15 @@ class MissingFleet(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, MissingFleet())
 import bagel_mcp.server
 assert 'bagel_mcp.sink.publish.delivery.service' not in sys.modules
+import tempfile
+from bagel_mcp.settings import settings
+with tempfile.TemporaryDirectory() as root:
+    settings.FLEET_IDENTITY_DIRECTORY = root
+    settings.STARTUP_PIPELINES_FILE = None
+    settings.FLEET_ENABLED = False
+    status = bagel_mcp.server.describe_stream_status()
+    assert status['enabled'] is False and status['enrolled'] is False
+    assert bagel_mcp.server.unenroll_fleet_identity()['deleted'] == []
 """,
         ],
         capture_output=True,

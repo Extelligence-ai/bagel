@@ -257,6 +257,22 @@ class Agent:
             )
             if not attempt.get("admitted"):
                 self.observe(job, "applying", current)
+            else:
+                # Restaging after an acknowledged outbox replay can take time.
+                # Read authoritative time and the still-current assignment again.
+                fresh = self.channel.request("GET", "next")
+                assigned = next(
+                    (item for item in fresh["jobs"] if item["target_id"] == job["target_id"]),
+                    None,
+                )
+                if (
+                    fresh["identity"] != response["identity"]
+                    or assigned is None
+                    or assigned["desired_digest"] != job["desired_digest"]
+                    or assigned["status"] != "applying"
+                    or timestamp(assigned["expires_at"]) <= timestamp(fresh["server_time"])
+                ):
+                    raise ValueError("Activation admission expired or changed during staging.")
             attempt["started"] = True
             self.save()
             self._awaiting_admission.discard(job["target_id"])

@@ -1,6 +1,13 @@
 # Persistent fleet state on Linux
 
-Compose refuses to auto-create the four fleet state bind sources. Before starting
+Default quickstart services require no fleet state provisioning. Persistent fleet
+state is enabled explicitly with:
+
+```sh
+docker compose -f compose.yaml -f compose.fleet.yaml run --service-ports ros2-kilted
+```
+
+Use the overlay for every subsequent fleet run and recreation. The overlay refuses to auto-create the four fleet state bind sources. Before starting
 an enabled fleet service, provision these directories for its image's runtime UID
 and GID. This avoids Docker creating root-owned directories. Keep the same HOME
 and directories across recreation. Do not share these directories between robots;
@@ -19,6 +26,9 @@ printf 'Runtime UID=%s GID=%s\n' "$runtime_uid" "$runtime_gid"
 On the Linux Docker host, create **new** directories as that numeric owner:
 
 ```sh
+(
+# Create the parent as the invoking user, never via sudo.
+mkdir -p "$HOME/.bagel"
 for name in fleet-spool fleet-artifacts delivery capture-ownership; do
   path="$HOME/.bagel/$name"
   if test -e "$path" || test -L "$path"; then
@@ -29,6 +39,7 @@ done
 for name in fleet-spool fleet-artifacts delivery capture-ownership; do
   sudo install -d -m 0700 -o "$runtime_uid" -g "$runtime_gid" "$HOME/.bagel/$name"
 done
+)
 ```
 
 Existing directories require explicit operator inspection; never recursively chown,

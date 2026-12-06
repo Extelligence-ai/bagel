@@ -185,7 +185,7 @@ def test_restart_recovers_previous_pair_only_after_network_authorization(tmp_pat
     assert sum(c["State"]["Running"] for c in engine.containers.values()) == 1
 
 
-def test_lost_admission_ack_retries_without_restarting_staging(tmp_path: Path) -> None:
+def test_lost_admission_ack_restages_and_activates_once(tmp_path: Path) -> None:
     agent, channel, engine = provision(tmp_path)
     channel.lose_status = "applying"
     agent.tick()
@@ -438,4 +438,23 @@ def test_lost_ack_cannot_activate_after_expiry_or_restart(tmp_path: Path, restar
         channel.jobs[0]["expires_at"] = "2000-01-01T00:00:00Z"
     agent.tick()
     assert channel.reports[-1]["status"] == "failed"
+    assert not any(c[0] == "create" for c in engine.commands)
+
+
+def test_retry_expiry_during_restaging_never_activates(tmp_path: Path) -> None:
+    agent, channel, engine = provision(tmp_path)
+    channel.lose_status = "applying"
+    agent.tick()
+    runtime = agent.runtimes["inspection"]
+    prepare = runtime.prepare
+
+    def expire_while_preparing(desired: dict, target: str) -> dict:
+        prepared = prepare(desired, target)
+        channel.time += timedelta(hours=2)
+        return prepared
+
+    runtime.prepare = expire_while_preparing
+    agent.tick()
+    assert channel.reports[-1]["status"] == "failed"
+    assert "during staging" in channel.reports[-1]["detail"]
     assert not any(c[0] == "create" for c in engine.commands)
