@@ -141,3 +141,48 @@ def test_load_waits_out_a_concurrent_save_instead_of_seeing_the_gap(
         retired.rename(final)
     reader.join(timeout=5)
     assert result and result[0] is not None and result[0].sensor_id == "gap"
+
+
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_unlocked_read_never_mixes_generations(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool
+) -> None:
+    """A save that lands between the dry run's file reads must not mix old and new."""
+    import os
+
+    from bagel_mcp.tactile import calibration as calibration_module
+
+    if not dir_fd:
+        monkeypatch.setattr(os, "supports_dir_fd", set())
+    store = CalibrationStore(tmp_path)
+
+    def generation(value: float, created: int) -> object:
+        cal = calibrate(
+            np.full((5, 4), value), sensor_id="g", sensor_model="m", sensor_kind="taxel",
+            method="median_first_n", n_reference_frames=5, sigma_floor=value,
+        )  # fmt: skip
+        cal.created_at_ns = created
+        return cal
+
+    store.save(generation(1.0, 1))
+    real_load = np.load
+    swapped: list[bool] = []
+
+    def load_and_swap(*args: object, **kwargs: object) -> object:
+        array = real_load(*args, **kwargs)
+        if not swapped:  # after the first array is read, another run saves gen 2
+            swapped.append(True)
+            store.save(generation(2.0, 2))
+        return array
+
+    monkeypatch.setattr(calibration_module.np, "load", load_and_swap)
+    cal = store.read("g")
+    assert swapped and cal is not None
+    assert cal.created_at_ns == 2  # retried onto the new generation, consistently
+    assert float(cal.reference.mean()) == 2.0
+    assert float(cal.noise_sigma.mean()) == 2.0
+
+
+def test_unlocked_read_of_nothing_stored_is_none(tmp_path: pathlib.Path) -> None:
+    assert CalibrationStore(tmp_path).read("absent") is None
+    assert not tmp_path.joinpath("absent").exists()

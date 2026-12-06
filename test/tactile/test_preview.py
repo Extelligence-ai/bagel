@@ -60,3 +60,13 @@ def test_classic_preview_still_requires_its_arguments() -> None:
         server.preview_pipeline(
             str(synthetic.FIXTURE), event_topic="/x", predicate="true", tactile={"sensors": SENSORS}
         )
+
+
+def test_kept_seconds_are_clipped_to_the_recording() -> None:
+    from bagel_mcp.tactile.preview import clipped_seconds
+
+    second = 1_000_000_000
+    # Recording 0-10 s; a window padded to -0.2..1.2 s keeps only 0..1.2 s.
+    assert clipped_seconds([(-second // 5, 6 * second // 5)], (0, 10 * second)) == 1.2
+    assert clipped_seconds([(9 * second, 11 * second)], (0, 10 * second)) == 1.0
+    assert clipped_seconds([(11 * second, 12 * second)], (0, 10 * second)) == 0.0

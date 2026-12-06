@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import pathlib
 import re
 import shutil
@@ -129,25 +130,43 @@ class CalibrationStore:
             return self.read(sensor_id)
 
     def read(self, sensor_id: str) -> Calibration | None:
-        """Read a stored calibration without the lock, creating no file.
+        """Read a consistent stored calibration without the lock, creating no file.
 
-        For the dry run, which must not write (a lock file is a write). Without the
-        lock it can land in ``save``'s directory swap and see no calibration; the dry
-        run then reports ``would_create`` for that sensor. That is a report of a
-        moment in which another run is saving that unit, nothing is written, and a
-        second preview shows ``reused``. Real runs use ``load``.
+        For the dry run, which must not write (a lock file is a write). ``save``
+        replaces a unit's directory by renames, so a reader that opens the files by
+        path could mix generations (old metadata, new arrays). Instead every file is
+        opened relative to one directory descriptor taken at the start: a rename
+        swap can't change what that descriptor points at, so the three files always
+        come from the same generation. If that generation is deleted mid-read, or
+        the swap's brief gap is hit, the read starts over (a few times). Where the
+        OS lacks ``dir_fd`` support, metadata is re-read after the arrays and the
+        read retried if it changed. Returns None when nothing is stored. Real runs
+        use ``load``.
         """
         directory = self.directory(sensor_id)
-        meta_file = directory / "calibration.json"
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            if meta.get("sensor_id") != sensor_id:
+        for _ in range(_READ_ATTEMPTS):
+            try:
+                calibration = (
+                    _read_by_dir_fd(directory)
+                    if os.open in os.supports_dir_fd
+                    else _read_checked(directory)
+                )
+            except FileNotFoundError:
+                if not directory.exists() and not self._swap_in_progress(directory):
+                    return None  # nothing stored
+                time.sleep(_READ_RETRY_SECONDS)  # mid-swap or generation deleted
+                continue
+            if calibration is None:
+                time.sleep(_READ_RETRY_SECONDS)  # metadata changed during the read
+                continue
+            if calibration.sensor_id != sensor_id:
                 return None  # never reuse another unit's baseline
-            meta["reference"] = np.load(directory / "reference.npy", allow_pickle=False)
-            meta["noise_sigma"] = np.load(directory / "noise_sigma.npy", allow_pickle=False)
-        except FileNotFoundError:
-            return None  # none stored, or mid-swap (see above)
-        return Calibration(**meta)
+            return calibration
+        return None
+
+    @staticmethod
+    def _swap_in_progress(directory: pathlib.Path) -> bool:
+        return any(directory.parent.glob(f".retired-{directory.name}-*"))
 
     def save(self, calibration: Calibration) -> Calibration:
         """Write arrays (and a PNG for 2-D vision baselines) and the metadata JSON.
@@ -195,6 +214,43 @@ class CalibrationStore:
             final,
         )
         return calibration
+
+
+_READ_ATTEMPTS = 5
+_READ_RETRY_SECONDS = 0.05
+
+
+def _calibration_from(meta: dict, reference: np.ndarray, noise: np.ndarray) -> Calibration:
+    return Calibration(**{**meta, "reference": reference, "noise_sigma": noise})
+
+
+def _read_by_dir_fd(directory: pathlib.Path) -> Calibration:
+    """Read all three files through one directory descriptor (one generation)."""
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+
+        def opened(name: str) -> object:
+            return os.fdopen(os.open(name, os.O_RDONLY, dir_fd=dir_fd), "rb")
+
+        with opened("calibration.json") as stream:
+            meta = json.loads(stream.read().decode("utf-8"))
+        with opened("reference.npy") as stream:
+            reference = np.load(stream, allow_pickle=False)
+        with opened("noise_sigma.npy") as stream:
+            noise = np.load(stream, allow_pickle=False)
+    finally:
+        os.close(dir_fd)
+    return _calibration_from(meta, reference, noise)
+
+
+def _read_checked(directory: pathlib.Path) -> Calibration | None:
+    """Read by path; None if the metadata changed while the arrays were read."""
+    before = (directory / "calibration.json").read_bytes()
+    reference = np.load(directory / "reference.npy", allow_pickle=False)
+    noise = np.load(directory / "noise_sigma.npy", allow_pickle=False)
+    if (directory / "calibration.json").read_bytes() != before:
+        return None
+    return _calibration_from(json.loads(before.decode("utf-8")), reference, noise)
 
 
 def calibrate(  # noqa: PLR0913

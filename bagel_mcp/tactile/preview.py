@@ -40,6 +40,16 @@ class DryRunCalibrationStore(CalibrationStore):
         return calibration
 
 
+def clipped_seconds(windows: list[tuple[int, int]], bounds: tuple[int, int]) -> float:
+    """Seconds covered by merged ``windows`` (ns) inside the recording ``bounds`` (ns).
+
+    Padded windows can extend before the first or after the last frame; only the part
+    inside the recording is kept data.
+    """
+    lo, hi = bounds
+    return sum(max(0, min(b, hi) - max(a, lo)) for a, b in windows) / SECOND_NS
+
+
 def _output_format(log: object) -> str:
     if isinstance(log, McapLog):
         return "mcap"
@@ -85,6 +95,8 @@ def preview_tactile(
                     }
                 )
         windows = result.kept_windows.get(sensor.sensor_id, [])
+        own = [f["timestamp_ns"] for f in mine]
+        sensor_bounds = (min(own), max(own)) if own else (0, 0)
         total = len(mine)
         report.append(
             {
@@ -98,18 +110,18 @@ def preview_tactile(
                 "idle_fraction": round(1 - in_contact / total, 4) if total else 0.0,
                 "events": counts,
                 "detected_events": detected,
-                "event_window_seconds": round(sum(b - a for a, b in windows) / SECOND_NS, 3),
+                "event_window_seconds": round(clipped_seconds(windows, sensor_bounds), 3),
                 "calibration": "reused" if sensor.sensor_id in store.reused else "would_create",
             }
         )
     total = sum(r["frames_total"] for r in report)
     kept = sum(r["frames_kept"] for r in report)
     stamps = [f["timestamp_ns"] for f in frames]
-    span = (max(stamps) - min(stamps)) / SECOND_NS if stamps else 0.0
-    union = merge_windows(*result.kept_windows.values())
-    kept_seconds = sum(b - a for a, b in union) / SECOND_NS
+    bounds = (min(stamps), max(stamps)) if stamps else (0, 0)
+    span = (bounds[1] - bounds[0]) / SECOND_NS
+    kept_seconds = clipped_seconds(merge_windows(*result.kept_windows.values()), bounds)
     return {
-        "kept_seconds": round(min(kept_seconds, span), 3),
+        "kept_seconds": round(kept_seconds, 3),
         "total_seconds": round(span, 3),
         "sensors": report,
         "frames_total": total,
