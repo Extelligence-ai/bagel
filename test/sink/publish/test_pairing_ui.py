@@ -1,7 +1,10 @@
 """Exercise browser enrollment boundaries and the real durable client lifecycle."""
 
 import json
+import sys
+import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -18,6 +21,8 @@ from bagel_mcp.sink.publish import (
     pairing_ui,
 )
 from test.sink.publish.test_pairing import CODE, response
+
+OTHER_ID = "pair_" + "c" * 32
 
 
 def wait_for(predicate: object) -> None:
@@ -331,3 +336,124 @@ def test_status_names_the_attempt_and_fleet_supplied_labels(
     assert public["workspace_name"] == "Acme"
     assert public["asset_name"] == "r7"
     assert "SECRET" not in json.dumps(public)
+
+
+def _cli(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
+    monkeypatch.setattr(pairing, "require_fleet", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["pairing", *argv])
+    return pairing.main()
+
+
+@pytest.fixture
+def resumed_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple]:
+    """Restart with a saved attempt: the browser worker auto-resumes it and holds the lock."""
+    entered, release = threading.Event(), threading.Event()
+
+    def exchange(_: dict) -> dict:
+        entered.set()
+        release.wait(5)
+        raise ValueError("fixture stopped")
+
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    monkeypatch.setattr(settings, "FLEET_PAIRING_UI_ENABLED", True)
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(settings, "FLEET_ENROLL_URL", "https://fleet.example")
+    monkeypatch.setattr(pairing_ui, "require_fleet", lambda: None)
+    monkeypatch.setattr(pairing, "exchange", exchange)
+    manager = pairing_ui.register(mcp_compat.create_server("test", "127.0.0.1", 8000))
+    assert entered.wait(2)
+    yield manager, pending, release
+    release.set()
+    manager.worker.join(3)
+
+
+def test_cli_resume_of_the_attempt_the_server_is_running_reports_in_progress(
+    resumed_worker: tuple,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manager, pending, _ = resumed_worker
+    pairing_id = CODE.split(".")[0]
+    for argv in (["--resume", "--pairing-id", pairing_id], ["--resume"]):
+        assert _cli(monkeypatch, argv) == pairing.EXIT_IN_PROGRESS == 0
+        out = capsys.readouterr().out
+        assert "already in progress" in out
+        assert pending["public_key_sha256"] in out
+        assert f"/fleet/connect#pairing_id={pairing_id}" in out
+        assert "could not finish" not in out
+    assert manager.worker.is_alive()
+    assert pairing.load_pending(tmp_path) == pending
+    assert manager.status()["pairing_id"] == pairing_id
+
+
+def test_cli_resume_with_a_wrong_id_while_the_server_runs_refuses_and_changes_nothing(
+    resumed_worker: tuple,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manager, pending, _ = resumed_worker
+    wanted = OTHER_ID
+    assert _cli(monkeypatch, ["--resume", "--pairing-id", wanted]) == 1
+    assert pairing.PAIRING_ID_MISMATCH.format(pairing_id=wanted) in capsys.readouterr().out
+    assert manager.worker.is_alive()
+    assert pairing.load_pending(tmp_path) == pending
+    assert pairing.active_attempt(tmp_path)["pairing_id"] == CODE.split(".")[0]
+
+
+def test_worker_clears_its_marker_when_it_releases_the_lock(
+    resumed_worker: tuple, tmp_path: Path
+) -> None:
+    manager, _, release = resumed_worker
+    assert pairing.active_attempt(tmp_path)["pairing_id"] == CODE.split(".")[0]
+    release.set()
+    manager.worker.join(3)
+    assert manager.status()["status"] == "error"
+    assert pairing.active_attempt(tmp_path) is None
+    FileLock(str(tmp_path / ".pairing.lock"), thread_local=False).acquire(timeout=0).lock.release()
+
+
+@pytest.mark.parametrize("marker", [None, "other_key", "other_id"])
+def test_cli_lock_busy_without_a_matching_attempt_is_a_clear_busy_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    marker: str | None,
+) -> None:
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+    if marker == "other_key":
+        pairing.mark_active(tmp_path, {**pending, "public_key_sha256": "f" * 64})
+    elif marker == "other_id":
+        pairing.mark_active(
+            tmp_path, {**pending, "request": {**pending["request"], "pairing_id": OTHER_ID}}
+        )
+    monkeypatch.setattr(pairing, "exchange", lambda _: pytest.fail("must not contact the fleet"))
+    holder = FileLock(str(tmp_path / ".pairing.lock"), thread_local=False)
+    with holder.acquire(timeout=0):  # a lock holder that is not this attempt
+        assert _cli(monkeypatch, ["--resume", "--pairing-id", CODE.split(".")[0]]) == 1
+        out = capsys.readouterr().out
+        assert "Another pairing is in progress" in out
+        assert "already in progress" not in out
+        assert _cli(monkeypatch, ["--url", "https://fleet.example", "--code", CODE]) == 1
+        assert "Another pairing is in progress" in capsys.readouterr().out
+    assert pairing.load_pending(tmp_path) == pending
+    assert not identity.is_enrolled(tmp_path)
+
+
+def test_cli_clears_a_stale_marker_once_it_holds_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    pairing.mark_active(tmp_path, pending)  # left by a holder that died
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(pairing, "exchange", lambda p: response(p) | {"status": "issued"})
+
+    async def activate() -> bool:
+        return False
+
+    monkeypatch.setattr(pairing, "activate", activate)
+    assert _cli(monkeypatch, ["--resume"]) == 0
+    assert identity.is_enrolled(tmp_path)
+    assert pairing.active_attempt(tmp_path) is None

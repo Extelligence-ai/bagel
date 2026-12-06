@@ -100,6 +100,8 @@ class BrowserPairing:
                     "public_key_sha256": pending["public_key_sha256"],
                     "controller_id": pending["request"]["discovery"]["controller_id"],
                 }
+                # Lets a CLI --resume of this same attempt see it is in progress.
+                pairing.mark_active(self.directory, pending)
                 self.worker = threading.Thread(target=self._run, args=(pending, lock), daemon=True)
                 self.worker.start()
                 return dict(self.state)
@@ -108,6 +110,7 @@ class BrowserPairing:
                 lock.release()
                 raise ValueError("The saved pairing attempt is unreadable.") from exc
             except Exception:
+                pairing.clear_active(self.directory)
                 lock.release()
                 raise
 
@@ -152,7 +155,10 @@ class BrowserPairing:
             # Server bodies and exception strings may contain credentials.
             self._set(status="error")
         finally:
-            lock.release()
+            try:
+                pairing.clear_active(self.directory)
+            finally:
+                lock.release()
 
 
 def _allowed(request: Request, *, mutation: bool = False) -> bool:

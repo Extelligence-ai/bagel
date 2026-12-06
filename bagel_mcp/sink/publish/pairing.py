@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from bagel_mcp.settings import settings
 from bagel_mcp.sink.publish import identity, require_fleet
@@ -270,6 +270,87 @@ def load_pending(directory: pathlib.Path, pairing_id: str | None = None) -> dict
     return pending
 
 
+ACTIVE_FILE = ".pairing-active.json"
+# Exit status when ``--resume`` finds the same attempt already running in the
+# Bagel server (browser setup): nothing is wrong and nothing was changed.
+EXIT_IN_PROGRESS = 0
+
+
+def mark_active(directory: pathlib.Path, pending: dict) -> None:
+    """Record which attempt the holder of ``.pairing.lock`` is running.
+
+    Public fields only. Written after taking the lock and removed before
+    releasing it; a CLI that takes the lock removes any stale copy, so it is
+    only trusted while the lock is held by someone else.
+    """
+    marker = {
+        "pairing_id": pending["request"]["pairing_id"],
+        "public_key_sha256": pending["public_key_sha256"],
+    }
+    identity._atomic_write(directory / ACTIVE_FILE, json.dumps(marker).encode(), mode=0o600)
+
+
+def clear_active(directory: pathlib.Path) -> None:
+    """Remove the active-attempt marker (called while holding the lock)."""
+    (directory / ACTIVE_FILE).unlink(missing_ok=True)
+
+
+def active_attempt(directory: pathlib.Path) -> dict | None:
+    """Return the lock holder's public attempt fields, or None if unknown."""
+    try:
+        marker = json.loads((directory / ACTIVE_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(marker, dict) or not all(
+        isinstance(marker.get(key), str) for key in ("pairing_id", "public_key_sha256")
+    ):
+        return None
+    return marker
+
+
+def _lock_busy(directory: pathlib.Path, args: argparse.Namespace) -> int:
+    """Explain a held ``.pairing.lock`` without touching any pairing state.
+
+    A resume whose saved attempt is the one the lock holder reports running
+    (same pairing ID and public key) is already in progress: say so and how
+    to finish it. A wrong ``--pairing-id`` is refused as usual. Anything else
+    is a plain busy message.
+    """
+    if args.resume:
+        try:
+            pending = load_pending(directory, args.pairing_id)
+        except PairingIdMismatchError as exc:
+            print(str(exc))
+            return 1
+        except (OSError, ValueError):
+            pending = None
+        active = active_attempt(directory)
+        try:
+            pairing_id = pending["request"]["pairing_id"]
+            fingerprint = pending["public_key_sha256"]
+        except (KeyError, TypeError):
+            pairing_id = fingerprint = None
+        if (
+            active
+            and pairing_id
+            and active["pairing_id"] == pairing_id
+            and active["public_key_sha256"] == fingerprint
+        ):
+            print(f"Pairing {pairing_id} is already in progress in the Bagel server.")
+            print("Public key SHA-256: " + fingerprint)
+            print(
+                "Compare this fingerprint on the asset page and confirm there; the server "
+                "installs the certificate. Follow it at "
+                f"http://localhost:{settings.MCP_SERVER_PORT}/fleet/connect#pairing_id={pairing_id}"
+            )
+            return EXIT_IN_PROGRESS
+    print(
+        "Another pairing is in progress on this controller (the pairing lock is held). "
+        "Let it finish or stop it, then retry."
+    )
+    return 1
+
+
 def resume_command(pairing_id: str | None) -> str:
     """Return the resume flags to advise: pinned to ``pairing_id`` when it is known.
 
@@ -302,7 +383,7 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
-def main() -> int:  # noqa: C901 -- explicit CLI lifecycle and recovery branches
+def main() -> int:  # noqa: C901, PLR0911, PLR0912 -- explicit CLI lifecycle and recovery branches
     """Run from the same environment and identity volume as the Bagel server."""
     args = _parse_args()
     # Set only once an attempt is actually saved (loaded or prepared), so
@@ -313,7 +394,12 @@ def main() -> int:  # noqa: C901 -- explicit CLI lifecycle and recovery branches
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory.chmod(0o700)
     try:
-        with FileLock(str(directory / ".pairing.lock"), timeout=0):
+        held = FileLock(str(directory / ".pairing.lock"), timeout=0).acquire()
+    except Timeout:
+        return _lock_busy(directory, args)
+    try:
+        with held:  # releases the lock on exit
+            clear_active(directory)  # left by a holder that died with the lock
             if identity.is_enrolled(directory):
                 print(
                     "This controller is already enrolled. "
