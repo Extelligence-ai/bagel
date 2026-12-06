@@ -291,3 +291,39 @@ def test_one_store_lookup_decides_reuse(tmp_path: pathlib.Path) -> None:
     again = analyze_taxels(log, topics, TactileConfig.load(), GappyStore(tmp_path))
     assert again.calibration.equals(first.calibration)  # reused, not recomputed
     assert again.events.equals(first.events)
+
+
+def test_per_unit_signal_override_changes_what_is_read() -> None:
+    """overrides: {unit: {source: {signal: ...}}} must change the values, not just the label."""
+    unit = PAPILLARRAY_SENSORS[0]["sensor_id"]
+    out = _run(
+        synth.PAPILLARRAY_ROS2_FIXTURE,
+        PAPILLARRAY_SENSORS,
+        overrides={unit: {"source": {"signal": "displacement"}}},
+    )
+    frames = pq.read_table(out["tactile_taxel_frames"], partitioning=None).to_pylist()
+    hold = next(f for f in frames if f["timestamp_ns"] >= _at(2.5))
+    # Displacement (mm) = compliance x force (N): half the force reading at the centre.
+    expected = synth.PAPILLARRAY_PRESS * synth.PAPILLARRAY_COMPLIANCE
+    assert hold["normal_force_max"] == pytest.approx(expected, abs=0.05)
+    (calibration,) = pq.read_table(out["tactile_calibration"], partitioning=None).to_pylist()
+    assert calibration["sensor_id"] == unit
+
+
+def test_per_unit_signal_override_on_one_xela_sensor_and_format_override_refused() -> None:
+    # One sensor on the bus asks for the server's forces, which this fixture leaves empty:
+    # the error proves that sensor (and only it) is read with its own signal.
+    with pytest.raises(Exception, match="sensor_pos 2 has no 'forces'"):
+        _run(
+            synth.XELA_FIXTURE,
+            XELA_SENSORS,
+            overrides={"XELA-L-2": {"source": {"signal": "forces"}}},
+        )
+    with pytest.raises(Exception, match="source.format"):
+        _run(
+            synth.XELA_FIXTURE,
+            XELA_SENSORS,
+            overrides={
+                "XELA-L-1": {"source": {"format": "papillarray_sensorstate", "signal": "force"}}
+            },
+        )

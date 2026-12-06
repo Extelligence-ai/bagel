@@ -233,6 +233,19 @@ def test_release_window_covers_the_unloading_and_the_m_off_frames() -> None:
     assert release_windows([False] + [True] * 6 + [False], flat, 1, 3) == [(5, 6)]
 
 
+def test_shear_rate_compares_exactly_window_frames_back() -> None:
+    """window_frames: 1 means this frame against the previous one, not two back."""
+    detector = _detector(_unit_config(window_frames=1, rate_thresh=50.0, m_slip=1))
+    rates = []
+    for i in range(12):
+        frame = np.zeros((4, 3), np.float32)
+        frame[:2, 2] = 20.0  # steady contact on two taxels
+        frame[:2, 0] = 10.0 * (i % 2)  # shear alternates 0, 10, 0, ... every 10 ms
+        rates.append(detector.update(frame, i * 10_000_000).shear_rate)
+    # From the second frame on, each frame differs from the previous by 10 units in 10 ms.
+    assert all(r == pytest.approx(1000.0, rel=0.05) for r in rates[2:]), rates
+
+
 def test_detector_refuses_a_changed_taxel_count() -> None:
     detector = _detector(_unit_config())
     with pytest.raises(ValueError, match="taxel count"):

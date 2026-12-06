@@ -287,6 +287,42 @@ def _feed(unit: _Unit, frame: TaxelFrame, store: CalibrationStore, recalibrate: 
         unit.buffer.clear()
 
 
+class _UnitConfigs:
+    """Each sensor's config with its per-unit overrides, resolved before any value is read.
+
+    The reader asks for a sensor's ``source.signal`` before extracting its values, so a
+    per-unit ``source.signal`` override (``overrides: {PA-1: {source: {signal:
+    displacement}}}``) changes what is read, not only what is recorded.
+    """
+
+    def __init__(
+        self,
+        topics: dict[str, TaxelTopic],
+        config: TactileConfig,
+        sources: dict[str, tuple[str, str]],
+    ) -> None:
+        self._topics, self._config, self._sources = topics, config, sources
+        self._resolved: dict[tuple[str, int | None], TaxelModelConfig] = {}
+
+    def __call__(self, topic: str, pos: int | None) -> TaxelModelConfig:
+        key = (topic, pos)
+        if key not in self._resolved:
+            claim = self._topics[topic]
+            sensor_id, _finger = claim.ids(pos)
+            resolved = self._config.for_unit(claim.mapping.sensor_model, sensor_id)
+            if resolved.source.format != self._sources[topic][0]:  # type: ignore[union-attr]
+                raise ValueError(
+                    f"overrides for {sensor_id!r} change source.format, which is the message "
+                    f"layout of topic {topic!r}; override source.signal only"
+                )
+            self._resolved[key] = resolved  # type: ignore[assignment]
+        return self._resolved[key]
+
+    def signal(self, topic: str, pos: int | None) -> str:
+        """Return the signal to read for one sensor."""
+        return self(topic, pos).source.signal
+
+
 def _detect(
     log: TactileLog,
     topics: dict[str, TaxelTopic],
@@ -302,9 +338,10 @@ def _detect(
         model = config.model(claim.mapping.sensor_model)
         sources[topic] = (model.source.format, model.source.signal)  # type: ignore[union-attr]
 
+    unit_config = _UnitConfigs(topics, config, sources)
     units: dict[tuple[str, int | None], _Unit] = {}
     owners: dict[str, tuple[str, int | None]] = {}
-    for frame in iter_taxel_frames(log, sources):
+    for frame in iter_taxel_frames(log, sources, unit_config.signal):
         key = (frame.topic, frame.sensor_pos)
         unit = units.get(key)
         if unit is None:
@@ -317,7 +354,7 @@ def _detect(
                 )
             owners[sensor_id] = key
             model = claim.mapping.sensor_model
-            unit = _Unit(sensor_id, model, finger_id, config.for_unit(model, sensor_id))  # type: ignore[arg-type]
+            unit = _Unit(sensor_id, model, finger_id, unit_config(*key))
             units[key] = unit
             stored = None if recalibrate else store.load(sensor_id)  # the one lookup
             if stored is not None:

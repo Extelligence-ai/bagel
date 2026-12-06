@@ -60,7 +60,7 @@ class TaxelDetector:
             contact.on_thresh, contact.off_thresh, contact.m_on, contact.m_off
         )
         self._slip = RunFilter(config.slip.m_slip)
-        self._history: deque[tuple[int, np.ndarray]] = deque(maxlen=config.slip.window_frames + 1)
+        self._history: deque[tuple[int, np.ndarray]] = deque(maxlen=config.slip.window_frames)
 
     @property
     def n_taxels(self) -> int:
@@ -87,6 +87,8 @@ class TaxelDetector:
         if n_active:
             mean_now = shear_now[active].mean(axis=0)
             shear_x, shear_y = float(mean_now[0]), float(mean_now[1])
+            # The history holds the previous window_frames frames, so its oldest entry
+            # is exactly window_frames frames before this one.
             if len(self._history) == self._history.maxlen:
                 old_ns, old_shear = self._history[0]
                 dt = (timestamp_ns - old_ns) / SECOND_NS

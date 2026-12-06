@@ -129,6 +129,9 @@ per-frame table is `tactile_taxel_frames`. Recipe: `compose/tactile_taxels_reduc
 - PapillArray `SensorState` (`papillarray_ros_v2`): one topic per sensor, per pillar
   `fX fY fZ` (N) and `dX dY dZ` (mm), `in_contact`, `slip_state`. `signal: force` or
   `displacement`. Lower-case field names of the community ROS 2 port are read too.
+- A per-unit `overrides: {<sensor_id>: {source: {signal: ...}}}` changes what is read
+  for that unit (for XELA, per `sensor_pos` on the same topic); `source.format` is the
+  topic's message layout and cannot be overridden per unit.
 - Taxel counts are read from each message, never configured; the layout is not used.
   A count that changes within one sensor is an error.
 - Raw per-taxel values are not copied into Parquet: a row points back at its message
