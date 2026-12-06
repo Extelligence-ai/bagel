@@ -616,7 +616,8 @@ class MqttPublisher(Publisher):
     @property
     def connected(self) -> bool:
         """Return whether the underlying paho client reports itself connected."""
-        return bool(self._client is not None and self._client.is_connected())
+        client = self._client  # read once: connect() can clear it concurrently
+        return bool(client is not None and client.is_connected())
 
     def publish(
         self, kind: str, payload: dict, *, retain: bool = False, timeout_s: float = 10.0
@@ -731,7 +732,8 @@ class MqttPublisher(Publisher):
                 truncated raw payload.
 
         """
-        if self._client is None:
+        client = self._client  # read once: connect() can clear it concurrently
+        if client is None:
             raise PublishError("publisher is not connected")
         topic = wire_topic(self._tenant, self._robot, "heartbeat")
         result: dict[str, object] = {}
@@ -746,14 +748,14 @@ class MqttPublisher(Publisher):
                 result["error"] = exc
             done.set()
 
-        previous_on_message = self._client.on_message
-        self._client.on_message = _on_retained_message
+        previous_on_message = client.on_message
+        client.on_message = _on_retained_message
         try:
             self._subscribe_acked((topic,), _paho().SubscribeOptions(qos=1, noLocal=True))
             done.wait(timeout=timeout_s)
         finally:
-            self._client.unsubscribe(topic)
-            self._client.on_message = previous_on_message
+            client.unsubscribe(topic)
+            client.on_message = previous_on_message
         if "error" in result:
             raise result["error"]  # type: ignore[misc]
         return result.get("payload")  # type: ignore[return-value]
@@ -826,14 +828,15 @@ class MqttPublisher(Publisher):
                 never fire.
 
         """
-        if self._client is None:
+        client = self._client  # read once: connect() can clear it concurrently
+        if client is None:
             raise PublishError("publisher is not connected")
         heartbeat_topic = wire_topic(self._tenant, self._robot, "heartbeat")
         schema_topic = wire_topic(self._tenant, self._robot, "schema")
         watch = LiveSessionWatch(
-            client=self._client,
+            client=client,
             topics=(heartbeat_topic, schema_topic),
-            previous_on_message=self._client.on_message,
+            previous_on_message=client.on_message,
         )
 
         def _on_message(_client: object, _userdata: object, _message: object) -> None:
@@ -845,7 +848,7 @@ class MqttPublisher(Publisher):
             # session. There is nothing left to parse or decide.
             watch.detected.set()
 
-        self._client.on_message = _on_message
+        client.on_message = _on_message
         options = _paho().SubscribeOptions(qos=1, noLocal=True, retainHandling=2)
         try:
             self._subscribe_acked((heartbeat_topic, schema_topic), options)

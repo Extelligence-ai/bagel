@@ -176,6 +176,8 @@ _BAD_RENEW_FIELDS = {
     "expires-garbage": {"expires_at": "next tuesday"},
     "renew-url-number": {"renew_url": 42},
     "renew-url-scheme": {"renew_url": "ftp://renew.example.com"},
+    "renew-url-null": {"renew_url": None},
+    "renew-url-insecure": {"renew_url": "http://renew.example.com"},
     "ca-garbage": {"ca_pem": "not a certificate"},
     "ca-null": {"ca_pem": None},
 }

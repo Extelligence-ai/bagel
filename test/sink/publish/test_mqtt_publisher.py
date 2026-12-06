@@ -726,6 +726,27 @@ class TestClientLifetime:
         with pytest.raises(PublishError, match="not connected"):
             p.publish_channels({"v": 1})
 
+    def test_connected_reads_the_client_once(self, fake: dict[str, FakeFleetPaho]) -> None:
+        """connect() clears _client before building the replacement; a status
+        read racing it must see either the client or None, never both."""
+
+        class _Racing(publish_mqtt.MqttPublisher):
+            reads = 0
+
+            @property
+            def _client(self) -> object:
+                type(self).reads += 1
+                return fake["client"] if type(self).reads == 1 else None
+
+            @_client.setter
+            def _client(self, _value: object) -> None:
+                pass
+
+        p = _Racing(broker_url="mqtts://fleet.example.com", tenant="acme", robot="r7")
+        fake["client"] = FakeFleetPaho()
+        fake["client"]._connected = True
+        assert p.connected is True
+
     def test_callbacks_still_reach_the_live_publisher(self, fake: dict[str, FakeFleetPaho]) -> None:
         p = _publisher()
         p.connect()
