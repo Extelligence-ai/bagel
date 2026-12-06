@@ -700,7 +700,7 @@ class TestRingBounds:
 # Tap values a source decoder can hand over that `json.dumps` refuses.
 NON_JSON = {
     "raw": b"\x00\x01",
-    "stamp": datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
+    "stamp": datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
     "amount": decimal.Decimal("1.5"),
 }
 
