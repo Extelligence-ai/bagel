@@ -25,7 +25,7 @@ class DryRunCalibrationStore(CalibrationStore):
 
     def load(self, sensor_id: str) -> Calibration | None:
         """Return the stored calibration, noting that it would be reused."""
-        calibration = super().load(sensor_id)
+        calibration = self.read(sensor_id)  # no lock: a dry run creates no files
         if calibration is not None:
             self.reused.add(sensor_id)
         return calibration

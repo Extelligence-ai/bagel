@@ -115,3 +115,17 @@ def test_store_directories_are_distinct_and_inside_the_root(tmp_path: pathlib.Pa
     for d in dirs:
         assert d.parent == tmp_path
         assert d.name not in ("..", ".")
+
+
+def test_calibration_records_its_window_start(tmp_path: pathlib.Path) -> None:
+    rng = np.random.default_rng(3)
+    frames = 100 + rng.normal(0, 1.0, size=(90, 6, 6))
+    frames[:40] += rng.normal(0, 25.0, size=(40, 6, 6))
+    cal = calibrate(
+        frames, sensor_id="w", sensor_model="digit", sensor_kind="taxel",
+        method="lowest_variance_window", n_reference_frames=30, sigma_floor=0.0,
+    )  # fmt: skip
+    assert cal.window_start_index is not None and cal.window_start_index >= 40
+    store = CalibrationStore(tmp_path)
+    store.save(cal)
+    assert store.load("w").window_start_index == cal.window_start_index

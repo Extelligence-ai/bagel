@@ -40,7 +40,11 @@ def test_dry_run_matches_the_real_run_and_sees_stored_calibrations() -> None:
     frames = pq.read_table(
         next(p for p in produced if p.name.endswith("tactile_frames.parquet")), partitioning=None
     )
+    for lock in pathlib.Path(settings.ARTIFACT_DIRECTORY).rglob("*.lock"):
+        lock.unlink()  # left by the real run's save; the dry run must not recreate them
+    before = _files()
     report = server.preview_pipeline(str(synthetic.FIXTURE), tactile={"sensors": SENSORS})
+    assert _files() == before, "reusing a calibration must not create lock or other files"
     assert all(s["calibration"] == "reused" for s in report["sensors"])
     assert report["frames_total"] == frames.num_rows
 
