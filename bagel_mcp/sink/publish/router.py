@@ -207,6 +207,14 @@ class StreamRouter(threading.Thread):
 
     INITIAL_BACKOFF_S = 1.0
     MAX_BACKOFF_S = 60.0
+    # Wall-clock budget for each lane's share of one tick's replay pass. The
+    # live queue is only drained between passes, so an unbounded pass over a
+    # post-outage backlog would let the bounded drop-oldest queue overflow
+    # and lose fresh samples (full review 10161ab4). Per lane, and checked
+    # before each record but a lane's first, so both lanes make progress
+    # every pass however small this is: a sustained events backlog can
+    # never starve channels.
+    PUMP_BUDGET_S = 0.5
 
     def __init__(
         self,
@@ -333,12 +341,18 @@ class StreamRouter(threading.Thread):
         Returns True if the lane's pending backlog was fully drained, or the
         stop signal cut the loop short (see `_pump`'s docstring on that not
         being a failure -- the remaining records simply stay spooled for
-        next time). Returns False on the first `PublishError`, having
-        already flipped the router offline and scheduled a retry -- `_pump`
-        uses False to skip the next lane this tick, leaving it untouched.
+        next time), or this lane's `PUMP_BUDGET_S` ran out (the rest
+        replays next tick, after the live queue is drained; the first
+        record is always attempted). Returns False on the first
+        `PublishError`, having already flipped the router offline and
+        scheduled a retry -- `_pump` uses False to skip the next lane this
+        tick, leaving it untouched.
         """
-        for seq, payload in self._spool.pending(lane):
+        deadline = time.monotonic() + self.PUMP_BUDGET_S
+        for index, (seq, payload) in enumerate(self._spool.pending(lane)):
             if self._stop_event.is_set():
+                return True
+            if index and time.monotonic() >= deadline:
                 return True
             try:
                 publish(payload)
@@ -359,7 +373,8 @@ class StreamRouter(threading.Thread):
         replays in that lane's own seq order (see class docstring for why
         there is no cross-lane ordering promise beyond this fixed pass
         order). `_pump_lane` returning False (a `PublishError`) stops the
-        pass for this tick before the channels lane is even attempted.
+        pass for this tick before the channels lane is even attempted; a
+        lane that ran out of its budget does not.
 
         Checks `self._stop_event` before each lane, in addition to
         `_pump_lane`'s own per-record check: a post-outage channels backlog
@@ -374,6 +389,11 @@ class StreamRouter(threading.Thread):
         publish pass on a connection that only just came up, past
         `join(5)`'s deadline -- this closes that stop/reconnect race at its
         narrowest point.
+
+        Each lane's share of the pass is bounded by `PUMP_BUDGET_S`: a
+        post-outage backlog replays over several ticks, with the live queue
+        drained between them, instead of in one pass that starves the
+        bounded queue.
         """
         if self._stop_event.is_set():
             return

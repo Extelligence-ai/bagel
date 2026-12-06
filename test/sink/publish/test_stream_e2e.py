@@ -646,38 +646,92 @@ def test_full_path_streams_batches_schema_and_heartbeat(
 # -- 2. chaos: kill the broker mid-stream, keep appending, restart it -------------------
 
 
-def _run_outage_appends(writer: "TopicBufferWriter", start_t: float, duration_s: float) -> None:
+def _run_outage_appends(
+    writer: "TopicBufferWriter", start_t: float, duration_s: float
+) -> list[tuple[float, float]]:
     """Keep appending through the outage; every append must return immediately.
 
     `t` steps by 0.5s per sample -- comfortably past the 50Hz (max allowed
     `rate_hz`) slot width of 0.02s, so every sample lands in its own slot and
     none are dropped by the rate cap (irrelevant to what this test proves).
+    Returns every appended `(t, x)` so the caller can account for each one.
     """
+    produced: list[tuple[float, float]] = []
     t = start_t
-    value = 0.0
+    value = start_t  # unique per sample, so (t, x) identifies it on the wire
     deadline = time.monotonic() + duration_s
     while time.monotonic() < deadline:
         t += 0.5
-        value += 1.0
+        value += 0.5
         started = time.perf_counter()
         writer.append({"x": value, "timestamp_seconds": t})
+        produced.append((t, value))
         elapsed = time.perf_counter() - started
         assert elapsed < 1.0, f"append() blocked for {elapsed:.2f}s while the broker was down"
         time.sleep(0.1)
+    return produced
 
 
-def _collect_seqs(sub: _Subscriber, topic: str, want_through: int, timeout_s: float) -> list[int]:
-    """Collect delivered seqs until `want_through` has been seen or the deadline passes."""
-    seqs: list[int] = []
+def _batch_samples(payloads: list[dict]) -> set[tuple[float, float]]:
+    """Every `(t, v)` carried by `payloads`; a re-delivered batch adds nothing new."""
+    return {(s["t"], s["v"]) for payload in payloads for s in payload["samples"]}
+
+
+def _collect_batches(
+    sub: _Subscriber, topic: str, done: Callable[[list[dict]], bool], timeout_s: float
+) -> list[dict]:
+    """Collect delivered channel batches until `done(batches)` or the deadline passes."""
+    batches: list[dict] = []
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not done(batches):
         got = _drain(sub.inbox, topic, timeout_s=1.0)
-        if got is None:
-            continue
-        seqs.append(json.loads(got[1])["seq"])
-        if seqs[-1] >= want_through:
-            break
-    return seqs
+        if got is not None:
+            batches.append(json.loads(got[1]))
+    return batches
+
+
+def _assert_every_sample_delivered(
+    sub: _Subscriber,
+    topic: str,
+    spool: Spool,
+    first_batch: dict,
+    wanted: set[tuple[float, float]],
+) -> list[dict]:
+    """Account for every sample the tap accepted; return every batch delivered.
+
+    Checking only that the spool's seqs arrive contiguously misses a sample
+    lost before it got a seq (queue overflow, rate cap, a flush that never
+    ran): the seqs stay contiguous. QoS 1 is at-least-once, so duplicates
+    are allowed; a sample that never arrives once the spool has drained is
+    permanent loss. `first_batch` (pre-chaos) was already delivered and
+    acked before the outage, so it is folded in to cover every batch.
+    """
+    batches = [
+        first_batch,
+        *_collect_batches(
+            sub,
+            topic,
+            done=lambda got: wanted <= _batch_samples([first_batch, *got]),
+            timeout_s=60.0,
+        ),
+    ]
+    assert _wait_until(lambda: spool.stats()["channels"].pending == 0, timeout_s=60.0), (
+        "spool never drained its backlog after the broker came back"
+    )
+    final_last_seq = spool.stats()["channels"].last_seq
+    if batches[-1]["seq"] < final_last_seq:
+        batches += _collect_batches(
+            sub,
+            topic,
+            done=lambda got: bool(got) and got[-1]["seq"] >= final_last_seq,
+            timeout_s=20.0,
+        )
+    missing = wanted - _batch_samples(batches)
+    assert not missing, (
+        f"{len(missing)} of {len(wanted)} tap samples never reached the "
+        f"subscriber (nothing is left spooled): {sorted(missing)[:10]}"
+    )
+    return batches
 
 
 class _GatedProxy:
@@ -757,9 +811,11 @@ def test_chaos_kill_and_restart_broker_drains_spool_in_order(tmp_path: pathlib.P
             try:
                 # normal operation before chaos: prove the happy path first.
                 writer.append({"x": 0.0, "timestamp_seconds": 500_000.0})
+                produced = [(500_000.0, 0.0)]
                 first = _drain(sub.inbox, channels_topic, timeout_s=10.0)
                 assert first is not None, "no batch before the outage even started"
-                first_seq = json.loads(first[1])["seq"]
+                first_batch = json.loads(first[1])
+                first_seq = first_batch["seq"]
                 assert _wait_until(lambda: spool.stats()["channels"].pending == 0, timeout_s=15.0)
 
                 proxy.gate.clear()
@@ -768,7 +824,7 @@ def test_chaos_kill_and_restart_broker_drains_spool_in_order(tmp_path: pathlib.P
 
                 # keep appending through the outage: the tap must never block,
                 # and the spool must keep absorbing new batches while offline.
-                _run_outage_appends(writer, start_t=500_001.0, duration_s=4.0)
+                produced += _run_outage_appends(writer, start_t=500_001.0, duration_s=4.0)
                 assert _wait_until(lambda: spool.stats()["channels"].pending > 0, timeout_s=15.0), (
                     "spool pending never grew while the broker was down"
                 )
@@ -783,23 +839,15 @@ def test_chaos_kill_and_restart_broker_drains_spool_in_order(tmp_path: pathlib.P
                 restart_thread.join()
                 # Only now may the service reach the broker again.
                 proxy.gate.set()
+                # Keep appending while the backlog replays: fresh samples
+                # arriving during the drain must not be lost either.
+                produced += _run_outage_appends(writer, start_t=600_000.0, duration_s=1.0)
 
-                assert _wait_until(
-                    lambda: spool.stats()["channels"].pending == 0, timeout_s=60.0
-                ), "spool never drained its backlog after the broker came back"
+                batches = _assert_every_sample_delivered(
+                    sub, channels_topic, spool, first_batch, set(produced)
+                )
                 final_last_seq = spool.stats()["channels"].last_seq
-
-                # `first` (seq `first_seq`, pre-chaos) was already drained above
-                # and never re-delivered (QoS-1 non-retained, already acked
-                # before the outage) -- fold it back in so the seq range checked
-                # below covers every batch this run ever produced, not just the
-                # ones recovered after the restart.
-                seqs_seen = [
-                    first_seq,
-                    *_collect_seqs(
-                        sub, channels_topic, want_through=final_last_seq, timeout_s=20.0
-                    ),
-                ]
+                seqs_seen = [batch["seq"] for batch in batches]
                 unique_sorted = sorted(set(seqs_seen))
                 assert unique_sorted == list(range(first_seq, final_last_seq + 1)), (
                     f"gap or missing seq: delivered {unique_sorted}, expected "

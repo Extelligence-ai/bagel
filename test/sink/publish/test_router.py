@@ -427,6 +427,91 @@ class TestStreamRouterTick:
         assert [seq for seq, _ in spool.pending("channels")] == [1]
 
 
+class TestStreamRouterReplayBudget:
+    """Full review 10161ab4: `_pump` replayed the whole spooled backlog in
+    one pass before the next queue drain, so the bounded drop-oldest queue
+    overflowed and fresh samples arriving during a post-outage replay were
+    lost."""
+
+    def test_live_samples_survive_a_long_backlog_replay(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(StreamRouter, "PUMP_BUDGET_S", 0.0)
+        router, _q, spool, pub = _router(tmp_path, rate_hz=50.0)
+        q = SampleQueue(maxsize=2)
+        router._queue = q
+        backlog = 20
+        for seq in range(1, backlog + 1):
+            spool.append("channels", seq, {"seq": seq, "v": 1, "samples": []})
+        router._online = True
+
+        publish = pub.publish
+        produced: list[float] = []
+
+        def publish_while_live_samples_arrive(
+            kind: str, payload: dict, *, retain: bool = False, timeout_s: float = 10.0
+        ) -> None:
+            publish(kind, payload, retain=retain, timeout_s=timeout_s)
+            # One fresh tap sample lands per replayed record.
+            t = 100.0 + len(produced)
+            produced.append(t)
+            q.put(("/imu", t, {"x": t}))
+
+        pub.publish = publish_while_live_samples_arrive  # type: ignore[method-assign]
+
+        for _ in range(backlog * 3):
+            router._tick(now=1000.0)
+            if not list(spool.pending("channels")) and not q.depth:
+                break
+
+        assert q.dropped == 0
+        delivered = {s["t"] for call in pub.channel_calls for s in call["samples"]}
+        # Every live sample but the last (still queued or pending) reached a batch.
+        assert set(produced[:backlog]) <= delivered
+        assert [c["seq"] for c in pub.channel_calls[:backlog]] == list(range(1, backlog + 1))
+
+    def test_budget_bounds_each_lane_and_events_never_starve_channels(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review round 2: with one shared budget, an events backlog left
+        over after every slice kept channels from ever being attempted."""
+        monkeypatch.setattr(StreamRouter, "PUMP_BUDGET_S", 0.0)
+        router, _q, spool, pub = _router(tmp_path)
+        for seq in (1, 2, 3):
+            spool.append("events", seq, {"seq": seq})
+        for seq in (1, 2):
+            spool.append("channels", seq, {"seq": seq, "v": 1, "samples": []})
+        router._online = True
+
+        router._pump(now=0.0)
+        assert [e["seq"] for e in pub.event_calls] == [1]
+        assert [c["seq"] for c in pub.channel_calls] == [1]
+        assert pub.calls == ["events", "channels"]
+
+        router._pump(now=0.0)
+        assert [e["seq"] for e in pub.event_calls] == [1, 2]
+        assert [c["seq"] for c in pub.channel_calls] == [1, 2]
+
+    def test_a_drained_events_lane_never_costs_channels_its_turn(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review round 1: a slow event publish used up the shared budget, so
+        a pass that drained the events lane still skipped channels -- every
+        tick, with an event arriving per pass."""
+        monkeypatch.setattr(StreamRouter, "PUMP_BUDGET_S", 0.0)
+        router, _q, spool, pub = _router(tmp_path)
+        router._online = True
+        for seq in (1, 2, 3):
+            spool.append("channels", seq, {"seq": seq, "v": 1, "samples": []})
+
+        for seq in (1, 2, 3):
+            spool.append("events", seq, {"seq": seq})
+            router._pump(now=0.0)
+
+        assert [e["seq"] for e in pub.event_calls] == [1, 2, 3]
+        assert [c["seq"] for c in pub.channel_calls] == [1, 2, 3]
+
+
 class TestStreamRouterEventsLane:
     def test_pump_publishes_events_before_channels_and_acks_both(
         self, tmp_path: pathlib.Path

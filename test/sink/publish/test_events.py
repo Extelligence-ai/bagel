@@ -6,6 +6,8 @@ emitter half (Task 7) runs the real `EventEmitter` thread against a real tmp
 `Spool` and (where relevant) a real `ArtifactStore` -- no broker anywhere.
 """
 
+import datetime
+import decimal
 import importlib
 import pathlib
 import sys
@@ -693,6 +695,53 @@ class TestRingBounds:
         window_times = [t for t, _ in firings[0].window]
         assert 1.0 not in window_times
         assert len(window_times) < 6  # never errors, just holds fewer samples than requested
+
+
+# Tap values a source decoder can hand over that `json.dumps` refuses.
+NON_JSON = {
+    "raw": b"\x00\x01",
+    "stamp": datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+    "amount": decimal.Decimal("1.5"),
+}
+
+
+class TestRingNonJsonSamples:
+    """Full review 10161ab4: `_append_to_ring` sized samples with a bare
+    `json.dumps`, so one tap value that is not JSON-native raised out of
+    `offer()` and killed the EventEmitter (events and health stop)."""
+
+    def test_offer_accepts_non_json_values(self) -> None:
+        engine = _engine([_rule(pre_seconds=10.0)])
+        engine.offer("imu", 1.0, {"accel_x": -1.0, **NON_JSON})
+        firings = engine.offer("imu", 2.0, {"accel_x": -12.0, **NON_JSON})
+
+        assert len(firings) == 1
+        assert [t for t, _ in firings[0].window] == [1.0, 2.0]
+
+    def test_offer_accepts_a_circular_value(self) -> None:
+        msg: dict = {"accel_x": -12.0}
+        msg["self"] = msg
+        assert len(_engine([_rule()]).offer("imu", 1.0, msg)) == 1
+
+    def test_offer_accepts_a_value_whose_str_and_repr_raise(self) -> None:
+        class Hostile:
+            def __str__(self) -> str:
+                raise RuntimeError("no str")
+
+            def __repr__(self) -> str:
+                raise RuntimeError("no repr")
+
+        engine = _engine([_rule()])
+        assert len(engine.offer("imu", 1.0, {"accel_x": -12.0, "h": Hostile()})) == 1
+
+    def test_emitter_survives_non_json_values_and_spools_the_event(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        emitter, queue, spool = _emitter(tmp_path, [_rule()])
+        queue.put(("imu", 1.0, {"accel_x": -12.0, **NON_JSON}))
+        emitter._tick(time.time())
+
+        assert [p["name"] for _, p in _events_lane(spool)] == ["hard_decel"]
 
 
 class TestRingCapBeforeSlice:
