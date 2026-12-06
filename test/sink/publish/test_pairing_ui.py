@@ -457,3 +457,108 @@ def test_cli_clears_a_stale_marker_once_it_holds_the_lock(
     assert _cli(monkeypatch, ["--resume"]) == 0
     assert identity.is_enrolled(tmp_path)
     assert pairing.active_attempt(tmp_path) is None
+
+
+def _lock_is_free(directory: Path) -> bool:
+    FileLock(str(directory / ".pairing.lock"), thread_local=False).acquire(timeout=0).lock.release()
+    return True
+
+
+def test_browser_start_clears_a_stale_marker_as_soon_as_it_holds_the_lock(
+    ui: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, manager = ui
+    stale = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    pairing.mark_active(tmp_path, stale)  # a holder of attempt A died
+    seen = []
+    real_prepare = pairing.prepare
+
+    def prepare(*args: object) -> dict:
+        seen.append(pairing.active_attempt(tmp_path))
+        return real_prepare(*args)
+
+    monkeypatch.setattr(pairing_ui, "require_fleet", lambda: None)
+    monkeypatch.setattr(pairing, "prepare", prepare)
+    monkeypatch.setattr(pairing, "exchange", lambda _: {"status": "awaiting_confirmation"})
+    other = "pair_" + "e" * 32 + "." + "f" * 64
+    manager.start("https://fleet.example", other, None)
+    assert seen == [None]  # no window where A's marker describes B's holder
+    assert pairing.active_attempt(tmp_path)["pairing_id"] == other.split(".")[0]
+
+
+def test_unreadable_pending_clears_a_stale_marker_and_frees_the_lock(
+    ui: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, manager = ui
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    pairing.mark_active(tmp_path, pending)
+    (tmp_path / "pairing-pending.json").write_text("{}")
+    monkeypatch.setattr(pairing_ui, "require_fleet", lambda: None)
+    with pytest.raises(ValueError, match="unreadable"):
+        manager.start()
+    assert pairing.active_attempt(tmp_path) is None
+    assert _lock_is_free(tmp_path)
+
+
+def test_marker_unlink_failure_still_releases_the_lock(
+    ui: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, manager = ui
+    pairing.prepare(tmp_path, "https://fleet.example", CODE)
+
+    def broken(_: Path) -> None:
+        raise PermissionError("marker")
+
+    monkeypatch.setattr(pairing_ui, "require_fleet", lambda: None)
+    monkeypatch.setattr(pairing, "clear_active", broken)
+    with pytest.raises(PermissionError):
+        manager.start()
+    assert manager.worker is None
+    assert _lock_is_free(tmp_path)
+
+
+def test_cli_unwritable_lock_is_a_clear_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+
+    def denied(*_: object, **__: object) -> None:
+        raise PermissionError("read-only volume")
+
+    monkeypatch.setattr(FileLock, "acquire", denied)
+    assert _cli(monkeypatch, ["--resume"]) == 1
+    assert "pairing lock" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("saved", ["[]", '"x"', "{"])
+def test_cli_lock_busy_with_a_wrong_shape_pending_is_the_busy_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], saved: str
+) -> None:
+    (tmp_path / "pairing-pending.json").write_text(saved)
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+    with FileLock(str(tmp_path / ".pairing.lock"), thread_local=False).acquire(timeout=0):
+        assert _cli(monkeypatch, ["--resume", "--pairing-id", CODE.split(".")[0]]) == 1
+    assert "Another pairing is in progress" in capsys.readouterr().out
+
+
+def test_cli_follow_up_link_uses_the_port_the_server_serves(
+    resumed_worker: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pairing_id = CODE.split(".")[0]
+    monkeypatch.setattr(settings, "MCP_SERVER_PORT", 8000)
+    pairing_ui.set_port(8123)  # server.main() after parsing --port 8123
+    assert _cli(monkeypatch, ["--resume"]) == 0
+    assert f"http://localhost:8123/fleet/connect#pairing_id={pairing_id}" in capsys.readouterr().out
+
+
+def test_cli_follow_up_without_a_known_port_names_the_page_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    pairing.mark_active(tmp_path, pending)  # no port recorded
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+    with FileLock(str(tmp_path / ".pairing.lock"), thread_local=False).acquire(timeout=0):
+        assert _cli(monkeypatch, ["--resume"]) == 0
+    out = capsys.readouterr().out
+    assert "/fleet/connect#pairing_id=" in out
+    assert "localhost:" not in out

@@ -22,7 +22,16 @@ that the pairing is already in progress, the public-key fingerprint to compare,
 and the local `/fleet/connect#pairing_id=...` page to follow, and exits 0. A
 wrong `--pairing-id` is still refused (exit 1). Any other lock holder gets a
 busy message (exit 1). The server records the attempt it is running, public
-fields only, in `.pairing-active.json` beside the lock.
+fields only (pairing ID, public-key fingerprint and the port it serves the
+setup page on), in `.pairing-active.json` beside the lock.
+
+Exit 0 from such a `--resume` means "in progress, nothing installed yet", not
+"paired": automation should wait for enrolment (for example the identity files
+or the setup page's `connected` status) rather than chain on the exit code.
+The link names the server's own port; behind a Docker port mapping use the
+published host port instead. If `.pairing-active.json` is replaced by a
+directory, both the CLI and the browser flow stop with an error until it is
+removed (only the identity directory's owner can create it).
 
 ## Browser setup
 

@@ -54,6 +54,9 @@ class BrowserPairing:
         self.mutex = threading.Lock()
         self.state: dict = {"status": "ready"}
         self.worker: threading.Thread | None = None
+        # Port the setup page is served on; server.main() corrects it for --port.
+        self.port = settings.MCP_SERVER_PORT
+        self.pending: dict | None = None
 
     def status(self) -> dict:
         """Expose only public state, never the pairing secret or private key."""
@@ -81,6 +84,9 @@ class BrowserPairing:
             lock = FileLock(str(self.directory / ".pairing.lock"), thread_local=False)
             lock.acquire(timeout=0)
             try:
+                # A marker left by a holder that died would otherwise describe
+                # an attempt this one may not be.
+                pairing.clear_active(self.directory)
                 if url is None and code is None:
                     pending = pairing.load_pending(self.directory, pairing_id)
                     url = pending["url"]
@@ -101,18 +107,32 @@ class BrowserPairing:
                     "controller_id": pending["request"]["discovery"]["controller_id"],
                 }
                 # Lets a CLI --resume of this same attempt see it is in progress.
-                pairing.mark_active(self.directory, pending)
+                pairing.mark_active(self.directory, pending, self.port)
+                self.pending = pending
                 self.worker = threading.Thread(target=self._run, args=(pending, lock), daemon=True)
                 self.worker.start()
                 return dict(self.state)
             except (KeyError, TypeError, AttributeError) as exc:
                 # A hand-edited or truncated pairing-pending.json of the wrong shape.
-                lock.release()
+                self._release(lock)
                 raise ValueError("The saved pairing attempt is unreadable.") from exc
             except Exception:
-                pairing.clear_active(self.directory)
-                lock.release()
+                self._release(lock)
                 raise
+
+    def _release(self, lock: FileLock) -> None:
+        """Clear the marker, then release the lock even if clearing fails."""
+        try:
+            pairing.clear_active(self.directory)
+        finally:
+            lock.release()
+
+    def set_port(self, port: int) -> None:
+        """Record the served port and refresh a running attempt's marker."""
+        with self.mutex:
+            self.port = port
+            if self.worker and self.worker.is_alive() and self.pending is not None:
+                pairing.mark_active(self.directory, self.pending, port)
 
     def _set(self, **values: object) -> None:
         with self.mutex:
@@ -155,10 +175,8 @@ class BrowserPairing:
             # Server bodies and exception strings may contain credentials.
             self._set(status="error")
         finally:
-            try:
-                pairing.clear_active(self.directory)
-            finally:
-                lock.release()
+            with self.mutex:  # not interleaved with a set_port() marker refresh
+                self._release(lock)
 
 
 def _allowed(request: Request, *, mutation: bool = False) -> bool:
@@ -203,11 +221,21 @@ def _start_arguments(data: object, enroll_url: str) -> tuple[str | None, str | N
     return None, None, data["pairing_id"]
 
 
+_manager: BrowserPairing | None = None
+
+
+def set_port(port: int) -> None:
+    """Tell the registered setup page which port the server actually serves."""
+    if _manager is not None:
+        _manager.set_port(port)
+
+
 def register(server: object) -> BrowserPairing | None:  # noqa: C901 -- small, scoped route handlers
     """Register only when explicitly enabled; publish this server on loopback only."""
     if not settings.FLEET_PAIRING_UI_ENABLED:
         return None
-    manager = BrowserPairing(
+    global _manager  # noqa: PLW0603 -- one setup page per server process
+    manager = _manager = BrowserPairing(
         pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY), settings.FLEET_ENROLL_URL or ""
     )
 
