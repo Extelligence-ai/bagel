@@ -475,15 +475,24 @@ yet deliver the edge-reduce win on real data:**
 - **YCB-Slide** (DIGIT, real logs) is one long sliding contact per log after a short
   approach, so there is little idle data to drop (3.8 % idle by the detector) and
   the reduction is small. It has no per-frame contact labels, so there's no recall.
-- **Touch and Go** (GelSight with printed markers, handheld outdoors) has real idle
-  periods: 80.8 % of frames fall outside its labelled touches. The detector sees only
-  1.6 % idle. After the first touch, the idle gel no longer matches its no-contact
-  reference (marker shift, ambient light), so contact rarely ends. The 100 % recall
-  and 93.8 % precision follow from that: a few long contact events overlap every
-  labelled touch. They are not evidence of good detection. Six of the twelve test
+- **Touch and Go** (GelSight with printed markers, handheld outdoors): 80.8 % of
+  frames fall outside its labelled touch runs. That is an **upper bound** on idle,
+  because the labels mark touches annotated with a material and are not exhaustive
+  per-frame contact annotations. The detector sees only 1.6 % idle: contact starts
+  in the first second or two of each trial and rarely ends (1-2 contact events
+  against dozens of labelled touches). The 100 % recall and 93.8 % precision follow
+  from that, and the results file flags them as degenerate. Six of the twelve test
   trials are measured on their first 6,000 frames only (see the JSON).
-- No thresholds were tuned on the reported trials. The failure analysis and the open
-  problems are in [NOTES.md](./bagel_mcp/tactile/NOTES.md#benchmark-findings).
+- **Why contact never ends is an open question**, still being diagnosed on the dev
+  split. Three candidate causes: (a) a touched reference, where the
+  lowest-variance calibration window picks a held press; (b) a self-locking exit:
+  leaving contact needs the score below `off_thresh` (0.5 % of the image) for 3
+  frames, and drift compensation only updates the reference outside contact;
+  (c) marker and lighting drift of the gel after the first touch. The results JSON
+  records each trial's calibration window, its labelled touch frames and the first
+  contact frame, to help decide.
+- No thresholds were tuned on the reported trials. Details and the open problems
+  are in [NOTES.md](./bagel_mcp/tactile/NOTES.md#benchmark-findings).
 
 ### ✅ Supported Data Formats
 

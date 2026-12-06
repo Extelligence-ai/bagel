@@ -42,9 +42,11 @@
                     contact/slip/release counts, the idle fraction, and whether the stored
                     calibration is reused or a new one would be created. Report those
                     numbers. An idle fraction near 0 on a log with known idle stretches, or
-                    one contact event from the first frame to the end, means the reference
-                    was taken while the gel was touched: suggest `recalibrate: true` on a
-                    recording that starts untouched (doc/runbooks/tactile_sensors.md).
+                    one contact event from the first frame to the end, can mean the
+                    reference was taken while the gel was touched (it can also be an exit
+                    that never drops below `off_thresh`): suggest checking the reference
+                    image and `recalibrate: true` on a recording that starts untouched
+                    (doc/runbooks/tactile_sensors.md).
                 </item>
                 <item>
                     Tell the user what the run will do: which topics are tactile and as which

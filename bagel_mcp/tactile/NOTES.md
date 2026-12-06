@@ -117,22 +117,31 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
 
 - **Idle fraction per dataset.** YCB-Slide (DIGIT, real): 3.8 % of frames are idle
   according to the detector. Each log is a short approach followed by about a minute
-  of continuous sliding contact. Touch and Go (GelSight Mini-class gel with markers,
-  handheld outdoors): 80.8 % of frames fall outside the dataset's labelled touch runs,
-  but the detector calls only 1.6 % idle. Touch and Go is the dataset with real
-  approach / contact / release cycles. The current detector can't exploit them.
-- **Why Touch and Go fails.** It is the marker-gel and lighting failure mode below,
-  on real data. After the first touch, idle frames differ from the no-contact
-  reference about as much as touches do: markers sit slightly displaced, and the
-  outdoor light leaking through the gel changes. Contact enters once and rarely
-  leaves. A development exploration on 2 of the 4 dev trials (never on the reported
-  test trials) checked how well the contact score separates labelled touch frames
-  from the rest. Across `k_sigma` 4/8/16 and `open_ksize` 5/15/31, the ROC AUC ranged
-  from 0.33 to 0.93, and the idle and touch score distributions overlapped heavily at
-  every setting, so no threshold separates them cleanly. A temporal-difference cue (mean absolute
-  change between consecutive frames) scored AUC 0.90 and 0.94 on the same two trials.
-  That would be a design change (a second, motion-based contact cue, or marker
-  tracking), so it is left out here. The defaults were not changed.
+  of continuous sliding contact. Touch and Go (GelSight with printed markers, handheld
+  outdoors): 80.8 % of frames fall outside the dataset's labelled touch runs, an
+  upper bound on idle since the labels are not exhaustive. The detector calls only
+  1.6 % idle. Touch and Go is the dataset with approach / contact / release cycles,
+  and the current detector can't exploit them.
+- **Why contact never ends on Touch and Go: open, being diagnosed (dev split
+  only).** In every test trial contact starts within the first second or two and
+  ends 0-1 times. Three candidate causes, none ruled out yet:
+  (a) **touched reference:** `lowest_variance_window` picks the stillest 30 frames
+  of the first 5 s, and a handheld gel held still against a surface can be stiller
+  than one waving in outdoor light (the "touched during calibration" failure mode
+  below; the recipe's dry-run hint describes this same signature);
+  (b) **self-locking exit:** leaving contact needs `score < off_thresh` (0.5 % of the
+  image) for `m_off` frames, so any persistent residue (marker offset, gel
+  hysteresis, H.264 artifacts in the source video) keeps contact on, and drift
+  compensation cannot help because it only updates the reference outside contact;
+  (c) **marker and lighting drift** of the gel after the first touch.
+  A development exploration on 2 of the 4 dev trials found the contact score
+  separates labelled touch frames poorly (ROC AUC 0.33 to 0.93 across `k_sigma`
+  4/8/16 and `open_ksize` 5/15/31). That shows a reference mismatch, which (a), (b)
+  with residue, and (c) all produce. A temporal-difference cue (mean absolute
+  change between consecutive frames) scored AUC 0.90 and 0.94 on the same two
+  trials. The benchmark JSON records each trial's calibration window, how many of
+  its frames are labelled touches, and the first contact frame, as diagnostics. The
+  defaults were not changed; a fix is a separate change.
 - **Recall/precision on Touch and Go are not evidence of good detection.** Recall
   counts a labelled touch run as found if any of its frames is in contact; precision
   counts a detected contact event as correct if it overlaps a labelled run. With
@@ -156,5 +165,7 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
 - **Contact labels for YCB-Slide.** The real logs have none. The simulated logs ship
   per-frame contact masks, but in `004_sugar_box` sim every frame is in contact
   (0 % empty masks), so they cannot measure idle detection.
-- **Marker gels / ambient light.** See above. That is the change needed before the
-  edge-reduce numbers mean anything on in-the-wild GelSight data.
+- **Contact that never ends on in-the-wild GelSight data.** See above: the cause
+  is undecided between a touched reference, a self-locking exit and marker/light
+  drift. Deciding it, then fixing the detector, is needed before the edge-reduce
+  numbers mean anything on such data.
