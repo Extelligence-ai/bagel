@@ -1,0 +1,96 @@
+# Tactile detector notes
+
+Vision-based tactile sensors (GelSight Mini, DIGIT). Every default below lives in
+[`defaults.yaml`](./defaults.yaml), one block per sensor model; per-unit overrides go
+in the pipeline's `overrides` argument, keyed by `sensor_id`. Nothing here is a
+learned model: the detector is a reference difference, a noise threshold, a
+hysteresis state machine and dense optical flow.
+
+## Defaults and how they were chosen
+
+| Key | Default | How chosen |
+| --- | --- | --- |
+| `calibration.method` | `lowest_variance_window` | A recording is not guaranteed to start untouched. `median_first_n` is the spec's simpler method; use it when the start is known idle. |
+| `calibration.n_reference_frames` | 30 | Spec default (0.5 s at 60 fps, 1 s at 30 fps). The median of 30 frames suppresses sensor noise; more frames only help if the gel is idle for longer. |
+| `calibration.search_seconds` | 5.0 | Spec default (T = 5 s). The stillest 30 consecutive frames inside the first 5 s become the reference. |
+| `calibration.sigma_floor` | 2.0 gray levels | Not in the spec. Per-pixel std is clamped up to this. Without it a pixel that never moved in the reference window (std 0, common after JPEG and blur) turns a one-level flicker into contact. 2.0 is a conservative guess, not a measurement; provisional until checked on real units. |
+| `preprocess.blur_ksize` | 5 | 5x5 Gaussian before scoring (and before calibration, so sigma matches). Suppresses pixel noise; small enough not to merge separate contacts at QVGA. Scoring is grayscale. Flow is also computed on grayscale, because Farneback is single-channel; RGB would need a per-channel flow and a fusion rule. |
+| `contact.k_sigma` | 4.0 | Spec default (k = 4). At 4 sigma a Gaussian-noise pixel is active about 0.006 % of the time, before the morphological open removes isolated pixels. |
+| `contact.open_ksize` | 5 | Elliptical 5x5 open: removes isolated noise pixels and thin edges, keeps any contact larger than about 5 px across. |
+| `contact.on_thresh` / `off_thresh` | 0.01 / 0.005 | Spec defaults: enter at 1 % of the image active, leave below 0.5 %. The gap stops a contact near threshold from chattering. |
+| `contact.m_on` / `m_off` | 2 / 3 | Spec defaults: 2 frames to enter, 3 to leave. At 30 to 60 fps this adds 33 to 100 ms of latency, covered by the 200 ms padding. |
+| `slip.slip_thresh` | 0.5 px/frame | **Provisional.** The spec asks for this to be tuned on YCB-Slide; that tuning belongs to the benchmark PR, which needs the dataset. Today's value separates the synthetic fixture cleanly (static contact flow 0.01 to 0.06, sliding 0.67 to 0.75 px/frame) and nothing more. Units are pixels per frame, so the right value scales with frame rate and resolution: a 30 fps stream of the same motion shows twice the flow of a 60 fps one. |
+| `slip.m_slip` | 2 | Spec default. |
+| `slip.farneback.*` | 0.5 / 3 / 15 / 3 / 5 / 1.2 | OpenCV's documented example values for `calcOpticalFlowFarneback`. |
+| `drift.enabled` / `alpha` | false / 0.01 | Spec defaults. When enabled, the reference is EMA-updated on idle frames (score below `off_thresh`, not in contact) and every update is logged. Updates are in memory for that run only; the stored calibration is not rewritten. |
+| `reduction.pre_seconds` / `post_seconds` | 0.2 / 0.2 | Spec default (200 ms each side). |
+| `runtime.opencv_threads` | 1 | Farneback output changes with OpenCV's thread count. With one thread and the pinned `opencv-python-headless==4.10.0.84`, runs are bit-for-bit repeatable. |
+
+## Behavior worth knowing
+
+- Sensors are identified by an explicit topic mapping (`topic` or `topic_regex` to
+  `sensor_model` + `sensor_id`), never by looking at the pixels. A regex mapping can
+  template the id from named groups. Two topics resolving to one `sensor_id` are
+  refused, since they would share one stored calibration.
+- Calibration is stored per `sensor_id` under `<artifact dir>/tactile_calibration/`:
+  `reference.npy` and `noise_sigma.npy` (lossless) plus `reference.png` for people,
+  and `calibration.json`. Later runs reuse it; `recalibrate: true` replaces it. A
+  frame size that does not match the stored reference is an error, not a silent
+  recalibration.
+- `contact_state` is causal: it flips on the frame that completes the `m_on` / `m_off`
+  run, so the first `m_on - 1` frames of a touch are outside the contact event and
+  inside its padding.
+- Frames kept in the reduced MCAP: by default the union of every sensor's padded
+  event windows, so a grasp seen by one finger also keeps the other finger's frames
+  for that span. `per_sensor_windows: true` keeps each sensor's own windows only.
+- Non-tactile topics pass through whole unless `drop_other_topics: true`. The reduced
+  MCAP is a raw record copy (same schemas, channels and message bytes), so it opens
+  in the same viewers as the input.
+- Input today: MCAP files, ROS 1 or ROS 2 encoded, `sensor_msgs/Image` (mono8/16,
+  rgb8, bgr8, rgba8, bgra8) or `sensor_msgs/CompressedImage` (JPEG, PNG). ROS 1
+  `.bag` and ROS 2 `.db3` recordings need converting to MCAP first.
+- The pipeline's `cadence` topic is decoded once to find the end of the log. Point it
+  at a light topic when the log has one; using the tactile image topic works but
+  decodes every image an extra time.
+- `timestamp_ns` is the message header stamp, falling back to the MCAP log time when
+  the stamp is zero.
+- Do not install the `tactile` and `cv` extras together: they bring two OpenCV builds
+  that both provide `cv2`.
+
+## Known failure modes
+
+- **Touched during calibration.** If the gel is pressed and held still for the
+  whole search window, the stillest window is a contact and becomes the reference;
+  touches then read as releases. Calibrate on an idle stretch (`median_first_n` on a
+  known-idle start, or `recalibrate: true` on a clean recording).
+- **Lighting drift.** Gel LEDs warm up and room light leaks through thin gels, so
+  the reference drifts over minutes and idle frames creep toward `on_thresh`. Enable
+  `drift` or recalibrate per session. EMA drift also absorbs a very slow, steady
+  press, so leave it off when contacts can last minutes.
+- **Gel wear and permanent dents.** A worn or dented gel differs from the reference
+  everywhere it changed; the morphological open hides small marks but not large ones.
+  Recalibrate after replacing or damaging a gel.
+- **Marker gels.** GelSight units with printed markers: markers move during shear and
+  light up the difference image even at light contact, which helps detection but
+  raises contact area. Marker tracking for shear is not implemented; slip uses dense
+  flow, which markers can dominate.
+- **Unit-to-unit variance.** Two units of the same model differ in LED brightness,
+  gel thickness and camera noise. Thresholds are relative to each unit's measured
+  noise (k sigma), which absorbs most of it; per-unit `overrides` cover the rest.
+- **Fast motion and motion blur.** Farneback assumes small displacements. Very fast
+  slides at low frame rate can alias and under-read the flow; raise `farneback.levels`
+  or lower `slip_thresh` for those units.
+- **Slip in px/frame.** See `slip_thresh` above: retune when the frame rate or
+  resolution changes.
+
+## Planned
+
+- Taxel (non-camera) tactile sensors, such as XELA uSkin and Contactile PapillArray,
+  in a separate change. The shared pieces are already independent of images: the
+  hysteresis state machine and event extraction take per-frame scores, states and
+  timestamps; calibration storage keeps any-shape `.npy` baselines with
+  `reference_frame_path` null; `tactile_events` and `tactile_calibration` carry
+  `sensor_kind` (`vision` | `taxel`). Taxel frames will get their own table
+  (`tactile_taxel_frames`); `tactile_frames` stays vision-only.
+- Dataset converters (YCB-Slide, Touch and Go) and the byte-level benchmark, with
+  `slip_thresh` tuned on YCB-Slide.

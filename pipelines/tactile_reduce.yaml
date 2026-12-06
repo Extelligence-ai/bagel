@@ -1,0 +1,32 @@
+# Keep tactile contact and slip events (plus 0.2 s each side) and drop idle frames.
+# "keep contact and slip events, drop idle frames"
+#
+# Needs the `tactile` extra (`uv sync --extra tactile`) or the ros2-jazzy-tactile image.
+# The log must be MCAP (ROS 1 or ROS 2 encoded sensor_msgs/Image or CompressedImage).
+# Map each tactile topic to its sensor model and unit; sensor_id keys the stored
+# calibration (under the artifact directory), which later runs reuse.
+# Thresholds: bagel_mcp/tactile/defaults.yaml; per-unit tweaks go in `overrides`.
+name: tactile_reduce
+site: lab
+asset: gripper
+path: ./test/tactile/fixtures/synthetic_tactile.mcap # <-- your MCAP (this one is synthetic)
+allow_failure: false
+cadence:
+  topic: /robot/status # any always-present topic; the task scans the whole log once
+  when: once_at_end
+tasks:
+  - module: bagel_mcp.pipeline.tasks.reduce.tactile
+    args:
+      sensors:
+        - topic: /digit/image_raw
+          sensor_model: digit
+          sensor_id: DIGIT-D20001
+        - topic: /gelsight/image/compressed
+          sensor_model: gelsight_mini
+          sensor_id: GS-MINI-2412
+          finger_id: right
+      # pre_seconds: 0.2
+      # post_seconds: 0.2
+      # drop_other_topics: false
+      # recalibrate: false
+      # overrides: {DIGIT-D20001: {contact: {k_sigma: 5.0}}}

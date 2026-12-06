@@ -27,6 +27,11 @@ fi
 if [[ "${JEV_MODE:-false}" == true ]]; then
     set -- "$@" jev
 fi
+# TACTILE_MODE (a Docker build arg) opts the image into vision-based tactile
+# sensors (pinned headless OpenCV for contact/slip detection).
+if [[ "${TACTILE_MODE:-false}" == true ]]; then
+    set -- "$@" tactile
+fi
 # Feature sets are pip extras (`[project.optional-dependencies]`, shared with pip
 # users); ros1/ros2 are dependency groups because their native half is apt-only.
 # The ROS images also take the `ros` extra: the pure-Python bag backend is the

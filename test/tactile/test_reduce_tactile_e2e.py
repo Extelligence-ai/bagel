@@ -1,0 +1,208 @@
+"""End to end on the committed SYNTHETIC fixture: MCAP in, reduced MCAP + Parquet out.
+
+Runs inside the ros2-jazzy-tactile image in CI (and on the host with the `tactile`
+extra). The fixture is rendered, not recorded; see test/tactile/synthetic.py.
+"""
+
+import pathlib
+
+import pyarrow.parquet as pq
+import pytest
+from mcap.reader import make_reader
+
+pytest.importorskip("cv2")
+
+from bagel_mcp.pipeline import base
+from bagel_mcp.tactile import schema
+from test.tactile import synthetic
+
+FIXTURE = synthetic.FIXTURE
+SENSORS = [
+    {"topic": "/digit/image_raw", "sensor_model": "digit", "sensor_id": "DIGIT-D20001"},
+    {
+        "topic_regex": r"/gelsight/image/(?P<kind>compressed)",
+        "sensor_model": "gelsight_mini",
+        "sensor_id": "GS-MINI-2412",
+        "finger_id": "right",
+    },
+]
+SECOND = 1_000_000_000
+
+
+def _run(**args: object) -> list[pathlib.Path]:
+    config = {
+        "name": "tactile_reduce",
+        "site": "lab",
+        "asset": "gripper",
+        "path": str(FIXTURE),
+        "allow_failure": False,
+        "cadence": {"topic": "/robot/status", "when": "once_at_end"},
+        "tasks": [
+            {
+                "module": "bagel_mcp.pipeline.tasks.reduce.tactile",
+                "args": {"sensors": SENSORS, **args},
+            }
+        ],
+    }
+    return base.Pipeline.build(config).run_all()
+
+
+def _messages(path: pathlib.Path) -> list[tuple[str, str, str, int]]:
+    with open(path, "rb") as stream:
+        return [
+            (channel.topic, schema.name, channel.message_encoding, message.log_time)
+            for schema, channel, message in make_reader(stream).iter_messages(log_time_order=True)
+        ]
+
+
+def _phase_ns(seconds: float) -> int:
+    return synthetic.START_NS + round(seconds * SECOND)
+
+
+def test_fixture_is_committed() -> None:
+    assert FIXTURE.exists(), "run: uv run python -m test.tactile.synthetic"
+
+
+def test_reduce_keeps_events_drops_idle_and_preserves_message_types() -> None:
+    produced = _run()
+    mcap_out = next(p for p in produced if p.suffix == ".mcap")
+    tables = {
+        p.name.split(".")[-2]: pq.read_table(p, partitioning=None)
+        for p in produced
+        if p.suffix == ".parquet"
+    }
+    assert set(tables) == {"tactile_frames", "tactile_events", "tactile_calibration"}
+    assert tables["tactile_frames"].schema.equals(schema.TACTILE_FRAMES)
+    assert tables["tactile_events"].schema.equals(schema.TACTILE_EVENTS)
+    assert tables["tactile_calibration"].schema.equals(schema.TACTILE_CALIBRATION)
+
+    source = _messages(FIXTURE)
+    reduced = _messages(mcap_out)
+    # Same topics, schemas and encodings; reduced is a subset of the source records.
+    assert {m[:3] for m in reduced} == {m[:3] for m in source}
+    assert set(reduced) <= set(source)
+    # The non-tactile topic passes through whole.
+    assert [m for m in reduced if m[0] == "/robot/status"] == [
+        m for m in source if m[0] == "/robot/status"
+    ]
+    tactile_in = [m for m in source if m[0] != "/robot/status"]
+    tactile_out = [m for m in reduced if m[0] != "/robot/status"]
+    assert 0 < len(tactile_out) < len(tactile_in)
+
+    frames = tables["tactile_frames"].to_pylist()
+    assert {f["sensor_model"] for f in frames} == {"digit", "gelsight_mini"}
+    # Header stamps (ROS 2 sec/nanosec) arrive as timestamp_ns, frame indices in order.
+    digit = [f for f in frames if f["sensor_id"] == "DIGIT-D20001"]
+    assert digit[0]["timestamp_ns"] == synthetic.START_NS
+    assert digit[1]["timestamp_ns"] - digit[0]["timestamp_ns"] == round(SECOND / 30)
+    assert [f["frame_index"] for f in digit] == list(range(len(digit)))
+    assert (digit[0]["width"], digit[0]["height"], digit[0]["encoding"]) == (48, 36, "rgb8")
+    gel = [f for f in frames if f["sensor_id"] == "GS-MINI-2412"]
+    assert (gel[0]["width"], gel[0]["height"], gel[0]["encoding"]) == (64, 48, "jpeg")
+    assert gel[0]["finger_id"] == "right"
+
+    events = tables["tactile_events"].to_pylist()
+    for sensor_id, phase in (
+        ("DIGIT-D20001", synthetic.DIGIT_PHASE),
+        ("GS-MINI-2412", synthetic.GELSIGHT_PHASE),
+    ):
+        mine = [e for e in events if e["sensor_id"] == sensor_id]
+        assert [e["event_type"] for e in mine] == ["contact", "slip", "release"], sensor_id
+        contact, slip, release = mine
+        assert _phase_ns(phase.press) <= contact["t_start_ns"] <= _phase_ns(phase.hold)
+        assert _phase_ns(phase.release) <= contact["t_end_ns"] <= _phase_ns(phase.lifted + 0.2)
+        assert _phase_ns(phase.slide) <= slip["t_start_ns"] <= _phase_ns(phase.slide + 0.2)
+        assert (
+            _phase_ns(phase.slide_end - 0.2) <= slip["t_end_ns"] <= _phase_ns(phase.slide_end + 0.1)
+        )
+        assert (
+            contact["t_start_ns"] <= slip["t_start_ns"] <= slip["t_end_ns"] <= contact["t_end_ns"]
+        )
+        assert release["n_frames"] == 0 and release["t_end_ns"] > contact["t_end_ns"]
+        assert all(e["sensor_kind"] == "vision" for e in mine)
+
+    # Every kept tactile frame lies within an event's padded window (any sensor: union).
+    pad = round(0.2 * SECOND)
+    spans = [
+        (e["t_start_ns"] - pad, e["t_end_ns"] + pad) for e in events if e["event_type"] != "release"
+    ]
+    kept = {(f["source_topic"], f["frame_index"]) for f in frames if f["event_id"] is not None}
+    assert kept, "event_id must be set on frames inside events"
+    for message in tactile_out:
+        assert any(lo - SECOND // 25 <= message[3] <= hi + SECOND // 25 for lo, hi in spans)
+
+
+def test_calibration_is_stored_per_sensor_and_reused(caplog: pytest.LogCaptureFixture) -> None:
+    first = _run()
+    cal_first = pq.read_table(
+        next(p for p in first if "calibration" in p.name), partitioning=None
+    ).to_pylist()
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        second = _run()
+    cal_second = pq.read_table(
+        next(p for p in second if "calibration" in p.name), partitioning=None
+    ).to_pylist()
+    assert {c["sensor_id"] for c in cal_first} == {"DIGIT-D20001", "GS-MINI-2412"}
+    assert cal_first == cal_second  # same created_at_ns: loaded, not recomputed
+    assert "Reusing stored tactile calibration for DIGIT-D20001" in caplog.text
+    for row in cal_first:
+        assert pathlib.Path(row["reference_frame_path"]).exists()
+        assert pathlib.Path(row["reference_array_path"]).exists()
+
+    third = _run(recalibrate=True)
+    cal_third = pq.read_table(
+        next(p for p in third if "calibration" in p.name), partitioning=None
+    ).to_pylist()
+    assert all(
+        c3["created_at_ns"] > c1["created_at_ns"]
+        for c1, c3 in zip(cal_first, cal_third, strict=True)
+    )
+
+
+def test_drop_other_topics_and_padding_args() -> None:
+    produced = _run(drop_other_topics=True, pre_seconds=0.0, post_seconds=0.0)
+    mcap_out = next(p for p in produced if p.suffix == ".mcap")
+    unpadded = _messages(mcap_out)  # read now: the next run reuses the artifact path
+    assert {m[0] for m in unpadded} == {"/digit/image_raw", "/gelsight/image/compressed"}
+    padded = _run(drop_other_topics=True, pre_seconds=0.5, post_seconds=0.5)
+    assert len(_messages(next(p for p in padded if p.suffix == ".mcap"))) > len(unpadded)
+
+
+def test_unmapped_log_is_refused() -> None:
+    config_sensors = [{"topic": "/nope", "sensor_model": "digit", "sensor_id": "x"}]
+    with pytest.raises(ValueError, match="No image topic"):
+        _run_with(config_sensors)
+
+
+def _run_with(sensors: list[dict]) -> None:
+    config = {
+        "name": "tactile_reduce",
+        "site": "lab",
+        "asset": "gripper",
+        "path": str(FIXTURE),
+        "allow_failure": False,
+        "cadence": {"topic": "/robot/status", "when": "once_at_end"},
+        "tasks": [
+            {"module": "bagel_mcp.pipeline.tasks.reduce.tactile", "args": {"sensors": sensors}}
+        ],
+    }
+    base.Pipeline.build(config).run_all()
+
+
+def test_detection_is_repeatable(tmp_path: pathlib.Path) -> None:
+    from bagel_mcp.tactile.analyze import analyze
+    from bagel_mcp.tactile.calibration import CalibrationStore
+    from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
+    from bagel_mcp.tactile.images import image_topics
+
+    files = [FIXTURE]
+    sensors = resolve_topics(
+        sorted(image_topics(files)), [SensorMapping.model_validate(s) for s in SENSORS]
+    )
+    runs = [
+        analyze(files, sensors, TactileConfig.load(), CalibrationStore(tmp_path / str(i)))
+        for i in range(2)
+    ]
+    assert runs[0].frames.equals(runs[1].frames)
+    assert runs[0].events.equals(runs[1].events)

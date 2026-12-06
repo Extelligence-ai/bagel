@@ -47,6 +47,7 @@ jobs:
           # ROS
           - service: ros2-kilted
           - service: ros2-jazzy
+          - service: ros2-jazzy-tactile
           - service: ros2-iron
           - service: ros2-humble
           - service: ros1-noetic
@@ -121,7 +122,8 @@ jobs:
         # _default_sample()).
         # ros: the pure-Python bag backend, so the ROS 1/2 bag suites run here too
         # (the service images run them again on the native backend's parity tests).
-        run: uv sync --locked --extra iot --extra automotive --extra upload --extra viz --extra px4 --extra ros
+        # tactile: the tactile suite (headless OpenCV) runs here as well as in its image.
+        run: uv sync --locked --extra iot --extra automotive --extra upload --extra viz --extra px4 --extra ros --extra tactile
       - name: Run host-side tests
         env:
           COVERAGE_FILE: .coverage.host-${{ matrix.python }}
@@ -133,6 +135,7 @@ jobs:
             test/plugin \
             test/pipeline \
             test/sink \
+            test/tactile \
             test/adversarial \
             test/_fixtures \
             test/message/automotive \
