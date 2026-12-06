@@ -107,5 +107,54 @@ hysteresis state machine and dense optical flow.
   `reference_frame_path` null; `tactile_events` and `tactile_calibration` carry
   `sensor_kind` (`vision` | `taxel`). Taxel frames will get their own table
   (`tactile_taxel_frames`); `tactile_frames` stays vision-only.
-- Dataset converters (YCB-Slide, Touch and Go) and the byte-level benchmark, with
-  `slip_thresh` tuned on YCB-Slide.
+- A contact cue that survives marker gels and ambient light (see below).
+- `slip_thresh` tuned against slip ground truth (see below).
+
+## Benchmark findings
+
+Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tactile_reduction.md)
+(script output; 10 YCB-Slide real logs, 12 Touch and Go test trials).
+
+- **Idle fraction per dataset.** YCB-Slide (DIGIT, real): 3.8 % of frames are idle
+  according to the detector. Each log is a short approach followed by about a minute
+  of continuous sliding contact. Touch and Go (GelSight Mini-class gel with markers,
+  handheld outdoors): 80.8 % of frames fall outside the dataset's labelled touch runs,
+  but the detector calls only 1.6 % idle. Touch and Go is the dataset with real
+  approach / contact / release cycles. The current detector can't exploit them.
+- **Why Touch and Go fails.** It is the marker-gel and lighting failure mode below,
+  on real data. After the first touch, idle frames differ from the no-contact
+  reference about as much as touches do: markers sit slightly displaced, and the
+  outdoor light leaking through the gel changes. Contact enters once and rarely
+  leaves. A development exploration on the 4 dev trials (never on the reported test
+  trials) checked how well the contact score separates labelled touch frames from
+  the rest. Across `k_sigma` 4/8/16 and `open_ksize` 5/15/31, the ROC AUC ranged from
+  0.33 to 0.93, and the idle median sat near the touch 10th percentile at every
+  setting, so no threshold separates them. A temporal-difference cue (mean absolute
+  change between consecutive frames) scored AUC 0.90 to 0.94 on the same trials.
+  That would be a design change (a second, motion-based contact cue, or marker
+  tracking), so it is left out here. The defaults were not changed.
+- **Recall/precision on Touch and Go are not evidence of good detection.** Recall
+  counts a labelled touch run as found if any of its frames is in contact; precision
+  counts a detected contact event as correct if it overlaps a labelled run. With
+  contact on for about 98 % of frames, both are high by construction. The labels are
+  material labels on touch runs, not exhaustive per-frame contact annotations.
+- **Long trials are capped.** Some Touch and Go trials run for tens of minutes, one
+  of them 44 GB as raw MCAP. Each trial is measured on at most 6,000 frames
+  (`--max-trial-frames`); the JSON marks the capped ones.
+
+## Open problems (blockers, written up rather than pushed through)
+
+- **Slip threshold.** `slip.slip_thresh` stays at its provisional 0.5 px/frame.
+  Tuning it on YCB-Slide needs slip ground truth. The sensor poses that would give
+  sliding speed live in pickled `.npy` files, which the converter deliberately does
+  not load because unpickling runs code. They also need time-sync and object-mesh
+  geometry to turn into contact or slip labels, which is beyond the weekend timebox.
+  In the one real log inspected during development (`004_sugar_box/dataset_0`),
+  sampled contact-frame flow was 0.01 to 0.17 px/frame. So the default flags little
+  slip on slow handheld sliding. Options: accept loading the dataset's pickles (it is
+  a known academic source), or hand-label a few clips, clearly marked as such.
+- **Contact labels for YCB-Slide.** The real logs have none. The simulated logs ship
+  per-frame contact masks, but in `004_sugar_box` sim every frame is in contact
+  (0 % empty masks), so they cannot measure idle detection.
+- **Marker gels / ambient light.** See above. That is the change needed before the
+  edge-reduce numbers mean anything on in-the-wild GelSight data.
