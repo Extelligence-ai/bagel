@@ -10,7 +10,7 @@ cv2 = pytest.importorskip("cv2")
 
 from mcap.reader import make_reader  # noqa: E402
 
-from bagel_mcp.tactile.images import iter_frames  # noqa: E402
+from bagel_mcp.tactile.logs import McapLog  # noqa: E402
 
 EXAMPLES = pathlib.Path("examples/tactile")
 pytestmark = pytest.mark.skipif(not EXAMPLES.exists(), reason="examples/ is repo-only")
@@ -39,7 +39,7 @@ def test_ycb_slide_converter(tmp_path: pathlib.Path) -> None:
         cv2.imwrite(str(frames / f"frame_{i:07d}.jpg"), rng.integers(0, 255, (32, 24, 3), np.uint8))
     out = tmp_path / "ycb.mcap"
     assert ycb.convert(tmp_path / "dataset_0", out, sim=False, start_ns=1_000) == 4
-    decoded = list(iter_frames([out], [ycb.TOPIC]))
+    decoded = list(McapLog([out]).iter_frames([ycb.TOPIC]))
     assert [f.timestamp_ns for f in decoded] == [1_000 + round(i * 1e9 / 30) for i in range(4)]
     assert (decoded[0].width, decoded[0].height, decoded[0].encoding) == (24, 32, "rgb8")
     assert _uncompressed(out)
@@ -59,7 +59,9 @@ def test_touch_and_go_converter(tmp_path: pathlib.Path) -> None:
     np.save(trial / "time2.npy", stamps)
     out = tmp_path / "tag.mcap"
     assert tag.convert(trial, out) == 5  # min(frames in the two videos)
-    decoded = list(iter_frames([out], [tag.TOPIC]))
+    capped = tmp_path / "capped.mcap"
+    assert tag.convert(trial, capped, max_frames=3) == 3
+    decoded = list(McapLog([out]).iter_frames([tag.TOPIC]))
     assert [f.timestamp_ns for f in decoded] == [round(s * 1e9) for s in stamps[:5]]
     assert (decoded[0].width, decoded[0].height) == (64, 48)
     assert _uncompressed(out)
