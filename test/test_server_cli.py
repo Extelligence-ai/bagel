@@ -51,3 +51,72 @@ def test_star_hint_shows_on_first_start_only(
         server.main([])
         server.main([])
     assert [r.getMessage() for r in caplog.records].count(server.STAR_HINT) == 1
+
+
+@pytest.mark.parametrize("action", ["maybe_enroll_on_first_boot", "start", "stop"])
+def test_fleet_lifecycle_failure_does_not_stop_stdio(
+    run_server: dict, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from bagel_mcp.sink.publish import identity
+    from bagel_mcp.sink.publish.delivery import service
+
+    def fail() -> None:
+        raise RuntimeError("transient fleet failure")
+
+    monkeypatch.setattr(
+        identity if action == "maybe_enroll_on_first_boot" else service, action, fail
+    )
+    server.main(["--transport", "stdio"])
+    assert run_server["transport"] == "stdio"
+
+
+def test_missing_fleet_extra_keeps_stdio_available(
+    run_server: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.sink import publish
+
+    def unavailable() -> None:
+        raise publish.FleetNotInstalledError("missing optional dependencies")
+
+    monkeypatch.setattr(publish, "require_fleet", unavailable)
+    server.main(["--transport", "stdio"])
+    assert run_server["transport"] == "stdio"
+
+
+def test_disabled_fleet_never_loads_optional_lifecycle(
+    run_server: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.sink import publish
+
+    monkeypatch.setattr(settings, "FLEET_ENABLED", False)
+    monkeypatch.setattr(
+        publish, "require_fleet", lambda: pytest.fail("fleet gate called while disabled")
+    )
+    server.main(["--transport", "stdio"])
+    assert run_server["transport"] == "stdio"
+
+
+def test_base_server_import_without_fleet_dependencies() -> None:
+    import subprocess
+    import sys
+
+    result = subprocess.run(  # noqa: S603 -- fixed interpreter and inline import probe
+        [
+            sys.executable,
+            "-c",
+            """
+import sys, importlib.abc
+class MissingFleet(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in ('paho', 'cryptography'):
+            raise ModuleNotFoundError(fullname)
+sys.meta_path.insert(0, MissingFleet())
+import bagel_mcp.server
+assert 'bagel_mcp.sink.publish.delivery.service' not in sys.modules
+""",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

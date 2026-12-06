@@ -35,10 +35,6 @@ from bagel_mcp.pipeline.decide import calibrate
 from bagel_mcp.pipeline.tasks.waffle import snap as waffle_snap
 from bagel_mcp.settings import settings
 from bagel_mcp.sink import startup
-from bagel_mcp.sink.publish import control as fleet_control
-from bagel_mcp.sink.publish import identity as fleet_identity
-from bagel_mcp.sink.publish import pairing_ui
-from bagel_mcp.sink.publish.delivery import service as fleet_delivery
 from bagel_mcp.source.context import SourceContext
 
 server = mcp_compat.create_server(
@@ -1679,6 +1675,11 @@ def enroll_fleet_identity(token: str, enroll_url: str) -> dict[str, Any]:
             >>> enroll_fleet_identity("abc123", "https://fleet.example.com")
 
     """
+    from bagel_mcp.sink.publish import require_fleet
+
+    require_fleet()
+    from bagel_mcp.sink.publish import control as fleet_control
+
     return fleet_control.enroll_identity(token, enroll_url)
 
 
@@ -1770,6 +1771,11 @@ def stream_live_topics(
             ...     "fields": ["orientation.w"], "rate_hz": 10}])
 
     """
+    from bagel_mcp.sink.publish import require_fleet
+
+    require_fleet()
+    from bagel_mcp.sink.publish import control as fleet_control
+
     return fleet_control.stream_topics(channels, events)
 
 
@@ -1831,6 +1837,11 @@ def stop_live_streams(
             >>> stop_live_streams(channels=["imu.orientation.w"])
 
     """
+    from bagel_mcp.sink.publish import require_fleet
+
+    require_fleet()
+    from bagel_mcp.sink.publish import control as fleet_control
+
     return fleet_control.stop_streams(channels, events)
 
 
@@ -1875,6 +1886,11 @@ def pause_fleet_streaming(discard: bool = False) -> dict[str, Any]:
             >>> pause_fleet_streaming(discard=True)
 
     """
+    from bagel_mcp.sink.publish import require_fleet
+
+    require_fleet()
+    from bagel_mcp.sink.publish import control as fleet_control
+
     return fleet_control.pause_streaming(discard=discard)
 
 
@@ -1910,6 +1926,11 @@ def resume_fleet_streaming() -> dict[str, Any]:
             >>> resume_fleet_streaming()
 
     """
+    from bagel_mcp.sink.publish import require_fleet
+
+    require_fleet()
+    from bagel_mcp.sink.publish import control as fleet_control
+
     return fleet_control.resume_streaming()
 
 
@@ -1955,6 +1976,11 @@ def describe_stream_status() -> dict[str, Any]:
             >>> describe_stream_status()
 
     """
+    from bagel_mcp.sink.publish import require_fleet
+
+    require_fleet()
+    from bagel_mcp.sink.publish import control as fleet_control
+
     return fleet_control.fleet_status()
 
 
@@ -1995,6 +2021,11 @@ def unenroll_fleet_identity() -> dict[str, Any]:
             >>> unenroll_fleet_identity()
 
     """
+    from bagel_mcp.sink.publish import require_fleet
+
+    require_fleet()
+    from bagel_mcp.sink.publish import control as fleet_control
+
     return fleet_control.unenroll_identity()
 
 
@@ -2017,8 +2048,25 @@ def star_hint_once() -> None:
         pass  # read-only cache: the hint repeats, which is harmless
 
 
-# Opt-in (FLEET_PAIRING_UI_ENABLED): /fleet/connect browser pairing routes.
-pairing_ui.register(server)
+def _optional_fleet_action(module: str, action: str, *args: object) -> None:
+    """Isolate optional fleet startup/teardown from recorded-data MCP use."""
+    if not settings.FLEET_ENABLED:
+        return
+    try:
+        from importlib import import_module
+
+        from bagel_mcp.sink.publish import require_fleet
+
+        require_fleet()
+        getattr(import_module("bagel_mcp.sink.publish." + module), action)(*args)
+    except Exception:
+        # Do not log exception bodies: enrollment failures can contain credentials.
+        logging.warning("Optional fleet %s.%s unavailable; MCP remains available.", module, action)
+
+
+# Opt-in routes are isolated from base-package imports and malformed local state.
+if settings.FLEET_PAIRING_UI_ENABLED:
+    _optional_fleet_action("pairing_ui", "register", server)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -2046,7 +2094,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # No-op unless FLEET_ENROLL_TOKEN/_URL are set and unenrolled; before the
     # startup.start gate so its manifest's `streams:` wiring finds the identity.
-    fleet_identity.maybe_enroll_on_first_boot()
+    _optional_fleet_action("identity", "maybe_enroll_on_first_boot")
     if settings.STARTUP_PIPELINES_FILE and pathlib.Path(settings.STARTUP_PIPELINES_FILE).exists():
         # Standing pipelines: re-establish subscriptions (and their attached pipelines)
         # on boot, so they survive container restarts.
@@ -2063,11 +2111,11 @@ def main(argv: list[str] | None = None) -> None:
         artifacts.directory_size_bytes(settings.ARTIFACT_DIRECTORY),
     )
     star_hint_once()
-    fleet_delivery.start()
+    _optional_fleet_action("delivery.service", "start")
     try:
         mcp_compat.run_server(server, transport=args.transport, host=args.host, port=args.port)
     finally:
-        fleet_delivery.stop()
+        _optional_fleet_action("delivery.service", "stop")
 
 
 if __name__ == "__main__":
