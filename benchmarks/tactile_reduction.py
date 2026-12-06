@@ -85,6 +85,11 @@ TAG_DATASET_FOLDER = "1rGvPowrIsnZYqCrTt0EIwpOgmJRL0IC_"  # its "dataset" subfol
 TAG_LABEL_FILE = "1YMK2HfyVzl9ptc5t-A7l2PP-fLhB47kp"  # label.txt
 
 ENCODING_NOTE = "sensor_msgs/Image rgb8 (raw pixels), ROS 2 CDR"
+SOURCE_NOTE = (
+    "decoded from the datasets' lossy files (Touch and Go: H.264 gelsight.mp4; YCB-Slide: "
+    "JPEG frames), not raw sensor output. Raw/zstd sizes are of the decoded pixels, and "
+    "re-encoding content that was already H.264 flatters the H.264 baseline."
+)
 H264_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"]
 
 
@@ -313,6 +318,12 @@ def measure(  # noqa: PLR0913
     result = analyze(log, sensors, TactileConfig.load(), store, recalibrate=True)
     raw_out = _mcap_bytes(log.records(sensors, result), CompressionType.NONE)
     elapsed = time.perf_counter() - started
+    calibration = store.load(dataset)
+    window = (
+        (calibration.window_start_index, calibration.n_reference_frames)
+        if calibration is not None and calibration.window_start_index is not None
+        else None
+    )
 
     raw_in = _mcap_bytes(mcap_raw.iter_raw_messages(files), CompressionType.NONE)
     zstd_in = _mcap_bytes(mcap_raw.iter_raw_messages(files), CompressionType.ZSTD)
@@ -348,6 +359,10 @@ def measure(  # noqa: PLR0913
         h264_out=h264_out,
         analysis_seconds=round(elapsed, 3),
     )
+    if window is not None:
+        log.extra["calibration_window"] = {"start_frame": window[0], "frames": window[1]}
+    first_contact = next((i for i, f in enumerate(frames) if f["contact_state"]), None)
+    log.extra["first_contact_frame"] = first_contact
     if label_runs is not None:
         # Only runs that start inside the measured frames count (long trials are capped).
         label_runs = [(a, min(b, len(frames) - 1)) for a, b in label_runs if a < len(frames)]
@@ -360,6 +375,14 @@ def measure(  # noqa: PLR0913
         log.label_frames = int(in_label.sum())
         log.labelled_events = len(label_runs)
         log.labelled_events_detected = sum(any(state[start : end + 1]) for start, end in label_runs)
+        if window is not None:
+            # Diagnostic for a touched reference: how many reference frames are labelled
+            # touch frames (labels are not exhaustive, so 0 does not prove idle).
+            start, count = window
+            log.extra["calibration_window"]["labelled_touch_frames"] = int(
+                in_label[start : start + count].sum()
+            )
+        log.extra["first_labelled_frame"] = label_runs[0][0] if label_runs else None
         index_of = {f["timestamp_ns"]: i for i, f in enumerate(frames)}
         log.detected_events_matching_labels = sum(
             bool(in_label[index_of[e["t_start_ns"]] : index_of[e["t_end_ns"]] + 1].any())
@@ -427,6 +450,19 @@ def summarize(logs: list[LogResult]) -> list[dict]:
                 else None
             )
             row["labelled_events"] = n_label
+            # Recall/precision are degenerate when contact is on for most frames: a few
+            # long events then "match" every labelled touch.
+            idle_labels = row["idle_fraction_labels"]
+            reasons = []
+            if n_label and n_det / n_label < 1:
+                reasons.append(f"{n_det} detected contact events for {n_label} labelled touches")
+            if idle_labels and row["idle_fraction_detector"] < 0.5 * idle_labels:
+                reasons.append(
+                    f"detector idle {row['idle_fraction_detector']:.1%} vs label idle "
+                    f"{idle_labels:.1%}"
+                )
+            row["recall_precision_degenerate"] = bool(reasons)
+            row["recall_precision_degenerate_reasons"] = reasons
         rows.append(row)
     return rows
 
@@ -460,7 +496,13 @@ def environment() -> dict:
     ).stdout.splitlines()
     return {
         "bagel_commit": git("rev-parse", "HEAD"),
-        "bagel_tree_dirty": bool(git("status", "--porcelain", "--", "bagel_mcp", "benchmarks")),
+        "bagel_tree_dirty": bool(
+            git("status", "--porcelain", "--", "bagel_mcp", "benchmarks", "examples")
+        ),
+        "tree_bagel_mcp": git("rev-parse", "HEAD:bagel_mcp"),
+        "tree_benchmarks": git("rev-parse", "HEAD:benchmarks"),
+        "tree_examples": git("rev-parse", "HEAD:examples"),
+        "source_pixels": SOURCE_NOTE,
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "cpu": _cpu(),
         "platform": platform.platform(),
@@ -488,7 +530,10 @@ def markdown(rows: list[dict], env: dict, datasets: dict) -> str:
         + (" (with uncommitted changes)" if env["bagel_tree_dirty"] else "")
         + f", {env['generated_at']}, CPU: {env['cpu']}, OpenCV {env['opencv']}"
         f" ({env['opencv_threads']} thread).",
+        f"Code trees: bagel_mcp `{env['tree_bagel_mcp']}`, benchmarks `{env['tree_benchmarks']}`, "
+        f"examples `{env['tree_examples']}` (git tree hashes; they survive a squash merge).",
         f"Input encoding: {env['encoding']}. H.264: `{env['h264']}`. zstd: {env['zstd']}.",
+        f"Source pixels: {SOURCE_NOTE}",
         "",
         "| Dataset | Sensor | Split | Logs | Frames | Idle (detector) | Idle (labels) "
         "| Frame red. | Raw MCAP in → out | Raw red. | zstd MCAP in → out | zstd red. "
@@ -497,7 +542,16 @@ def markdown(rows: list[dict], env: dict, datasets: dict) -> str:
         "| --- | ---: | ---: | ---: | ---: |",
     ]
     pct = lambda v: "n/a" if v is None else f"{100 * v:.1f} %"  # noqa: E731
+    degenerate: list[str] = []
     for r in rows:
+        mark = ""
+        if r.get("recall_precision_degenerate"):
+            mark = " ⚠"
+            why = "; ".join(r["recall_precision_degenerate_reasons"])
+            degenerate.append(
+                f"⚠ {r['dataset']} ({r['split']}): recall/precision are degenerate, not "
+                f"evidence of good detection: {why}."
+            )
         lines.append(
             f"| {r['dataset']} | {r['sensor_model']} | {r['split']} | {r['logs']} "
             f"| {r['frames_total']:,} | {pct(r['idle_fraction_detector'])} "
@@ -506,11 +560,26 @@ def markdown(rows: list[dict], env: dict, datasets: dict) -> str:
             f"| {_mb(r['zstd_bytes_in'])} → {_mb(r['zstd_bytes_out'])} "
             f"| {pct(r['zstd_reduction'])} "
             f"| {_mb(r['h264_bytes_full'])} → {_mb(r['h264_bytes_kept'])} "
-            f"| {pct(r['h264_reduction'])} | {pct(r.get('contact_event_recall'))} "
-            f"| {pct(r.get('contact_event_precision'))} | {r['throughput_fps']} |"
+            f"| {pct(r['h264_reduction'])} | {pct(r.get('contact_event_recall'))}{mark} "
+            f"| {pct(r.get('contact_event_precision'))}{mark} | {r['throughput_fps']} |"
         )
+    if degenerate:
+        lines += ["", *degenerate]
     lines += ["", "Datasets:", ""]
-    lines += [f"- **{n}**: {json.dumps(meta, sort_keys=True)}" for n, meta in datasets.items()]
+    for name, meta in datasets.items():
+        shown = {k: v for k, v in meta.items() if k != "file_sha256"}
+        if "file_sha256" in meta:
+            fingerprint = hashlib.sha256(
+                json.dumps(meta["file_sha256"], sort_keys=True).encode()
+            ).hexdigest()
+            shown["files_fingerprint_sha256"] = fingerprint
+            shown["files_hashed"] = len(meta["file_sha256"])
+        lines.append(f"- **{name}**: {json.dumps(shown, sort_keys=True)}")
+    lines.append("")
+    lines.append(
+        "Per-file sha256 of every downloaded input is in the JSON (`datasets.*.file_sha256`); "
+        "the fingerprint is the sha256 of that map."
+    )
     lines += [
         "",
         "Definitions: idle (detector) = frames never in contact_state; idle (labels) = "
@@ -563,6 +632,11 @@ def main() -> None:
                 "drive_file_ids": {o: YCB_REAL_FILES[o] for o in objects},
                 "logs": [f"{d.parent.name}/{d.name}" for d in dirs],
                 "timestamps": "synthesized at the documented 30 Hz",
+                "file_sha256": {
+                    f"{o}.zip": _sha256(args.data_dir / "ycb_slide" / "real" / f"{o}.zip")
+                    for o in objects
+                    if (args.data_dir / "ycb_slide" / "real" / f"{o}.zip").exists()
+                },
             }
             for d in dirs:
                 mcap_file = work / "log.mcap"
@@ -584,6 +658,13 @@ def main() -> None:
                 "label_txt_sha256": _sha256(labels),
                 "trials": {t.name: ("dev" if i % 4 == 0 else "test") for i, t in enumerate(trials)},
                 "max_trial_frames": args.max_trial_frames,
+                "sensor": "GelSight with printed markers (run with the gelsight_mini defaults)",
+                "file_sha256": {
+                    f"{t.name}/{f}": _sha256(t / f)
+                    for t in trials
+                    for f in ("gelsight.mp4", "time2.npy", "video.mp4")
+                    if (t / f).exists()
+                },
             }
             for i, trial in enumerate(trials):
                 split = "dev" if i % 4 == 0 else "test"
