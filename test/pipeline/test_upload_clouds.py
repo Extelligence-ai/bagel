@@ -141,5 +141,6 @@ def test_registry_discovers_all_upload_tasks() -> None:
         "bagel_mcp.pipeline.tasks.upload.s3",
         "bagel_mcp.pipeline.tasks.upload.gcs",
         "bagel_mcp.pipeline.tasks.upload.azure",
+        "bagel_mcp.pipeline.tasks.upload.fleet",
     }
     assert all(entry["kind"] == "task" for entry in modules.values())

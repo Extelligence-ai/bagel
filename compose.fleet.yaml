@@ -1,0 +1,134 @@
+# Opt-in persistent fleet state. See doc/runbooks/fleet_state_storage.md.
+services:
+  ros2-kilted:
+    volumes:
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
+  ros2-jazzy:
+    volumes:
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
+  ros2-jazzy-jev:
+    volumes:
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
+  ros2-iron:
+    volumes:
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
+  ros2-humble:
+    volumes:
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
+  iot:
+    volumes:
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false

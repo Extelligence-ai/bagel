@@ -78,6 +78,80 @@ def test_every_mcp_publishing_service_passes_mcp_server_port_env() -> None:
     )
 
 
+def test_every_fleet_enabled_service_forwards_enrollment_settings() -> None:
+    """Every service that gets FLEET_ENABLED must also get the enrollment settings.
+
+    Codex review (round 2): compose.yaml forwarded FLEET_ENABLED but not
+    FLEET_ENROLL_TOKEN/FLEET_ENROLL_URL, so `maybe_enroll_on_first_boot()`
+    silently no-ops even when an operator exports both on the host --
+    production mqtts:// startup fails with no obvious cause. Also requires
+    FLEET_DEV_INSECURE passthrough, matching FLEET_ENABLED's own
+    ``${VAR:-default}`` style.
+
+    FLEET_IDENTITY_DIRECTORY is deliberately excluded (Codex round 3): the
+    volume mount already fixes the container-side path, and forwarding a
+    host-set override would let the container write identity material
+    off-volume where it's lost on recreation. See
+    test_fleet_identity_directory_is_not_forwarded below.
+    """
+    required = {
+        "FLEET_ENROLL_TOKEN": "${FLEET_ENROLL_TOKEN:-}",
+        "FLEET_ENROLL_URL": "${FLEET_ENROLL_URL:-}",
+        "FLEET_DEV_INSECURE": "${FLEET_DEV_INSECURE:-false}",
+    }
+    offenders = []
+    for name, service in _services().items():
+        env = service.get("environment", {}) or {}
+        if "FLEET_ENABLED" not in env:
+            continue
+        for key, expected in required.items():
+            if str(env.get(key, "")) != expected:
+                offenders.append(f"{name}: {key}")
+    assert not offenders, f"FLEET_ENABLED services missing enrollment passthrough: {offenders}"
+
+
+def test_fleet_identity_directory_is_not_forwarded() -> None:
+    """FLEET_IDENTITY_DIRECTORY must never be forwarded into the container.
+
+    Codex review (round 3): forwarding this var let an operator override the
+    in-container identity path independently of the bind mount below,
+    silently steering enrollment writes off the persisted volume where a
+    container recreation would lose them. The bind mount is the only thing
+    that defines the container-side identity path now.
+    """
+    offenders = []
+    for name, service in _services().items():
+        env = service.get("environment", {}) or {}
+        if "FLEET_ENABLED" not in env:
+            continue
+        if "FLEET_IDENTITY_DIRECTORY" in env:
+            offenders.append(name)
+    assert not offenders, f"must not forward FLEET_IDENTITY_DIRECTORY: {offenders}"
+
+
+def test_every_fleet_enabled_service_persists_identity_directory() -> None:
+    """The identity directory must be mounted from the host, not left in the container layer.
+
+    Codex review (round 2): with the documented `docker compose run`
+    workflow, an unmounted identity directory lives only in the one-off
+    container's writable layer and is lost on exit; because
+    FLEET_ENROLL_TOKEN is single-use, a later run can't re-enroll to replace
+    it. The bind mount's container-side path (/home/ubuntu/.bagel/identity)
+    is now the sole definition of where identity material lives -- see
+    test_fleet_identity_directory_is_not_forwarded (Codex round 3).
+    """
+    expected = "${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity"
+    offenders = []
+    for name, service in _services().items():
+        env = service.get("environment", {}) or {}
+        if "FLEET_ENABLED" not in env:
+            continue
+        volumes = [str(v) for v in service.get("volumes", [])]
+        if expected not in volumes:
+            offenders.append(name)
+    assert not offenders, f"FLEET_ENABLED services missing a persistent identity mount: {offenders}"
+
+
 def test_no_dockerfile_copies_env_file() -> None:
     """Published images must never bake in the local .env (see SECURITY.md).
 
@@ -91,3 +165,43 @@ def test_no_dockerfile_copies_env_file() -> None:
             if COPY_ENV_PATTERN.match(line):
                 offenders.append(f"{dockerfile}:{lineno}: {line.strip()}")
     assert not offenders, f"Dockerfile(s) copy .env into the image: {offenders}"
+
+
+def test_fleet_settings_only_on_services_whose_image_installs_the_fleet_extra() -> None:
+    """PR #326 review: services built without a BAGEL_FLEET build arg never
+    install the fleet extra, so compose must not switch fleet on, forward
+    enrollment settings, or bind-mount (and on Linux, root-create) the
+    identity directory for them."""
+    offenders = []
+    for name, service in _services().items():
+        build = service.get("build")
+        args = (build.get("args") or {}) if isinstance(build, dict) else {}
+        if "BAGEL_FLEET" in args:
+            continue
+        env = service.get("environment", {}) or {}
+        fleet_env = sorted(key for key in env if key.startswith("FLEET_"))
+        identity_mounts = [v for v in service.get("volumes", []) if ".bagel/identity" in str(v)]
+        if fleet_env or identity_mounts:
+            offenders.append(f"{name}: {fleet_env} {identity_mounts}")
+    assert not offenders, f"fleet settings on images without the fleet extra: {offenders}"
+
+
+def test_fleet_state_is_explicitly_opt_in() -> None:
+    overlay = yaml.safe_load(pathlib.Path("compose.fleet.yaml").read_text())["services"]
+    targets = {
+        "/home/ubuntu/.cache/bagel/publish",
+        "/home/ubuntu/.cache/bagel/publish-artifacts",
+        "/home/ubuntu/.bagel/delivery",
+        "/home/ubuntu/.bagel/capture-ownership",
+    }
+    assert "ros2-kilted" in overlay
+    for name, service in _services().items():
+        mounts = service.get("volumes", [])
+        defaults = {m["target"] if isinstance(m, dict) else str(m).split(":", 1)[1] for m in mounts}
+        assert not targets & defaults
+        if any(str(m).endswith(":/home/ubuntu/.bagel/identity") for m in mounts):
+            opted_in = overlay[name]["volumes"]
+            assert {m["target"] for m in opted_in} == targets
+            assert all(
+                m["type"] == "bind" and m["bind"]["create_host_path"] is False for m in opted_in
+            )
