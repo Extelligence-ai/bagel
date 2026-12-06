@@ -51,6 +51,40 @@ def request(
     }
 
 
+@pytest.fixture(autouse=True)
+def every_file_owned(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests are about answering, not ownership: treat every file as this enrolment's.
+
+    Tests that use the `owners` fixture exercise the real capture-stamp check.
+    """
+    if "owners" not in request.fixturenames:
+        monkeypatch.setattr(
+            edge_query,
+            "owned_by_current_enrolment",
+            lambda files, cancel=None, identity=None: (
+                {p: edge_query._version(p) for p in files},
+                False,
+            ),
+        )
+
+
+@pytest.fixture
+def owners(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Real capture-ownership metadata, with the current enrolment switchable by tests."""
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish import capture_metadata
+
+    monkeypatch.setattr(settings, "FLEET_DELIVERY_DIRECTORY", str(tmp_path / "state" / "delivery"))
+    monkeypatch.setattr(settings, "ARTIFACT_DIRECTORY", str(tmp_path / "state" / "artifacts"))
+    tenants = {
+        name: {"tenant_id": name, "robot_id": "robot-1", "installation_id": f"install-{name}"}
+        for name in ("tenant-a", "tenant-b")
+    }
+    state: dict = {"current": tenants["tenant-a"], **tenants}
+    monkeypatch.setattr(capture_metadata, "current_owner", lambda: state["current"])
+    return state
+
+
 @pytest.fixture
 def robot(tmp_path: Path) -> tuple[Path, Path]:
     """A delivery directory with two Parquet captures and a sources file with queries."""
@@ -498,3 +532,147 @@ def test_no_budget_left_means_no_evaluation(robot: tuple[Path, Path]) -> None:
     root, sources = robot
     body = edge_query.evaluate_bounded(request(), root, edge_query.load_queries(sources), budget=0)
     assert body["status"] == "error" and body["errors"] == ["evaluation timed out"]
+
+
+def _stamp_all(root: Path, owner: dict | None) -> None:
+    from bagel_mcp.sink.publish import capture_metadata
+
+    for path in root.glob("releases/**/*.parquet"):
+        capture_metadata.stamp(path, owner)
+
+
+def test_re_enrolment_never_answers_from_the_previous_tenants_recordings(
+    robot: tuple[Path, Path], owners: dict
+) -> None:
+    root, sources = robot
+    queries = edge_query.load_queries(sources)
+    _stamp_all(root, owners["tenant-a"])
+    assert edge_query.evaluate(request(), root, queries)["count"] == 4
+    owners["current"] = owners["tenant-b"]  # re-enrolled: tenant A's parquet is retained
+    assert edge_query.evaluate(request(), root, queries)["status"] == "no_data"
+    new = root / "releases" / "rev9" / "artifacts" / "pick-9.parquet"
+    _write(new, f"({T0 + 900}, 'blueberry', true)", "timestamp, fruit, success")
+    from bagel_mcp.sink.publish import capture_metadata
+
+    capture_metadata.stamp(new, owners["tenant-b"])
+    body = edge_query.evaluate(request(aggregation="windows"), root, queries)
+    assert body["count"] == 1 and body["coverage"]["recordings"] == 1
+    assert [w["source"] for w in body["windows"]] == ["releases/rev9/artifacts/pick-9.parquet"]
+
+
+def test_unstamped_rewritten_or_unenrolled_recordings_are_not_answered(
+    robot: tuple[Path, Path], owners: dict
+) -> None:
+    root, sources = robot
+    queries = edge_query.load_queries(sources)
+    assert edge_query.evaluate(request(), root, queries)["status"] == "no_data"  # unstamped
+    _stamp_all(root, owners["tenant-a"])
+    rewritten = root / "releases" / "rev1" / "artifacts" / "pick-1.parquet"
+    _write(rewritten, f"({T0 + 100}, 'blueberry', true)", "timestamp, fruit, success")
+    assert edge_query.evaluate(request(), root, queries)["count"] == 2  # only rev0 still stamped
+    owners["current"] = None
+    assert edge_query.evaluate(request(), root, queries)["status"] == "no_data"
+
+
+def test_window_starting_before_the_first_recording_is_not_complete(
+    robot: tuple[Path, Path],
+) -> None:
+    root, sources = robot
+    queries = edge_query.load_queries(sources)
+    early = edge_query.evaluate(request(since=_iso(T0 - 3600), until=_iso(T0 + 50)), root, queries)
+    assert early["status"] == "answered" and early["coverage"]["complete"] is False
+    covered = edge_query.evaluate(request(since=_iso(T0), until=_iso(T0 + 50)), root, queries)
+    assert covered["coverage"]["complete"] is True
+
+
+def test_mixed_parquet_and_csv_files_are_refused_not_read_as_csv(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "rec" / "a.parquet", f"({T0}, 'blueberry', true)", "timestamp, fruit, success"
+    )
+    (tmp_path / "rec" / "b.csv").write_text(f"timestamp,fruit,success\n{T0 + 1},blueberry,true\n")
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*"}}
+    body = edge_query.evaluate(request("b"), tmp_path, queries)
+    assert body["status"] == "error" and body["count"] is None
+    assert "Parquet and CSV" in body["errors"][0]
+    csv_only = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.csv"}}
+    assert edge_query.evaluate(request("b"), tmp_path, csv_only)["count"] == 1
+
+
+def test_unattributed_recordings_make_coverage_incomplete(
+    robot: tuple[Path, Path], owners: dict
+) -> None:
+    root, sources = robot
+    queries = edge_query.load_queries(sources)
+    from bagel_mcp.sink.publish import capture_metadata
+
+    capture_metadata.stamp(root / "releases" / "rev0" / "artifacts" / "pick-0.parquet", None)
+    capture_metadata.stamp(
+        root / "releases" / "rev1" / "artifacts" / "pick-1.parquet", owners["tenant-a"]
+    )
+    window = request(since=_iso(T0 + 100), until=_iso(T0 + 101))
+    assert edge_query.evaluate(window, root, queries)["coverage"]["complete"] is False
+    capture_metadata.stamp(  # a validly foreign file is skipped without doubting coverage
+        root / "releases" / "rev0" / "artifacts" / "pick-0.parquet", owners["tenant-b"]
+    )
+    assert edge_query.evaluate(window, root, queries)["coverage"]["complete"] is True
+
+
+def test_answers_are_scoped_to_the_channels_identity_not_settings(
+    robot: tuple[Path, Path], owners: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    from bagel_mcp.sink.publish import identity as fleet_identity
+
+    root, sources = robot
+    _stamp_all(root, owners["tenant-a"])
+    owners["current"] = owners["tenant-b"]  # settings say B; the channel authenticates as A
+    enrolled = {
+        tmp_path / "id-a": SimpleNamespace(
+            tenant="tenant-a", robot_id="robot-1", installation_id="install-tenant-a"
+        )
+    }
+    monkeypatch.setattr(fleet_identity, "load_identity", lambda d: enrolled[Path(d)])
+    gateway = Gateway([request()])
+    gateway.identity = tmp_path / "id-a" / "identity.yaml"
+    loop = edge_query.QueryLoop(gateway, root, sources)
+    assert loop.poll_once() == 1 and gateway.answers[0]["count"] == 4
+
+
+def test_a_file_replaced_during_evaluation_is_not_answered(
+    robot: tuple[Path, Path], owners: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, sources = robot
+    _stamp_all(root, owners["tenant-a"])
+    real = edge_query._count_scan
+
+    def swap(*args: object) -> dict:
+        body = real(*args)
+        _write(  # replaced between the ownership check and the end of the scan
+            root / "releases" / "rev1" / "artifacts" / "pick-1.parquet",
+            f"({T0 + 100}, 'blueberry', true)",
+            "timestamp, fruit, success",
+        )
+        return body
+
+    monkeypatch.setattr(edge_query, "_count_scan", swap)
+    body = edge_query.evaluate(request(), root, edge_query.load_queries(sources))
+    assert body["status"] == "error" and body["count"] is None
+    assert "changed during evaluation" in body["errors"][0]
+
+
+def test_format_check_applies_to_the_files_actually_scanned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "rec").mkdir()
+    (tmp_path / "rec" / "a-old.csv").write_text(f"timestamp,fruit,success\n{T0},blueberry,true\n")
+    _write(
+        tmp_path / "rec" / "b.parquet",
+        f"({T0 + 1}, 'blueberry', true)",
+        "timestamp, fruit, success",
+    )
+    monkeypatch.setattr(edge_query, "MAX_FILES", 1)
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*"}}
+    body = edge_query.evaluate(request("b"), tmp_path, queries)
+    assert body["status"] == "answered" and body["count"] == 1
+    assert body["coverage"]["complete"] is False

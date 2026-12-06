@@ -182,7 +182,11 @@ def _iso(epoch: float | None) -> str | None:
 
 
 def evaluate(  # noqa: PLR0911 -- one return per honest answer status
-    request: Json, root: Path | str, queries: Json, cancel: threading.Event | None = None
+    request: Json,
+    root: Path | str,
+    queries: Json,
+    cancel: threading.Event | None = None,
+    identity: Path | None = None,
 ) -> Json:
     """Answer one validated request from local recordings. Never raises."""
     try:
@@ -205,20 +209,127 @@ def evaluate(  # noqa: PLR0911 -- one return per honest answer status
             )
         since, until = _parse(window.get("since")), _parse(window.get("until"))
         root = Path(root).resolve()
-        files = sorted(
-            p for p in root.glob(entry["files"]) if p.is_file() and p.resolve().is_relative_to(root)
+        owned, unattributed = owned_by_current_enrolment(
+            sorted(
+                p
+                for p in root.glob(entry["files"])
+                if p.is_file() and p.resolve().is_relative_to(root)
+            ),
+            cancel,
+            identity,
         )
         _check(cancel)
-        if not files:
+        if not owned:
             return _answer(request, "no_data")
-        complete = len(files) <= MAX_FILES
+        files = list(owned)
+        complete = len(files) <= MAX_FILES and not unattributed
         files = files[-MAX_FILES:]
-        return _count(request, query, entry, files, root, since, until, complete, cancel)
+        if len({p.suffix == ".parquet" for p in files}) > 1:
+            return _answer(
+                request,
+                "error",
+                errors=["files matches both Parquet and CSV recordings; use one format per query"],
+            )
+        body = _count(request, query, entry, files, root, since, until, complete, cancel)
+        # DuckDB reopens files by path: a file replaced after the ownership check
+        # could have been read without a valid stamp, so never post such an answer.
+        if not _unchanged(owned, files):
+            return _answer(
+                request, "error", errors=["recordings changed during evaluation; ask again"]
+            )
+        return body
     except Cancelled:
         return _answer(request, "error", errors=["evaluation timed out"])
     except Exception as exc:
         log.warning("Edge query evaluation failed: %s", type(exc).__name__)
         return _answer(request, "error", errors=[f"evaluation failed: {type(exc).__name__}"])
+
+
+def _version(path: Path) -> list[int]:
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _stamped_owner(path: Path) -> tuple[object, list[int] | None]:
+    """Return (owner, version) when the record matches this exact file version.
+
+    The capture record binds an owner to the file's (dev, inode, mtime, ctime);
+    any rewrite changes the ctime, so a stale stamp never matches and yields
+    (None, None). The SHA-256 in the record is not recomputed here: hashing
+    every recording on every query would not fit a query's deadline.
+    """
+    from bagel_mcp.sink.publish import capture_metadata
+
+    try:
+        record = json.loads(capture_metadata.metadata_path(path).read_text())
+        version = _version(path)
+        if record.get("file_version") != version:
+            return None, None
+        return record.get("owner"), version
+    except (OSError, ValueError, AttributeError):
+        return None, None
+
+
+def _owner(identity: Path | None) -> Json | None:
+    """Return the installation that authenticates queries, else the settings' one."""
+    from bagel_mcp.sink.publish import FleetNotEnrolledError, capture_metadata
+    from bagel_mcp.sink.publish import identity as fleet_identity
+
+    if identity is None:
+        return capture_metadata.current_owner()
+    try:
+        enrolled = fleet_identity.load_identity(Path(identity).parent)
+    except (OSError, ValueError, FleetNotEnrolledError):
+        return None
+    installation = getattr(enrolled, "installation_id", None)
+    if not installation:
+        return None
+    return {
+        "tenant_id": enrolled.tenant,
+        "robot_id": enrolled.robot_id,
+        "installation_id": installation,
+    }
+
+
+def _foreign(owner: object) -> bool:
+    return isinstance(owner, dict) and all(
+        owner.get(k) for k in ("tenant_id", "robot_id", "installation_id")
+    )
+
+
+def owned_by_current_enrolment(
+    files: list[Path], cancel: threading.Event | None = None, identity: Path | None = None
+) -> tuple[dict[Path, list[int]], bool]:
+    """Keep only recordings stamped for the current enrolment.
+
+    After a re-enrolment the previous tenant's recordings stay on disk (they are
+    quarantined, never uploaded); answering from them would leak that tenant's
+    data to the new one. Returns {path: version} of the owned files and whether
+    any file was skipped without a valid stamp for some other installation
+    (unstamped, rewritten, unreadable). Those may be this enrolment's own
+    recordings, so the answer cannot claim complete coverage. Files validly
+    stamped for another installation are skipped silently. Nothing is answered
+    while the robot has no known installation.
+    """
+    current = _owner(identity)
+    if current is None:
+        return {}, False
+    owned, unattributed = {}, False
+    for path in files:
+        _check(cancel)
+        owner, version = _stamped_owner(path)
+        if owner == current and version is not None:
+            owned[path] = version
+        elif version is None or not _foreign(owner):
+            unattributed = True
+    return owned, unattributed
+
+
+def _unchanged(owned: dict[Path, list[int]], files: list[Path]) -> bool:
+    try:
+        return all(_version(p) == owned[p] for p in files)
+    except OSError:
+        return False
 
 
 _GLOB_CHARS = re.compile(r"([\[\]*?])")
@@ -380,6 +491,7 @@ def _count(  # noqa: PLR0913
             entry,
             files,
             root,
+            since,
             until,
             complete,
             cancel,
@@ -399,6 +511,7 @@ def _count_scan(  # noqa: PLR0913
     entry: Json,
     files: list[Path],
     root: Path,
+    since: datetime | None,
     until: datetime | None,
     complete: bool,
     cancel: threading.Event | None,
@@ -424,8 +537,12 @@ def _count_scan(  # noqa: PLR0913
         "from": _iso(span[0]),
         "to": _iso(span[1]),
         "recordings": len(files),
+        # Complete only when recordings span the whole window: a window that starts
+        # before the first recording (or ends after the last) is not fully covered.
         "complete": bool(
-            complete and (until is None or (span[1] is not None and span[1] >= until.timestamp()))
+            complete
+            and (since is None or (span[0] is not None and span[0] <= since.timestamp()))
+            and (until is None or (span[1] is not None and span[1] >= until.timestamp()))
         ),
     }
     windows = []
@@ -477,7 +594,9 @@ class Channel(Protocol):
         """Exchange one bounded control request."""
 
 
-def evaluate_bounded(request: Json, root: Path | str, queries: Json, budget: float) -> Json:
+def evaluate_bounded(
+    request: Json, root: Path | str, queries: Json, budget: float, identity: Path | None = None
+) -> Json:
     """Run `evaluate` with a time budget.
 
     Past the budget the evaluation is cancelled and the answer is `error:
@@ -500,7 +619,7 @@ def evaluate_bounded(request: Json, root: Path | str, queries: Json, budget: flo
             q.connection().execute(f"SET memory_limit = '{EVAL_MEMORY_LIMIT}'")
         except Exception as exc:
             log.warning("Edge query memory limit not applied: %s", type(exc).__name__)
-        holder["body"] = evaluate(request, root, queries, cancel)
+        holder["body"] = evaluate(request, root, queries, cancel, identity)
 
     worker = threading.Thread(target=run, name="edge-evaluate", daemon=True)
     worker.start()
@@ -539,6 +658,9 @@ class QueryLoop:
     def __init__(self, channel: Channel, root: Path | str, sources: Path | str) -> None:
         """Bind the authenticated control channel and local delivery state."""
         self.channel, self.root, self.sources = channel, Path(root), Path(sources)
+        # Scope answers to the installation whose identity authenticates this channel.
+        identity = getattr(channel, "identity", None)
+        self.identity = Path(identity) if identity is not None else None
         self.stopping = threading.Event()
         self.answered: set[str] = set()
         self.deadlines: dict[str, float] = {}  # query_id -> monotonic deadline, from first sight
@@ -573,7 +695,7 @@ class QueryLoop:
     def _answer_one(self, request: Json, queries: Json, deadline: float) -> bool:
         remaining = deadline - time.monotonic()
         budget = remaining - min(POST_MARGIN_SECONDS, remaining / 4)  # leave time to post
-        body = evaluate_bounded(request, self.root, queries, budget)
+        body = evaluate_bounded(request, self.root, queries, budget, self.identity)
         return self._post(fit(body), deadline)
 
     def _post(self, body: Json, deadline: float) -> bool:
