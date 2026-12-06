@@ -72,9 +72,21 @@ def hold(
     return relation
 
 
+def _output() -> duckdb.DuckDBPyConnection:
+    """Return this thread's connection for writing streamed results."""
+    if not hasattr(_local, "output"):
+        _local.output = duckdb.connect()
+    return cast(duckdb.DuckDBPyConnection, _local.output)
+
+
 def copy(relation: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
-    """Stream a relation into the calling thread's owned connection, holding the source."""
-    return hold(connection().from_arrow(relation.fetch_arrow_reader()), relation)
+    """Stream a relation into a connection that can write files, holding the source.
+
+    The copy lives on its own connection, not `connection()`: a sandboxed result still
+    streams from `connection()`, and a write on that same connection would wait on
+    itself once the stream needs another batch (a deadlock on multi-batch inputs).
+    """
+    return hold(_output().from_arrow(relation.fetch_arrow_reader()), relation)
 
 
 def untrusted(relation: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
