@@ -205,12 +205,23 @@ def evaluate(  # noqa: PLR0911 -- one return per honest answer status
             )
         since, until = _parse(window.get("since")), _parse(window.get("until"))
         root = Path(root).resolve()
-        files = sorted(
-            p for p in root.glob(entry["files"]) if p.is_file() and p.resolve().is_relative_to(root)
+        files = owned_by_current_enrolment(
+            sorted(
+                p
+                for p in root.glob(entry["files"])
+                if p.is_file() and p.resolve().is_relative_to(root)
+            ),
+            cancel,
         )
         _check(cancel)
         if not files:
             return _answer(request, "no_data")
+        if len({p.suffix == ".parquet" for p in files}) > 1:
+            return _answer(
+                request,
+                "error",
+                errors=["files matches both Parquet and CSV recordings; use one format per query"],
+            )
         complete = len(files) <= MAX_FILES
         files = files[-MAX_FILES:]
         return _count(request, query, entry, files, root, since, until, complete, cancel)
@@ -219,6 +230,54 @@ def evaluate(  # noqa: PLR0911 -- one return per honest answer status
     except Exception as exc:
         log.warning("Edge query evaluation failed: %s", type(exc).__name__)
         return _answer(request, "error", errors=[f"evaluation failed: {type(exc).__name__}"])
+
+
+def _stamped_owner(path: Path) -> object:
+    """Return the owner stamped on this exact file version, or None.
+
+    The capture record binds an owner to the file's (dev, inode, mtime, ctime);
+    any rewrite changes the ctime, so a stale stamp never matches. The SHA-256
+    in the record is not recomputed here: hashing every recording on every
+    query would not fit a query's deadline.
+    """
+    from bagel_mcp.sink.publish import capture_metadata
+
+    try:
+        record = json.loads(capture_metadata.metadata_path(path).read_text())
+        stat = path.stat()
+        if record.get("file_version") != [
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+        ]:
+            return None
+        return record.get("owner")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def owned_by_current_enrolment(
+    files: list[Path], cancel: threading.Event | None = None
+) -> list[Path]:
+    """Keep only recordings stamped for the current enrolment.
+
+    After a re-enrolment the previous tenant's recordings stay on disk (they are
+    quarantined, never uploaded); answering from them would leak that tenant's
+    data to the new one. Unstamped, rewritten or foreign files are skipped, and
+    nothing is answered while the robot has no known installation.
+    """
+    from bagel_mcp.sink.publish import capture_metadata
+
+    current = capture_metadata.current_owner()
+    if current is None:
+        return []
+    owned = []
+    for path in files:
+        _check(cancel)
+        if _stamped_owner(path) == current:
+            owned.append(path)
+    return owned
 
 
 _GLOB_CHARS = re.compile(r"([\[\]*?])")
@@ -380,6 +439,7 @@ def _count(  # noqa: PLR0913
             entry,
             files,
             root,
+            since,
             until,
             complete,
             cancel,
@@ -399,6 +459,7 @@ def _count_scan(  # noqa: PLR0913
     entry: Json,
     files: list[Path],
     root: Path,
+    since: datetime | None,
     until: datetime | None,
     complete: bool,
     cancel: threading.Event | None,
@@ -424,8 +485,12 @@ def _count_scan(  # noqa: PLR0913
         "from": _iso(span[0]),
         "to": _iso(span[1]),
         "recordings": len(files),
+        # Complete only when recordings span the whole window: a window that starts
+        # before the first recording (or ends after the last) is not fully covered.
         "complete": bool(
-            complete and (until is None or (span[1] is not None and span[1] >= until.timestamp()))
+            complete
+            and (since is None or (span[0] is not None and span[0] <= since.timestamp()))
+            and (until is None or (span[1] is not None and span[1] >= until.timestamp()))
         ),
     }
     windows = []

@@ -51,6 +51,35 @@ def request(
     }
 
 
+@pytest.fixture(autouse=True)
+def every_file_owned(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests are about answering, not ownership: treat every file as this enrolment's.
+
+    Tests that use the `owners` fixture exercise the real capture-stamp check.
+    """
+    if "owners" not in request.fixturenames:
+        monkeypatch.setattr(
+            edge_query, "owned_by_current_enrolment", lambda files, cancel=None: files
+        )
+
+
+@pytest.fixture
+def owners(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Real capture-ownership metadata, with the current enrolment switchable by tests."""
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish import capture_metadata
+
+    monkeypatch.setattr(settings, "FLEET_DELIVERY_DIRECTORY", str(tmp_path / "state" / "delivery"))
+    monkeypatch.setattr(settings, "ARTIFACT_DIRECTORY", str(tmp_path / "state" / "artifacts"))
+    tenants = {
+        name: {"tenant_id": name, "robot_id": "robot-1", "installation_id": f"install-{name}"}
+        for name in ("tenant-a", "tenant-b")
+    }
+    state: dict = {"current": tenants["tenant-a"], **tenants}
+    monkeypatch.setattr(capture_metadata, "current_owner", lambda: state["current"])
+    return state
+
+
 @pytest.fixture
 def robot(tmp_path: Path) -> tuple[Path, Path]:
     """A delivery directory with two Parquet captures and a sources file with queries."""
@@ -498,3 +527,67 @@ def test_no_budget_left_means_no_evaluation(robot: tuple[Path, Path]) -> None:
     root, sources = robot
     body = edge_query.evaluate_bounded(request(), root, edge_query.load_queries(sources), budget=0)
     assert body["status"] == "error" and body["errors"] == ["evaluation timed out"]
+
+
+def _stamp_all(root: Path, owner: dict | None) -> None:
+    from bagel_mcp.sink.publish import capture_metadata
+
+    for path in root.glob("releases/**/*.parquet"):
+        capture_metadata.stamp(path, owner)
+
+
+def test_re_enrolment_never_answers_from_the_previous_tenants_recordings(
+    robot: tuple[Path, Path], owners: dict
+) -> None:
+    root, sources = robot
+    queries = edge_query.load_queries(sources)
+    _stamp_all(root, owners["tenant-a"])
+    assert edge_query.evaluate(request(), root, queries)["count"] == 4
+    owners["current"] = owners["tenant-b"]  # re-enrolled: tenant A's parquet is retained
+    assert edge_query.evaluate(request(), root, queries)["status"] == "no_data"
+    new = root / "releases" / "rev9" / "artifacts" / "pick-9.parquet"
+    _write(new, f"({T0 + 900}, 'blueberry', true)", "timestamp, fruit, success")
+    from bagel_mcp.sink.publish import capture_metadata
+
+    capture_metadata.stamp(new, owners["tenant-b"])
+    body = edge_query.evaluate(request(aggregation="windows"), root, queries)
+    assert body["count"] == 1 and body["coverage"]["recordings"] == 1
+    assert [w["source"] for w in body["windows"]] == ["releases/rev9/artifacts/pick-9.parquet"]
+
+
+def test_unstamped_rewritten_or_unenrolled_recordings_are_not_answered(
+    robot: tuple[Path, Path], owners: dict
+) -> None:
+    root, sources = robot
+    queries = edge_query.load_queries(sources)
+    assert edge_query.evaluate(request(), root, queries)["status"] == "no_data"  # unstamped
+    _stamp_all(root, owners["tenant-a"])
+    rewritten = root / "releases" / "rev1" / "artifacts" / "pick-1.parquet"
+    _write(rewritten, f"({T0 + 100}, 'blueberry', true)", "timestamp, fruit, success")
+    assert edge_query.evaluate(request(), root, queries)["count"] == 2  # only rev0 still stamped
+    owners["current"] = None
+    assert edge_query.evaluate(request(), root, queries)["status"] == "no_data"
+
+
+def test_window_starting_before_the_first_recording_is_not_complete(
+    robot: tuple[Path, Path],
+) -> None:
+    root, sources = robot
+    queries = edge_query.load_queries(sources)
+    early = edge_query.evaluate(request(since=_iso(T0 - 3600), until=_iso(T0 + 50)), root, queries)
+    assert early["status"] == "answered" and early["coverage"]["complete"] is False
+    covered = edge_query.evaluate(request(since=_iso(T0), until=_iso(T0 + 50)), root, queries)
+    assert covered["coverage"]["complete"] is True
+
+
+def test_mixed_parquet_and_csv_files_are_refused_not_read_as_csv(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "rec" / "a.parquet", f"({T0}, 'blueberry', true)", "timestamp, fruit, success"
+    )
+    (tmp_path / "rec" / "b.csv").write_text(f"timestamp,fruit,success\n{T0 + 1},blueberry,true\n")
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*"}}
+    body = edge_query.evaluate(request("b"), tmp_path, queries)
+    assert body["status"] == "error" and body["count"] is None
+    assert "Parquet and CSV" in body["errors"][0]
+    csv_only = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.csv"}}
+    assert edge_query.evaluate(request("b"), tmp_path, csv_only)["count"] == 1
