@@ -26,7 +26,10 @@ MINUTE = 60 * SECOND
 HOUR = 60 * MINUTE
 
 
-def _capture_owner() -> tuple[ModuleType | None, dict | None]:
+_DISK_CAPTURE_OWNER = object()
+
+
+def _capture_owner(override: object = _DISK_CAPTURE_OWNER) -> tuple[ModuleType | None, dict | None]:
     if not settings.FLEET_ENABLED:
         return None, None
     metadata = None
@@ -34,7 +37,15 @@ def _capture_owner() -> tuple[ModuleType | None, dict | None]:
         from bagel_mcp.sink.publish import capture_metadata
 
         metadata = capture_metadata
-        return metadata, metadata.current_owner()
+        if override is _DISK_CAPTURE_OWNER:
+            return metadata, metadata.current_owner()
+        # Explicit unknown managed ownership must never fall back to disk enrollment.
+        owner = dict(override) if isinstance(override, dict) else None
+        if owner is not None and not all(
+            owner.get(k) for k in ("tenant_id", "robot_id", "installation_id")
+        ):
+            owner = None
+        return metadata, owner
     except Exception:
         logging.warning("Capture owner unavailable; fleet upload stays quarantined.")
         return metadata, None
@@ -587,7 +598,7 @@ class Pipeline:
         rows = windows.relation_rows(query.predicate_hits(relation, ts_column, when.predicate))
         yield from windows.iter_rising_edges(rows, when.min_gap_seconds())
 
-    def run_at(self, asof_seconds: float) -> None:
+    def run_at(self, asof_seconds: float, *, capture_owner: object = _DISK_CAPTURE_OWNER) -> None:
         """Run the pipeline at the given timestamp (in seconds)."""
         try:
             if all(gate.evaluate(asof_seconds, lookback) for gate, lookback in self._gates):
@@ -604,7 +615,7 @@ class Pipeline:
                     # A deep copy per task: nested records must not be shared with the
                     # gate or with the next task.
                     task.gate_annotations = MappingProxyType(copy.deepcopy(annotations))
-                    metadata, owner = _capture_owner()
+                    metadata, owner = _capture_owner(capture_owner)
                     produced = task.execute(asof_seconds, lookback)
                     if produced:
                         self._produced.extend(produced)
