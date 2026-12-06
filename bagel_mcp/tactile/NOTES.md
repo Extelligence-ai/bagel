@@ -1,6 +1,7 @@
 # Tactile detector notes
 
-Vision-based tactile sensors (GelSight Mini, DIGIT). Every default below lives in
+Vision-based tactile sensors (GelSight Mini, DIGIT), and taxel sensors (XELA uSkin,
+Contactile PapillArray; see [Taxel sensors](#taxel-sensors-xela-uskin-contactile-papillarray)). Every default lives in
 [`defaults.yaml`](./defaults.yaml), one block per sensor model; per-unit overrides go
 in the pipeline's `overrides` argument, keyed by `sensor_id`. Nothing here is a
 learned model: the detector is a reference difference, a noise threshold, a
@@ -98,14 +99,98 @@ hysteresis state machine and dense optical flow.
 - **Slip in px/frame.** See `slip_thresh` above: retune when the frame rate or
   resolution changes.
 
+## Taxel sensors (XELA uSkin, Contactile PapillArray)
+
+Task: `bagel_mcp.pipeline.tasks.reduce.tactile_taxels` (no OpenCV, no extra). It
+shares calibration storage by `sensor_id`, the hysteresis and event extraction, the
+padded windows, `tactile_events` and `tactile_calibration` with the camera path; its
+per-frame table is `tactile_taxel_frames`. Recipe: `compose/tactile_taxels_reduce`.
+
+### Ingest
+
+- Through the same readers as the camera path (`bagel_mcp/tactile/logs.py`): MCAP,
+  ROS 1 `.bag` and ROS 2 `.db3`, via `topic_types` / `iter_messages`. The reduced log
+  has the input's format. Both vendors' types are custom: MCAP schema records and
+  ROS 1 connection headers carry their definitions, and the bag reader registers them
+  (`bagel_mcp/bags/rosbags_backend.py`), so no vendor package is needed. A ROS 2 bag
+  must embed its definitions (rosbag2 does from Iron on) for them to decode.
+- ROS 1-encoded **MCAP** decodes here but cannot run through `bagel-run` yet: the
+  engine's cadence step (`bagel_mcp/topic/mcap.py`) has no `ros1msg` schema support.
+  ROS 1 `.bag` and ROS 2 MCAP / `.db3` work end to end.
+- XELA `SensStream` (`xela_server` / `xela_server_ros2`): one message carries every
+  sensor on the bus as `SensorFull`, told apart by `sensor_pos`. A mapping's
+  `sensor_id` must template `{sensor_pos}` when a topic carries more than one sensor;
+  one id for two sensors is refused. `signal: taxels` reads raw uint16 x, y, z;
+  `signal: forces` reads the server's calculated forces (empty unless the server
+  computes them). XELA messages have no header, so `timestamp_ns` is the MCAP log
+  time and `SensorFull.time` is kept as `vendor_time_ns`.
+- PapillArray `SensorState` (`papillarray_ros_v2`): one topic per sensor, per pillar
+  `fX fY fZ` (N) and `dX dY dZ` (mm), `in_contact`, `slip_state`. `signal: force` or
+  `displacement`. Lower-case field names of the community ROS 2 port are read too.
+- Taxel counts are read from each message, never configured; the layout is not used.
+  A count that changes within one sensor is an error.
+- Raw per-taxel values are not copied into Parquet: a row points back at its message
+  by `source_topic` + `frame_index` (the message's position on its topic).
+
+### Detection
+
+- Baseline: per-taxel, per-axis median and std over the calibration window (same
+  `lowest_variance_window` / `median_first_n` choice), std clamped up to
+  `sigma_floor`. Stored as `n_taxels x 3` `.npy`; no PNG.
+- Active taxel: `|z - baseline_z| > k_sigma * sigma_z` (z is the normal axis).
+  `contact_score` = active taxels / taxels, through the same hysteresis.
+- `normal_force_sum` / `normal_force_max`: sum and max of `|z - baseline_z|` over all
+  taxels, in the signal's units (raw counts for XELA taxels, N for PapillArray force).
+  Absolute, so the sign convention of a unit does not matter; idle noise adds a small
+  positive sum.
+- Slip: the mean baseline-subtracted shear (x, y) over the currently active taxels,
+  compared with the same taxels `window_frames` earlier; `shear_rate` is the change's
+  magnitude per second (per second, not per frame, so it does not scale with the
+  sample rate). Flagged inside contact when above `rate_thresh` for `m_slip` frames.
+- Vendor flags sit in `vendor_*` columns beside ours and are never used for detection:
+  PapillArray `is_contact`, pillars `in_contact`, any pillar `slip_state == 3`
+  (SLIPPED) and the max `slip_state`. XELA reports none, so those are null.
+- Events: `sensor_kind = taxel`. Peaks go in `peak_contact_taxels` and
+  `peak_shear_rate`; the camera columns hold 0 (`peak_contact_area_px`) and null
+  (`peak_flow_mag`). Event ids come from `events.EventIds` via `events.number_events`,
+  the same allocator the camera path uses, so both kinds can share one table.
+- Calibration reuse checks the same settings as the camera path (model, method,
+  window, floor) plus the source format, signal and taxel count, and the store's
+  atomic save is shared.
+
+### Taxel defaults
+
+All **provisional**: chosen from vendor specs and checked on the synthetic fixtures
+only. No public XELA or Contactile recording has been run through them yet.
+
+| Key | `xela_uskin` | `papillarray` | How chosen |
+| --- | --- | --- | --- |
+| `calibration.n_reference_frames` | 50 | 100 | About 0.5 s at XELA's ~100 Hz; 0.1 to 0.4 s at PapillArray's 250 to 1000 Hz. |
+| `calibration.sigma_floor` | 4 counts | 0.02 N | Above the quantization step; a still taxel would otherwise make any flicker contact. |
+| `contact.k_sigma` | 6 | 5 | Higher than the camera's 4: a taxel sensor has a few dozen elements, so each false-active one moves the score far more than a pixel does. |
+| `contact.on_thresh` / `off_thresh` | 0.05 / 0.02 | 0.05 / 0.02 | Fractions, so they hold for any taxel count: one active taxel of 16 (0.0625) or of 9 (0.11) enters contact, none leaves it. |
+| `contact.m_on` / `m_off` | 2 / 3 | 3 / 5 | 20 to 30 ms at XELA's rate; 12 to 20 ms at 250 Hz. |
+| `slip.window_frames` | 5 | 10 | About 50 ms at XELA's rate; 10 to 40 ms for PapillArray. |
+| `slip.rate_thresh` | 400 counts/s | 1.0 N/s | Well above the noise floor of the shear mean over a window; not tuned on real slips. |
+| `slip.m_slip` | 2 | 3 | Debounce, as on the camera path. |
+
+### Taxel failure modes
+
+- **Release reads as slip.** Lifting off unloads the shear along with the normal
+  force, and the shear-rate rule cannot tell that from sliding: on the synthetic
+  fixtures every release produces a second short slip event. Frames are kept either
+  way (they are inside the contact); slip *events* near a release are not trustworthy.
+  A rate of the shear-to-normal ratio would separate the two; not implemented.
+- **Thresholds in sensor units.** XELA raw counts vary between units and models, and
+  the server's force calibration is optional; the per-unit `overrides` exist for this.
+- **Magnetic interference (XELA).** uSkin is magnetic (Hall effect): nearby magnets or
+  motors shift the baseline; recalibrate in the working pose.
+- **Touched during calibration.** Same as the camera path: a held press during the
+  whole search window becomes the baseline.
+
 ## Planned
 
-- Taxel (non-camera) tactile sensors, such as XELA uSkin and Contactile PapillArray,
-  in a separate change. The shared pieces are already independent of images: the
-  hysteresis state machine and event extraction take per-frame scores, states and
-  timestamps; calibration storage keeps any-shape `.npy` baselines with
-  `reference_frame_path` null; `tactile_events` and `tactile_calibration` carry
-  `sensor_kind` (`vision` | `taxel`). Taxel frames will get their own table
-  (`tactile_taxel_frames`); `tactile_frames` stays vision-only.
 - Dataset converters (YCB-Slide, Touch and Go) and the byte-level benchmark, with
   `slip_thresh` tuned on YCB-Slide.
+- Taxel benchmark on public data (see the taxel PR for the datasets found) and
+  tuning of the provisional taxel defaults.

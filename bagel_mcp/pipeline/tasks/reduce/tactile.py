@@ -17,11 +17,10 @@ import pathlib
 from collections.abc import Iterator
 from typing import Any
 
-import numpy as np
 import pyarrow.parquet as pq
 
 try:
-    import cv2  # fail at import with the right install hint
+    import cv2  # noqa: F401 -- fail at import with the right install hint
 except ModuleNotFoundError as error:  # name=None: keep di.module's generic `cv` hint out
     raise ModuleNotFoundError(
         "bagel_mcp.pipeline.tasks.reduce.tactile needs OpenCV. Install it with: pip install "
@@ -31,14 +30,10 @@ except ModuleNotFoundError as error:  # name=None: keep di.module's generic `cv`
 
 from bagel_mcp.di import module
 from bagel_mcp.pipeline import base, mcap_raw, messages
-from bagel_mcp.settings import settings
-from bagel_mcp.tactile import schema
 from bagel_mcp.tactile.analyze import TactileAnalysis, analyze
-from bagel_mcp.tactile.calibration import CalibrationStore
+from bagel_mcp.tactile.calibration import calibration_store, copy_beside
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
 from bagel_mcp.tactile.logs import McapLog, TactileLog, open_log
-
-CALIBRATION_DIRNAME = "tactile_calibration"
 
 
 class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
@@ -84,7 +79,11 @@ class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
         self._mappings = [SensorMapping.model_validate(s) for s in sensors]
         self._config = TactileConfig.load(model_overrides=model_overrides, overrides=overrides)
         for mapping in self._mappings:
-            self._config.model(mapping.sensor_model)
+            if self._config.kind(mapping.sensor_model) != "vision":
+                raise ValueError(
+                    f"sensor_model {mapping.sensor_model!r} is a taxel sensor; use "
+                    "bagel_mcp.pipeline.tasks.reduce.tactile_taxels for it"
+                )
         for value in (pre_seconds, post_seconds):
             if value is not None and value < 0:
                 raise ValueError("'pre_seconds' and 'post_seconds' must be non-negative")
@@ -153,40 +152,11 @@ class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
 
     @staticmethod
     def _calibration_copies(base_path: pathlib.Path, result: TactileAnalysis) -> list[pathlib.Path]:
-        """Write each unit's reference files next to the output; point the table at them.
-
-        Written from the calibration this analysis detected against (held in memory),
-        never copied from the store: another run sharing the sensor_id may replace the
-        stored calibration in the meantime. The canonical calibration stays in the
-        store for reuse; the table's paths are file names relative to the output.
-        """
-        store = calibration_store()
-        written: list[pathlib.Path] = []
-        rows = result.calibration.to_pylist()
-        for row in rows:
-            calibration = result.calibrations[row["sensor_id"]]
-            prefix = f"{base_path.name}.{store.directory(row['sensor_id']).name}"
-            arrays = {
-                "reference_array_path": ("reference.npy", calibration.reference),
-                "noise_sigma_path": ("noise_sigma.npy", calibration.noise_sigma),
-            }
-            for column, (suffix, array) in arrays.items():
-                target = base_path.with_name(f"{prefix}.{suffix}")
-                np.save(target, array)
-                written.append(target)
-                row[column] = target.name
-            if row["reference_frame_path"]:
-                target = base_path.with_name(f"{prefix}.reference.png")
-                cv2.imwrite(str(target), np.clip(calibration.reference, 0, 255).astype(np.uint8))
-                written.append(target)
-                row["reference_frame_path"] = target.name
-        result.calibration = schema.table(rows, schema.TACTILE_CALIBRATION)
+        """Write each unit's reference files next to the output (``copy_beside``)."""
+        written, result.calibration = copy_beside(
+            calibration_store(), base_path, result.calibration, result.calibrations
+        )
         return written
-
-
-def calibration_store() -> CalibrationStore:
-    """Where calibrations are stored by sensor_id (under the artifact directory)."""
-    return CalibrationStore(pathlib.Path(settings.ARTIFACT_DIRECTORY) / CALIBRATION_DIRNAME)
 
 
 def kept_records(

@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, field
 
 import filelock
 import numpy as np
+import pyarrow as pa
 
 _SAFE_ID = re.compile(r"[^A-Za-z0-9._-]")
 _SEARCH_ELEMENTS = 16_384
@@ -292,3 +293,54 @@ def calibrate(  # noqa: PLR0913
 def ema_update(reference: np.ndarray, frame: np.ndarray, alpha: float) -> np.ndarray:
     """Drift compensation: ``(1 - alpha) * reference + alpha * frame``."""
     return ((1.0 - alpha) * reference + alpha * frame.astype(np.float32)).astype(np.float32)
+
+
+CALIBRATION_DIRNAME = "tactile_calibration"
+
+
+def calibration_store() -> CalibrationStore:
+    """Where calibrations are stored by sensor_id (under the artifact directory).
+
+    One store for every tactile task, vision and taxel: a sensor_id names one unit.
+    """
+    from bagel_mcp.settings import settings
+
+    return CalibrationStore(pathlib.Path(settings.ARTIFACT_DIRECTORY) / CALIBRATION_DIRNAME)
+
+
+def copy_beside(
+    store: CalibrationStore,
+    base_path: pathlib.Path,
+    table: pa.Table,
+    calibrations: dict[str, Calibration],
+) -> tuple[list[pathlib.Path], pa.Table]:
+    """Write each unit's reference files next to an output; point the table at them.
+
+    Written from ``calibrations``, the calibrations the analysis detected against
+    (held in memory), never copied from the store: another run sharing a sensor_id
+    may replace the stored calibration between analysis and export. The canonical
+    calibration stays in the store for reuse; the returned table's paths are file
+    names relative to the output. Shared by the vision and taxel tasks.
+    """
+    written: list[pathlib.Path] = []
+    rows = table.to_pylist()
+    for row in rows:
+        calibration = calibrations[row["sensor_id"]]
+        prefix = f"{base_path.name}.{store.directory(row['sensor_id']).name}"
+        arrays = {
+            "reference_array_path": ("reference.npy", calibration.reference),
+            "noise_sigma_path": ("noise_sigma.npy", calibration.noise_sigma),
+        }
+        for column, (suffix, array) in arrays.items():
+            target = base_path.with_name(f"{prefix}.{suffix}")
+            np.save(target, array)
+            written.append(target)
+            row[column] = target.name
+        if row["reference_frame_path"]:  # vision only; the tactile extra has cv2
+            import cv2
+
+            target = base_path.with_name(f"{prefix}.reference.png")
+            cv2.imwrite(str(target), np.clip(calibration.reference, 0, 255).astype(np.uint8))
+            written.append(target)
+            row["reference_frame_path"] = target.name
+    return written, pa.Table.from_pylist(rows, schema=table.schema)

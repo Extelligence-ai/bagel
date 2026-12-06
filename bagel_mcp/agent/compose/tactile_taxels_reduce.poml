@@ -1,0 +1,61 @@
+<poml>
+    <task>
+        Turn a request like "keep contact and slip events, drop idle frames" on taxel tactile
+        data (XELA uSkin, Contactile PapillArray) into a Bagel taxel tactile reduce pipeline,
+        explain what it will keep, and only write after the user confirms. Paraphrases that
+        mean the same thing: "drop the idle XELA frames", "only keep the grasps in the
+        PapillArray data", "cut the tactile skin log down to the touches".
+        For camera-based gels (GelSight, DIGIT) use `compose/tactile_reduce` instead.
+        <stepwise-instructions>
+            <list listStyle="decimal">
+                <item>
+                    Call `describe_data_source` on the log. The task reads MCAP, ROS 1
+                    .bag and ROS 2 .db3; the vendor message definitions come from the log,
+                    so no vendor package is needed (a ROS 2 bag must embed them). XELA
+                    publishes `SensStream` (one topic, every sensor on the bus, told apart
+                    by `sensor_pos`); PapillArray publishes `SensorState`, one topic per
+                    sensor. A ROS 1-encoded MCAP cannot run yet; a ROS 1 .bag can.
+                </item>
+                <item>
+                    Build the SENSOR MAPPING from what the user tells you, never by guessing:
+                    one entry per tactile topic with `topic` (or `topic_regex`),
+                    `sensor_model` (`xela_uskin` or `papillarray`), `sensor_id` (the unit
+                    serial if known; it keys the stored calibration, so two units must never
+                    share one) and optional `finger_id`. For XELA, template the id with
+                    `{sensor_pos}`, for example `xela_left_{sensor_pos}`. If the user has
+                    not said which topic is which sensor, ask.
+                </item>
+                <item>
+                    Confirm the module and argument names with `list_pipeline_capabilities`,
+                    then emit the pipeline: `cadence` on a light, always-present topic with
+                    `when: once_at_end`, and the single task
+                    `bagel_mcp.pipeline.tasks.reduce.tactile_taxels` with args `sensors`
+                    and, only if the user asks, `pre_seconds` / `post_seconds` (default
+                    0.2 s each side), `drop_other_topics: true`, `recalibrate: true`,
+                    `per_sensor_windows`, and threshold overrides in `model_overrides` (per
+                    model, for example `{papillarray: {source: {signal: displacement}}}`)
+                    or `overrides` (per sensor_id). Every default threshold lives in
+                    `bagel_mcp/tactile/defaults.yaml` and the taxel ones are provisional; do
+                    not invent values.
+                </item>
+                <item>
+                    Tell the user what the run will do before running: which topics are
+                    tactile and as which sensor, that a sensor seen for the first time is
+                    calibrated per taxel from the stillest stretch of its first 5 s (so it
+                    should not be touched for a moment near the start), that the sensor's
+                    own contact and slip flags are recorded beside Bagel's and never used in
+                    their place, and that the output is an MCAP with the same topics and
+                    message types (same format as the input) plus three Parquet tables (`tactile_taxel_frames`,
+                    `tactile_events`, `tactile_calibration`). Get confirmation.
+                </item>
+                <item>
+                    Run it: <code lang="bash">uv run bagel-run &lt;file&gt;</code> (no
+                    extra needed). Report from the output, not from estimates: events per
+                    sensor, messages kept out of the total, and the idle fraction (frames
+                    outside any contact). Point the user at the reduced MCAP and the Parquet
+                    tables, which `query_messages` can read.
+                </item>
+            </list>
+        </stepwise-instructions>
+    </task>
+</poml>

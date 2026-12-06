@@ -1,4 +1,4 @@
-# Default thresholds for vision-based tactile sensors, one block per sensor model.
+# Default thresholds for tactile sensors (vision and taxel), one block per sensor model.
 # Every number the tactile detector uses lives here; nothing is hardcoded in code.
 # Resolution and frame rate are never configured: they are read from the data.
 # How each default was chosen, and where it fails: bagel_mcp/tactile/NOTES.md.
@@ -66,6 +66,53 @@ models:
     drift:
       enabled: false
       alpha: 0.01
+  # ---- taxel (non-camera) sensors -------------------------------------------------
+  # Taxel counts and layouts come from each message, never from here. Signal units
+  # are the sensor's own: raw counts for XELA `taxels`, N for PapillArray `force`.
+  # Every taxel number below is PROVISIONAL: chosen from the vendors' published
+  # specs and checked only on a synthetic fixture, not tuned on real recordings.
+  xela_uskin:
+    sensor_kind: taxel
+    source:
+      format: xela_sensstream # XELA ROS / ROS 2 server SensStream
+      signal: taxels # raw per-taxel x, y, z; `forces` if the server computes them
+    calibration:
+      method: lowest_variance_window
+      n_reference_frames: 50 # 0.5 s at the server's ~100 Hz
+      search_seconds: 5.0
+      max_search_frames: 1000
+      sigma_floor: 4.0 # raw counts
+    contact:
+      k_sigma: 6.0 # a taxel is active when |z - baseline_z| > k * sigma_z
+      on_thresh: 0.05 # contact_score = active taxels / taxels
+      off_thresh: 0.02
+      m_on: 2
+      m_off: 3
+    slip:
+      window_frames: 5 # shear change measured over m frames
+      rate_thresh: 400.0 # counts per second of mean shear change on contact taxels
+      m_slip: 2
+  papillarray:
+    sensor_kind: taxel
+    source:
+      format: papillarray_sensorstate # Contactile SensorState
+      signal: force # per-pillar fX, fY, fZ in N; `displacement` for dX, dY, dZ in mm
+    calibration:
+      method: lowest_variance_window
+      n_reference_frames: 100 # 0.1 to 0.4 s at 250 to 1000 Hz
+      search_seconds: 5.0
+      max_search_frames: 5000 # 5 s at 1000 Hz
+      sigma_floor: 0.02 # N
+    contact:
+      k_sigma: 5.0
+      on_thresh: 0.05
+      off_thresh: 0.02
+      m_on: 3
+      m_off: 5
+    slip:
+      window_frames: 10
+      rate_thresh: 1.0 # N per second of mean shear change on contact pillars
+      m_slip: 3
 runtime:
   # Farneback output varies with OpenCV's thread count; pin it for determinism.
   opencv_threads: 1

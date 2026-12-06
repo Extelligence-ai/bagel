@@ -208,3 +208,46 @@ def in_windows(timestamp_ns: int, windows: Sequence[tuple[int, int]]) -> bool:
     """Whether a timestamp lies in any (sorted, merged) window."""
     i = bisect.bisect_right(windows, (timestamp_ns, float("inf"))) - 1
     return i >= 0 and windows[i][0] <= timestamp_ns <= windows[i][1]
+
+
+class EventIds:
+    """Hands out ``event_id`` values, unique across sensors and sensor kinds.
+
+    One allocator per output: pass the same instance to every analysis whose events
+    land in one ``tactile_events`` table (vision and taxel alike).
+    """
+
+    def __init__(self, start: int = 0) -> None:
+        """Start numbering at ``start``."""
+        self._next = start
+
+    def take(self) -> int:
+        """Return the next id."""
+        event_id, self._next = self._next, self._next + 1
+        return event_id
+
+
+@dataclass(frozen=True)
+class NumberedEvents:
+    """One sensor's events with ids, the per-frame event ids and its kept windows."""
+
+    events: list[tuple[int, Event]]  # (event_id, event), in extraction order
+    frame_event_ids: list[int | None]  # per frame: the contact event's id, else None
+    windows: list[tuple[int, int]]  # merged padded windows around contact and slip
+
+
+def number_events(
+    events: Sequence[Event],
+    timestamps_ns: Sequence[int],
+    pre_ns: int,
+    post_ns: int,
+    ids: EventIds,
+) -> NumberedEvents:
+    """Give one sensor's events ids from ``ids`` and derive its frames' ids and windows."""
+    numbered = [(ids.take(), event) for event in events]
+    contacts = [(event_id, e) for event_id, e in numbered if e.event_type == "contact"]
+    return NumberedEvents(
+        events=numbered,
+        frame_event_ids=assign_event_ids(timestamps_ns, contacts, pre_ns, post_ns),
+        windows=padded_windows(events, pre_ns, post_ns),
+    )
