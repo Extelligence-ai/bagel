@@ -1,0 +1,33 @@
+# Keep taxel tactile contact and slip events (plus 0.2 s each side), drop idle frames.
+# "keep contact and slip events, drop idle frames" (XELA uSkin, Contactile PapillArray)
+#
+# No extra needed (no OpenCV). The log: MCAP (ROS 2 encoded), a ROS 1 .bag or a ROS 2
+# .db3 bag; the vendors' custom message definitions are read from it, and the output
+# has the same format. Map each tactile topic to its sensor model and unit;
+# sensor_id keys the stored calibration (under the artifact directory), which later
+# runs reuse. XELA carries every sensor on one topic: template the id with {sensor_pos}.
+# Thresholds: bagel_mcp/tactile/defaults.yaml (taxel values are provisional).
+name: tactile_taxels_reduce
+site: lab
+asset: gripper
+path: ./test/tactile/fixtures/synthetic_xela_ros2.mcap # <-- your MCAP (this one is synthetic)
+allow_failure: false
+cadence:
+  topic: /robot/status # any always-present topic; the task scans the whole log once
+  when: once_at_end
+tasks:
+  - module: bagel_mcp.pipeline.tasks.reduce.tactile_taxels
+    args:
+      sensors:
+        - topic: /xServTopic
+          sensor_model: xela_uskin
+          sensor_id: xela_left_{sensor_pos}
+          finger_id: left
+        # - topic: /hub_0/sensor_0
+        #   sensor_model: papillarray
+        #   sensor_id: PTS-0042
+      # pre_seconds: 0.2
+      # post_seconds: 0.2
+      # drop_other_topics: false
+      # recalibrate: false
+      # overrides: {xela_left_1: {contact: {k_sigma: 8.0}}}

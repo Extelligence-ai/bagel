@@ -454,6 +454,17 @@ the same viewers. The bundled example runs on a small **synthetic** fixture
 known failure modes (lighting drift, gel wear, marker gels, unit-to-unit variance)
 are in [bagel_mcp/tactile/NOTES.md](./bagel_mcp/tactile/NOTES.md).
 
+Taxel sensors (**XELA uSkin**, **Contactile PapillArray**) use their own task,
+`bagel_mcp.pipeline.tasks.reduce.tactile_taxels`, with the same calibration by
+`sensor_id`, events table and reduction, and a `tactile_taxel_frames` table. It needs
+no extra and reads MCAP, ROS 1 `.bag` and ROS 2 `.db3` through the same readers: the
+vendors' custom message types decode from the definitions stored in the log. Each taxel gets its own no-contact baseline; contact is a noise-scaled
+normal threshold with hysteresis, slip the rate of change of shear on the contact
+taxels, and the sensor's own contact and slip flags are recorded beside Bagel's. See
+`pipelines/tactile_taxels_reduce.yaml` (runs on a **synthetic** fixture) and the taxel
+section of the notes. The taxel thresholds are provisional, and no taxel reduction
+numbers exist yet: a benchmark on real recordings is pending.
+
 **Benchmark: not yet measured.** The byte-level benchmark on public datasets
 (YCB-Slide, Touch and Go: idle fraction, frame and byte reduction raw / zstd / H.264,
 contact recall) is in progress, and its committed script output will appear here.

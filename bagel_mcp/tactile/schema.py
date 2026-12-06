@@ -2,9 +2,10 @@
 
 ``tactile_frames`` is vision-only (one row per camera frame; image bytes are not
 stored, a row points back at its message by ``source_topic`` + ``frame_index`` /
-``timestamp_ns``). ``tactile_events`` and ``tactile_calibration`` are shared by every
-sensor kind and carry ``sensor_kind`` so taxel sensors can be added later with their
-own frames table.
+``timestamp_ns``). ``tactile_taxel_frames`` is its taxel (XELA, PapillArray)
+counterpart: one row per sensor per message, per-taxel values stay in the source log.
+``tactile_events`` and ``tactile_calibration`` are shared by every sensor kind and
+carry ``sensor_kind``.
 """
 
 from __future__ import annotations
@@ -35,6 +36,40 @@ TACTILE_FRAMES = pa.schema(
     ]
 )
 
+# One row per taxel sensor per message. Raw per-taxel values are not copied: a row
+# points back at its message by source_topic + frame_index (the message's 0-based
+# position on its topic; one XELA message holds several sensors, told apart by
+# sensor_id). Normal and shear are baseline-subtracted, in the signal's own units
+# (raw counts for XELA taxels, N for PapillArray force). vendor_* columns hold what
+# the sensor itself reported, next to ours and never replacing them; null when the
+# sensor reports nothing.
+TACTILE_TAXEL_FRAMES = pa.schema(
+    [
+        pa.field("timestamp_ns", pa.int64(), nullable=False),
+        pa.field("sensor_id", pa.string(), nullable=False),
+        pa.field("sensor_model", pa.string(), nullable=False),
+        pa.field("finger_id", pa.string()),
+        pa.field("source_topic", pa.string(), nullable=False),
+        pa.field("frame_index", pa.int64(), nullable=False),
+        pa.field("n_taxels", pa.int32(), nullable=False),
+        pa.field("normal_force_sum", pa.float32(), nullable=False),
+        pa.field("normal_force_max", pa.float32(), nullable=False),
+        pa.field("shear_x_mean", pa.float32()),  # over contact taxels; null without any
+        pa.field("shear_y_mean", pa.float32()),
+        pa.field("shear_rate", pa.float32()),  # units/s over slip.window_frames
+        pa.field("contact_score", pa.float32(), nullable=False),
+        pa.field("contact_state", pa.bool_(), nullable=False),
+        pa.field("contact_taxels", pa.int32(), nullable=False),
+        pa.field("slip_flag", pa.bool_(), nullable=False),
+        pa.field("event_id", pa.int64()),
+        pa.field("vendor_contact", pa.bool_()),  # PapillArray is_contact
+        pa.field("vendor_contact_taxels", pa.int32()),  # PapillArray pillars in_contact
+        pa.field("vendor_slip", pa.bool_()),  # PapillArray: any pillar SLIPPED (3)
+        pa.field("vendor_slip_state_max", pa.int32()),  # PapillArray max slip_state
+        pa.field("vendor_time_ns", pa.int64()),  # XELA SensorFull.time, PapillArray tus
+    ]
+)
+
 TACTILE_EVENTS = pa.schema(
     [
         pa.field("event_id", pa.int64(), nullable=False),
@@ -47,6 +82,9 @@ TACTILE_EVENTS = pa.schema(
         pa.field("peak_contact_area_px", pa.int32()),
         pa.field("peak_flow_mag", pa.float32()),
         pa.field("n_frames", pa.int32(), nullable=False),
+        # Taxel events only (null for vision): peak active taxels, peak shear rate.
+        pa.field("peak_contact_taxels", pa.int32()),
+        pa.field("peak_shear_rate", pa.float32()),
     ]
 )
 

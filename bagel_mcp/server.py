@@ -757,8 +757,10 @@ def list_pipeline_capabilities(include_unavailable: bool = False) -> list[dict[s
         "bagel_mcp.pipeline.tasks.reduce.tactile task (`sensors` plus options). It reports, per "
         "sensor, frames kept and dropped, contact/slip/release event counts, idle fraction and "
         "whether a stored calibration would be reused or a new one created, plus the detected "
-        "events and kept seconds. The tactile dry run runs the full detection, so it takes "
-        "about as long as the run's analysis."
+        "events and kept seconds. Taxel sensors (XELA uSkin, Contactile PapillArray) use the "
+        "same `tactile` argument with the bagel_mcp.pipeline.tasks.reduce.tactile_taxels "
+        "arguments and get the same report. The tactile dry run runs the full detection, so "
+        "it takes about as long as the run's analysis."
     ),
     annotations=mcp_compat.tool_annotations(read_only=True, idempotent=True),
 )
@@ -792,8 +794,10 @@ def preview_pipeline(  # noqa: PLR0913
             create the `SourceFactory` and `TopicRegistry`.
         tactile (dict[str, Any] | None, optional): Dry-run the tactile reduce task instead
             of a predicate reduction: the `bagel_mcp.pipeline.tasks.reduce.tactile` task
-            arguments (`sensors` plus options). Replaces `event_topic`, `predicate` and
-            `pre_seconds`; returns a per-sensor report (see `bagel_mcp.tactile.preview`).
+            arguments (`sensors` plus options), or the `reduce.tactile_taxels` arguments
+            when the sensors are taxel models (chosen by `sensor_model`). Replaces
+            `event_topic`, `predicate` and `pre_seconds`; returns a per-sensor report (see
+            `bagel_mcp.tactile.dryrun`).
 
     Returns:
         dict[str, Any]: A summary with `event_count`, `events` (timestamps), `intervals`
@@ -813,6 +817,12 @@ def preview_pipeline(  # noqa: PLR0913
     if tactile is not None:
         if event_topic is not None or predicate is not None:
             raise ValueError("Pass either `tactile` or event_topic/predicate, not both")
+        from bagel_mcp.tactile.dryrun import request_kind
+
+        if request_kind(tactile) == "taxel":  # XELA / PapillArray: no OpenCV needed
+            from bagel_mcp.tactile.taxel_preview import preview_taxels
+
+            return preview_taxels(path, tactile, args)
         from bagel_mcp.tactile.preview import preview_tactile  # needs the tactile extra
 
         return preview_tactile(path, tactile, args)

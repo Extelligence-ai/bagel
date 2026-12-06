@@ -1,0 +1,432 @@
+"""Run calibration and detection over every mapped taxel topic of an MCAP log.
+
+The taxel counterpart of :mod:`bagel_mcp.tactile.analyze`, sharing its pieces:
+calibration and its store by ``sensor_id``, the hysteresis and event extraction, the
+padded kept windows and the ``tactile_events`` / ``tactile_calibration`` tables. One
+streaming pass; each unit buffers only its calibration search window.
+
+Sensor identity: a mapping's ``sensor_id`` (and ``finger_id``) may use ``{sensor_pos}``
+for formats that carry several sensors per message (XELA), next to the regex groups
+the vision mapping already supports, e.g. ``sensor_id: "xela_{side}_{sensor_pos}"``.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+
+import numpy as np
+import pyarrow as pa
+
+from bagel_mcp.tactile import events as ev
+from bagel_mcp.tactile import schema
+from bagel_mcp.tactile.calibration import Calibration, CalibrationStore, calibrate
+from bagel_mcp.tactile.config import SensorMapping, TactileConfig, TaxelModelConfig
+from bagel_mcp.tactile.logs import TactileLog
+from bagel_mcp.tactile.taxel_detect import TaxelDetector, release_windows
+from bagel_mcp.tactile.taxels import TaxelFrame, iter_taxel_frames
+
+SECOND_NS = 1_000_000_000
+
+
+@dataclass(frozen=True)
+class TaxelTopic:
+    """A topic claimed by a taxel mapping, with its regex groups for id templates."""
+
+    topic: str
+    mapping: SensorMapping
+    groups: dict[str, str]
+
+    def ids(self, sensor_pos: int | None) -> tuple[str, str | None]:
+        """Resolve ``sensor_id`` and ``finger_id`` for one sensor of this topic."""
+        values = dict(self.groups)
+        if sensor_pos is not None:
+            values["sensor_pos"] = str(sensor_pos)
+        try:
+            sensor_id = self.mapping.sensor_id.format(**values)
+            finger = self.mapping.finger_id
+            return sensor_id, finger.format(**values) if finger else None
+        except (KeyError, IndexError) as error:
+            raise ValueError(
+                f"sensor mapping template {error} on {self.topic!r} has no matching regex "
+                "group" + ("" if sensor_pos is not None else " ({sensor_pos} is XELA only)")
+            ) from error
+
+
+def resolve_taxel_topics(topics: list[str], mappings: list[SensorMapping]) -> dict[str, TaxelTopic]:
+    """Assign each topic at most one mapping; ambiguity is an error, never a guess.
+
+    Every mapping must match at least one topic, as on the camera path: a typo would
+    otherwise pass that sensor's messages through unreduced.
+    """
+    resolved: dict[str, TaxelTopic] = {}
+    for topic in topics:
+        hits = [m for m in mappings if m.matches(topic)]
+        if len(hits) > 1:
+            raise ValueError(f"Topic {topic!r} matches more than one sensor mapping")
+        if not hits:
+            continue
+        groups: dict[str, str] = {}
+        if hits[0].topic_regex is not None:
+            match = re.fullmatch(hits[0].topic_regex, topic)
+            groups = {k: v for k, v in (match.groupdict() if match else {}).items() if v}
+        resolved[topic] = TaxelTopic(topic, hits[0], groups)
+    unmatched = [m for m in mappings if not any(m.matches(t) for t in topics)]
+    if unmatched:
+        names = [m.topic if m.topic is not None else f"regex {m.topic_regex}" for m in unmatched]
+        raise ValueError(
+            f"Sensor mapping(s) {names} match no topic in this log; topics: {sorted(topics)}"
+        )
+    return resolved
+
+
+@dataclass
+class _Unit:
+    sensor_id: str
+    sensor_model: str
+    finger_id: str | None
+    config: TaxelModelConfig
+    detector: TaxelDetector | None = None
+    buffer: list[TaxelFrame] = field(default_factory=list)
+    rows: list[dict] = field(default_factory=list)
+    calibration: Calibration | None = None
+
+
+@dataclass
+class TaxelAnalysis:
+    """Everything one taxel analysis pass produced."""
+
+    frames: pa.Table  # tactile_taxel_frames
+    events: pa.Table
+    calibration: pa.Table
+    kept_windows: dict[str, list[tuple[int, int]]]  # sensor_id -> merged windows (ns)
+    kept_frames: set[tuple[str, int]]  # (topic, message index) to keep in the reduced log
+    log_times: dict[tuple[str, int], int]  # (topic, message index) -> MCAP log time
+    # sensor_id -> the calibration (arrays included) this pass detected against.
+    calibrations: dict[str, Calibration] = field(default_factory=dict)
+    # Read by the shared keep filter: a message with no row here (an XELA message that
+    # lists no sensors) is dropped instead of failing the order check.
+    drops_rowless_messages: bool = True
+
+
+# The message type each source format reads, by the type's last path segment, so a
+# mapping to the wrong topic fails with a clear error instead of a missing field.
+_EXPECTED_TYPES = {"xela_sensstream": "SensStream", "papillarray_sensorstate": "SensorState"}
+
+
+def _check_types(log: TactileLog, topics: dict[str, TaxelTopic], config: TactileConfig) -> None:
+    types = log.topic_types()
+    for topic, claim in topics.items():
+        model = config.model(claim.mapping.sensor_model)
+        if not isinstance(model, TaxelModelConfig):
+            raise ValueError(
+                f"sensor_model {claim.mapping.sensor_model!r} is not a taxel sensor; use "
+                "bagel_mcp.pipeline.tasks.reduce.tactile for camera-based sensors"
+            )
+        expected = _EXPECTED_TYPES[model.source.format]
+        type_name = types.get(topic, "")
+        if type_name.rsplit("/", 1)[-1] != expected:
+            raise ValueError(
+                f"Topic {topic!r} is {type_name or 'untyped'}, but sensor_model "
+                f"{claim.mapping.sensor_model!r} reads {model.source.format} "
+                f"(a .../{expected} message); check the sensor mapping"
+            )
+
+
+def _check_overrides_early(config: TactileConfig, topics: dict[str, TaxelTopic]) -> None:
+    """Refuse override ids no mapping can produce, before any frame is read.
+
+    XELA ids are only known once ``{sensor_pos}`` values appear in the data, so an id
+    is accepted here when it fits a mapping's template (``{sensor_pos}`` as digits);
+    the exact check runs again after detection.
+    """
+    patterns = []
+    for claim in topics.values():
+        template = re.escape(claim.mapping.sensor_id)
+        for name, value in claim.groups.items():
+            template = template.replace(re.escape("{" + name + "}"), re.escape(value))
+        patterns.append(re.compile(template.replace(re.escape("{sensor_pos}"), r"\d+")))
+    unknown = sorted(i for i in config.override_ids if not any(p.fullmatch(i) for p in patterns))
+    if unknown:
+        raise ValueError(
+            f"overrides for unknown sensor_id(s) {unknown}; mapped sensor ids: "
+            f"{sorted(c.mapping.sensor_id for c in topics.values())}"
+        )
+
+
+def _settings(config: TaxelModelConfig, n_taxels: int) -> dict:
+    """Return the settings a stored baseline depends on (changing one invalidates it)."""
+    cal = config.calibration
+    return {
+        "sensor_kind": config.sensor_kind,
+        "method": cal.method,
+        "n_reference_frames": cal.n_reference_frames,
+        "search_seconds": cal.search_seconds,
+        "max_search_frames": cal.max_search_frames,
+        "sigma_floor": cal.sigma_floor,
+        "format": config.source.format,
+        "signal": config.source.signal,
+        "n_taxels": n_taxels,
+    }
+
+
+def _calibration_ready(unit: _Unit) -> bool:
+    cal = unit.config.calibration
+    if cal.method == "median_first_n":
+        return len(unit.buffer) >= cal.n_reference_frames
+    # Same bounds as the camera path: T seconds by stamp or log time, whichever
+    # advances first, and never more than max_search_frames.
+    first, last = unit.buffer[0], unit.buffer[-1]
+    span = max(last.timestamp_ns - first.timestamp_ns, last.log_time_ns - first.log_time_ns)
+    return span >= cal.search_seconds * SECOND_NS or len(unit.buffer) >= cal.max_search_frames
+
+
+def _check_stored(unit: _Unit, calibration: Calibration, n_taxels: int) -> None:
+    expected = {"sensor_model": unit.sensor_model, **_settings(unit.config, n_taxels)}
+    stored = {"sensor_model": calibration.sensor_model, **calibration.settings}
+    if stored != expected:
+        changed = sorted(k for k in expected if stored.get(k) != expected[k])
+        raise ValueError(
+            f"The stored calibration of {unit.sensor_id!r} was made with different "
+            f"{', '.join(changed)} ({ {k: stored.get(k) for k in changed} } now "
+            f"{ {k: expected[k] for k in changed} }); rerun with recalibrate: true"
+        )
+
+
+def _start_detector(
+    unit: _Unit,
+    store: CalibrationStore,
+    recalibrate: bool,
+    stored: Calibration | None = None,
+) -> None:
+    """Start the unit's detector on ``stored``, else one store lookup, else a new baseline.
+
+    Exactly one lookup decides: a caller that already loaded the calibration passes it
+    as ``stored``, so a concurrent save between two lookups cannot turn "reuse" into
+    "calibrate from an empty buffer".
+    """
+    n_taxels = int(unit.buffer[0].values.shape[0]) if unit.buffer else None
+    calibration = stored
+    if calibration is None and not recalibrate:
+        calibration = store.load(unit.sensor_id)
+    if calibration is not None:
+        _check_stored(unit, calibration, n_taxels or int(calibration.reference.shape[0]))
+        logging.info("Reusing stored tactile calibration for %s", unit.sensor_id)
+    elif not unit.buffer:
+        raise RuntimeError(f"taxel sensor {unit.sensor_id!r}: no stored calibration and no frames")
+    else:
+        sizes = {f.values.shape for f in unit.buffer}
+        if len(sizes) != 1:
+            raise ValueError(
+                f"taxel sensor {unit.sensor_id!r} changed its taxel count during "
+                f"calibration: {sorted(sizes)}"
+            )
+        cal = unit.config.calibration
+        calibration = calibrate(
+            np.stack([f.values for f in unit.buffer]),
+            sensor_id=unit.sensor_id,
+            sensor_model=unit.sensor_model,
+            sensor_kind="taxel",
+            method=cal.method,
+            n_reference_frames=cal.n_reference_frames,
+            sigma_floor=cal.sigma_floor,
+        )
+        calibration.settings = _settings(unit.config, int(calibration.reference.shape[0]))
+        calibration = store.save(calibration)
+    unit.calibration = calibration
+    unit.detector = TaxelDetector(unit.config, calibration)
+
+
+_VENDOR_KEYS = (
+    "vendor_contact",
+    "vendor_contact_taxels",
+    "vendor_slip",
+    "vendor_slip_state_max",
+    "vendor_time_ns",
+)
+
+
+def _measure(unit: _Unit, frame: TaxelFrame) -> None:
+    if unit.detector is None:
+        raise RuntimeError(f"taxel sensor {unit.sensor_id!r} measured before calibration")
+    m = unit.detector.update(frame.values, frame.timestamp_ns)
+    unit.rows.append(
+        {
+            "timestamp_ns": frame.timestamp_ns,
+            "sensor_id": unit.sensor_id,
+            "sensor_model": unit.sensor_model,
+            "finger_id": unit.finger_id,
+            "source_topic": frame.topic,
+            "frame_index": frame.frame_index,
+            "n_taxels": m.n_taxels,
+            "normal_force_sum": m.normal_force_sum,
+            "normal_force_max": m.normal_force_max,
+            "shear_x_mean": m.shear_x_mean,
+            "shear_y_mean": m.shear_y_mean,
+            "shear_rate": m.shear_rate,
+            "contact_score": m.contact_score,
+            "contact_state": m.contact_state,
+            "contact_taxels": m.contact_taxels,
+            "slip_flag": m.slip_flag,
+            **{key: frame.vendor.get(key) for key in _VENDOR_KEYS},
+            "_log_time_ns": frame.log_time_ns,
+        }
+    )
+
+
+def _feed(unit: _Unit, frame: TaxelFrame, store: CalibrationStore, recalibrate: bool) -> None:
+    if unit.detector is not None:
+        _measure(unit, frame)
+        return
+    unit.buffer.append(frame)
+    if _calibration_ready(unit):
+        _start_detector(unit, store, recalibrate)
+        for buffered in unit.buffer:
+            _measure(unit, buffered)
+        unit.buffer.clear()
+
+
+def _detect(
+    log: TactileLog,
+    topics: dict[str, TaxelTopic],
+    config: TactileConfig,
+    store: CalibrationStore,
+    recalibrate: bool,
+) -> list[_Unit]:
+    """Stream every mapped frame through its unit's calibration and detector."""
+    _check_types(log, topics, config)
+    _check_overrides_early(config, topics)
+    sources: dict[str, tuple[str, str]] = {}
+    for topic, claim in topics.items():
+        model = config.model(claim.mapping.sensor_model)
+        sources[topic] = (model.source.format, model.source.signal)  # type: ignore[union-attr]
+
+    units: dict[tuple[str, int | None], _Unit] = {}
+    owners: dict[str, tuple[str, int | None]] = {}
+    for frame in iter_taxel_frames(log, sources):
+        key = (frame.topic, frame.sensor_pos)
+        unit = units.get(key)
+        if unit is None:
+            claim = topics[frame.topic]
+            sensor_id, finger_id = claim.ids(frame.sensor_pos)
+            if sensor_id in owners:
+                raise ValueError(
+                    f"sensor_id {sensor_id!r} is mapped to both {owners[sensor_id]} and {key} "
+                    "(topic, sensor_pos); give each unit its own id, e.g. with {sensor_pos}"
+                )
+            owners[sensor_id] = key
+            model = claim.mapping.sensor_model
+            unit = _Unit(sensor_id, model, finger_id, config.for_unit(model, sensor_id))  # type: ignore[arg-type]
+            units[key] = unit
+            stored = None if recalibrate else store.load(sensor_id)  # the one lookup
+            if stored is not None:
+                _start_detector(unit, store, recalibrate=False, stored=stored)
+        _feed(unit, frame, store, recalibrate)
+    for unit in units.values():  # streams shorter than the search window
+        if unit.detector is None and unit.buffer:
+            logging.warning(
+                "Taxel stream %s ended inside its calibration window; calibrating on all %d frames",
+                unit.sensor_id,
+                len(unit.buffer),
+            )
+            _start_detector(unit, store, recalibrate)
+            for buffered in unit.buffer:
+                _measure(unit, buffered)
+            unit.buffer.clear()
+    return sorted(units.values(), key=lambda u: u.sensor_id)
+
+
+def _event_row(event_id: int, unit: _Unit, event: ev.Event) -> dict:
+    return {
+        "event_id": event_id,
+        "sensor_id": unit.sensor_id,
+        "sensor_kind": "taxel",
+        "event_type": event.event_type,
+        "t_start_ns": event.t_start_ns,
+        "t_end_ns": event.t_end_ns,
+        "peak_contact_area_px": None,  # a pixel count (vision); taxel peaks: peak_contact_taxels
+        "peak_flow_mag": None,
+        "n_frames": event.n_frames,
+        "peak_contact_taxels": event.peak_contact_area_px,
+        "peak_shear_rate": event.peak_flow_mag,
+    }
+
+
+def analyze_taxels(  # noqa: PLR0913
+    log: TactileLog,
+    topics: dict[str, TaxelTopic],
+    config: TactileConfig,
+    store: CalibrationStore,
+    *,
+    recalibrate: bool = False,
+    pre_seconds: float | None = None,
+    post_seconds: float | None = None,
+    per_sensor_windows: bool = False,
+    event_ids: ev.EventIds | None = None,
+) -> TaxelAnalysis:
+    """Calibrate (or reuse calibrations), detect, extract events and plan kept messages.
+
+    Same arguments as :func:`bagel_mcp.tactile.analyze.analyze`, with taxel topics.
+    ``event_ids`` is the shared id allocator (``events.EventIds``).
+    """
+    pre_ns = round((config.pre_seconds if pre_seconds is None else pre_seconds) * SECOND_NS)
+    post_ns = round((config.post_seconds if post_seconds is None else post_seconds) * SECOND_NS)
+    units = _detect(log, topics, config, store, recalibrate)
+    config.check_overrides([u.sensor_id for u in units])
+
+    frame_rows: list[dict] = []
+    event_rows: list[dict] = []
+    calibration_rows: list[dict] = []
+    used: dict[str, Calibration] = {}
+    windows: dict[str, list[tuple[int, int]]] = {}
+    ids = event_ids or ev.EventIds()
+    for unit in units:
+        rows = unit.rows
+        if unit.calibration is not None:
+            calibration_rows.append(unit.calibration.row())
+            used[unit.sensor_id] = unit.calibration
+        timestamps = [r["timestamp_ns"] for r in rows]
+        # Lift-off unloads shear with the normal force; that is not slip (see NOTES).
+        for first, last in release_windows(
+            [r["contact_state"] for r in rows],
+            [r["normal_force_sum"] for r in rows],
+            unit.config.slip.window_frames,
+            unit.config.contact.m_off,
+        ):
+            for row in rows[first : last + 1]:
+                row["slip_flag"] = False
+        found = ev.extract_events(
+            timestamps,
+            [r["contact_state"] for r in rows],
+            [r["slip_flag"] for r in rows],
+            [r["contact_taxels"] for r in rows],
+            [r["shear_rate"] for r in rows],
+            unit.config.contact.m_off,
+        )
+        numbered = ev.number_events(found, timestamps, pre_ns, post_ns, ids)
+        event_rows.extend(_event_row(event_id, unit, event) for event_id, event in numbered.events)
+        for row, event_id in zip(rows, numbered.frame_event_ids, strict=True):
+            row["event_id"] = event_id
+        windows[unit.sensor_id] = numbered.windows
+        frame_rows.extend(rows)
+
+    united = ev.merge_windows(*windows.values())
+    kept: set[tuple[str, int]] = set()
+    log_times: dict[tuple[str, int], int] = {}
+    for row in frame_rows:
+        key = (row["source_topic"], row["frame_index"])
+        log_times[key] = row["_log_time_ns"]
+        scope = windows[row["sensor_id"]] if per_sensor_windows else united
+        if ev.in_windows(row["timestamp_ns"], scope):
+            kept.add(key)
+
+    return TaxelAnalysis(
+        frames=schema.table(frame_rows, schema.TACTILE_TAXEL_FRAMES),
+        events=schema.table(event_rows, schema.TACTILE_EVENTS),
+        calibration=schema.table(calibration_rows, schema.TACTILE_CALIBRATION),
+        calibrations=used,
+        kept_windows=windows,
+        kept_frames=kept,
+        log_times=log_times,
+    )
