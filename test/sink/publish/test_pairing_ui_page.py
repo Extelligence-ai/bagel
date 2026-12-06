@@ -100,6 +100,22 @@ def test_new_code_while_another_attempt_is_stalled_keeps_connect() -> None:
     assert report["view"]["connect"]["hidden"] is False
 
 
+def test_connect_returns_when_another_active_attempt_stalls() -> None:
+    # The code is stripped from the address bar on load, so a hidden Connect
+    # that never returns would force the user to fetch a new link.
+    other = [
+        {"status": "connecting", "pairing_id": OTHER_ID},
+        {"status": "paused", "pairing_id": OTHER_ID},
+    ]
+    busy = page("#code=" + CODE, other[:1])
+    assert busy["view"]["connect"]["hidden"] is True
+    stalled = page("#code=" + CODE, other, ["tick"])
+    assert stalled["view"]["connect"]["hidden"] is False
+    assert stalled["view"]["review"]["hidden"] is False
+    clicked = page("#code=" + CODE, other, ["tick", "connect"])
+    assert starts(clicked) == [{"code": CODE}]
+
+
 def test_consent_text_names_everything_sent_to_the_fleet() -> None:
     text = SCRIPT.with_name("pairing_ui.html").read_text()
     for item in (
