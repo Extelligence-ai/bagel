@@ -2105,6 +2105,9 @@ def main(argv: list[str] | None = None) -> None:
         artifacts.directory_size_bytes(settings.ARTIFACT_DIRECTORY),
     )
     star_hint_once()
+    if settings.FLEET_PAIRING_UI_ENABLED:
+        # The setup page's routes were registered at import, before --port was known.
+        _optional_fleet_action("pairing_ui", "set_port", args.port)
     _optional_fleet_action("delivery.service", "start")
     try:
         mcp_compat.run_server(server, transport=args.transport, host=args.host, port=args.port)
