@@ -253,9 +253,29 @@ def _atomic_write(target: pathlib.Path, data: bytes, *, mode: int | None = None)
             os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            # Durable before it becomes visible: a renewal swaps identity.yaml
+            # to these files and then unlinks the old pair, so a power loss
+            # must never leave the pointer naming empty or truncated files.
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, target)
+        _fsync_directory(target.parent)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _fsync_directory(directory: pathlib.Path) -> None:
+    """Flush ``directory``'s entries (the rename just made) to disk, best-effort."""
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return  # e.g. a platform that cannot open directories
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 def enrollment_lock(directory: pathlib.Path, timeout: float | None = None) -> object:
@@ -301,6 +321,34 @@ def generate_key_and_csr(common_name: str = "robot") -> tuple[bytes, bytes]:
     return private_key_pem, csr_pem
 
 
+def valid_expires_at(value: object) -> bool:
+    """Return whether ``value`` is an ISO-8601 string with an explicit timezone.
+
+    The form ``should_attempt_renewal`` needs: a naive or unparsable value
+    committed to identity.yaml makes every renewal check raise, so renewal
+    silently never runs and the certificate expires.
+    """
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
+def _valid_ca_pem(value: object) -> bool:
+    """Return whether ``value`` is a PEM string holding at least one parsable certificate."""
+    if not isinstance(value, str):
+        return False
+    from cryptography import x509
+
+    try:
+        return bool(x509.load_pem_x509_certificates(value.encode()))
+    except ValueError:
+        return False
+
+
 def _validate_enroll_payload(status: int, payload: dict, private_key_pem: bytes) -> None:
     """Reject a 200 enrol response that must not be committed (see ``enroll()``)."""
     missing = [field for field in _REQUIRED_RESPONSE_FIELDS if field not in payload]
@@ -315,6 +363,8 @@ def _validate_enroll_payload(status: int, payload: dict, private_key_pem: bytes)
         raise EnrollmentError(
             status, "malformed response: certificate does not match the generated key"
         )
+    if not valid_expires_at(payload["expires_at"]):
+        raise EnrollmentError(status, "malformed response: expires_at is not a timezone-aware time")
     installation_id = payload.get("installation_id")
     if installation_id is not None and not valid_installation_id(installation_id):
         raise EnrollmentError(status, "malformed response: invalid installation_id")
@@ -964,18 +1014,34 @@ def renewal_deferred(identity: Identity) -> bool:
 
 
 def _identity_fingerprint(identity: Identity) -> tuple | None:
-    """Return (key path, cert path, cert SHA-256, installation_id) for ``identity``, or None.
+    """Return the paths, cert SHA-256 and identity.yaml metadata of ``identity``, or None.
 
     Taken from the files ``identity`` points at when a renewal starts. A
     re-enrolment writes the same ``robot.key``/``robot.crt`` paths, so the
-    pointer alone cannot tell the identities apart; the certificate bytes
-    and installation id can.
+    pointer alone cannot tell the identities apart. The certificate digest
+    is read from disk, so for a stale in-memory identity it can already be
+    the replacement's; the metadata (tenant, robot, broker, urls, expiry,
+    installation id) comes from ``identity`` itself, so a stale identity
+    never matches a re-enrolled one and cannot rewrite identity.yaml with
+    its old routing metadata.
     """
     try:
         cert_digest = hashlib.sha256(identity.cert_path.read_bytes()).hexdigest()
     except OSError:
         return None
-    return (identity.key_path, identity.cert_path, cert_digest, identity.installation_id)
+    return (
+        identity.key_path,
+        identity.cert_path,
+        identity.ca_path,
+        cert_digest,
+        identity.installation_id,
+        identity.tenant,
+        identity.robot_id,
+        identity.broker_url,
+        identity.enroll_url,
+        identity.renew_url,
+        identity.expires_at,
+    )
 
 
 def _is_current_identity(identity: Identity, baseline: tuple | None) -> bool:
@@ -1143,6 +1209,26 @@ def _cert_matches_key(cert_pem: str, key_pem: bytes) -> bool:
         return False
 
 
+def _renew_payload_problem(payload: dict) -> str | None:
+    """Describe why a renew response must not be committed, or ``None`` when it may be."""
+    missing = [field for field in ("cert_pem", "expires_at") if field not in payload]
+    if missing:
+        return f"missing fields: {missing}"
+    invalid = []
+    if not isinstance(payload["cert_pem"], str):
+        invalid.append("cert_pem")
+    if not valid_expires_at(payload["expires_at"]):
+        invalid.append("expires_at")
+    renew_url = payload.get("renew_url")
+    if renew_url is not None and not (
+        isinstance(renew_url, str) and renew_url.startswith(("https://", "http://"))
+    ):
+        invalid.append("renew_url")
+    if "ca_pem" in payload and not _valid_ca_pem(payload["ca_pem"]):
+        invalid.append("ca_pem")
+    return f"has invalid fields: {invalid}" if invalid else None
+
+
 def _renew_inner(  # noqa: PLR0911 -- one early return per distinct failure branch, each logged/recorded differently
     identity: Identity, now: float, logger: logging.Logger, baseline: tuple | None
 ) -> Identity | None:
@@ -1215,9 +1301,13 @@ def _renew_inner(  # noqa: PLR0911 -- one early return per distinct failure bran
         logger.warning("renewal response malformed: not a JSON object")
         _record_renewal_attempt(identity, now, baseline)
         return None
-    missing = [field for field in ("cert_pem", "expires_at") if field not in payload]
-    if missing:
-        logger.warning("renewal response missing fields: %s", missing)
+    problem = _renew_payload_problem(payload)
+    if problem:
+        # Checked before anything is written: the commit unlinks the old
+        # key/cert/CA, so a bad value here would leave the robot unenrolled
+        # (non-str expires_at), never renewing again (naive expires_at or a
+        # bad renew_url) or unable to verify the broker (bad ca_pem).
+        logger.warning("renewal response %s", problem)
         _record_renewal_attempt(identity, now, baseline)
         return None
 

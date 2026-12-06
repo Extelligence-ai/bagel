@@ -1,10 +1,12 @@
 """MqttPublisher unit tests over a fake paho client (no broker)."""
 
 import collections
+import gc
 import importlib
 import json
 import sys
 import types
+import weakref
 
 import pytest
 
@@ -670,6 +672,65 @@ class TestClose:
         p.close(reason=reason)
         stop = [c for c in fake["client"].calls if c[0] == "publish"][-1]
         assert json.loads(stop[2])["reason"] == reason
+
+
+class TestClientLifetime:
+    """The finalizer holds the paho client; the client must not hold the publisher."""
+
+    @pytest.mark.parametrize("teardown", ["close", "disconnect_without_publishing"])
+    def test_torn_down_publisher_and_client_are_collectable(
+        self, fake: dict[str, FakeFleetPaho], teardown: str
+    ) -> None:
+        p = _publisher()
+        p.connect()
+        getattr(p, teardown)()
+        publisher_ref, client_ref = weakref.ref(p), weakref.ref(fake.pop("client"))
+        del p
+        gc.collect()
+        assert publisher_ref() is None
+        assert client_ref() is None
+
+    def test_abandoned_publisher_is_collected_and_its_client_torn_down(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        publisher_ref = weakref.ref(p)
+        del p
+        gc.collect()
+        assert publisher_ref() is None
+        assert ("loop_stop",) in client.calls and ("disconnect",) in client.calls
+
+    def test_replaced_client_is_released(self, fake: dict[str, FakeFleetPaho]) -> None:
+        p = _publisher()
+        p.connect()
+        first_ref = weakref.ref(fake["client"])
+        p.connect()
+        gc.collect()
+        assert first_ref() is None
+        assert p.connected
+
+    def test_failed_reconnect_leaves_no_dead_client(
+        self, fake: dict[str, FakeFleetPaho], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        p = _publisher()
+        p.connect()
+
+        def _refuse(*_a: object, **_k: object) -> None:
+            raise ConnectionRefusedError("broker down")
+
+        monkeypatch.setattr(FakeFleetPaho, "connect", _refuse)
+        with pytest.raises(ConnectionRefusedError):
+            p.connect()
+        with pytest.raises(PublishError, match="not connected"):
+            p.publish_channels({"v": 1})
+
+    def test_callbacks_still_reach_the_live_publisher(self, fake: dict[str, FakeFleetPaho]) -> None:
+        p = _publisher()
+        p.connect()
+        fake["client"].on_disconnect(fake["client"], None, None, 0, None)
+        assert p.reconnects == 1
 
 
 class TestWaitForRetainedHeartbeat:

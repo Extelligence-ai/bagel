@@ -238,6 +238,31 @@ def _finalize(client: object) -> None:
         logging.debug("Best-effort teardown of an abandoned MQTT client failed")
 
 
+def _weak_callback(method: object) -> object:
+    """Wrap a bound method so the paho client does not keep its publisher alive.
+
+    The finalizer holds the client strongly; if the client's callbacks held
+    the publisher strongly too, the publisher (and the client, with its
+    queued messages) could never be collected.
+    """
+    ref = weakref.WeakMethod(method)
+
+    def _callback(*args: object, **kwargs: object) -> object:
+        target = ref()
+        return None if target is None else target(*args, **kwargs)
+
+    return _callback
+
+
+def _drop_callbacks(client: object) -> None:
+    """Detach this publisher's callbacks from a client it no longer owns."""
+    for name in ("on_disconnect", "on_publish", "on_subscribe"):
+        try:
+            setattr(client, name, None)
+        except Exception:
+            logging.debug("Could not clear %s on a retired MQTT client", name)
+
+
 class MqttPublisher(Publisher):
     """Publish fleet messages over MQTT with mTLS options and a retained last-will."""
 
@@ -406,6 +431,8 @@ class MqttPublisher(Publisher):
                 _finalize(self._client)
             finally:
                 self._closing = False
+            self._retire_client(self._client)
+            self._client = None
         paho = _paho()
         client = paho.Client(
             callback_api_version=paho.CallbackAPIVersion.VERSION2,
@@ -446,9 +473,9 @@ class MqttPublisher(Publisher):
             client.tls_set(**self._tls)
         if self._username is not None:
             client.username_pw_set(self._username, self._password)
-        client.on_disconnect = self._on_disconnect
-        client.on_publish = self._on_publish
-        client.on_subscribe = self._on_subscribe
+        client.on_disconnect = _weak_callback(self._on_disconnect)
+        client.on_publish = _weak_callback(self._on_publish)
+        client.on_subscribe = _weak_callback(self._on_subscribe)
         self._acks[client] = _AckState()
         client.connect(self._host, self._port, self._keepalive_s)
         client.loop_start()
@@ -456,6 +483,11 @@ class MqttPublisher(Publisher):
         # Re-register the finalizer against the live client, holding no ref to self.
         self._finalizer.detach()
         self._finalizer = weakref.finalize(self, _finalize, client)
+
+    def _retire_client(self, client: object) -> None:
+        """Release a torn-down client: no finalizer or callback keeps it reachable."""
+        self._finalizer.detach()
+        _drop_callbacks(client)
 
     def _on_disconnect(
         self,
@@ -854,6 +886,7 @@ class MqttPublisher(Publisher):
             client.disconnect()
         finally:
             self._closing = False
+            self._retire_client(client)
 
     def close(self, reason: str = "stopped") -> None:
         """Publish a clean-stop heartbeat (best-effort) then stop and disconnect.
@@ -895,3 +928,4 @@ class MqttPublisher(Publisher):
             client.disconnect()
         finally:
             self._closing = False
+            self._retire_client(client)

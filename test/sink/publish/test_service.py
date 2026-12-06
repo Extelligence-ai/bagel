@@ -10,6 +10,7 @@ import types
 
 import pyarrow as pa
 import pytest
+import yaml
 
 from bagel_mcp.settings import settings
 from bagel_mcp.sink.publish import StreamConfigError
@@ -1016,6 +1017,11 @@ class TestRenewalReconnectPicksUpNewTlsMaterial:
         old_identity = dataclasses.replace(
             enrolled, robot_id="renew-ok", enroll_url=fake_renew_server
         )
+        # A renewal only commits while identity.yaml still describes the
+        # identity it started from, so keep the document in step.
+        doc = yaml.safe_load((directory / "identity.yaml").read_text())
+        doc.update(robot_id="renew-ok", enroll_url=fake_renew_server)
+        (directory / "identity.yaml").write_text(yaml.safe_dump(doc))
         old_key_path, old_cert_path, old_ca_path = (
             old_identity.key_path,
             old_identity.cert_path,
