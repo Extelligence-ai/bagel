@@ -112,16 +112,14 @@ def test_denied_or_superseded_authorization_never_activates(tmp_path: Path) -> N
     assert not any(c[0] == "create" for c in engine.commands)
     channel.deny = False
     channel.reject_apply = True
-    with pytest.raises(httpx.HTTPStatusError):
-        agent.tick()
+    agent.tick()
     assert not any(c[0] == "create" for c in engine.commands)
 
 
 def test_retry_keeps_report_sequence_and_body(tmp_path: Path) -> None:
     agent, channel, _ = provision(tmp_path)
     channel.lose_report = True
-    with pytest.raises(httpx.ConnectError):
-        agent.tick()
+    agent.tick()
     first = deepcopy(channel.reports[-1])
     agent.tick()
     assert channel.reports[1] == first
@@ -190,13 +188,12 @@ def test_restart_recovers_previous_pair_only_after_network_authorization(tmp_pat
 def test_lost_admission_ack_retries_without_restarting_staging(tmp_path: Path) -> None:
     agent, channel, engine = provision(tmp_path)
     channel.lose_status = "applying"
-    with pytest.raises(httpx.ConnectError):
-        agent.tick()
+    agent.tick()
     assert not any(c[0] == "create" for c in engine.commands)
     agent.tick()
     assert [r["status"] for r in channel.reports].count("verifying") == 1
-    assert channel.reports[-1]["status"] == "healthy"
-    assert len([c for c in engine.commands if c[0] == "create"]) == 1
+    assert channel.reports[-1]["status"] == "failed"
+    assert not any(c[0] == "create" for c in engine.commands)
 
 
 def test_identical_running_release_still_requires_admission_without_restart(tmp_path: Path) -> None:
@@ -313,13 +310,12 @@ def test_one_unavailable_application_does_not_block_other_inventory(tmp_path: Pa
 def test_lost_admission_ack_does_not_send_second_applying_sequence(tmp_path: Path) -> None:
     agent, channel, _ = provision(tmp_path)
     channel.lose_status = "applying"
-    with pytest.raises(httpx.ConnectError):
-        agent.tick()
+    agent.tick()
     admitted = [r for r in channel.reports if r["status"] == "applying"][-1]
     agent.tick()
     retries = [r for r in channel.reports if r["status"] == "applying"]
     assert retries == [admitted, admitted]  # Exact outbox replay, no new admission.
-    assert channel.reports[-1]["status"] == "healthy"
+    assert channel.reports[-1]["status"] == "failed"
 
 
 @pytest.mark.parametrize("expires", ["2099-01-01", None, "invalid"])
@@ -349,3 +345,83 @@ def test_inventory_outage_for_one_app_does_not_block_other_recovery(tmp_path: Pa
     agent.tick()
     assert seen == ["inspection", "second"]
     assert set(agent.runtimes) == {"inspection", "second"}
+
+
+@pytest.mark.parametrize("failure", ["http", "subprocess"])
+def test_failed_staging_does_not_starve_later_jobs(tmp_path: Path, failure: str) -> None:
+    import subprocess
+
+    agent, channel, engine = provision(tmp_path)
+    channel.jobs.append({**channel.jobs[0], "target_id": "second"})
+    app = agent.runtimes["inspection"]
+    original = app.prepare
+    discarded = []
+    cleanup = app.discard_staged
+
+    def discard() -> None:
+        discarded.append(True)
+        cleanup()
+
+    def prepare(pair: dict, target: str) -> dict:
+        if target == "target1":
+            if failure == "http":
+                raise httpx.ConnectError("unavailable")
+            raise subprocess.TimeoutExpired("docker", 1)
+        return original(pair, target)
+
+    app.discard_staged = discard
+    app.prepare = prepare
+    agent.tick()
+    assert discarded
+    assert channel.reports[-1]["target_id"] == "second"
+    assert channel.reports[-1]["status"] == "healthy"
+    assert len(engine.containers) == 1
+
+
+def test_restart_after_persisted_applying_does_not_activate(tmp_path: Path) -> None:
+    agent, channel, engine = provision(tmp_path)
+    attempt = {"sequence": 1, "admitted": True, "started": False}
+    agent.state["attempts"]["target1"] = attempt
+    agent.save()
+    channel.jobs[0].update(status="applying", admitted_at=channel.time.isoformat())
+    channel.time += timedelta(hours=2)
+    agent.tick()
+    assert not engine.containers
+    assert channel.reports[-1]["status"] == "failed"
+
+
+@pytest.mark.parametrize("route", ["inventory", "report"])
+def test_rejected_post_staging_cleans_volume_and_continues(tmp_path: Path, route: str) -> None:
+    agent, channel, engine = provision(tmp_path)
+    channel.jobs.append({**channel.jobs[0], "target_id": "second"})
+    app = agent.runtimes["inspection"]
+    prepare = app.prepare
+    request = channel.request
+    volume = app.prefix + "-model-owned"
+
+    def staged(pair: dict, target: str) -> dict:
+        result = prepare(pair, target)
+        if target == "target1":
+            engine.volumes[volume] = {"bagel.owner": contract.digest(BINDING)}
+            app.state["staged"] = {"volume": volume, "seed": volume + "-seed"}
+            app.save()
+        return result
+
+    def reject(method: str, path: str, body: dict | None = None) -> dict:
+        if (
+            path == route
+            and app.state.get("staged")
+            and (route == "inventory" or body.get("status") == "applying")
+        ):
+            httpx.Response(
+                409, request=httpx.Request(method, "https://fleet.example")
+            ).raise_for_status()
+        return request(method, path, body)
+
+    app.prepare = staged
+    channel.request = reject
+    agent.tick()
+    assert volume not in engine.volumes
+    assert "staged" not in app.state
+    assert channel.reports[-1]["target_id"] == "second"
+    assert channel.reports[-1]["status"] == "healthy"

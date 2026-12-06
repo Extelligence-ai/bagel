@@ -184,3 +184,16 @@ def test_fleet_settings_only_on_services_whose_image_installs_the_fleet_extra() 
         if fleet_env or identity_mounts:
             offenders.append(f"{name}: {fleet_env} {identity_mounts}")
     assert not offenders, f"fleet settings on images without the fleet extra: {offenders}"
+
+
+def test_fleet_state_persists_with_identity() -> None:
+    for service in _services().values():
+        mounts = service.get("volumes", [])
+        if any(str(m).endswith(":/home/ubuntu/.bagel/identity") for m in mounts):
+            destinations = {str(m).split(":", 1)[1] for m in mounts}
+            assert {
+                "/home/ubuntu/.cache/bagel/publish",
+                "/home/ubuntu/.cache/bagel/publish-artifacts",
+                "/home/ubuntu/.bagel/delivery",
+                "/home/ubuntu/.bagel/capture-ownership",
+            } <= destinations

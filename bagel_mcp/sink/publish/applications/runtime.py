@@ -194,6 +194,8 @@ class DockerRuntime:
 
     def _stage_oci(self, model: dict, target_id: str) -> str:
         """Journal target-specific model staging before creating Docker resources."""
+        if model.get("entrypoint", "model.bin") != "model.bin":
+            raise ValueError("OCI models require the verified model.bin entrypoint.")
         image = model["uri"][6:]
         self.pull(image)
         volume = self.prefix + "-model-" + contract.digest(target_id)[:20]
@@ -263,7 +265,7 @@ class DockerRuntime:
     def model_digest(self, seed: str) -> str:
         """Hash one bounded model file without extracting archive paths."""
         process = subprocess.Popen(  # noqa: S603 -- fixed CLI and locally generated container name
-            [DOCKER, "cp", seed + ":/model/model.bin", "-"],
+            [DOCKER, "cp", seed + ":/model/.", "-"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
@@ -273,8 +275,15 @@ class DockerRuntime:
             with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
                 member = archive.next()
                 if (
+                    member is not None
+                    and member.isdir()
+                    and member.name.rstrip("/") in (".", "model")
+                ):
+                    member = archive.next()
+                if (
                     member is None
                     or not member.isfile()
+                    or member.name.removeprefix("./") != "model.bin"
                     or member.size > self.config.get("model_max_bytes", 536870912)
                 ):
                     raise ValueError(
@@ -323,11 +332,11 @@ class DockerRuntime:
             if not recovery:
                 raise ValueError("Current application is unhealthy; reconcile it before an update.")
             previous = None
+        if self.inspect(prepared["container"]):
+            raise ValueError("Unexpected existing container for this attempt.")
         self.state["transition"] = {"previous": previous, "displaced": displaced, "next": prepared}
         self.save()  # Durable intent precedes stopping or creating containers.
         try:
-            if self.inspect(prepared["container"]):
-                raise ValueError("Unexpected existing container for this attempt.")
             args = [
                 "create",
                 "--name",
@@ -381,12 +390,16 @@ class DockerRuntime:
         committed = {**self.state, "active": prepared, "previous": previous}
         committed.pop("transition")
         committed.pop("staged", None)
-        retired = self.state.get("previous")
-        if retired and retired["container"] not in {
-            prepared["container"],
-            (previous or {}).get("container"),
-        }:
-            committed["retired"] = [*committed.get("retired", []), retired]
+        for retired in (
+            self.state.get("previous"),
+            self.state.get("transition", {}).get("displaced"),
+        ):
+            if retired and retired["container"] not in {
+                prepared["container"],
+                (previous or {}).get("container"),
+                *(item["container"] for item in committed.get("retired", [])),
+            }:
+                committed["retired"] = [*committed.get("retired", []), retired]
         atomic(self.path, committed)
         self.state = committed
 
@@ -441,11 +454,25 @@ class DockerRuntime:
             self.discard_staged()
             self.cleanup_retired()
             return
-        if not self.ready():
-            raise ValueError("Recovery is waiting for local readiness.")
         new = transition["next"]["container"]
-        if self.inspect(new):
-            self.run(["stop", "--time", "20", new])
+        candidate = self.inspect(new)
+        if candidate:
+            labels = candidate.get("Config", {}).get("Labels") or {}
+            if (
+                labels.get("bagel.owner") != contract.digest(self.binding)
+                or labels.get("bagel.release") != contract.digest(transition["next"]["pair"])
+                or new
+                in {
+                    item["container"]
+                    for item in (transition.get("previous"), transition.get("displaced"))
+                    if item
+                }
+            ):
+                raise ValueError(
+                    "Recovery candidate ownership collision; retained for reconciliation."
+                )
+            if candidate["State"]["Running"]:
+                self.run(["stop", "--time", "20", new])
             self.run(["rm", new])
         previous = transition["previous"]
         displaced = transition.get("displaced", self.state.get("active"))

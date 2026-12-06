@@ -61,6 +61,10 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
+      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
+      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
+      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
+      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
       # - <path-to-local-data>:/home/ubuntu/data
 
   ros2-jazzy:
@@ -125,6 +129,10 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
+      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
+      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
+      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
+      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
       # - <path-to-local-data>:/home/ubuntu/data
 
   # ROS2 Jazzy plus the on-robot Jev decision model (decide gate, backend: local).
@@ -202,6 +210,10 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
+      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
+      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
+      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
+      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
       # - <path-to-local-data>:/home/ubuntu/data
 
   ros2-iron:
@@ -266,6 +278,10 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
+      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
+      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
+      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
+      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
       # - <path-to-local-data>:/home/ubuntu/data
 
   ros2-humble:
@@ -330,6 +346,10 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
+      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
+      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
+      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
+      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
       # - <path-to-local-data>:/home/ubuntu/data
 
   ros1-noetic:
@@ -617,6 +637,10 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
+      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
+      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
+      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
+      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
       # - <path-to-local-data>:/home/ubuntu/data
 
   # Local LLM for a fully offline stack: your data AND your model never leave

@@ -191,11 +191,11 @@ def stage(runtime: DockerRuntime, model: dict, target_id: str, image: str) -> st
     with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as archive:
         download(grant, model, source, maximum)
         make_tar(source, archive, model, maximum)
+        names = runtime.run(["volume", "ls", "--format", "{{.Name}}"]).decode().splitlines()
+        if volume in names or runtime.inspect(seed):
+            raise ValueError("Unexpected existing model staging resources.")
         runtime.state["staged"] = {"volume": volume, "seed": seed}
         runtime.save()  # Persist cleanup ownership before any Docker storage effect.
-        # A prior interrupted staging operation owns only this target's seed.
-        if runtime.inspect(seed):
-            raise ValueError("Unexpected existing model staging container.")
         runtime.run(
             [
                 "volume",

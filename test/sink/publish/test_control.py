@@ -737,6 +737,15 @@ class TestStreamTopics:
         startup.set_fleet_service(service)
         return service
 
+    def test_invalid_channel_schema_keeps_existing_service(self, tmp_path: pathlib.Path) -> None:
+        old = self._running_multi_topic_service(tmp_path)
+        with pytest.raises(Exception, match="missing|field|column"):
+            control.stream_topics(
+                channels=[{"topic": "/odom", "fields": ["missing"], "rate_hz": 2}], events=None
+            )
+        assert startup.fleet_service() is old
+        assert old.channels
+
     def test_running_service_with_new_channel_restarts_and_merges(
         self, tmp_path: pathlib.Path
     ) -> None:

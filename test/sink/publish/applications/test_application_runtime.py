@@ -193,7 +193,7 @@ def test_model_only_preserves_software_and_bundled_rejects_model_update() -> Non
 
 
 @pytest.mark.parametrize("previous", [False, True])
-def test_recovery_waits_for_readiness_before_any_container_changes(
+def test_recovery_stops_candidate_but_waits_for_readiness_before_restart(
     tmp_path: Path, previous: bool
 ) -> None:
     engine = Engine()
@@ -206,11 +206,14 @@ def test_recovery_waits_for_readiness_before_any_container_changes(
         app.activate(candidate)
     (tmp_path / "ready").write_text("busy")
     before = len(engine.commands)
-    with pytest.raises(ValueError, match="readiness"):
+    if previous:
+        with pytest.raises(ValueError, match="readiness"):
+            app.recover()
+    else:
         app.recover()
-    assert len(engine.commands) == before
-    assert "transition" in app.state
-    assert engine.containers[candidate["container"]]["State"]["Running"]
+    assert candidate["container"] not in engine.containers
+    assert not any(command[0] == "start" for command in engine.commands[before:])
+    assert ("transition" in app.state) is previous
     (tmp_path / "ready").write_text("ready")
     app.recover()
     assert app.current() == ((PAIR, True) if previous else (None, False))
@@ -517,3 +520,91 @@ def test_legacy_or_live_seed_retained_without_blocking_next_rollout(
     app.activate(app.prepare(PAIR, "new-rollout"))
     assert app.current() == (PAIR, True)
     assert seed in engine.containers and volume in engine.volumes
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_activation_collision_never_journals_or_deletes_existing_container(
+    tmp_path: Path, foreign: bool
+) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    active = app.prepare(PAIR, "same")
+    app.activate(active)
+    if foreign:
+        engine.containers[active["container"]]["Config"]["Labels"]["bagel.owner"] = "foreign"
+    before = len(engine.commands)
+    with pytest.raises(ValueError, match="existing container"):
+        app.activate(active)
+    assert "transition" not in app.state
+    assert engine.containers[active["container"]]["State"]["Running"]
+    assert not any(c[0] in ("stop", "rm") for c in engine.commands[before:])
+
+
+def test_unhealthy_displaced_application_is_retired_after_successful_recovery(
+    tmp_path: Path,
+) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    old = app.prepare(PAIR, "old")
+    app.activate(old)
+    engine.containers[old["container"]]["State"]["Health"]["Status"] = "unhealthy"
+    new = app.prepare(PAIR, "recovery")
+    app.activate(new, recovery=True)
+    assert app.state["active"] == new
+    assert old["container"] not in engine.containers
+
+
+def test_oci_model_refuses_unverified_entrypoint(tmp_path: Path) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    with pytest.raises(ValueError, match="entrypoint"):
+        app._stage_oci(
+            {"uri": "oci://" + IMAGE, "sha256": "b" * 64, "entrypoint": "unverified.bin"}, "target"
+        )
+    assert not engine.volumes
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_oci_digest_verifies_entire_model_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: bool
+) -> None:
+    import hashlib
+    import io
+    import tarfile
+    from types import SimpleNamespace
+
+    from bagel_mcp.sink.publish.applications import runtime as runtime_module
+
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        for name in ["model.bin", "unverified.bin"] if extra else ["model.bin"]:
+            entry = tarfile.TarInfo(name)
+            entry.size = 4
+            tar.addfile(entry, io.BytesIO(b"data"))
+    archive.seek(0)
+    process = SimpleNamespace(
+        stdout=archive, wait=lambda **kwargs: 0, poll=lambda: 0, kill=lambda: None
+    )
+    monkeypatch.setattr(runtime_module.subprocess, "Popen", lambda *args, **kwargs: process)
+    app = runtime(tmp_path, Engine())
+    if extra:
+        with pytest.raises(ValueError, match="exactly one"):
+            app.model_digest("seed")
+    else:
+        assert app.model_digest("seed") == hashlib.sha256(b"data").hexdigest()
+
+
+def test_recovery_refuses_foreign_candidate_from_persisted_intent(tmp_path: Path) -> None:
+    engine = Engine()
+    app = runtime(tmp_path, engine)
+    candidate = app.prepare(PAIR, "candidate")
+    engine.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        app.activate(candidate)
+    engine.containers[candidate["container"]]["Config"]["Labels"]["bagel.owner"] = "foreign"
+    before = len(engine.commands)
+    with pytest.raises(ValueError, match="ownership collision"):
+        app.recover()
+    assert "transition" in app.state
+    assert engine.containers[candidate["container"]]["State"]["Running"]
+    assert not any(c[0] in ("stop", "rm") for c in engine.commands[before:])
