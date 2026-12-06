@@ -56,15 +56,26 @@ def timestamps_ns(trial: pathlib.Path, n: int) -> list[int]:
     return [round(float(s) * 1e9) for s in seconds[:n]]
 
 
-def convert(trial: pathlib.Path, output: pathlib.Path) -> int:
-    """Write the MCAP; return the number of frames."""
+def convert(
+    trial: pathlib.Path,
+    output: pathlib.Path,
+    max_frames: int | None = None,
+    compression: CompressionType = CompressionType.NONE,
+) -> int:
+    """Write the MCAP; return the number of frames.
+
+    ``max_frames`` keeps only the first frames of a long trial; ``compression`` only
+    changes the MCAP chunk compression, the messages are identical.
+    """
     n = frame_count(trial)
+    if max_frames is not None:
+        n = min(n, max_frames)
     stamps = timestamps_ns(trial, n)
     output.parent.mkdir(parents=True, exist_ok=True)
     capture = cv2.VideoCapture(str(trial / "gelsight.mp4"))
     written = 0
     with open(output, "wb") as stream:
-        writer = Writer(stream, compression=CompressionType.NONE)
+        writer = Writer(stream, compression=compression)
         schema = writer.register_msgdef("sensor_msgs/msg/Image", images.ROS2_IMAGE_MSGDEF)
         for ts in stamps:
             ok, bgr = capture.read()
