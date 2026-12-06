@@ -269,6 +269,11 @@ def test_malformed_pending_attempt_keeps_the_server_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: str
 ) -> None:
     (tmp_path / "pairing-pending.json").write_text(saved)
+    # Fleet available, so startup and the POST really read the malformed file.
+    monkeypatch.setattr(pairing_ui, "require_fleet", lambda: None)
+    loads = []
+    real_load = pairing.load_pending
+    monkeypatch.setattr(pairing, "load_pending", lambda *a: loads.append(a) or real_load(*a))
     monkeypatch.setattr(settings, "FLEET_PAIRING_UI_ENABLED", True)
     monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
     monkeypatch.setattr(settings, "FLEET_ENROLL_URL", "https://fleet.example")
@@ -279,6 +284,7 @@ def test_malformed_pending_attempt_keeps_the_server_up(
     client = TestClient(server.sse_app(), base_url="http://localhost:8000")
     refused = client.post("/fleet/connect/start", json={"resume": True}, headers=headers())
     assert refused.status_code == 409
+    assert len(loads) == 2  # boot auto-resume and the explicit retry both read it
     # The pairing lock was released for the next attempt.
     FileLock(str(tmp_path / ".pairing.lock"), thread_local=False).acquire(timeout=0).lock.release()
 
