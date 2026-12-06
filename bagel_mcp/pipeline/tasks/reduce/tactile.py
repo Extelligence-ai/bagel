@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import pathlib
+from collections.abc import Iterator
 from typing import Any
 
 import pyarrow.parquet as pq
@@ -29,7 +30,7 @@ except ModuleNotFoundError as error:  # name=None: keep di.module's generic `cv`
 from bagel_mcp.di import module
 from bagel_mcp.pipeline import base, mcap_raw, messages
 from bagel_mcp.settings import settings
-from bagel_mcp.tactile.analyze import analyze
+from bagel_mcp.tactile.analyze import TactileAnalysis, analyze
 from bagel_mcp.tactile.calibration import CalibrationStore
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
 from bagel_mcp.tactile.images import image_topics
@@ -115,22 +116,8 @@ class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
         )
 
         output_file = self.artifact_path(asof_seconds, ".mcap")
-        counters: dict[str, int] = {}
-
-        def keep(record: mcap_raw.RawRecord) -> bool:
-            topic = record[1].topic
-            if topic not in sensors:
-                return not self._drop_other_topics
-            index = counters.get(topic, 0)
-            counters[topic] = index + 1
-            key = (topic, index)
-            if result.log_times.get(key) != record[2].log_time:
-                raise RuntimeError(f"Tactile frame order changed between passes on {topic!r}")
-            return key in result.kept_frames
-
         written = mcap_raw.write_raw_messages(
-            output_file,
-            (r for r in mcap_raw.iter_raw_messages(mcap_files) if keep(r)),
+            output_file, kept_records(mcap_files, sensors, result, self._drop_other_topics)
         )
         outputs = [output_file]
         for name, table in (
@@ -154,6 +141,34 @@ class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
             output_file,
         )
         return outputs
+
+
+def kept_records(
+    mcap_files: list[pathlib.Path],
+    sensors: dict,
+    result: TactileAnalysis,
+    drop_other_topics: bool = False,
+) -> Iterator[mcap_raw.RawRecord]:
+    """Yield the raw records of the reduced log, in log-time order.
+
+    Tactile frames are kept when the analysis kept them; other topics pass through
+    unless ``drop_other_topics``. Frames are matched by (topic, frame index), checked
+    against the log time recorded during analysis.
+    """
+    counters: dict[str, int] = {}
+    for record in mcap_raw.iter_raw_messages(mcap_files):
+        topic = record[1].topic
+        if topic not in sensors:
+            if not drop_other_topics:
+                yield record
+            continue
+        index = counters.get(topic, 0)
+        counters[topic] = index + 1
+        key = (topic, index)
+        if result.log_times.get(key) != record[2].log_time:
+            raise RuntimeError(f"Tactile frame order changed between passes on {topic!r}")
+        if key in result.kept_frames:
+            yield record
 
 
 def register() -> None:
