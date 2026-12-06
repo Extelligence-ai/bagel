@@ -192,8 +192,8 @@ def test_lost_admission_ack_retries_without_restarting_staging(tmp_path: Path) -
     assert not any(c[0] == "create" for c in engine.commands)
     agent.tick()
     assert [r["status"] for r in channel.reports].count("verifying") == 1
-    assert channel.reports[-1]["status"] == "failed"
-    assert not any(c[0] == "create" for c in engine.commands)
+    assert channel.reports[-1]["status"] == "healthy"
+    assert sum(c[0] == "create" for c in engine.commands) == 1
 
 
 def test_identical_running_release_still_requires_admission_without_restart(tmp_path: Path) -> None:
@@ -315,7 +315,7 @@ def test_lost_admission_ack_does_not_send_second_applying_sequence(tmp_path: Pat
     agent.tick()
     retries = [r for r in channel.reports if r["status"] == "applying"]
     assert retries == [admitted, admitted]  # Exact outbox replay, no new admission.
-    assert channel.reports[-1]["status"] == "failed"
+    assert channel.reports[-1]["status"] == "healthy"
 
 
 @pytest.mark.parametrize("expires", ["2099-01-01", None, "invalid"])
@@ -425,3 +425,17 @@ def test_rejected_post_staging_cleans_volume_and_continues(tmp_path: Path, route
     assert "staged" not in app.state
     assert channel.reports[-1]["target_id"] == "second"
     assert channel.reports[-1]["status"] == "healthy"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_lost_ack_cannot_activate_after_expiry_or_restart(tmp_path: Path, restart: bool) -> None:
+    agent, channel, engine = provision(tmp_path)
+    channel.lose_status = "applying"
+    agent.tick()
+    if restart:
+        agent = Agent(agent.root, channel, agent.config, agent.runtime_factory)
+    else:
+        channel.jobs[0]["expires_at"] = "2000-01-01T00:00:00Z"
+    agent.tick()
+    assert channel.reports[-1]["status"] == "failed"
+    assert not any(c[0] == "create" for c in engine.commands)

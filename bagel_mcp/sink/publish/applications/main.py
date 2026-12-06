@@ -59,6 +59,8 @@ class Agent:
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {"attempts": {}}
         self.channel, self.config, self.runtime_factory = channel, config, runtime_factory
         self.runtimes = {}
+        # This process alone knows that activation has not begun after a lost ack.
+        self._awaiting_admission: set[str] = set()
 
     def save(self) -> None:
         """Persist attempt state before effects or reports."""
@@ -68,6 +70,8 @@ class Agent:
         self, job: dict, status: str, current: dict | None, detail: str = "", health: str = ""
     ) -> None:
         """Persist and submit a sequenced runtime observation."""
+        if status not in ("verifying", "applying"):
+            self._awaiting_admission.discard(job["target_id"])
         if status == "rolled_back" and not health:
             health = "Previous container HEALTHCHECK passed."
         attempt = self.state["attempts"].setdefault(job["target_id"], {"sequence": job["sequence"]})
@@ -83,6 +87,7 @@ class Agent:
         if status == "applying":
             # Once admission intent is persisted, restart must never initiate it again.
             attempt["started"] = True
+            self._awaiting_admission.add(job["target_id"])
         self.save()
         self.flush(attempt)
 
@@ -172,7 +177,13 @@ class Agent:
             return
         attempt = self.state["attempts"].setdefault(job["target_id"], {"sequence": job["sequence"]})
         self.flush(attempt)
-        if attempt.get("admitted") and not attempt.get("started"):
+        if job["target_id"] in self._awaiting_admission and attempt.get("admitted"):
+            attempt["started"] = False
+        if (
+            job["target_id"] not in self._awaiting_admission
+            and attempt.get("admitted")
+            and not attempt.get("started")
+        ):
             # Old journals may predate admission-intent fencing. Do not replay
             # their activation after a restart or a lost acknowledgment.
             attempt["started"] = True
@@ -248,6 +259,7 @@ class Agent:
                 self.observe(job, "applying", current)
             attempt["started"] = True
             self.save()
+            self._awaiting_admission.discard(job["target_id"])
             runtime.activate(prepared, recovery=bool(job.get("rollback_of")))
         except (
             OSError,

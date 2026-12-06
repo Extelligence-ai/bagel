@@ -120,3 +120,18 @@ assert 'bagel_mcp.sink.publish.delivery.service' not in sys.modules
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "tool,action",
+    [("describe_stream_status", "fleet_status"), ("unenroll_fleet_identity", "unenroll_identity")],
+)
+def test_local_fleet_tools_do_not_require_optional_dependencies(
+    monkeypatch: pytest.MonkeyPatch, tool: str, action: str
+) -> None:
+    from bagel_mcp.sink import publish
+    from bagel_mcp.sink.publish import control
+
+    monkeypatch.setattr(publish, "require_fleet", lambda: pytest.fail("optional gate called"))
+    monkeypatch.setattr(control, action, lambda: {"local": True})
+    assert getattr(server, tool)() == {"local": True}

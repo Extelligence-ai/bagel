@@ -190,7 +190,13 @@ def test_fleet_state_persists_with_identity() -> None:
     for service in _services().values():
         mounts = service.get("volumes", [])
         if any(str(m).endswith(":/home/ubuntu/.bagel/identity") for m in mounts):
-            destinations = {str(m).split(":", 1)[1] for m in mounts}
+            destinations = {
+                m["target"] if isinstance(m, dict) else str(m).split(":", 1)[1] for m in mounts
+            }
+            for mount in mounts:
+                if isinstance(mount, dict):
+                    assert mount["type"] == "bind"
+                    assert mount["bind"]["create_host_path"] is False
             assert {
                 "/home/ubuntu/.cache/bagel/publish",
                 "/home/ubuntu/.cache/bagel/publish-artifacts",

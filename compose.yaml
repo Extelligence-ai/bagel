@@ -61,10 +61,30 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
-      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
-      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
-      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
-      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
       # - <path-to-local-data>:/home/ubuntu/data
 
   ros2-jazzy:
@@ -129,10 +149,30 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
-      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
-      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
-      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
-      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
       # - <path-to-local-data>:/home/ubuntu/data
 
   # ROS2 Jazzy plus the on-robot Jev decision model (decide gate, backend: local).
@@ -210,10 +250,30 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
-      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
-      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
-      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
-      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
       # - <path-to-local-data>:/home/ubuntu/data
 
   ros2-iron:
@@ -278,10 +338,30 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
-      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
-      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
-      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
-      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
       # - <path-to-local-data>:/home/ubuntu/data
 
   ros2-humble:
@@ -346,10 +426,30 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
-      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
-      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
-      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
-      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
       # - <path-to-local-data>:/home/ubuntu/data
 
   ros1-noetic:
@@ -637,10 +737,30 @@ services:
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
-      - ${HOME}/.bagel/fleet-spool:/home/ubuntu/.cache/bagel/publish
-      - ${HOME}/.bagel/fleet-artifacts:/home/ubuntu/.cache/bagel/publish-artifacts
-      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
-      - ${HOME}/.bagel/capture-ownership:/home/ubuntu/.bagel/capture-ownership
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      # Provision first: doc/runbooks/fleet_state_storage.md (no root auto-create).
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
       # - <path-to-local-data>:/home/ubuntu/data
 
   # Local LLM for a fully offline stack: your data AND your model never leave

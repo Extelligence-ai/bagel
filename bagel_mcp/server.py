@@ -1976,9 +1976,6 @@ def describe_stream_status() -> dict[str, Any]:
             >>> describe_stream_status()
 
     """
-    from bagel_mcp.sink.publish import require_fleet
-
-    require_fleet()
     from bagel_mcp.sink.publish import control as fleet_control
 
     return fleet_control.fleet_status()
@@ -2021,9 +2018,6 @@ def unenroll_fleet_identity() -> dict[str, Any]:
             >>> unenroll_fleet_identity()
 
     """
-    from bagel_mcp.sink.publish import require_fleet
-
-    require_fleet()
     from bagel_mcp.sink.publish import control as fleet_control
 
     return fleet_control.unenroll_identity()
