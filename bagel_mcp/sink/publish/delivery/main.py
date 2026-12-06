@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import fcntl
+import hashlib
 import json
 import logging
 import os
+import re
 import signal
 import ssl
 import threading
@@ -110,12 +113,99 @@ class Channel:
             response.raise_for_status()
             return response.json()
 
+    def snapshot(self, timeout: float = 10) -> QueryChannel:
+        """Pin the exact identity file and loaded TLS material under a short lock."""
+        from bagel_mcp.sink.publish.identity import enrollment_lock
+
+        with enrollment_lock(self.identity.parent, timeout=timeout):
+            owner, fingerprint = query_identity(self.identity)
+            _, url, context = self.config()
+            return QueryChannel(self.identity, fingerprint, owner, url, context)
+
     def current_identity(self) -> tuple[str, str]:
         """Read the existing enrollment document through the fleet identity loader."""
         from bagel_mcp.sink.publish.identity import load_identity
 
         value = load_identity(self.identity.parent)
         return value.tenant, value.robot_id
+
+
+def query_identity(path: Path) -> tuple[dict, str]:
+    """Fingerprint enrollment fields and TLS bytes, not renewal bookkeeping/YAML."""
+    value = yaml.safe_load(path.read_text())
+    owner = {
+        "tenant_id": value.get("tenant"),
+        "robot_id": value.get("robot_id"),
+        "installation_id": value.get("installation_id"),
+    }
+    if not all(isinstance(v, str) and v for v in owner.values()):
+        raise ValueError("Query requires a known installation.")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", owner["installation_id"]):
+        raise ValueError("Query requires a valid installation.")
+    root = path.parent.resolve()
+    digest = hashlib.sha256(json.dumps(owner, sort_keys=True).encode())
+    for name, default in (
+        ("ca_file", "ca.crt"),
+        ("cert_file", "robot.crt"),
+        ("key_file", "robot.key"),
+    ):
+        file = (root / value.get(name, default)).resolve()
+        if not file.is_relative_to(root):
+            raise ValueError("Identity files must remain inside the identity directory.")
+        digest.update(file.read_bytes())
+    return owner, digest.hexdigest()
+
+
+class QueryChannel:
+    """Immutable query credentials; no enrollment lock held during network I/O."""
+
+    def __init__(
+        self, identity: Path, fingerprint: str, owner: dict, url: str, context: ssl.SSLContext
+    ) -> None:
+        """Retain immutable TLS context and the exact enrollment fingerprint."""
+        self.identity, self.fingerprint, self.owner = identity, fingerprint, owner
+        self.url, self.context = url, context
+
+    def request(
+        self, method: str, route: str, body: dict | None = None, timeout: float = 10
+    ) -> dict:
+        """Recheck owner/TLS then exchange within one cancellable total deadline."""
+        from bagel_mcp.sink.publish.delivery.edge_query import QueryIdentityChangedError
+        from bagel_mcp.sink.publish.identity import enrollment_lock
+
+        deadline = time.monotonic() + timeout
+        with enrollment_lock(self.identity.parent, timeout=max(0, timeout)):
+            try:
+                _, current = query_identity(self.identity)
+            except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
+                raise QueryIdentityChangedError("Query enrollment unavailable.") from exc
+            if current != self.fingerprint:
+                raise QueryIdentityChangedError("Query enrollment changed.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Query request deadline elapsed.")
+
+        async def exchange() -> dict:
+            async with httpx.AsyncClient(
+                verify=self.context, trust_env=False, timeout=remaining
+            ) as client:
+                response = await client.request(
+                    method,
+                    self.url + "/v1/control/" + route,
+                    json=body,
+                    headers={"X-Capture-Protocol": "2"},
+                )
+                response.raise_for_status()
+                return response.json()
+
+        async def bounded() -> dict:
+            return await asyncio.wait_for(exchange(), timeout=remaining)
+
+        try:
+            return asyncio.run(bounded())
+        except asyncio.TimeoutError as exc:
+            # Python 3.10 uses a distinct asyncio exception; callers catch built-in.
+            raise TimeoutError("Query request deadline elapsed.") from exc
 
 
 class Agent:
