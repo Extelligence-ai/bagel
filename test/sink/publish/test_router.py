@@ -470,23 +470,27 @@ class TestStreamRouterReplayBudget:
         assert set(produced[:backlog]) <= delivered
         assert [c["seq"] for c in pub.channel_calls[:backlog]] == list(range(1, backlog + 1))
 
-    def test_budget_stops_the_pass_before_the_channels_lane(
+    def test_budget_bounds_each_lane_and_events_never_starve_channels(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """Review round 2: with one shared budget, an events backlog left
+        over after every slice kept channels from ever being attempted."""
         monkeypatch.setattr(StreamRouter, "PUMP_BUDGET_S", 0.0)
         router, _q, spool, pub = _router(tmp_path)
-        for seq in (1, 2):
+        for seq in (1, 2, 3):
             spool.append("events", seq, {"seq": seq})
-        spool.append("channels", 1, {"seq": 1, "v": 1, "samples": []})
+        for seq in (1, 2):
+            spool.append("channels", seq, {"seq": seq, "v": 1, "samples": []})
         router._online = True
 
         router._pump(now=0.0)
         assert [e["seq"] for e in pub.event_calls] == [1]
-        assert pub.channel_calls == []
+        assert [c["seq"] for c in pub.channel_calls] == [1]
+        assert pub.calls == ["events", "channels"]
 
         router._pump(now=0.0)
         assert [e["seq"] for e in pub.event_calls] == [1, 2]
-        assert [c["seq"] for c in pub.channel_calls] == [1]
+        assert [c["seq"] for c in pub.channel_calls] == [1, 2]
 
     def test_a_drained_events_lane_never_costs_channels_its_turn(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
