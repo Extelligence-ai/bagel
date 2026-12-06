@@ -654,6 +654,10 @@ class EventEngine:
         return [(t, msg) for t, msg, _ in self._rings[rule.topic] if start <= t <= t_end]
 
 
+# Size assumed for a sample neither `json.dumps` nor `repr` can measure.
+_NOMINAL_SAMPLE_BYTES = 1024
+
+
 def _approx_bytes(msg: dict) -> int:
     """Approximate a sample's ring footprint by its JSON length, never raising.
 
@@ -662,12 +666,16 @@ def _approx_bytes(msg: dict) -> int:
     `json.dumps` raising here would escape `EventEngine.offer` and kill the
     `EventEmitter` thread (events and health reports stop), so non-JSON
     values are sized by their `str()` instead, and anything `json.dumps`
-    still refuses (a circular reference) falls back to `repr()`.
+    still refuses (a circular reference, a raising `__str__`) falls back to
+    `repr()`, then to a nominal size.
     """
     try:
         return len(json.dumps(msg, default=str))
-    except (TypeError, ValueError, RecursionError):
-        return len(repr(msg))
+    except Exception:
+        try:
+            return len(repr(msg))
+        except Exception:
+            return _NOMINAL_SAMPLE_BYTES
 
 
 def build_event_payload(  # noqa: PLR0913 -- envelope fields are keyword-only

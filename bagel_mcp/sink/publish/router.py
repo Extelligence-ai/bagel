@@ -210,8 +210,9 @@ class StreamRouter(threading.Thread):
     # Wall-clock budget for one tick's replay pass. The live queue is only
     # drained between passes, so an unbounded pass over a post-outage
     # backlog would let the bounded drop-oldest queue overflow and lose
-    # fresh samples (full review 10161ab4). Checked after each publish, so a
-    # pass always makes progress (at least one record) however small this is.
+    # fresh samples (full review 10161ab4). Checked before each record but a
+    # lane's first, so every lane the pass reaches makes progress however
+    # small this is, and a drained lane never costs the next one its turn.
     PUMP_BUDGET_S = 0.5
 
     def __init__(
@@ -342,15 +343,18 @@ class StreamRouter(threading.Thread):
         stop signal cut the loop short (see `_pump`'s docstring on that not
         being a failure -- the remaining records simply stay spooled for
         next time). Returns False on the first `PublishError`, having
-        already flipped the router offline and scheduled a retry, or once
-        the pass's `deadline` (`time.monotonic()`) has passed after a
-        publish -- `_pump` uses False to skip the next lane this tick,
-        leaving it untouched, and the next tick resumes from this lane after
-        draining the live queue.
+        already flipped the router offline and scheduled a retry, or when
+        the pass's `deadline` (`time.monotonic()`) has passed with records
+        of this lane still pending -- `_pump` uses False to skip the next
+        lane this tick, leaving it untouched, and the next tick resumes from
+        this lane after draining the live queue. The lane's first record is
+        always attempted, so a late `deadline` never starves it.
         """
-        for seq, payload in self._spool.pending(lane):
+        for index, (seq, payload) in enumerate(self._spool.pending(lane)):
             if self._stop_event.is_set():
                 return True
+            if index and time.monotonic() >= deadline:
+                return False
             try:
                 publish(payload)
             except PublishError:
@@ -358,8 +362,6 @@ class StreamRouter(threading.Thread):
                 self._schedule_retry(now)
                 return False
             self._spool.ack(lane, seq)
-            if time.monotonic() >= deadline:
-                return False
         return True
 
     def _pump(self, now: float) -> None:

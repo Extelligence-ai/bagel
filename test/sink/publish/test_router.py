@@ -485,9 +485,27 @@ class TestStreamRouterReplayBudget:
         assert pub.channel_calls == []
 
         router._pump(now=0.0)
-        router._pump(now=0.0)
         assert [e["seq"] for e in pub.event_calls] == [1, 2]
         assert [c["seq"] for c in pub.channel_calls] == [1]
+
+    def test_a_drained_events_lane_never_costs_channels_its_turn(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review round 1: a slow event publish used up the shared budget, so
+        a pass that drained the events lane still skipped channels -- every
+        tick, with an event arriving per pass."""
+        monkeypatch.setattr(StreamRouter, "PUMP_BUDGET_S", 0.0)
+        router, _q, spool, pub = _router(tmp_path)
+        router._online = True
+        for seq in (1, 2, 3):
+            spool.append("channels", seq, {"seq": seq, "v": 1, "samples": []})
+
+        for seq in (1, 2, 3):
+            spool.append("events", seq, {"seq": seq})
+            router._pump(now=0.0)
+
+        assert [e["seq"] for e in pub.event_calls] == [1, 2, 3]
+        assert [c["seq"] for c in pub.channel_calls] == [1, 2, 3]
 
 
 class TestStreamRouterEventsLane:

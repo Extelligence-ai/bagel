@@ -723,6 +723,17 @@ class TestRingNonJsonSamples:
         msg["self"] = msg
         assert len(_engine([_rule()]).offer("imu", 1.0, msg)) == 1
 
+    def test_offer_accepts_a_value_whose_str_and_repr_raise(self) -> None:
+        class Hostile:
+            def __str__(self) -> str:
+                raise RuntimeError("no str")
+
+            def __repr__(self) -> str:
+                raise RuntimeError("no repr")
+
+        engine = _engine([_rule()])
+        assert len(engine.offer("imu", 1.0, {"accel_x": -12.0, "h": Hostile()})) == 1
+
     def test_emitter_survives_non_json_values_and_spools_the_event(
         self, tmp_path: pathlib.Path
     ) -> None:

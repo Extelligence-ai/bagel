@@ -289,7 +289,7 @@ def _abort_if_live_session_detected(watch: object | None, publisher: Publisher) 
     )
 
 
-def run_selftest(  # noqa: PLR0913, PLR0915 -- fused #214 hardening + step-8 provenance
+def run_selftest(  # noqa: C901, PLR0913, PLR0915 -- fused #214 hardening + step-8 provenance
     publisher: Publisher,
     spool: Spool,
     *,
@@ -413,8 +413,15 @@ def run_selftest(  # noqa: PLR0913, PLR0915 -- fused #214 hardening + step-8 pro
                 _abort_if_live_session_detected(watch, publisher)
                 t = now()
                 batch = _build_batch(i, t)
-                seq = spool.append_next("channels", lambda seq, batch=batch: _stamp_seq(batch, seq))
-                last_channels_seq = seq
+
+                def _build_channels(seq: int, batch: dict = batch) -> dict:
+                    # Recorded before the write (under the spool lock), so a
+                    # Ctrl-C anywhere after it still acks this record away.
+                    nonlocal last_channels_seq
+                    last_channels_seq = seq
+                    return _stamp_seq(batch, seq)
+
+                seq = spool.append_next("channels", _build_channels)
                 publisher.publish_channels(batch)
                 spool.ack("channels", seq)
                 channels_seqs.append(seq)
@@ -443,7 +450,8 @@ def run_selftest(  # noqa: PLR0913, PLR0915 -- fused #214 hardening + step-8 pro
             event_payload: dict = {}
 
             def _build_event_payload(seq: int) -> dict:
-                nonlocal event_payload
+                nonlocal event_payload, last_events_seq
+                last_events_seq = seq  # before the write; see _build_channels
                 event_payload = {
                     "v": 1,
                     "seq": seq,
@@ -458,7 +466,6 @@ def run_selftest(  # noqa: PLR0913, PLR0915 -- fused #214 hardening + step-8 pro
 
             _abort_if_live_session_detected(watch, publisher)
             events_seq = spool.append_next("events", _build_event_payload)
-            last_events_seq = events_seq
             publisher.publish_event(event_payload)
             spool.ack("events", events_seq)
 
