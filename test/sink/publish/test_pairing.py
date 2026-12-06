@@ -49,7 +49,7 @@ def response(pending: dict) -> dict:
         "tenant": "tenant",
         "robot_id": "robot",
         "broker_url": "mqtts://fleet.example:8883",
-        "expires_at": "2099-01-01",
+        "expires_at": "2099-01-01T00:00:00Z",
         "renew_url": "https://fleet.example:9443",
     }
 
@@ -75,6 +75,17 @@ def test_wrong_certificate_does_not_commit_identity(tmp_path: Path) -> None:
         pairing.install(tmp_path, pending, response(different))
     assert not identity.is_enrolled(tmp_path)
     assert json.loads((tmp_path / "pairing-pending.json").read_text()) == pending
+
+
+@pytest.mark.parametrize("expires_at", ["2099-01-01", "2099-01-01T00:00:00", None, "soon"])
+def test_install_rejects_an_expiry_renewal_could_never_parse(
+    tmp_path: Path, expires_at: object
+) -> None:
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    issued = response(pending) | {"expires_at": expires_at}
+    with pytest.raises(ValueError, match="expiry"):
+        pairing.install(tmp_path, pending, issued)
+    assert not identity.is_enrolled(tmp_path)
 
 
 def test_install_preserves_valid_installation_id(tmp_path: Path) -> None:

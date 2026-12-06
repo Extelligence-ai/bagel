@@ -5,6 +5,7 @@ package's no-eager-import invariant; require_fleet() remains the gate.
 """
 
 import collections
+import functools
 import json
 import logging
 import threading
@@ -238,6 +239,47 @@ def _finalize(client: object) -> None:
         logging.debug("Best-effort teardown of an abandoned MQTT client failed")
 
 
+def _weak_callback(method: object) -> object:
+    """Wrap a bound method so the paho client does not keep its publisher alive.
+
+    The finalizer holds the client strongly; if the client's callbacks held
+    the publisher strongly too, the publisher (and the client, with its
+    queued messages) could never be collected.
+    """
+    ref = weakref.WeakMethod(method)
+
+    def _callback(*args: object, **kwargs: object) -> object:
+        target = ref()
+        return None if target is None else target(*args, **kwargs)
+
+    return _callback
+
+
+def _serialized(method: object) -> object:
+    """Run a client-lifecycle method under the publisher's lifecycle lock.
+
+    connect(), close() and disconnect_without_publishing() each swap
+    ``_client`` and the finalizer; interleaved, one could retire or disarm
+    the client the other just installed.
+    """
+
+    @functools.wraps(method)
+    def _locked(self: "MqttPublisher", *args: object, **kwargs: object) -> object:
+        with self._lifecycle:
+            return method(self, *args, **kwargs)
+
+    return _locked
+
+
+def _drop_callbacks(client: object) -> None:
+    """Detach this publisher's callbacks from a client it no longer owns."""
+    for name in ("on_disconnect", "on_publish", "on_subscribe"):
+        try:
+            setattr(client, name, None)
+        except Exception:
+            logging.debug("Could not clear %s on a retired MQTT client", name)
+
+
 class MqttPublisher(Publisher):
     """Publish fleet messages over MQTT with mTLS options and a retained last-will."""
 
@@ -354,6 +396,7 @@ class MqttPublisher(Publisher):
         # replaced client's state goes with it.
         self._acks: weakref.WeakKeyDictionary[object, _AckState] = weakref.WeakKeyDictionary()
         self._finalizer = weakref.finalize(self, _finalize, None)
+        self._lifecycle = threading.RLock()
 
     def set_tls(
         self,
@@ -385,6 +428,7 @@ class MqttPublisher(Publisher):
             "keyfile": tls_keyfile,
         }
 
+    @_serialized
     def connect(self) -> None:
         """Build the paho client, arm the last-will, and connect.
 
@@ -394,7 +438,8 @@ class MqttPublisher(Publisher):
         (connect() is idempotent-with-replacement).
         """
         require_fleet()
-        if self._client is not None:
+        previous = self._client
+        if previous is not None:
             # Same _closing gate as close(): tearing down the prior client
             # here is our own doing, not an unexpected drop. If the prior
             # client's socket is still live (e.g. we are replacing it after
@@ -403,9 +448,11 @@ class MqttPublisher(Publisher):
             # must not count as a reconnect.
             self._closing = True
             try:
-                _finalize(self._client)
+                _finalize(previous)
             finally:
                 self._closing = False
+            self._retire_client(previous)
+            self._client = None
         paho = _paho()
         client = paho.Client(
             callback_api_version=paho.CallbackAPIVersion.VERSION2,
@@ -446,9 +493,9 @@ class MqttPublisher(Publisher):
             client.tls_set(**self._tls)
         if self._username is not None:
             client.username_pw_set(self._username, self._password)
-        client.on_disconnect = self._on_disconnect
-        client.on_publish = self._on_publish
-        client.on_subscribe = self._on_subscribe
+        client.on_disconnect = _weak_callback(self._on_disconnect)
+        client.on_publish = _weak_callback(self._on_publish)
+        client.on_subscribe = _weak_callback(self._on_subscribe)
         self._acks[client] = _AckState()
         client.connect(self._host, self._port, self._keepalive_s)
         client.loop_start()
@@ -456,6 +503,18 @@ class MqttPublisher(Publisher):
         # Re-register the finalizer against the live client, holding no ref to self.
         self._finalizer.detach()
         self._finalizer = weakref.finalize(self, _finalize, client)
+
+    def _retire_client(self, client: object) -> None:
+        """Release a torn-down client: no finalizer or callback keeps it reachable.
+
+        Detaches the finalizer only while it still targets ``client``, so a
+        replacement's finalizer is never disarmed. Callers hold
+        ``_lifecycle``.
+        """
+        registered = self._finalizer.peek()
+        if registered is not None and registered[2] and registered[2][0] is client:
+            self._finalizer.detach()
+        _drop_callbacks(client)
 
     def _on_disconnect(
         self,
@@ -584,7 +643,8 @@ class MqttPublisher(Publisher):
     @property
     def connected(self) -> bool:
         """Return whether the underlying paho client reports itself connected."""
-        return bool(self._client is not None and self._client.is_connected())
+        client = self._client  # read once: connect() can clear it concurrently
+        return bool(client is not None and client.is_connected())
 
     def publish(
         self, kind: str, payload: dict, *, retain: bool = False, timeout_s: float = 10.0
@@ -699,7 +759,8 @@ class MqttPublisher(Publisher):
                 truncated raw payload.
 
         """
-        if self._client is None:
+        client = self._client  # read once: connect() can clear it concurrently
+        if client is None:
             raise PublishError("publisher is not connected")
         topic = wire_topic(self._tenant, self._robot, "heartbeat")
         result: dict[str, object] = {}
@@ -714,14 +775,14 @@ class MqttPublisher(Publisher):
                 result["error"] = exc
             done.set()
 
-        previous_on_message = self._client.on_message
-        self._client.on_message = _on_retained_message
+        previous_on_message = client.on_message
+        client.on_message = _on_retained_message
         try:
             self._subscribe_acked((topic,), _paho().SubscribeOptions(qos=1, noLocal=True))
             done.wait(timeout=timeout_s)
         finally:
-            self._client.unsubscribe(topic)
-            self._client.on_message = previous_on_message
+            client.unsubscribe(topic)
+            client.on_message = previous_on_message
         if "error" in result:
             raise result["error"]  # type: ignore[misc]
         return result.get("payload")  # type: ignore[return-value]
@@ -794,14 +855,15 @@ class MqttPublisher(Publisher):
                 never fire.
 
         """
-        if self._client is None:
+        client = self._client  # read once: connect() can clear it concurrently
+        if client is None:
             raise PublishError("publisher is not connected")
         heartbeat_topic = wire_topic(self._tenant, self._robot, "heartbeat")
         schema_topic = wire_topic(self._tenant, self._robot, "schema")
         watch = LiveSessionWatch(
-            client=self._client,
+            client=client,
             topics=(heartbeat_topic, schema_topic),
-            previous_on_message=self._client.on_message,
+            previous_on_message=client.on_message,
         )
 
         def _on_message(_client: object, _userdata: object, _message: object) -> None:
@@ -813,7 +875,7 @@ class MqttPublisher(Publisher):
             # session. There is nothing left to parse or decide.
             watch.detected.set()
 
-        self._client.on_message = _on_message
+        client.on_message = _on_message
         options = _paho().SubscribeOptions(qos=1, noLocal=True, retainHandling=2)
         try:
             self._subscribe_acked((heartbeat_topic, schema_topic), options)
@@ -823,6 +885,7 @@ class MqttPublisher(Publisher):
             raise
         return watch
 
+    @_serialized
     def disconnect_without_publishing(self) -> None:
         """Tear down the connection WITHOUT publishing a clean-stop heartbeat.
 
@@ -854,7 +917,9 @@ class MqttPublisher(Publisher):
             client.disconnect()
         finally:
             self._closing = False
+            self._retire_client(client)
 
+    @_serialized
     def close(self, reason: str = "stopped") -> None:
         """Publish a clean-stop heartbeat (best-effort) then stop and disconnect.
 
@@ -895,3 +960,4 @@ class MqttPublisher(Publisher):
             client.disconnect()
         finally:
             self._closing = False
+            self._retire_client(client)

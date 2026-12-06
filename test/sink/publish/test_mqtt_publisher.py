@@ -1,10 +1,13 @@
 """MqttPublisher unit tests over a fake paho client (no broker)."""
 
 import collections
+import gc
 import importlib
 import json
 import sys
+import threading
 import types
+import weakref
 
 import pytest
 
@@ -670,6 +673,137 @@ class TestClose:
         p.close(reason=reason)
         stop = [c for c in fake["client"].calls if c[0] == "publish"][-1]
         assert json.loads(stop[2])["reason"] == reason
+
+
+class TestClientLifetime:
+    """The finalizer holds the paho client; the client must not hold the publisher."""
+
+    @pytest.mark.parametrize("teardown", ["close", "disconnect_without_publishing"])
+    def test_torn_down_publisher_and_client_are_collectable(
+        self, fake: dict[str, FakeFleetPaho], teardown: str
+    ) -> None:
+        p = _publisher()
+        p.connect()
+        getattr(p, teardown)()
+        publisher_ref, client_ref = weakref.ref(p), weakref.ref(fake.pop("client"))
+        del p
+        gc.collect()
+        assert publisher_ref() is None
+        assert client_ref() is None
+
+    def test_abandoned_publisher_is_collected_and_its_client_torn_down(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        p = _publisher()
+        p.connect()
+        client = fake["client"]
+        publisher_ref = weakref.ref(p)
+        del p
+        gc.collect()
+        assert publisher_ref() is None
+        assert ("loop_stop",) in client.calls and ("disconnect",) in client.calls
+
+    def test_replaced_client_is_released(self, fake: dict[str, FakeFleetPaho]) -> None:
+        p = _publisher()
+        p.connect()
+        first_ref = weakref.ref(fake["client"])
+        p.connect()
+        gc.collect()
+        assert first_ref() is None
+        assert p.connected
+
+    def test_failed_reconnect_leaves_no_dead_client(
+        self, fake: dict[str, FakeFleetPaho], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        p = _publisher()
+        p.connect()
+
+        def _refuse(*_a: object, **_k: object) -> None:
+            raise ConnectionRefusedError("broker down")
+
+        monkeypatch.setattr(FakeFleetPaho, "connect", _refuse)
+        with pytest.raises(ConnectionRefusedError):
+            p.connect()
+        with pytest.raises(PublishError, match="not connected"):
+            p.publish_channels({"v": 1})
+
+    def test_retiring_an_old_client_keeps_the_replacement_finalizer(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        """close() can finish retiring its client after an overlapping
+        connect() registered the replacement's finalizer."""
+        p = _publisher()
+        p.connect()
+        old = p._client
+        p._client = None  # close() has taken the old client ...
+        p.connect()  # ... and a reconnect installs a new one meanwhile
+        new = fake["client"]
+        p._retire_client(old)  # close() now finishes its teardown
+        registered = p._finalizer.peek()
+        assert registered is not None and registered[2][0] is new
+        del registered  # peek() also holds the publisher
+        publisher_ref = weakref.ref(p)
+        del p
+        gc.collect()
+        assert publisher_ref() is None
+        assert ("loop_stop",) in new.calls  # the replacement was still torn down
+
+    def test_connect_waits_for_an_in_progress_close(self, fake: dict[str, FakeFleetPaho]) -> None:
+        """connect() and close() each swap the client and its finalizer, so a
+        reconnect must not interleave with a close blocked on its stop beat."""
+        p = _publisher()
+        p.connect()
+        old = fake["client"]
+        in_close, release = threading.Event(), threading.Event()
+
+        class _BlockingInfo(FakeMsgInfo):
+            def wait_for_publish(self, timeout: float | None = None) -> None:
+                in_close.set()
+                release.wait(5)
+
+        old.next_info = _BlockingInfo()
+        closer = threading.Thread(target=p.close)
+        closer.start()
+        assert in_close.wait(5)
+        connector = threading.Thread(target=p.connect)
+        connector.start()
+        connector.join(0.3)
+        assert connector.is_alive()  # blocked behind close()
+        release.set()
+        closer.join(5)
+        connector.join(5)
+        new = fake["client"]
+        assert new is not old and p._client is new
+        registered = p._finalizer.peek()
+        assert registered is not None and registered[2][0] is new
+        del registered
+
+    def test_connected_reads_the_client_once(self, fake: dict[str, FakeFleetPaho]) -> None:
+        """connect() clears _client before building the replacement; a status
+        read racing it must see either the client or None, never both."""
+
+        class _Racing(publish_mqtt.MqttPublisher):
+            reads = 0
+
+            @property
+            def _client(self) -> object:
+                type(self).reads += 1
+                return fake["client"] if type(self).reads == 1 else None
+
+            @_client.setter
+            def _client(self, _value: object) -> None:
+                pass
+
+        p = _Racing(broker_url="mqtts://fleet.example.com", tenant="acme", robot="r7")
+        fake["client"] = FakeFleetPaho()
+        fake["client"]._connected = True
+        assert p.connected is True
+
+    def test_callbacks_still_reach_the_live_publisher(self, fake: dict[str, FakeFleetPaho]) -> None:
+        p = _publisher()
+        p.connect()
+        fake["client"].on_disconnect(fake["client"], None, None, 0, None)
+        assert p.reconnects == 1
 
 
 class TestWaitForRetainedHeartbeat:

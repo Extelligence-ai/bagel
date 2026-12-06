@@ -153,6 +153,19 @@ def exchange(pending: dict) -> dict:
         raise ConnectionError("Pairing service unavailable; retrying the same request") from None
 
 
+def _validate_issued_connection(response: dict) -> None:
+    """Check the issued broker URL, CA certificate and expiry before anything is written."""
+    from cryptography import x509
+
+    if not response["broker_url"].startswith("mqtts://"):
+        raise ValueError("Pairing requires a TLS fleet broker")
+    x509.load_pem_x509_certificate(response["ca_pem"].encode())
+    if not identity.valid_expires_at(response["expires_at"]):
+        # A naive or unparsable expiry would make every renewal check fail,
+        # so the certificate would silently expire.
+        raise ValueError("Issued identity has an invalid expiry time")
+
+
 def install(directory: pathlib.Path, pending: dict, response: dict) -> None:
     """Validate the issued identity and commit the identity document last."""
     import yaml
@@ -171,9 +184,7 @@ def install(directory: pathlib.Path, pending: dict, response: dict) -> None:
     expected_cn = response["tenant"] + "/" + response["robot_id"]
     if cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value != expected_cn:
         raise ValueError("Issued certificate identity mismatch")
-    if not response["broker_url"].startswith("mqtts://"):
-        raise ValueError("Pairing requires a TLS fleet broker")
-    x509.load_pem_x509_certificate(response["ca_pem"].encode())
+    _validate_issued_connection(response)
     if response.get("renew_url"):
         identity._validate_enroll_url(response["renew_url"])
     installation_id = response.get("installation_id")

@@ -12,6 +12,7 @@ import http.server
 import importlib
 import json
 import logging
+import os
 import pathlib
 import socket
 import ssl
@@ -167,6 +168,25 @@ def fake_server() -> str:
         server.server_close()
 
 
+# Renew-response field values that must never be committed.
+_BAD_RENEW_FIELDS = {
+    "expires-null": {"expires_at": None},
+    "expires-number": {"expires_at": 1893456000},
+    "expires-naive": {"expires_at": "2099-01-01"},
+    "expires-garbage": {"expires_at": "next tuesday"},
+    "renew-url-number": {"renew_url": 42},
+    "renew-url-scheme": {"renew_url": "ftp://renew.example.com"},
+    "renew-url-no-host": {"renew_url": "https:///renew"},
+    "renew-url-insecure": {"renew_url": "http://renew.example.com"},
+    "ca-garbage": {"ca_pem": "not a certificate"},
+    "ca-null": {"ca_pem": None},
+}
+
+_RENEW_FIELD_OVERRIDES = {f"renew-bad:{case}": v for case, v in _BAD_RENEW_FIELDS.items()} | {
+    "renew-url-null": {"renew_url": None},
+}
+
+
 class _FakeRenewHandler(http.server.BaseHTTPRequestHandler):
     """POST /v1/renew -- canned responses keyed off the CSR's common name.
 
@@ -244,6 +264,8 @@ class _FakeRenewHandler(http.server.BaseHTTPRequestHandler):
         # A renew response that tries to change the installation id.
         if scenario == "renew-other-installation":
             response_fields["installation_id"] = "inst-other"
+        # "renew-bad:<case>" and the other override scenarios replace fields.
+        response_fields.update(_RENEW_FIELD_OVERRIDES.get(scenario, {}))
         body = json.dumps(response_fields).encode()
         self._respond(200, body)
 
@@ -279,7 +301,31 @@ def _identity_for_renew(
     """
     directory = tmp_path / "identity"
     enrolled = identity_mod.enroll(VALID_TOKEN, fake_server, directory)
-    return dataclasses.replace(enrolled, robot_id=scenario, enroll_url=fake_renew_server)
+    return _current(dataclasses.replace(enrolled, robot_id=scenario, enroll_url=fake_renew_server))
+
+
+def _current(identity: "identity_mod.Identity") -> "identity_mod.Identity":
+    """Rewrite identity.yaml's metadata to match ``identity``, and return it.
+
+    A renewal only writes when the on-disk metadata still matches the
+    identity it started from (see ``identity._identity_fingerprint``), so a
+    test that steers a scenario through an edited in-memory identity keeps
+    the document in step with it.
+    """
+    identity_yaml = identity.key_path.parent / "identity.yaml"
+    doc = yaml.safe_load(identity_yaml.read_text())
+    doc.update(
+        tenant=identity.tenant,
+        robot_id=identity.robot_id,
+        broker_url=identity.broker_url,
+        enroll_url=identity.enroll_url,
+        expires_at=identity.expires_at,
+    )
+    doc.pop("renew_url", None)
+    if identity.renew_url is not None:
+        doc["renew_url"] = identity.renew_url
+    identity_yaml.write_text(yaml.safe_dump(doc))
+    return identity
 
 
 class TestGenerateKeyAndCsr:
@@ -1065,6 +1111,25 @@ class TestFinalReviewLocking:
         assert "last_renewal_attempt_at" not in doc  # the old renewal wrote nothing
         assert not list(directory.glob("robot-*"))
 
+    def test_stale_legacy_identity_does_not_rewrite_a_reenrolled_directory(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    ) -> None:
+        """A legacy identity (no installation_id) held by a worker after the
+        directory was unenrolled and re-enrolled sees the new robot.crt at the
+        same path; its stale metadata must not be written over the new one."""
+        stale = _identity_for_renew(fake_server, fake_renew_server, tmp_path, "renew-500")
+        directory = stale.key_path.parent
+        assert stale.installation_id is None
+        identity_mod.delete_identity(directory)
+        fresh = identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+        assert fresh.cert_path == stale.cert_path  # same reused path
+        before = (directory / "identity.yaml").read_bytes()
+
+        assert identity_mod.renew(stale) is None
+
+        assert (directory / "identity.yaml").read_bytes() == before
+        assert identity_mod.load_identity(directory).robot_id == fresh.robot_id
+
     @staticmethod
     def _hold_lock(directory: object) -> tuple[threading.Event, object]:
         held, release = threading.Event(), threading.Event()
@@ -1320,7 +1385,9 @@ class TestInstallationId:
     ) -> None:
         directory = tmp_path / "identity"
         enrolled = identity_mod.enroll("installation:inst-1", fake_server, directory)
-        current = dataclasses.replace(enrolled, robot_id=scenario, enroll_url=fake_renew_server)
+        current = _current(
+            dataclasses.replace(enrolled, robot_id=scenario, enroll_url=fake_renew_server)
+        )
         renewed = identity_mod.renew(current)
         assert renewed is not None
         assert renewed.installation_id == "inst-1"
@@ -1331,7 +1398,9 @@ class TestInstallationId:
     ) -> None:
         directory = tmp_path / "identity"
         enrolled = identity_mod.enroll("installation:inst-1", fake_server, directory)
-        current = dataclasses.replace(enrolled, robot_id="renew-500", enroll_url=fake_renew_server)
+        current = _current(
+            dataclasses.replace(enrolled, robot_id="renew-500", enroll_url=fake_renew_server)
+        )
         assert identity_mod.renew(current) is None
         assert identity_mod.load_identity(directory).installation_id == "inst-1"
 
@@ -1476,7 +1545,9 @@ class TestRenewUrl:
         directory = tmp_path / "identity"
         token = f"renew-url:{fake_renew_server}"
         enrolled = identity_mod.enroll(token, fake_server, directory)
-        identity = dataclasses.replace(enrolled, robot_id="renew-ok", enroll_url=dead_enroll_url)
+        identity = _current(
+            dataclasses.replace(enrolled, robot_id="renew-ok", enroll_url=dead_enroll_url)
+        )
         assert identity.renew_url == fake_renew_server
 
         result = identity_mod.renew(identity)
@@ -1501,7 +1572,7 @@ class TestRenewUrl:
         directory = tmp_path / "identity"
         token = f"renew-url:{fake_renew_server}"
         enrolled = identity_mod.enroll(token, fake_server, directory)
-        identity = dataclasses.replace(enrolled, robot_id="renew-ok")
+        identity = _current(dataclasses.replace(enrolled, robot_id="renew-ok"))
 
         result = identity_mod.renew(identity)
 
@@ -1598,11 +1669,31 @@ class TestRenewUrl:
         assert rotated is not None
         assert rotated.renew_url == fake_renew_server
 
-        again = dataclasses.replace(rotated, robot_id="renew-ok")
+        again = _current(dataclasses.replace(rotated, robot_id="renew-ok"))
         result = identity_mod.renew(again)
 
         assert result is not None
         assert result.renew_url == fake_renew_server  # unchanged, not wiped
+        doc = yaml.safe_load((result.key_path.parent / "identity.yaml").read_text())
+        assert doc["renew_url"] == fake_renew_server
+
+    def test_null_renew_url_in_response_commits_and_preserves_existing_value(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    ) -> None:
+        # A server that serialises the optional renew_url as null means "no
+        # change" (as on enrolment): the renewal still commits.
+        identity = _identity_for_renew(
+            fake_server, fake_renew_server, tmp_path, f"renew-url:{fake_renew_server}"
+        )
+        rotated = identity_mod.renew(identity)
+        assert rotated is not None
+
+        result = identity_mod.renew(
+            _current(dataclasses.replace(rotated, robot_id="renew-url-null"))
+        )
+
+        assert result is not None
+        assert result.renew_url == fake_renew_server
         doc = yaml.safe_load((result.key_path.parent / "identity.yaml").read_text())
         assert doc["renew_url"] == fake_renew_server
 
@@ -1617,7 +1708,9 @@ class TestRenewUrl:
         assert rotated is not None
         assert rotated.renew_url == new_base
 
-        failing = dataclasses.replace(rotated, robot_id="renew-501", enroll_url=fake_renew_server)
+        failing = _current(
+            dataclasses.replace(rotated, robot_id="renew-501", enroll_url=fake_renew_server)
+        )
         result = identity_mod.renew(failing)
 
         assert result is None
@@ -1704,8 +1797,10 @@ class TestRenewUrlSchemeGate:
         # _is_local_or_private check this test cares about.
         directory = tmp_path / "identity"
         enrolled = identity_mod.enroll(VALID_TOKEN, fake_server, directory)
-        identity = dataclasses.replace(
-            enrolled, robot_id="renew-ok", enroll_url="http://renew.example.com"
+        identity = _current(
+            dataclasses.replace(
+                enrolled, robot_id="renew-ok", enroll_url="http://renew.example.com"
+            )
         )
 
         def fake_getaddrinfo(host: str, *_a: object, **_kw: object) -> list:
@@ -2247,6 +2342,62 @@ class TestRenewOtherFailures:
         assert "last_renewal_attempt_at" in doc
 
 
+class TestRenewRejectsInvalidFields:
+    """A renew response is validated before the commit unlinks the old credentials."""
+
+    @pytest.mark.parametrize("case", sorted(_BAD_RENEW_FIELDS))
+    def test_invalid_field_is_not_committed_and_old_identity_survives(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object, case: str
+    ) -> None:
+        identity = _identity_for_renew(
+            fake_server, fake_renew_server, tmp_path, f"renew-bad:{case}"
+        )
+        directory = identity.key_path.parent
+        old_files = {
+            path: path.read_bytes()
+            for path in (identity.key_path, identity.cert_path, identity.ca_path)
+        }
+
+        assert identity_mod.renew(identity) is None
+
+        for path, data in old_files.items():
+            assert path.read_bytes() == data
+        assert not list(directory.glob("robot-*")) and not list(directory.glob("ca-*"))
+        loaded = identity_mod.load_identity(directory)
+        assert loaded.expires_at == identity.expires_at
+        assert loaded.renew_url == identity.renew_url
+        assert loaded.last_renewal_attempt_at is not None  # attempt recorded, backs off
+
+    @pytest.mark.parametrize("value", [None, 5, "2099-01-01", "2099-01-01T00:00:00", "soon"])
+    def test_enrol_rejects_an_expiry_renewal_could_never_parse(
+        self, value: object, tmp_path: object
+    ) -> None:
+        with pytest.raises(identity_mod.EnrollmentError, match="expires_at"):
+            identity_mod._validate_enroll_payload(200, *self._payload(value))
+
+    @pytest.mark.parametrize("value", ["2099-01-01T00:00:00Z", "2099-01-01T00:00:00+02:00"])
+    def test_enrol_accepts_a_timezone_aware_expiry(self, value: str) -> None:
+        identity_mod._validate_enroll_payload(200, *self._payload(value))
+
+    @staticmethod
+    def _payload(expires_at: object) -> tuple[dict, bytes]:
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+        key_pem, _ = identity_mod.generate_key_and_csr()
+        cert_pem, ca_pem = _build_ca_and_robot_cert(
+            "robot", load_pem_private_key(key_pem, password=None).public_key()
+        )
+        payload = {
+            "cert_pem": cert_pem.decode(),
+            "ca_pem": ca_pem.decode(),
+            "broker_url": "mqtts://fleet.example.com:8883",
+            "tenant": "acme",
+            "robot_id": "robot-42",
+            "expires_at": expires_at,
+        }
+        return payload, key_pem
+
+
 class TestRenewCertKeyMismatch:
     """Codex review: a renewal response's cert_pem must match the key generated
 
@@ -2522,3 +2673,31 @@ class TestFailedRenewalLeavesIdentityIntact:
             assert directory.joinpath(name).read_bytes() == data, (
                 f"{name} changed on a failed renewal -- old identity must stay intact"
             )
+
+
+class TestAtomicWriteDurability:
+    """The renewal pointer swap relies on the new files being durable first."""
+
+    def test_file_and_directory_are_fsynced_before_and_after_the_replace(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[tuple[str, object]] = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def _fsync(fd: int) -> None:
+            kind = "dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+            events.append(("fsync", kind))
+            real_fsync(fd)
+
+        def _replace(src: object, dst: object) -> None:
+            events.append(("replace", pathlib.Path(dst).name))
+            real_replace(src, dst)
+
+        monkeypatch.setattr(identity_mod.os, "fsync", _fsync)
+        monkeypatch.setattr(identity_mod.os, "replace", _replace)
+        target = tmp_path / "identity" / "robot.key"
+
+        identity_mod._atomic_write(target, b"key bytes", mode=0o600)
+
+        assert events == [("fsync", "file"), ("replace", "robot.key"), ("fsync", "dir")]
+        assert target.read_bytes() == b"key bytes"
