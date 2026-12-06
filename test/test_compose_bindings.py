@@ -184,3 +184,24 @@ def test_fleet_settings_only_on_services_whose_image_installs_the_fleet_extra() 
         if fleet_env or identity_mounts:
             offenders.append(f"{name}: {fleet_env} {identity_mounts}")
     assert not offenders, f"fleet settings on images without the fleet extra: {offenders}"
+
+
+def test_fleet_state_is_explicitly_opt_in() -> None:
+    overlay = yaml.safe_load(pathlib.Path("compose.fleet.yaml").read_text())["services"]
+    targets = {
+        "/home/ubuntu/.cache/bagel/publish",
+        "/home/ubuntu/.cache/bagel/publish-artifacts",
+        "/home/ubuntu/.bagel/delivery",
+        "/home/ubuntu/.bagel/capture-ownership",
+    }
+    assert "ros2-kilted" in overlay
+    for name, service in _services().items():
+        mounts = service.get("volumes", [])
+        defaults = {m["target"] if isinstance(m, dict) else str(m).split(":", 1)[1] for m in mounts}
+        assert not targets & defaults
+        if any(str(m).endswith(":/home/ubuntu/.bagel/identity") for m in mounts):
+            opted_in = overlay[name]["volumes"]
+            assert {m["target"] for m in opted_in} == targets
+            assert all(
+                m["type"] == "bind" and m["bind"]["create_host_path"] is False for m in opted_in
+            )

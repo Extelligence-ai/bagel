@@ -694,6 +694,9 @@ def _restart_service(streams: config.StreamsConfig) -> None:
     was_paused = old.paused if old is not None else False
     sink = _resolve_sink(streams, old)
 
+    streams.resolve(
+        {channel.topic: sink.buffer_writer(channel.topic).struct for channel in streams.channels}
+    )
     event_structs = {rule.topic: sink.buffer_writer(rule.topic).struct for rule in streams.events}
     events.validate_predicates(streams.events, event_structs)
 

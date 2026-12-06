@@ -35,7 +35,9 @@ class UploadFilesToFleet(base.UploadFilesTask):
 
     def execute(self, asof_seconds: float, lookback: object | None) -> None:
         """Upload only captures recorded under this installation; retain all others."""
-        from bagel_mcp.sink.publish import capture_metadata
+        from bagel_mcp.sink.publish import capture_metadata, require_fleet
+
+        require_fleet()
 
         quarantined, uploaded = 0, 0
         current = capture_metadata.current_owner()
