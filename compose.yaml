@@ -60,6 +60,7 @@ services:
       # Identity lives on this volume; to relocate it, change the HOST side
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
+      # Fleet operation also needs compose.fleet.yaml; see doc/runbooks/fleet_state_storage.md.
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
       # - <path-to-local-data>:/home/ubuntu/data
 
@@ -124,6 +125,7 @@ services:
       # Identity lives on this volume; to relocate it, change the HOST side
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
+      # Fleet operation also needs compose.fleet.yaml; see doc/runbooks/fleet_state_storage.md.
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
       # - <path-to-local-data>:/home/ubuntu/data
 
@@ -201,6 +203,7 @@ services:
       # Identity lives on this volume; to relocate it, change the HOST side
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
+      # Fleet operation also needs compose.fleet.yaml; see doc/runbooks/fleet_state_storage.md.
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
       # - <path-to-local-data>:/home/ubuntu/data
 
@@ -265,6 +268,7 @@ services:
       # Identity lives on this volume; to relocate it, change the HOST side
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
+      # Fleet operation also needs compose.fleet.yaml; see doc/runbooks/fleet_state_storage.md.
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
       # - <path-to-local-data>:/home/ubuntu/data
 
@@ -329,6 +333,7 @@ services:
       # Identity lives on this volume; to relocate it, change the HOST side
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
+      # Fleet operation also needs compose.fleet.yaml; see doc/runbooks/fleet_state_storage.md.
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
       # - <path-to-local-data>:/home/ubuntu/data
 
@@ -616,6 +621,7 @@ services:
       # Identity lives on this volume; to relocate it, change the HOST side
       # of this mapping -- do not set FLEET_IDENTITY_DIRECTORY inside the
       # container (writes would land off-volume and be lost).
+      # Fleet operation also needs compose.fleet.yaml; see doc/runbooks/fleet_state_storage.md.
       - ${HOME}/.bagel/identity:/home/ubuntu/.bagel/identity
       # - <path-to-local-data>:/home/ubuntu/data
 

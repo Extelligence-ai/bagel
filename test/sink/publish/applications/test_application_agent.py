@@ -81,6 +81,7 @@ def provision(tmp_path: Path) -> tuple[Agent, Channel, Engine]:
         {
             "target_id": "target1",
             "status": "queued",
+            "admission_authorized": True,
             "sequence": 0,
             "application": "inspection",
             "desired": PAIR,
@@ -457,4 +458,20 @@ def test_retry_expiry_during_restaging_never_activates(tmp_path: Path) -> None:
     agent.tick()
     assert channel.reports[-1]["status"] == "failed"
     assert "during staging" in channel.reports[-1]["detail"]
+    assert not any(c[0] == "create" for c in engine.commands)
+
+
+@pytest.mark.parametrize("authorization", [False, None, "true", 1])
+def test_retry_requires_explicit_provider_authorization(
+    tmp_path: Path, authorization: object
+) -> None:
+    agent, channel, engine = provision(tmp_path)
+    channel.lose_status = "applying"
+    agent.tick()
+    if authorization is None:
+        channel.jobs[0].pop("admission_authorized", None)
+    else:
+        channel.jobs[0]["admission_authorized"] = authorization
+    agent.tick()
+    assert channel.reports[-1]["status"] == "failed"
     assert not any(c[0] == "create" for c in engine.commands)

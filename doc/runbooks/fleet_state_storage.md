@@ -49,3 +49,14 @@ On Docker Desktop, host ownership translation differs: verify actual write acces
 from the runtime user rather than treating a successful host mkdir as proof.
 Neither `docker compose down` nor container recreation deletes these host binds.
 Keep state and identity together for rollback; do not use `down --volumes` or prune.
+
+## Application admission compatibility
+
+A lost applying acknowledgment may be retried only while the same process knows
+activation has not started. After restaging, the application worker requires the
+fleet service's current `admission_authorized: true` along with matching assignment,
+identity and unexpired server time. An older service omitting the flag cannot
+authorize this retry: the worker fails the attempt without activation; start a
+new rollout after updating the service. Fresh admissions still use the existing
+applying report. Completed activation evidence remains reportable after release
+withdrawal. This flag does not replace mTLS authentication or authorize data access.
