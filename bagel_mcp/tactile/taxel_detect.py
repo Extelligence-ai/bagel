@@ -109,3 +109,37 @@ class TaxelDetector:
             contact_taxels=n_active,
             slip_flag=bool(state and slipping),
         )
+
+
+def release_windows(
+    contact_state: list[bool], normal_sum: list[float], window_frames: int, m_off: int
+) -> list[tuple[int, int]]:
+    """Frames of each contact's release, where shear change is unloading, not slip.
+
+    For every contact run that ends inside the stream: the ``m_off`` frames whose
+    sub-threshold scores ended it, extended back over the stretch where the normal
+    load is falling (``normal_sum`` below its value ``window_frames`` earlier), so the
+    whole lift-off is covered. Returns inclusive (first, last) frame indices, all
+    inside the contact run. Not causal: it needs to see the contact end.
+    """
+    windows: list[tuple[int, int]] = []
+    n = len(contact_state)
+    i = 0
+    while i < n:
+        if not contact_state[i]:
+            i += 1
+            continue
+        first = i
+        while i < n and contact_state[i]:
+            i += 1
+        last = i - 1  # last frame in contact
+        if i >= n:
+            break  # contact still open at the end of the stream: no release
+        start = max(first, i - m_off + 1)  # the m_off sub-threshold frames
+        while (
+            start - 1 - window_frames >= first
+            and normal_sum[start - 1] < normal_sum[start - 1 - window_frames]
+        ):
+            start -= 1
+        windows.append((start, last))
+    return windows

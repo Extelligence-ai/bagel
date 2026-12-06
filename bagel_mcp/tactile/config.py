@@ -258,6 +258,11 @@ class TactileConfig:
             )
         return _validate(self._models[sensor_model])
 
+    @property
+    def override_ids(self) -> list[str]:
+        """The sensor_ids that have per-unit overrides."""
+        return sorted(self._overrides)
+
     def check_overrides(self, sensor_ids: list[str]) -> None:
         """Refuse per-unit overrides keyed by a sensor_id no mapped sensor has."""
         unknown = sorted(set(self._overrides) - set(sensor_ids))

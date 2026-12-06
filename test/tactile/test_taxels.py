@@ -18,7 +18,7 @@ from bagel_mcp.tactile.calibration import Calibration, CalibrationStore, calibra
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, TaxelModelConfig
 from bagel_mcp.tactile.logs import McapLog
 from bagel_mcp.tactile.taxel_analyze import resolve_taxel_topics
-from bagel_mcp.tactile.taxel_detect import TaxelDetector
+from bagel_mcp.tactile.taxel_detect import TaxelDetector, release_windows
 from bagel_mcp.tactile.taxels import (
     UnsupportedTaxelMessageError,
     iter_taxel_frames,
@@ -119,6 +119,28 @@ def test_papillarray_lower_case_ros2_port_fields() -> None:
     assert vendor["vendor_contact"] is True and vendor["vendor_time_ns"] == 5000
 
 
+def test_vendor_slip_needs_the_vendors_slip_detection_running() -> None:
+    pillar = _pillar(fx=0.0, fy=0.0, fz=1.0, dx=0, dy=0, dz=0)
+    pillar.slip_state = 3
+    msg = SimpleNamespace(pillars=[pillar], is_contact=True, tus=0, is_sd_active=False)
+    assert papillarray_frame(msg, "force")[1]["vendor_slip"] is False
+    msg.is_sd_active = True
+    assert papillarray_frame(msg, "force")[1]["vendor_slip"] is True
+
+
+def test_keep_filter_drops_rowless_messages_only_for_taxel_results() -> None:
+    from bagel_mcp.tactile.logs import _KeepFilter
+
+    vision = SimpleNamespace(kept_frames=set(), log_times={("/t", 0): 5})
+    keep = _KeepFilter({"/t"}, vision, False)
+    assert keep.keep("/t", 5) is False
+    with pytest.raises(RuntimeError, match="order changed"):
+        keep.keep("/t", 6)  # no row on the camera path: still an error
+    taxel = SimpleNamespace(**vars(vision), drops_rowless_messages=True)
+    keep = _KeepFilter({"/t"}, taxel, False)
+    assert keep.keep("/t", 5) is False and keep.keep("/t", 6) is False
+
+
 def test_wrong_layout_and_empty_forces_are_explained() -> None:
     with pytest.raises(UnsupportedTaxelMessageError, match="SensStream"):
         list(xela_frames(SimpleNamespace(pillars=[]), "taxels"))
@@ -196,6 +218,19 @@ def test_detector_contact_hysteresis_and_slip_from_shear_rate() -> None:
     assert slips and slips[0] >= 13 and max(slips) <= 20
     assert all(ms[i].contact_state for i in slips)  # slip only inside contact
     assert ms[0].shear_x_mean is None  # no contact taxels, no shear mean
+
+
+def test_release_window_covers_the_unloading_and_the_m_off_frames() -> None:
+    #        idle  press     hold          unloading         off
+    state = [False] * 2 + [True] * 12 + [False] * 3
+    normal = [0, 0, 5, 10, 10, 10, 10, 10, 10, 10, 8, 6, 4, 2, 1, 0, 0]
+    # m_off = 2: frames 12..13 are the sub-threshold run; the load falls from frame 10.
+    assert release_windows(state, normal, window_frames=1, m_off=2) == [(10, 13)]
+    # A contact still open at the end has no release window.
+    assert release_windows([False, True, True], [0, 5, 4], window_frames=1, m_off=2) == []
+    # Flat load: only the m_off frames.
+    flat = [0] + [10] * 6 + [0]
+    assert release_windows([False] + [True] * 6 + [False], flat, 1, 3) == [(5, 6)]
 
 
 def test_detector_refuses_a_changed_taxel_count() -> None:

@@ -31,7 +31,11 @@ import numpy as np
 from bagel_mcp.tactile.logs import TactileLog
 
 SECOND_NS = 1_000_000_000
-# PapillArray slip_state values (Contactile PTSDKConstants.h).
+# PapillArray slip_state SLIPPED, from Contactile's PTSDK header PTSDKConstants.h:
+# INELIGIBLE -2, LOST_CONTACT -1, CONTACT_AT_START 1, TLOADING 2, SLIPPED 3. Checked
+# against the copy vendored with papillarray_ros_v2 (next to libPTSDK.a) and against
+# the community ROS 2 port's copy. The vendor sets slip_state only while its own slip
+# detection runs (SensorState.is_sd_active), so vendor_slip also requires it.
 PAPILLARRAY_SLIPPED = 3
 
 
@@ -107,7 +111,8 @@ def papillarray_frame(msg: object, signal: str) -> tuple[np.ndarray, dict]:
     vendor = {
         "vendor_contact": bool(msg.is_contact),
         "vendor_contact_taxels": sum(bool(p.in_contact) for p in pillars),
-        "vendor_slip": any(s == PAPILLARRAY_SLIPPED for s in slip_states),
+        "vendor_slip": bool(getattr(msg, "is_sd_active", True))
+        and any(s == PAPILLARRAY_SLIPPED for s in slip_states),
         "vendor_slip_state_max": max(slip_states),
         "vendor_time_ns": int(msg.tus) * 1000,
     }

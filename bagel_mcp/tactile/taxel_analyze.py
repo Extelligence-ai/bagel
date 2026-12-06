@@ -24,7 +24,7 @@ from bagel_mcp.tactile import schema
 from bagel_mcp.tactile.calibration import Calibration, CalibrationStore, calibrate
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, TaxelModelConfig
 from bagel_mcp.tactile.logs import TactileLog
-from bagel_mcp.tactile.taxel_detect import TaxelDetector
+from bagel_mcp.tactile.taxel_detect import TaxelDetector, release_windows
 from bagel_mcp.tactile.taxels import TaxelFrame, iter_taxel_frames
 
 SECOND_NS = 1_000_000_000
@@ -105,6 +105,54 @@ class TaxelAnalysis:
     log_times: dict[tuple[str, int], int]  # (topic, message index) -> MCAP log time
     # sensor_id -> the calibration (arrays included) this pass detected against.
     calibrations: dict[str, Calibration] = field(default_factory=dict)
+    # Read by the shared keep filter: a message with no row here (an XELA message that
+    # lists no sensors) is dropped instead of failing the order check.
+    drops_rowless_messages: bool = True
+
+
+# The message type each source format reads, by the type's last path segment, so a
+# mapping to the wrong topic fails with a clear error instead of a missing field.
+_EXPECTED_TYPES = {"xela_sensstream": "SensStream", "papillarray_sensorstate": "SensorState"}
+
+
+def _check_types(log: TactileLog, topics: dict[str, TaxelTopic], config: TactileConfig) -> None:
+    types = log.topic_types()
+    for topic, claim in topics.items():
+        model = config.model(claim.mapping.sensor_model)
+        if not isinstance(model, TaxelModelConfig):
+            raise ValueError(
+                f"sensor_model {claim.mapping.sensor_model!r} is not a taxel sensor; use "
+                "bagel_mcp.pipeline.tasks.reduce.tactile for camera-based sensors"
+            )
+        expected = _EXPECTED_TYPES[model.source.format]
+        type_name = types.get(topic, "")
+        if type_name.rsplit("/", 1)[-1] != expected:
+            raise ValueError(
+                f"Topic {topic!r} is {type_name or 'untyped'}, but sensor_model "
+                f"{claim.mapping.sensor_model!r} reads {model.source.format} "
+                f"(a .../{expected} message); check the sensor mapping"
+            )
+
+
+def _check_overrides_early(config: TactileConfig, topics: dict[str, TaxelTopic]) -> None:
+    """Refuse override ids no mapping can produce, before any frame is read.
+
+    XELA ids are only known once ``{sensor_pos}`` values appear in the data, so an id
+    is accepted here when it fits a mapping's template (``{sensor_pos}`` as digits);
+    the exact check runs again after detection.
+    """
+    patterns = []
+    for claim in topics.values():
+        template = re.escape(claim.mapping.sensor_id)
+        for name, value in claim.groups.items():
+            template = template.replace(re.escape("{" + name + "}"), re.escape(value))
+        patterns.append(re.compile(template.replace(re.escape("{sensor_pos}"), r"\d+")))
+    unknown = sorted(i for i in config.override_ids if not any(p.fullmatch(i) for p in patterns))
+    if unknown:
+        raise ValueError(
+            f"overrides for unknown sensor_id(s) {unknown}; mapped sensor ids: "
+            f"{sorted(c.mapping.sensor_id for c in topics.values())}"
+        )
 
 
 def _settings(config: TaxelModelConfig, n_taxels: int) -> dict:
@@ -232,15 +280,12 @@ def _detect(
     recalibrate: bool,
 ) -> list[_Unit]:
     """Stream every mapped frame through its unit's calibration and detector."""
+    _check_types(log, topics, config)
+    _check_overrides_early(config, topics)
     sources: dict[str, tuple[str, str]] = {}
     for topic, claim in topics.items():
         model = config.model(claim.mapping.sensor_model)
-        if not isinstance(model, TaxelModelConfig):
-            raise ValueError(
-                f"sensor_model {claim.mapping.sensor_model!r} is not a taxel sensor; use "
-                "bagel_mcp.pipeline.tasks.reduce.tactile for camera-based sensors"
-            )
-        sources[topic] = (model.source.format, model.source.signal)
+        sources[topic] = (model.source.format, model.source.signal)  # type: ignore[union-attr]
 
     units: dict[tuple[str, int | None], _Unit] = {}
     owners: dict[str, tuple[str, int | None]] = {}
@@ -284,7 +329,7 @@ def _event_row(event_id: int, unit: _Unit, event: ev.Event) -> dict:
         "event_type": event.event_type,
         "t_start_ns": event.t_start_ns,
         "t_end_ns": event.t_end_ns,
-        "peak_contact_area_px": 0,  # a pixel count; taxel peaks are in peak_contact_taxels
+        "peak_contact_area_px": None,  # a pixel count (vision); taxel peaks: peak_contact_taxels
         "peak_flow_mag": None,
         "n_frames": event.n_frames,
         "peak_contact_taxels": event.peak_contact_area_px,
@@ -326,6 +371,15 @@ def analyze_taxels(  # noqa: PLR0913
             calibration_rows.append(unit.calibration.row())
             used[unit.sensor_id] = unit.calibration
         timestamps = [r["timestamp_ns"] for r in rows]
+        # Lift-off unloads shear with the normal force; that is not slip (see NOTES).
+        for first, last in release_windows(
+            [r["contact_state"] for r in rows],
+            [r["normal_force_sum"] for r in rows],
+            unit.config.slip.window_frames,
+            unit.config.contact.m_off,
+        ):
+            for row in rows[first : last + 1]:
+                row["slip_flag"] = False
         found = ev.extract_events(
             timestamps,
             [r["contact_state"] for r in rows],
