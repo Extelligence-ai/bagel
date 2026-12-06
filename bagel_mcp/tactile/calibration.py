@@ -45,6 +45,9 @@ class Calibration:
     noise_sigma_path: str = ""
     # Settings the arrays depend on (preprocessing, noise floor); checked on reuse.
     settings: dict = field(default_factory=dict)
+    # Index of the first reference frame within the unit's stream (a diagnostic: lets a
+    # reviewer check the reference window against known idle or touched frames).
+    window_start_index: int | None = None
 
     def row(self) -> dict:
         """Return the table row (paths, not arrays)."""
@@ -277,6 +280,7 @@ def calibrate(  # noqa: PLR0913
     window = frames[start : start + n_reference_frames]
     reference, sigma, global_sigma = baseline(window, sigma_floor)
     return Calibration(
+        window_start_index=int(start),
         sensor_id=sensor_id,
         sensor_model=sensor_model,
         sensor_kind=sensor_kind,
