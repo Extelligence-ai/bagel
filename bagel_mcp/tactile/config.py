@@ -33,6 +33,7 @@ class CalibrationConfig(_Strict):
     method: Literal["median_first_n", "lowest_variance_window"]
     n_reference_frames: int = Field(gt=0)
     search_seconds: float = Field(gt=0)
+    max_search_frames: int = Field(gt=0)
     sigma_floor: float = Field(ge=0)
 
 
@@ -196,6 +197,15 @@ class TactileConfig:
             )
         return ModelConfig.model_validate(self._models[sensor_model])
 
+    def check_overrides(self, sensor_ids: list[str]) -> None:
+        """Refuse per-unit overrides keyed by a sensor_id no mapped sensor has."""
+        unknown = sorted(set(self._overrides) - set(sensor_ids))
+        if unknown:
+            raise ValueError(
+                f"overrides for unknown sensor_id(s) {unknown}; mapped sensors: "
+                f"{sorted(sensor_ids)}"
+            )
+
     def for_unit(self, sensor_model: str, sensor_id: str) -> ModelConfig:
         """Return the model defaults with this unit's overrides applied."""
         self.model(sensor_model)
@@ -215,6 +225,10 @@ class ResolvedSensor(BaseModel):
 
 def resolve_topics(topics: list[str], mappings: list[SensorMapping]) -> dict[str, ResolvedSensor]:
     """Assign each topic at most one sensor; ambiguity is an error, never a guess.
+
+    Every mapping must match at least one of ``topics`` (the log's image topics): a
+    typo would otherwise leave that sensor's frames unreduced, passed through as if
+    they were not tactile.
 
     A regex mapping may template ``sensor_id`` / ``finger_id`` with its named
     groups, e.g. ``topic_regex: "/digit_(?P<side>left|right)/image_raw"`` with
@@ -242,6 +256,13 @@ def resolve_topics(topics: list[str], mappings: list[SensorMapping]) -> dict[str
             ) from error
         resolved[topic] = ResolvedSensor(
             topic=topic, sensor_model=mapping.sensor_model, sensor_id=sensor_id, finger_id=finger_id
+        )
+    unmatched = [m for m in mappings if not any(m.matches(t) for t in topics)]
+    if unmatched:
+        names = [m.topic if m.topic is not None else f"regex {m.topic_regex}" for m in unmatched]
+        raise ValueError(
+            f"Sensor mapping(s) {names} match no image topic in this log; image topics: "
+            f"{sorted(topics)}"
         )
     owners: dict[str, str] = {}
     for topic, sensor in resolved.items():

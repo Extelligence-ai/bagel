@@ -433,8 +433,8 @@ depends entirely on your workload.
 ### Tactile data
 
 Vision-based tactile sensors (GelSight Mini, DIGIT) are a supported modality. Bagel
-reads their image topics from MCAP (`sensor_msgs/Image` or `CompressedImage`, ROS 1
-or ROS 2 encoded), calibrates each unit against a no-contact reference, detects
+reads their image topics (`sensor_msgs/Image` or `CompressedImage`) from MCAP, ROS 1
+`.bag` or ROS 2 `.db3` recordings, calibrates each unit against a no-contact reference, detects
 contact (noise-scaled difference with hysteresis) and slip (optical flow inside the
 contact), and keeps only the frames around those events. Ask for it in plain words:
 *"keep contact and slip events, drop idle frames"*. Detection is deterministic and
@@ -444,11 +444,11 @@ every threshold is in config; no learned model is involved.
 uv sync --extra tactile                       # or: docker compose run --service-ports ros2-jazzy-tactile
 # map each tactile topic to its sensor model and unit in the pipeline file, then:
 uv run bagel-run pipelines/tactile_reduce.yaml --verbose
-# out: a reduced .mcap (same topics and message types) plus
+# out: the reduced log in the input's format (same topics and message types) plus
 #      tactile_frames / tactile_events / tactile_calibration .parquet
 ```
 
-The output MCAP keeps the input's topics, schemas and message bytes, so it opens in
+The reduced log keeps the input's format, topics, message types and bytes, so it opens in
 the same viewers. The bundled example runs on a small **synthetic** fixture
 (rendered frames, not sensor data). Thresholds, how each default was chosen, and the
 known failure modes (lighting drift, gel wear, marker gels, unit-to-unit variance)

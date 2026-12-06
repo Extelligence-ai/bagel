@@ -2,14 +2,15 @@
 # "keep contact and slip events, drop idle frames"
 #
 # Needs the `tactile` extra (`uv sync --extra tactile`) or the ros2-jazzy-tactile image.
-# The log must be MCAP (ROS 1 or ROS 2 encoded sensor_msgs/Image or CompressedImage).
+# The log: MCAP (ROS 1 or ROS 2 encoded), a ROS 1 .bag or a ROS 2 .db3 bag, with
+# sensor_msgs/Image or CompressedImage tactile topics. The output has the same format.
 # Map each tactile topic to its sensor model and unit; sensor_id keys the stored
 # calibration (under the artifact directory), which later runs reuse.
 # Thresholds: bagel_mcp/tactile/defaults.yaml; per-unit tweaks go in `overrides`.
 name: tactile_reduce
 site: lab
 asset: gripper
-path: ./test/tactile/fixtures/synthetic_tactile.mcap # <-- your MCAP (this one is synthetic)
+path: ./test/tactile/fixtures/synthetic_tactile.mcap # <-- your log (this one is synthetic)
 allow_failure: false
 cadence:
   topic: /robot/status # any always-present topic; the task scans the whole log once

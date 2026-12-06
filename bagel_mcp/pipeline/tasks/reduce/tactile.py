@@ -1,19 +1,20 @@
 """Keep contact and slip events of vision-based tactile sensors, drop idle frames.
 
-For GelSight Mini and DIGIT image streams in MCAP (ROS 1 or ROS 2 encoded
-``sensor_msgs/Image`` / ``CompressedImage``). Detection is deterministic: a per-unit
-no-contact reference, a noise-scaled difference threshold with hysteresis, and
-Farneback optical flow for slip. The reduced MCAP keeps the same topics, schemas and
-message bytes as the input (raw record passthrough), so it opens unchanged in
-Foxglove, Rerun or PlotJuggler. ``tactile_frames``, ``tactile_events`` and
-``tactile_calibration`` are written next to it as Parquet.
+For GelSight Mini and DIGIT ``sensor_msgs/Image`` / ``CompressedImage`` streams in
+MCAP (ROS 1 or ROS 2 encoded), ROS 1 ``.bag`` or ROS 2 ``.db3`` bags, read through
+Bagel's existing readers. Detection is deterministic: a per-unit no-contact
+reference, a noise-scaled difference threshold with hysteresis, and Farneback
+optical flow for slip. The reduced log has the input's format, topics, message types
+and message bytes (raw copy), so it opens unchanged in Foxglove, Rerun or
+PlotJuggler. ``tactile_frames``, ``tactile_events`` and ``tactile_calibration`` are
+written next to it as Parquet, with each unit's reference image and arrays.
 """
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 import pathlib
+import shutil
 from collections.abc import Iterator
 from typing import Any
 
@@ -31,10 +32,11 @@ except ModuleNotFoundError as error:  # name=None: keep di.module's generic `cv`
 from bagel_mcp.di import module
 from bagel_mcp.pipeline import base, mcap_raw, messages
 from bagel_mcp.settings import settings
+from bagel_mcp.tactile import schema
 from bagel_mcp.tactile.analyze import TactileAnalysis, analyze
 from bagel_mcp.tactile.calibration import CalibrationStore
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
-from bagel_mcp.tactile.images import image_topics
+from bagel_mcp.tactile.logs import McapLog, TactileLog, open_log
 
 CALIBRATION_DIRNAME = "tactile_calibration"
 
@@ -92,108 +94,92 @@ class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
         self._recalibrate = recalibrate
         self._per_sensor_windows = per_sensor_windows
 
-    def execute(self, asof_seconds: float, lookback: base.Lookback | None) -> list[pathlib.Path]:
-        """Detect events over the whole log and write the reduced MCAP and tables."""
-        data_source = self.factory.build()
-        mcap_files = getattr(data_source, "mcap_files", None)
-        if mcap_files is None:
-            raise ValueError(
-                "The tactile reduce task reads MCAP logs (ROS 1 or ROS 2 encoded); "
-                "convert .bag / .db3 recordings to MCAP first"
-            )
-        sensors = resolve_topics(sorted(image_topics(mcap_files)), self._mappings)
-        if not sensors:
-            raise ValueError("No image topic in this log matches the 'sensors' mapping")
-        store = CalibrationStore(pathlib.Path(settings.ARTIFACT_DIRECTORY) / CALIBRATION_DIRNAME)
+    def analyze(self) -> tuple[TactileLog, dict, TactileAnalysis]:
+        """Open the log, map its tactile topics and run detection (no output written)."""
+        log = open_log(self.factory.build())
+        sensors = resolve_topics(sorted(log.image_topics()), self._mappings)
+        self._config.check_overrides([s.sensor_id for s in sensors.values()])
         result = analyze(
-            mcap_files,
+            log,
             sensors,
             self._config,
-            store,
+            calibration_store(),
             recalibrate=self._recalibrate,
             pre_seconds=self._pre_seconds,
             post_seconds=self._post_seconds,
             per_sensor_windows=self._per_sensor_windows,
         )
+        return log, sensors, result
 
-        output_file = self.artifact_path(asof_seconds, ".mcap")
-        written = mcap_raw.write_raw_messages(
-            output_file, kept_records(mcap_files, sensors, result, self._drop_other_topics)
-        )
-        outputs = [output_file]
+    def execute(self, asof_seconds: float, lookback: base.Lookback | None) -> list[pathlib.Path]:
+        """Detect events over the whole log and write the reduced log and tables.
+
+        The task always processes the whole recorded log, so run it with
+        ``cadence.when: once_at_end`` and no lookback.
+        """
+        if lookback is not None:
+            raise ValueError(
+                "The tactile reduce task processes the whole log; remove its lookback and "
+                "use cadence when: once_at_end"
+            )
+        log, sensors, result = self.analyze()
+        base_path = self.artifact_path(asof_seconds)
+        output = log.write_reduced(base_path, sensors, result, self._drop_other_topics)
+        outputs = [output, *self._calibration_copies(base_path, result)]
         for name, table in (
             ("tactile_frames", result.frames),
             ("tactile_events", result.events),
             ("tactile_calibration", result.calibration),
         ):
-            path = output_file.with_name(f"{output_file.stem}.{name}.parquet")
+            path = base_path.with_name(f"{base_path.name}.{name}.parquet")
             pq.write_table(table, path)
             outputs.append(path)
 
-        total = result.frames.num_rows
         logging.info(
-            "Reduce tactile: %d event(s) on %d sensor(s); kept %d of %d tactile frames; "
-            "wrote %d messages to %s",
+            "Reduce tactile: %d event(s) on %d sensor(s); kept %d of %d tactile frames; wrote %s",
             result.events.num_rows,
             len(sensors),
             len(result.kept_frames),
-            total,
-            written,
-            output_file,
+            result.frames.num_rows,
+            output,
         )
         return outputs
 
+    @staticmethod
+    def _calibration_copies(base_path: pathlib.Path, result: TactileAnalysis) -> list[pathlib.Path]:
+        """Copy each unit's reference files next to the output; point the table at them.
 
-def _with_global_ids(mcap_files: list[pathlib.Path]) -> Iterator[mcap_raw.RawRecord]:
-    """Raw records of every file, with schema and channel ids unique across files.
+        The canonical calibration stays in the store for reuse; the copies make the
+        output self-contained, and the table's paths are file names relative to it.
+        """
+        store = calibration_store()
+        copies: list[pathlib.Path] = []
+        rows = result.calibration.to_pylist()
+        for row in rows:
+            for column in ("reference_frame_path", "reference_array_path", "noise_sigma_path"):
+                if not row[column]:
+                    continue
+                source = store.root / row[column]
+                target = base_path.with_name(
+                    f"{base_path.name}.{store.directory(row['sensor_id']).name}.{source.name}"
+                )
+                shutil.copyfile(source, target)
+                copies.append(target)
+                row[column] = target.name
+        result.calibration = schema.table(rows, schema.TACTILE_CALIBRATION)
+        return copies
 
-    MCAP ids are file-local, and ``mcap_raw.write_raw_messages`` registers schemas and
-    channels by id, so a directory whose files reuse an id for a different topic would
-    otherwise be written under the wrong channel.
-    """
-    schema_ids: dict[tuple[int, int], int] = {}
-    channel_ids: dict[tuple[int, int], int] = {}
-    for file_index, mcap_file in enumerate(mcap_files):
-        for source_schema, source_channel, message in mcap_raw.iter_raw_messages([mcap_file]):
-            schema = None
-            if source_schema is not None:
-                key = (file_index, source_schema.id)
-                schema_ids.setdefault(key, len(schema_ids) + 1)
-                schema = dataclasses.replace(source_schema, id=schema_ids[key])
-            key = (file_index, source_channel.id)
-            channel_ids.setdefault(key, len(channel_ids) + 1)
-            channel = dataclasses.replace(
-                source_channel, id=channel_ids[key], schema_id=schema.id if schema else 0
-            )
-            yield schema, channel, message
+
+def calibration_store() -> CalibrationStore:
+    """Where calibrations are stored by sensor_id (under the artifact directory)."""
+    return CalibrationStore(pathlib.Path(settings.ARTIFACT_DIRECTORY) / CALIBRATION_DIRNAME)
 
 
 def kept_records(
-    mcap_files: list[pathlib.Path],
-    sensors: dict,
-    result: TactileAnalysis,
-    drop_other_topics: bool = False,
+    log: McapLog, sensors: dict, result: TactileAnalysis, drop_other_topics: bool = False
 ) -> Iterator[mcap_raw.RawRecord]:
-    """Yield the raw records of the reduced log (per file in log-time order, files in order).
-
-    Tactile frames are kept when the analysis kept them; other topics pass through
-    unless ``drop_other_topics``. Frames are matched by (topic, frame index), checked
-    against the log time recorded during analysis.
-    """
-    counters: dict[str, int] = {}
-    for record in _with_global_ids(mcap_files):
-        topic = record[1].topic
-        if topic not in sensors:
-            if not drop_other_topics:
-                yield record
-            continue
-        index = counters.get(topic, 0)
-        counters[topic] = index + 1
-        key = (topic, index)
-        if result.log_times.get(key) != record[2].log_time:
-            raise RuntimeError(f"Tactile frame order changed between passes on {topic!r}")
-        if key in result.kept_frames:
-            yield record
+    """Yield the raw records of a reduced MCAP log (see ``McapLog.records``)."""
+    return log.records(sensors, result, drop_other_topics)
 
 
 def register() -> None:

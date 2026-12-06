@@ -94,7 +94,7 @@ cv = [
 # the tactile reduce task. OpenCV is pinned exactly because dense optical flow
 # (Farneback) output drifts between releases; see bagel_mcp/tactile/NOTES.md.
 # Headless build: no window is ever opened, and the GUI build needs libGL.
-# Not meant to be installed together with `cv` (two OpenCV builds, one `cv2`).
+# Conflicts with `cv` (two OpenCV builds, one `cv2`); see [tool.uv] conflicts.
 tactile = [
     "opencv-python-headless ==4.10.0.84",
     "numpy >=1.24.0,<3.0.0",
@@ -117,7 +117,11 @@ build-backend = "hatchling.build"
 [tool.uv]
 # Native ROS 1 needs NumPy 1.x; its image group carries the legacy MDF reader.
 # Pip users (including ROS bag readers) use the current automotive extra.
-conflicts = [[{ group = "ros1" }, { extra = "automotive" }]]
+# `cv` and `tactile` bring two OpenCV builds that both install `cv2`.
+conflicts = [
+    [{ group = "ros1" }, { extra = "automotive" }],
+    [{ extra = "cv" }, { extra = "tactile" }],
+]
 
 [tool.hatch.build.targets.wheel]
 # Everything under the package ships, including the files loaded at runtime:

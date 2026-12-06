@@ -9,7 +9,8 @@
             <list listStyle="decimal">
                 <item>
                     Call `describe_data_source` on the log. The task reads MCAP (ROS 1 or
-                    ROS 2 encoded); a .bag or .db3 recording has to be converted first.
+                    ROS 2 encoded), ROS 1 .bag and ROS 2 .db3 bags, and writes the reduced
+                    log in the same format.
                     Tactile cameras publish `sensor_msgs/Image` or `CompressedImage`.
                 </item>
                 <item>
@@ -39,7 +40,7 @@
                     tactile and as which sensor, that a sensor seen for the first time is
                     calibrated from the stillest 30 frames of its first 5 s (so the gel
                     should not be touched for a moment near the start), and that the output
-                    is an MCAP with the same topics and message types plus three Parquet
+                    is a log in the input's format with the same topics and message types plus three Parquet
                     tables (`tactile_frames`, `tactile_events`, `tactile_calibration`).
                     Get confirmation.
                 </item>
@@ -48,7 +49,7 @@
                     (needs the `tactile` extra, or the `ros2-jazzy-tactile` image). Report
                     from the output, not from estimates: events per sensor, frames kept out
                     of the total, and the idle fraction (frames outside any contact). Point
-                    the user at the reduced MCAP (opens in Foxglove, Rerun or PlotJuggler)
+                    the user at the reduced log (opens in Foxglove, Rerun or PlotJuggler)
                     and the Parquet tables, which `query_messages` can read.
                 </item>
             </list>

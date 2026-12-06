@@ -13,6 +13,7 @@ hysteresis state machine and dense optical flow.
 | `calibration.method` | `lowest_variance_window` | A recording is not guaranteed to start untouched. `median_first_n` is the spec's simpler method; use it when the start is known idle. |
 | `calibration.n_reference_frames` | 30 | Spec default (0.5 s at 60 fps, 1 s at 30 fps). The median of 30 frames suppresses sensor noise; more frames only help if the gel is idle for longer. |
 | `calibration.search_seconds` | 5.0 | Spec default (T = 5 s). The stillest 30 consecutive frames inside the first 5 s become the reference. |
+| `calibration.max_search_frames` | 1000 | Not in the spec. A memory bound on the search window (5 s at 200 fps), for streams whose clocks stall. |
 | `calibration.sigma_floor` | 2.0 gray levels | Not in the spec. Per-pixel std is clamped up to this. Without it a pixel that never moved in the reference window (std 0, common after JPEG and blur) turns a one-level flicker into contact. 2.0 is a conservative guess, not a measurement; provisional until checked on real units. |
 | `preprocess.blur_ksize` | 5 | 5x5 Gaussian before scoring (and before calibration, so sigma matches). Suppresses pixel noise; small enough not to merge separate contacts at QVGA. Scoring is grayscale. Flow is also computed on grayscale, because Farneback is single-channel; RGB would need a per-channel flow and a fusion rule. |
 | `contact.k_sigma` | 4.0 | Spec default (k = 4). At 4 sigma a Gaussian-noise pixel is active about 0.006 % of the time, before the morphological open removes isolated pixels. |
@@ -31,31 +32,45 @@ hysteresis state machine and dense optical flow.
 - Sensors are identified by an explicit topic mapping (`topic` or `topic_regex` to
   `sensor_model` + `sensor_id`), never by looking at the pixels. A regex mapping can
   template the id from named groups. Two topics resolving to one `sensor_id` are
-  refused, since they would share one stored calibration.
-- Calibration is stored per `sensor_id` under `<artifact dir>/tactile_calibration/`:
-  `reference.npy` and `noise_sigma.npy` (lossless) plus `reference.png` for people,
-  and `calibration.json`. Later runs reuse it; `recalibrate: true` replaces it. A
-  frame size that does not match the stored reference is an error, not a silent
-  recalibration.
+  refused, since they would share one stored calibration. A mapping that matches no
+  image topic in the log, or an `overrides` key that is no mapped `sensor_id`, is an
+  error: a typo would otherwise let that sensor's frames through unreduced.
+- Calibration is stored per `sensor_id` under `<artifact dir>/tactile_calibration/`
+  (a readable prefix plus a hash of the id): `reference.npy` and `noise_sigma.npy`
+  (lossless) plus `reference.png` for people, and `calibration.json`. Saves are
+  atomic and locked per unit. Later runs reuse it; `recalibrate: true` replaces it.
+  Reuse is refused, with a hint to recalibrate, when the sensor model, sensor kind,
+  calibration method, N, T, `max_search_frames`, `sigma_floor` or `blur_ksize` differ
+  from what the stored reference was made with, or when the frame size differs.
+- Each run also copies the units' reference files next to its output; the paths in
+  `tactile_calibration` are those file names, relative to the output.
+- The calibration search ends at `search_seconds` by header stamp or by log time,
+  whichever advances first, and never buffers more than `max_search_frames` (1000)
+  frames, so a stream with stalled stamps cannot hold the whole log in memory.
 - `contact_state` is causal: it flips on the frame that completes the `m_on` / `m_off`
   run, so the first `m_on - 1` frames of a touch are outside the contact event and
   inside its padding.
-- Frames kept in the reduced MCAP: by default the union of every sensor's padded
+- Frames kept in the reduced log: by default the union of every sensor's padded
   event windows, so a grasp seen by one finger also keeps the other finger's frames
   for that span. `per_sensor_windows: true` keeps each sensor's own windows only.
 - Non-tactile topics pass through whole unless `drop_other_topics: true`. The reduced
-  MCAP is a raw record copy (same schemas, channels and message bytes), so it opens
-  in the same viewers as the input.
-- Input today: MCAP files, ROS 1 or ROS 2 encoded, `sensor_msgs/Image` (mono8/16,
-  rgb8, bgr8, rgba8, bgra8) or `sensor_msgs/CompressedImage` (JPEG, PNG). ROS 1
-  `.bag` and ROS 2 `.db3` recordings need converting to MCAP first.
+  log is a raw copy in the input's format (MCAP in, MCAP out; `.bag` in, `.bag` out;
+  ROS 2 bag in, ROS 2 bag out) with the same topics, message types and message bytes,
+  so it opens in the same viewers as the input.
+- Input: MCAP files or directories (ROS 1 or ROS 2 encoded), ROS 1 `.bag` and ROS 2
+  `.db3` bags, read through Bagel's existing readers (`bagel_mcp.message.mcap` and
+  `bagel_mcp.bags`); bags need the `ros` extra or a ROS image. Messages:
+  `sensor_msgs/Image` (mono8/16, rgb8, bgr8, rgba8, bgra8) or
+  `sensor_msgs/CompressedImage` (JPEG, PNG).
+- The task processes the whole recorded log in one go: use `cadence.when:
+  once_at_end` and no `lookback` (a lookback is refused).
 - The pipeline's `cadence` topic is decoded once to find the end of the log. Point it
   at a light topic when the log has one; using the tactile image topic works but
   decodes every image an extra time.
-- `timestamp_ns` is the message header stamp, falling back to the MCAP log time when
-  the stamp is zero.
-- Do not install the `tactile` and `cv` extras together: they bring two OpenCV builds
-  that both provide `cv2`.
+- `timestamp_ns` is the message header stamp, falling back to the recorded (log)
+  time when the stamp is zero.
+- The `tactile` and `cv` extras conflict (two OpenCV builds that both provide `cv2`);
+  uv refuses to install both.
 
 ## Known failure modes
 

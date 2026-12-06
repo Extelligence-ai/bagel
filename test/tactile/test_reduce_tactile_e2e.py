@@ -146,9 +146,11 @@ def test_calibration_is_stored_per_sensor_and_reused(caplog: pytest.LogCaptureFi
     assert {c["sensor_id"] for c in cal_first} == {"DIGIT-D20001", "GS-MINI-2412"}
     assert cal_first == cal_second  # same created_at_ns: loaded, not recomputed
     assert "Reusing stored tactile calibration for DIGIT-D20001" in caplog.text
+    output_dir = next(p for p in first if p.suffix == ".mcap").parent
     for row in cal_first:
-        assert pathlib.Path(row["reference_frame_path"]).exists()
-        assert pathlib.Path(row["reference_array_path"]).exists()
+        for column in ("reference_frame_path", "reference_array_path", "noise_sigma_path"):
+            assert "/" not in row[column], "paths are relative to the output"
+            assert (output_dir / row[column]).exists()
 
     third = _run(recalibrate=True)
     cal_third = pq.read_table(
@@ -171,7 +173,7 @@ def test_drop_other_topics_and_padding_args() -> None:
 
 def test_unmapped_log_is_refused() -> None:
     config_sensors = [{"topic": "/nope", "sensor_model": "digit", "sensor_id": "x"}]
-    with pytest.raises(ValueError, match="No image topic"):
+    with pytest.raises(ValueError, match="match no image topic"):
         _run_with(config_sensors)
 
 
@@ -194,14 +196,14 @@ def test_detection_is_repeatable(tmp_path: pathlib.Path) -> None:
     from bagel_mcp.tactile.analyze import analyze
     from bagel_mcp.tactile.calibration import CalibrationStore
     from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
-    from bagel_mcp.tactile.images import image_topics
+    from bagel_mcp.tactile.logs import McapLog
 
     files = [FIXTURE]
     sensors = resolve_topics(
-        sorted(image_topics(files)), [SensorMapping.model_validate(s) for s in SENSORS]
+        sorted(McapLog(files).image_topics()), [SensorMapping.model_validate(s) for s in SENSORS]
     )
     runs = [
-        analyze(files, sensors, TactileConfig.load(), CalibrationStore(tmp_path / str(i)))
+        analyze(McapLog(files), sensors, TactileConfig.load(), CalibrationStore(tmp_path / str(i)))
         for i in range(2)
     ]
     assert runs[0].frames.equals(runs[1].frames)
@@ -251,15 +253,35 @@ def test_calibration_search_stops_at_its_time_limit(tmp_path: pathlib.Path) -> N
     from bagel_mcp.tactile.analyze import analyze
     from bagel_mcp.tactile.calibration import CalibrationStore
     from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
-    from bagel_mcp.tactile.images import image_topics
+    from bagel_mcp.tactile.logs import McapLog
 
     files = [FIXTURE]
     sensors = resolve_topics(
-        sorted(image_topics(files)), [SensorMapping.model_validate(s) for s in SENSORS]
+        sorted(McapLog(files).image_topics()), [SensorMapping.model_validate(s) for s in SENSORS]
     )
     # 0.5 s at 30 fps is 15 frames, fewer than n_reference_frames=30: the window
     # must stop at 0.5 s instead of waiting for 30 frames.
     config = TactileConfig.load(model_overrides={"digit": {"calibration": {"search_seconds": 0.5}}})
-    result = analyze(files, sensors, config, CalibrationStore(tmp_path))
+    result = analyze(McapLog(files), sensors, config, CalibrationStore(tmp_path))
     rows = {r["sensor_id"]: r for r in result.calibration.to_pylist()}
     assert rows["DIGIT-D20001"]["n_reference_frames"] == 16  # frames 0..15 span 0.5 s
+
+
+def test_a_mapping_that_matches_no_topic_fails_loudly() -> None:
+    typo = [
+        SENSORS[0],
+        {"topic": "/gelsight/image/compresed", "sensor_model": "gelsight_mini", "sensor_id": "G"},
+    ]
+    with pytest.raises(ValueError, match="match no image topic"):
+        _run_with(typo)
+
+
+def test_an_override_for_an_unknown_sensor_fails_loudly() -> None:
+    with pytest.raises(ValueError, match="unknown sensor_id"):
+        _run(overrides={"DIGIT-D2OOO1": {"contact": {"k_sigma": 5.0}}})
+
+
+def test_reuse_is_refused_when_calibration_method_changes() -> None:
+    _run()
+    with pytest.raises(ValueError, match="method"):
+        _run(model_overrides={"digit": {"calibration": {"method": "median_first_n"}}})

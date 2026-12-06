@@ -13,9 +13,13 @@ import json
 import logging
 import pathlib
 import re
+import shutil
+import tempfile
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 
+import filelock
 import numpy as np
 
 _SAFE_ID = re.compile(r"[^A-Za-z0-9._-]")
@@ -110,43 +114,70 @@ class CalibrationStore:
         prefix = _SAFE_ID.sub("_", sensor_id).strip(".")[:48] or "sensor"
         return self.root / f"{prefix}-{digest}"
 
+    def _lock(self, sensor_id: str) -> filelock.FileLock:
+        self.root.mkdir(parents=True, exist_ok=True)
+        return filelock.FileLock(str(self.directory(sensor_id)) + ".lock")
+
     def load(self, sensor_id: str) -> Calibration | None:
         """Return the stored calibration for ``sensor_id``, or None."""
         directory = self.directory(sensor_id)
-        meta_file = directory / "calibration.json"
-        if not meta_file.exists():
+        if not (directory / "calibration.json").exists():
             return None
-        meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        if meta.get("sensor_id") != sensor_id:
-            return None  # two ids sanitized to the same directory: never reuse another's
-        meta["reference"] = np.load(directory / "reference.npy")
-        meta["noise_sigma"] = np.load(directory / "noise_sigma.npy")
+        with self._lock(sensor_id):
+            meta_file = directory / "calibration.json"
+            if not meta_file.exists():
+                return None
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if meta.get("sensor_id") != sensor_id:
+                return None  # never reuse another unit's baseline
+            meta["reference"] = np.load(directory / "reference.npy", allow_pickle=False)
+            meta["noise_sigma"] = np.load(directory / "noise_sigma.npy", allow_pickle=False)
         return Calibration(**meta)
 
     def save(self, calibration: Calibration) -> Calibration:
-        """Write arrays (and a PNG for 2-D vision baselines) and the metadata JSON."""
-        directory = self.directory(calibration.sensor_id)
-        directory.mkdir(parents=True, exist_ok=True)
-        np.save(directory / "reference.npy", calibration.reference)
-        np.save(directory / "noise_sigma.npy", calibration.noise_sigma)
-        calibration.reference_array_path = str(directory / "reference.npy")
-        calibration.noise_sigma_path = str(directory / "noise_sigma.npy")
-        calibration.reference_frame_path = None
-        if calibration.sensor_kind == "vision" and calibration.reference.ndim == 2:  # noqa: PLR2004 -- an image
-            import cv2  # the tactile extra; only vision sensors reach this
+        """Write arrays (and a PNG for 2-D vision baselines) and the metadata JSON.
 
-            png = directory / "reference.png"
-            cv2.imwrite(str(png), np.clip(calibration.reference, 0, 255).astype(np.uint8))
-            calibration.reference_frame_path = str(png)
-        meta = {**calibration.row(), "settings": calibration.settings}
-        (directory / "calibration.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        Atomic per unit: files go to a temporary directory that then replaces the
+        unit's directory, under a lock, so concurrent runs or a crash mid-save never
+        leave arrays and metadata from different calibrations side by side. Recorded
+        paths are relative to the store root.
+        """
+        final = self.directory(calibration.sensor_id)
+        with self._lock(calibration.sensor_id):
+            staging = pathlib.Path(tempfile.mkdtemp(prefix=".staging-", dir=self.root))
+            try:
+                np.save(staging / "reference.npy", calibration.reference)
+                np.save(staging / "noise_sigma.npy", calibration.noise_sigma)
+                calibration.reference_array_path = f"{final.name}/reference.npy"
+                calibration.noise_sigma_path = f"{final.name}/noise_sigma.npy"
+                calibration.reference_frame_path = None
+                if calibration.sensor_kind == "vision" and calibration.reference.ndim == 2:  # noqa: PLR2004 -- an image
+                    import cv2  # the tactile extra; only vision sensors reach this
+
+                    reference = np.clip(calibration.reference, 0, 255).astype(np.uint8)
+                    cv2.imwrite(str(staging / "reference.png"), reference)
+                    calibration.reference_frame_path = f"{final.name}/reference.png"
+                meta = {**calibration.row(), "settings": calibration.settings}
+                (staging / "calibration.json").write_text(
+                    json.dumps(meta, indent=2), encoding="utf-8"
+                )
+                retired = None
+                if final.exists():
+                    retired = final.with_name(f".retired-{final.name}-{uuid.uuid4().hex}")
+                    final.rename(retired)
+                staging.rename(final)
+                if retired is not None:
+                    shutil.rmtree(retired, ignore_errors=True)
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
         logging.info(
             "Saved tactile calibration for %s (%s, %d frames, sigma %.3f) to %s",
             calibration.sensor_id,
             calibration.method,
             calibration.n_reference_frames,
             calibration.global_noise_sigma,
-            directory,
+            final,
         )
         return calibration
 

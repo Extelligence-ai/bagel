@@ -8,7 +8,6 @@ per-frame scalars are kept. Produces the three tactile tables and the kept windo
 from __future__ import annotations
 
 import logging
-import pathlib
 from dataclasses import dataclass, field
 
 import cv2
@@ -19,7 +18,8 @@ from bagel_mcp.tactile import events as ev
 from bagel_mcp.tactile import schema
 from bagel_mcp.tactile.calibration import Calibration, CalibrationStore, calibrate
 from bagel_mcp.tactile.config import ModelConfig, ResolvedSensor, TactileConfig
-from bagel_mcp.tactile.images import TactileImage, image_topics, iter_frames
+from bagel_mcp.tactile.images import TactileImage
+from bagel_mcp.tactile.logs import TactileLog
 from bagel_mcp.tactile.vision import VisionDetector, preprocess
 
 SECOND_NS = 1_000_000_000
@@ -51,17 +51,25 @@ def _calibration_ready(unit: _Unit) -> bool:
     cal = unit.config.calibration
     if cal.method == "median_first_n":
         return len(unit.buffer) >= cal.n_reference_frames
-    # The search never extends past the first T seconds; with fewer than N frames in
-    # that span (a low frame rate), the window is all of them.
-    span = unit.buffer[-1].timestamp_ns - unit.buffer[0].timestamp_ns
-    return span >= cal.search_seconds * SECOND_NS
+    # The search never extends past the first T seconds (by header stamp or by log time,
+    # whichever advances first, so stalled stamps cannot buffer the whole log), nor past
+    # max_search_frames. With fewer than N frames in that span the window is all of them.
+    first, last = unit.buffer[0], unit.buffer[-1]
+    span = max(last.timestamp_ns - first.timestamp_ns, last.log_time_ns - first.log_time_ns)
+    return span >= cal.search_seconds * SECOND_NS or len(unit.buffer) >= cal.max_search_frames
 
 
 def _calibration_settings(config: ModelConfig) -> dict:
     """Return the settings a stored reference depends on (changing one invalidates it)."""
+    cal = config.calibration
     return {
+        "sensor_kind": config.sensor_kind,
+        "method": cal.method,
+        "n_reference_frames": cal.n_reference_frames,
+        "search_seconds": cal.search_seconds,
+        "max_search_frames": cal.max_search_frames,
+        "sigma_floor": cal.sigma_floor,
         "blur_ksize": config.preprocess.blur_ksize,
-        "sigma_floor": config.calibration.sigma_floor,
     }
 
 
@@ -69,11 +77,14 @@ def _start_detector(unit: _Unit, store: CalibrationStore, recalibrate: bool) -> 
     sensor = unit.sensor
     calibration = None if recalibrate else store.load(sensor.sensor_id)
     if calibration is not None:
-        if calibration.settings != _calibration_settings(unit.config):
+        expected = {"sensor_model": sensor.sensor_model, **_calibration_settings(unit.config)}
+        stored = {"sensor_model": calibration.sensor_model, **calibration.settings}
+        if stored != expected:
+            changed = sorted(k for k in expected if stored.get(k) != expected[k])
             raise ValueError(
-                f"The stored calibration of {sensor.sensor_id!r} was made with "
-                f"{calibration.settings}, but the current settings are "
-                f"{_calibration_settings(unit.config)}; rerun with recalibrate: true"
+                f"The stored calibration of {sensor.sensor_id!r} was made with different "
+                f"{', '.join(changed)} ({ {k: stored.get(k) for k in changed} } now "
+                f"{ {k: expected[k] for k in changed} }); rerun with recalibrate: true"
             )
         logging.info("Reusing stored tactile calibration for %s", sensor.sensor_id)
     else:
@@ -124,7 +135,7 @@ def _measure(unit: _Unit, frame: TactileImage) -> None:
 
 
 def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over the log
-    mcap_files: list[pathlib.Path],
+    log: TactileLog,
     sensors: dict[str, ResolvedSensor],
     config: TactileConfig,
     store: CalibrationStore,
@@ -137,7 +148,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
     """Calibrate (or reuse calibrations), detect, extract events and plan kept frames.
 
     Args:
-        mcap_files: The log's MCAP files, in order.
+        log: The recorded log (``bagel_mcp.tactile.logs.open_log``).
         sensors: Topic -> resolved sensor identity (see ``config.resolve_topics``).
         config: Thresholds per sensor model with per-unit overrides.
         store: Where calibrations are stored by sensor_id.
@@ -149,7 +160,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
             finger keeps the other finger's frames for the same span.
 
     """
-    present = image_topics(mcap_files)
+    present = log.image_topics()
     missing = sorted(set(sensors) - set(present))
     if missing:
         raise ValueError(f"Mapped tactile topics are not image topics in this log: {missing}")
@@ -170,7 +181,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
         if not recalibrate and store.load(unit.sensor.sensor_id) is not None:
             _start_detector(unit, store, recalibrate=False)
 
-    for frame in iter_frames(mcap_files, sorted(units)):
+    for frame in log.iter_frames(sorted(units)):
         unit = units[frame.topic]
         if unit.detector is not None:
             _measure(unit, frame)

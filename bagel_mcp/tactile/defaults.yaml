@@ -12,6 +12,7 @@ models:
       method: lowest_variance_window # or median_first_n (stream start known idle)
       n_reference_frames: 30
       search_seconds: 5.0 # lowest_variance_window searches the first T seconds
+      max_search_frames: 1000 # and never buffers more frames than this
       sigma_floor: 2.0 # gray levels; per-pixel noise below this is clamped up
     preprocess:
       blur_ksize: 5 # odd Gaussian kernel, 0 disables
@@ -41,6 +42,7 @@ models:
       method: lowest_variance_window
       n_reference_frames: 30
       search_seconds: 5.0
+      max_search_frames: 1000
       sigma_floor: 2.0
     preprocess:
       blur_ksize: 5

@@ -1,23 +1,16 @@
-"""Read tactile camera frames out of MCAP, and write them (fixtures, dataset converters).
+"""Decode tactile camera messages to grayscale frames, and build them (fixtures, converters).
 
-Reads ``sensor_msgs/Image`` and ``sensor_msgs/CompressedImage`` in either ROS 1 or
-ROS 2 encoding with the pure-Python MCAP decoders, so no ROS installation is needed.
-Width, height and encoding come from each message. Decoder factories are created per
-file: they cache decoders by schema id, and schema ids are only unique within a file.
+``sensor_msgs/Image`` and ``sensor_msgs/CompressedImage``, as decoded by Bagel's
+readers (see ``bagel_mcp.tactile.logs``). Width, height and encoding come from each
+message.
 """
 
 from __future__ import annotations
 
-import pathlib
-from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
-from mcap.reader import make_reader
-from mcap.records import Channel, Schema
-from mcap_ros1.decoder import DecoderFactory as Ros1DecoderFactory
-from mcap_ros2.decoder import DecoderFactory as Ros2DecoderFactory
 
 IMAGE_TYPES = {"sensor_msgs/msg/Image", "sensor_msgs/Image"}
 COMPRESSED_TYPES = {"sensor_msgs/msg/CompressedImage", "sensor_msgs/CompressedImage"}
@@ -93,86 +86,37 @@ def compressed_to_gray(data: bytes) -> np.ndarray:
     return gray
 
 
-def image_topics(mcap_files: Iterable[pathlib.Path]) -> dict[str, str]:
-    """Map every Image/CompressedImage topic in the files to its schema name."""
-    topics: dict[str, str] = {}
-    for mcap_file in mcap_files:
-        with open(mcap_file, "rb") as stream:
-            summary = make_reader(stream).get_summary()
-        if summary is None:
-            continue
-        for channel in summary.channels.values():
-            schema = summary.schemas.get(channel.schema_id)
-            if schema is not None and schema.name in IMAGE_TYPES | COMPRESSED_TYPES:
-                topics[channel.topic] = schema.name
-    return topics
+def decode_frame(
+    type_name: str, msg: object, topic: str, frame_index: int, log_time_ns: int
+) -> TactileImage:
+    """Turn one decoded ``Image`` / ``CompressedImage`` message into a ``TactileImage``.
 
-
-class _FileDecoders:
-    """Decoders for one MCAP file (schema ids are file-local)."""
-
-    def __init__(self) -> None:
-        self._factories = (Ros1DecoderFactory(), Ros2DecoderFactory())
-        self._decoders: dict[int, object] = {}
-
-    def decode(self, schema: Schema, channel: Channel, data: bytes) -> object:
-        decoder = self._decoders.get(channel.id)
-        if decoder is None:
-            for factory in self._factories:
-                decoder = factory.decoder_for(channel.message_encoding, schema)
-                if decoder is not None:
-                    break
-            if decoder is None:
-                raise UnsupportedTactileImageError(
-                    f"no decoder for encoding {channel.message_encoding!r} on {channel.topic!r}"
-                )
-            self._decoders[channel.id] = decoder
-        return decoder(data)
-
-
-def iter_frames(mcap_files: Iterable[pathlib.Path], topics: list[str]) -> Iterator[TactileImage]:
-    """Yield decoded frames of ``topics`` in log-time order (per file, files in order)."""
-    if not topics:
-        return
-    counters: dict[str, int] = {}
-    for mcap_file in mcap_files:
-        decoders = _FileDecoders()
-        with open(mcap_file, "rb") as stream:
-            reader = make_reader(stream)
-            for schema, channel, message in reader.iter_messages(
-                topics=topics, log_time_order=True
-            ):
-                if schema is None or schema.name not in IMAGE_TYPES | COMPRESSED_TYPES:
-                    raise UnsupportedTactileImageError(
-                        f"topic {channel.topic!r} is not sensor_msgs/Image or CompressedImage"
-                    )
-                msg = decoders.decode(schema, channel, message.data)
-                if schema.name in IMAGE_TYPES:
-                    gray = raw_to_gray(
-                        msg.encoding,
-                        msg.height,
-                        msg.width,
-                        msg.step,
-                        msg.data,
-                        bool(msg.is_bigendian),
-                    )
-                    encoding = str(msg.encoding)
-                else:
-                    gray = compressed_to_gray(msg.data)
-                    encoding = str(msg.format)
-                index = counters.get(channel.topic, 0)
-                counters[channel.topic] = index + 1
-                stamp = _stamp_ns(msg.header)
-                yield TactileImage(
-                    topic=channel.topic,
-                    frame_index=index,
-                    timestamp_ns=stamp or int(message.log_time),
-                    log_time_ns=int(message.log_time),
-                    encoding=encoding,
-                    width=int(gray.shape[1]),
-                    height=int(gray.shape[0]),
-                    gray=gray,
-                )
+    ``msg`` is whatever Bagel's readers decode (MCAP dynamic messages, rosbags or
+    native ROS messages); only the standard field names are used.
+    """
+    if type_name in IMAGE_TYPES:
+        gray = raw_to_gray(
+            msg.encoding, msg.height, msg.width, msg.step, bytes(msg.data), bool(msg.is_bigendian)
+        )
+        encoding = str(msg.encoding)
+    elif type_name in COMPRESSED_TYPES:
+        gray = compressed_to_gray(bytes(msg.data))
+        encoding = str(msg.format)
+    else:
+        raise UnsupportedTactileImageError(
+            f"topic {topic!r} is {type_name}, not sensor_msgs/Image or CompressedImage"
+        )
+    stamp = _stamp_ns(msg.header)
+    return TactileImage(
+        topic=topic,
+        frame_index=frame_index,
+        timestamp_ns=stamp or int(log_time_ns),
+        log_time_ns=int(log_time_ns),
+        encoding=encoding,
+        width=int(gray.shape[1]),
+        height=int(gray.shape[0]),
+        gray=gray,
+    )
 
 
 # ---- writing (test fixtures and the example dataset converters) -------------------
