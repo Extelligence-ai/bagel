@@ -76,18 +76,15 @@ def _check_events(events: list[dict], sensor_id: str, phase: synth.Phase) -> Non
     contact = contacts[0]
     assert _at(phase.press) <= contact["t_start_ns"] <= _at(phase.hold)
     assert _at(phase.release) <= contact["t_end_ns"] <= _at(phase.lifted + 0.1)
-    # The first slip is the slide; it starts within 0.1 s of the tangential load.
-    assert slips, sensor_id
-    assert _at(phase.slide) <= slips[0]["t_start_ns"] <= _at(phase.slide + 0.1)
-    assert slips[0]["t_end_ns"] <= _at(phase.slide_end + 0.15)
-    # Known limitation (NOTES.md): shear unloading during release also reads as slip.
-    for slip in slips[1:]:
-        assert slip["t_start_ns"] >= _at(phase.release)
-    for slip in slips:
-        assert contact["t_start_ns"] <= slip["t_start_ns"] <= slip["t_end_ns"]
-        assert slip["t_end_ns"] <= contact["t_end_ns"]
-        assert slip["peak_shear_rate"] > 0
-    assert contact["peak_contact_taxels"] > 0 and contact["peak_contact_area_px"] == 0
+    # Exactly one slip: the slide, starting within 0.1 s of the tangential load. The
+    # clean release (shear unloading with the normal force) must not read as slip.
+    assert len(slips) == 1, (sensor_id, [(s["t_start_ns"], s["t_end_ns"]) for s in slips])
+    slip = slips[0]
+    assert _at(phase.slide) <= slip["t_start_ns"] <= _at(phase.slide + 0.1)
+    assert slip["t_end_ns"] <= _at(phase.slide_end + 0.15)
+    assert contact["t_start_ns"] <= slip["t_start_ns"] <= slip["t_end_ns"] <= contact["t_end_ns"]
+    assert slip["peak_shear_rate"] > 0
+    assert contact["peak_contact_taxels"] > 0 and contact["peak_contact_area_px"] is None
     assert contact["peak_flow_mag"] is None
 
 
@@ -221,3 +218,44 @@ def test_detection_is_repeatable(tmp_path: pathlib.Path) -> None:
     ]
     assert runs[0].frames.equals(runs[1].frames)
     assert runs[0].events.equals(runs[1].events)
+
+
+def test_wrong_message_type_and_unknown_override_fail_before_reading() -> None:
+    sensors = [{"topic": "/robot/status", "sensor_model": "xela_uskin", "sensor_id": "x"}]
+    with pytest.raises(ValueError, match="SensStream"):
+        _run(synth.XELA_FIXTURE, sensors)
+    with pytest.raises(ValueError, match="unknown sensor_id"):
+        _run(synth.XELA_FIXTURE, XELA_SENSORS, overrides={"XELA-R-1": {"contact": {"m_on": 3}}})
+    # An id the {sensor_pos} template can produce passes the early check.
+    _run(synth.XELA_FIXTURE, XELA_SENSORS, overrides={"XELA-L-2": {"contact": {"m_on": 3}}})
+
+
+def test_export_is_the_calibration_used_even_if_the_store_changes_meanwhile(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Another run replacing a stored taxel baseline mid-run must not leak into this export."""
+    import numpy as np
+
+    from bagel_mcp.pipeline.tasks.reduce.tactile_taxels import ReduceTactileTaxels
+    from bagel_mcp.tactile.calibration import calibration_store, copy_beside
+
+    task = ReduceTactileTaxels(sensors=XELA_SENSORS)
+    task.setup(path=str(synth.XELA_FIXTURE))
+    _log, _topics, result = task.analyze()
+    assert set(result.calibrations) == {"XELA-L-1", "XELA-L-2"}
+    used = {sid: cal.reference.copy() for sid, cal in result.calibrations.items()}
+    # A concurrent run recalibrates the same units between analysis and export.
+    store = calibration_store()
+    for cal in result.calibrations.values():
+        replacement = store.load(cal.sensor_id)
+        replacement.reference = replacement.reference + 50.0
+        replacement.created_at_ns += 1
+        store.save(replacement)
+    base = tmp_path / "run"
+    written, table = copy_beside(store, base, result.calibration, result.calibrations)
+    rows = {r["sensor_id"]: r for r in table.to_pylist()}
+    for sid, reference in used.items():
+        exported = np.load(base.parent / rows[sid]["reference_array_path"])
+        np.testing.assert_array_equal(exported, reference)
+        assert rows[sid]["reference_frame_path"] is None  # taxel: no image
+    assert all(p.exists() for p in written) and len(written) == 4  # 2 arrays x 2 units

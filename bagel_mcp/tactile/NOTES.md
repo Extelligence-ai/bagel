@@ -147,12 +147,25 @@ per-frame table is `tactile_taxel_frames`. Recipe: `compose/tactile_taxels_reduc
   compared with the same taxels `window_frames` earlier; `shear_rate` is the change's
   magnitude per second (per second, not per frame, so it does not scale with the
   sample rate). Flagged inside contact when above `rate_thresh` for `m_slip` frames.
+- Release window: lifting off unloads the shear along with the normal force, which
+  the shear-rate rule would read as slip. So slip is not flagged in each contact's
+  release window: the `m_off` frames that end the contact, extended back over the
+  stretch where `normal_force_sum` is below its value `window_frames` earlier (the
+  load is falling). This is applied once the contact has ended, so the per-frame
+  `slip_flag` there is not causal. The `m_off` frames alone are too short: on the
+  synthetic fixtures the false slip spans the whole 0.2 to 0.3 s lift-off.
 - Vendor flags sit in `vendor_*` columns beside ours and are never used for detection:
   PapillArray `is_contact`, pillars `in_contact`, any pillar `slip_state == 3`
-  (SLIPPED) and the max `slip_state`. XELA reports none, so those are null.
+  (SLIPPED, checked against Contactile's PTSDK header as vendored with
+  `papillarray_ros_v2`; counted only while `is_sd_active`, the vendor's slip
+  detection, is on) and the max `slip_state`. XELA reports none, so those are null.
+- Topics are checked against the format's message type (`.../SensStream`,
+  `.../SensorState`) before any frame is read, and so are override ids (an XELA id is
+  accepted when it fits a mapping's `{sensor_pos}` template; the exact check repeats
+  after detection, when the positions are known).
 - Events: `sensor_kind = taxel`. Peaks go in `peak_contact_taxels` and
-  `peak_shear_rate`; the camera columns hold 0 (`peak_contact_area_px`) and null
-  (`peak_flow_mag`). Event ids come from `events.EventIds` via `events.number_events`,
+  `peak_shear_rate`; the camera columns `peak_contact_area_px` and `peak_flow_mag`
+  are null. Event ids come from `events.EventIds` via `events.number_events`,
   the same allocator the camera path uses, so both kinds can share one table.
 - Calibration reuse checks the same settings as the camera path (model, method,
   window, floor) plus the source format, signal and taxel count, and the store's
@@ -176,11 +189,11 @@ only. No public XELA or Contactile recording has been run through them yet.
 
 ### Taxel failure modes
 
-- **Release reads as slip.** Lifting off unloads the shear along with the normal
-  force, and the shear-rate rule cannot tell that from sliding: on the synthetic
-  fixtures every release produces a second short slip event. Frames are kept either
-  way (they are inside the contact); slip *events* near a release are not trustworthy.
-  A rate of the shear-to-normal ratio would separate the two; not implemented.
+- **Slip while letting go.** The release window suppresses slip while the load
+  falls at the end of a contact, so an object that slips out *as* the grip opens
+  reads as a release, not a slip. A slip that starts before the load falls is kept
+  up to the window. A rate of the shear-to-normal ratio could tell the two apart;
+  not implemented.
 - **Thresholds in sensor units.** XELA raw counts vary between units and models, and
   the server's force calibration is optional; the per-unit `overrides` exist for this.
 - **Magnetic interference (XELA).** uSkin is magnetic (Hall effect): nearby magnets or

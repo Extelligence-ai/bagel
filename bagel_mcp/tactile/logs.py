@@ -85,9 +85,11 @@ class _KeepFilter:
         self._counters[topic] = index + 1
         key = (topic, index)
         logged = self._result.log_times.get(key)
-        # A message with no analysis row (an XELA message listing no sensors) is dropped
-        # with the idle frames; every camera message has a row.
-        if logged is not None and logged != log_time_ns:
+        # Only a taxel analysis may leave a message without a row (an XELA message that
+        # lists no sensors); it is dropped with the idle frames. Every camera message
+        # has a row, so on the camera path a missing one is the order error it was.
+        rowless_ok = getattr(self._result, "drops_rowless_messages", False)
+        if (logged is None and not rowless_ok) or (logged is not None and logged != log_time_ns):
             raise RuntimeError(f"Tactile frame order changed between passes on {topic!r}")
         return key in self._result.kept_frames
 

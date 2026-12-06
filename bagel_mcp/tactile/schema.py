@@ -83,7 +83,6 @@ TACTILE_EVENTS = pa.schema(
         pa.field("peak_flow_mag", pa.float32()),
         pa.field("n_frames", pa.int32(), nullable=False),
         # Taxel events only (null for vision): peak active taxels, peak shear rate.
-        # Taxel rows carry 0 in peak_contact_area_px, which is a pixel count.
         pa.field("peak_contact_taxels", pa.int32()),
         pa.field("peak_shear_rate", pa.float32()),
     ]
