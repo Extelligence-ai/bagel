@@ -1,0 +1,500 @@
+"""bagel.query.v1 handler: answers from local recordings, against a fake gateway."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import duckdb
+import httpx
+import pytest
+
+from bagel_mcp.sink.publish.delivery import edge_query
+from bagel_mcp.sink.publish.delivery.runtime import BagelRuntime
+
+T0 = 1_765_000_000.0  # epoch seconds of the first recorded pick
+QUERIES = {
+    "blueberry_pick": {
+        "files": "releases/**/artifacts/**/*.parquet",
+        "where": "fruit = 'blueberry' AND success",
+        "time_field": "timestamp",
+        "evidence": "fruit",
+    }
+}
+
+
+def _iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+
+def request(
+    name: str = "blueberry_pick",
+    since: str | None = None,
+    until: str | None = None,
+    aggregation: str = "count",
+    deadline_s: int = 30,
+) -> dict:
+    now = datetime.now(timezone.utc)
+    return {
+        "schema": edge_query.SCHEMA,
+        "query_id": "q_0123456789ab",
+        "issued_at": now.isoformat(),
+        "deadline": (now + timedelta(seconds=deadline_s)).isoformat(),
+        "question": "how many blueberries have robots picked?",
+        "query": {
+            "subject": {"kind": "tag", "name": name},
+            "window": {"since": since, "until": until},
+            "aggregation": aggregation,
+            "max_windows": 50,
+        },
+    }
+
+
+@pytest.fixture
+def robot(tmp_path: Path) -> tuple[Path, Path]:
+    """A delivery directory with two Parquet captures and a sources file with queries."""
+    for n, rows in enumerate(
+        [
+            [("blueberry", True), ("strawberry", True), ("blueberry", False), ("blueberry", True)],
+            [("blueberry", True), ("blueberry", True)],
+        ]
+    ):
+        out = tmp_path / "releases" / f"rev{n}" / "artifacts" / f"pick-{n}.parquet"
+        out.parent.mkdir(parents=True)
+        values = ", ".join(
+            f"({T0 + 100 * n + i}, '{fruit}', {str(ok).lower()})"
+            for i, (fruit, ok) in enumerate(rows)
+        )
+        duckdb.sql(
+            f"COPY (SELECT * FROM (VALUES {values}) t(timestamp, fruit, success)) "
+            f"TO '{out}' (FORMAT parquet)"
+        )
+    sources = tmp_path / "sources.json"
+    sources.write_text(json.dumps({"sources": {}, "queries": QUERIES}))
+    return tmp_path, sources
+
+
+def test_counts_blueberry_picks_with_coverage(robot: tuple[Path, Path]) -> None:
+    root, sources = robot
+    body = edge_query.evaluate(request(), root, edge_query.load_queries(sources))
+    assert body["status"] == "answered" and body["count"] == 4
+    assert body["coverage"]["recordings"] == 2 and body["coverage"]["complete"] is True
+    assert body["coverage"]["from"] == _iso(T0)
+
+
+def test_window_bounds_and_windows_aggregation(robot: tuple[Path, Path]) -> None:
+    root, sources = robot
+    queries = edge_query.load_queries(sources)
+    since = edge_query.evaluate(request(since=_iso(T0 + 50)), root, queries)
+    assert since["count"] == 2
+    body = edge_query.evaluate(request(aggregation="windows", until=_iso(T0 + 50)), root, queries)
+    assert body["count"] == 2
+    assert [w["t_start"] for w in body["windows"]] == [T0, T0 + 3]
+    assert body["windows"][0]["source"] == "releases/rev0/artifacts/pick-0.parquet"
+    assert body["windows"][0]["evidence"] == "fruit=blueberry"
+
+
+def test_no_data_unsupported_and_error_are_honest(robot: tuple[Path, Path], tmp_path: Path) -> None:
+    root, sources = robot
+    queries = edge_query.load_queries(sources)
+    assert edge_query.evaluate(request("strawberry_pick"), root, queries)["status"] == "unsupported"
+    event = request()
+    event["query"]["subject"]["kind"] = "event"
+    assert edge_query.evaluate(event, root, queries)["status"] == "unsupported"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    no_data = edge_query.evaluate(request(), empty, queries)
+    assert no_data["status"] == "no_data" and no_data["count"] is None
+    broken = {"blueberry_pick": {**queries["blueberry_pick"], "where": "no_such_column = 1"}}
+    failed = edge_query.evaluate(request(), root, broken)
+    assert failed["status"] == "error" and failed["count"] is None and failed["errors"]
+    sneaky = {
+        "blueberry_pick": {**queries["blueberry_pick"], "where": "1=1; COPY data TO '/tmp/x'"}
+    }
+    assert edge_query.evaluate(request(), root, sneaky)["status"] == "error"
+
+
+def test_config_rejects_paths_outside_the_delivery_directory(tmp_path: Path) -> None:
+    sources = tmp_path / "sources.json"
+    sources.write_text(
+        json.dumps(
+            {
+                "queries": {
+                    "a": {"files": "/etc/*", "time_field": "timestamp"},
+                    "b": {"files": "../other/*.parquet", "time_field": "timestamp"},
+                    "c": {"files": "x/*.parquet", "time_field": "ts; DROP"},
+                    "d": {"files": "x/*.parquet", "time_field": "timestamp"},
+                }
+            }
+        )
+    )
+    assert list(edge_query.load_queries(sources)) == ["d"]
+
+
+def test_inventory_advertises_capability_only_when_configured(
+    robot: tuple[Path, Path], tmp_path: Path
+) -> None:
+    root, sources = robot
+    inventory = BagelRuntime(root / "releases", sources).inventory()
+    assert inventory["capabilities"] == {edge_query.SCHEMA: {"tags": ["blueberry_pick"]}}
+    plain = tmp_path / "plain.json"
+    plain.write_text(json.dumps({"sources": {}}))
+    assert "capabilities" not in BagelRuntime(root / "releases", plain).inventory()
+
+
+class Gateway:
+    """Fake mTLS control gateway speaking bagel.query.v1."""
+
+    def __init__(self, queries: list, answer_codes: tuple = ()) -> None:
+        self.queries, self.answers, self.codes = queries, [], list(answer_codes)
+
+    def request(
+        self, method: str, route: str, body: dict | None = None, timeout: float = 10
+    ) -> dict:
+        if method == "GET":
+            assert route == "queries"
+            return {"schema": edge_query.SCHEMA, "queries": self.queries}
+        assert (method, route) == ("POST", "queries/answer")
+        if self.codes:
+            code = self.codes.pop(0)
+            response = httpx.Response(
+                code, request=httpx.Request("POST", "https://gw/v1/control/queries/answer")
+            )
+            raise httpx.HTTPStatusError("refused", request=response.request, response=response)
+        self.answers.append(body)
+        return {"accepted": True, "duplicate": False}
+
+
+def test_loop_answers_retries_503_and_never_twice(robot: tuple[Path, Path]) -> None:
+    root, sources = robot
+    gateway = Gateway([request(), {"schema": "other", "query_id": "q_x"}], answer_codes=(503,))
+    loop = edge_query.QueryLoop(gateway, root, sources)
+    assert loop.poll_once() == 1
+    assert len(gateway.answers) == 1 and gateway.answers[0]["count"] == 4
+    assert loop.poll_once() == 0  # already answered, even if re-delivered
+
+
+def test_loop_drops_late_queries_and_treats_409_as_final(robot: tuple[Path, Path]) -> None:
+    root, sources = robot
+    late = request(deadline_s=-1)
+    gateway = Gateway([late])
+    assert edge_query.QueryLoop(gateway, root, sources).poll_once() == 0
+    assert gateway.answers == []
+    refused = Gateway([request()], answer_codes=(409,))
+    loop = edge_query.QueryLoop(refused, root, sources)
+    loop.poll_once()
+    assert refused.answers == [] and loop.poll_once() == 0
+
+
+def _write(path: Path, sql_values: str, columns: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    duckdb.sql(
+        f"COPY (SELECT * FROM (VALUES {sql_values}) t({columns})) TO '{path}' (FORMAT parquet)"
+    )
+
+
+@pytest.mark.parametrize("bad", ["not-an-object", ["blueberry_pick"], 7, True])
+def test_bad_queries_block_is_ignored_and_never_breaks_inventory(
+    tmp_path: Path, bad: object
+) -> None:
+    sources = tmp_path / "sources.json"
+    sources.write_text(json.dumps({"sources": {}, "queries": bad}))
+    assert edge_query.load_queries(sources) == {}
+    assert edge_query.capability(sources) is None
+    inventory = BagelRuntime(tmp_path / "releases", sources).inventory()
+    assert inventory["protocol"] == 2 and "capabilities" not in inventory
+
+
+def test_inventory_survives_an_unexpected_capability_failure(
+    robot: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, sources = robot
+
+    def boom(_: object) -> None:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(edge_query, "capability", boom)
+    assert "capabilities" not in BagelRuntime(root / "releases", sources).inventory()
+
+
+def test_answers_are_fitted_to_contract_limits(robot: tuple[Path, Path]) -> None:
+    root, _ = robot
+    long_name = root / "recordings" / ("x" * 120) / ("z" * 120) / ("y" * 120 + ".parquet")
+    _write(long_name, f"({T0}, 'blueberry', true)", "timestamp, fruit, success")
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "recordings/**/*.parquet"}}
+    body = edge_query.fit(edge_query.evaluate(request("b", aggregation="windows"), root, queries))
+    assert body["count"] == 1 and len(body["windows"][0]["source"]) <= edge_query.MAX_TEXT
+    assert body["windows"][0]["source"].endswith(".parquet")
+    huge = {
+        **body,
+        "windows": [{"t_start": 1.0, "t_end": 1.0, "source": "s" * 900, "evidence": "e" * 900}]
+        * 50,
+    }
+    fitted = edge_query.fit(huge)
+    assert len(json.dumps(fitted).encode()) <= 32 * 1024 and fitted["count"] == 1
+    assert all(len(w["source"]) <= 300 and len(w["evidence"]) <= 300 for w in fitted["windows"])
+
+
+def test_glob_characters_in_file_names_are_not_re_expanded(tmp_path: Path) -> None:
+    rows = ", ".join(f"({T0 + i}, 'blueberry', true)" for i in range(10))
+    _write(tmp_path / "rec" / "a.parquet", rows, "timestamp, fruit, success")
+    _write(
+        tmp_path / "rec" / "[ab].parquet", f"({T0}, 'blueberry', true)", "timestamp, fruit, success"
+    )
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    body = edge_query.evaluate(request("b"), tmp_path, queries)
+    assert body["status"] == "answered" and body["count"] == 11  # not 10 + 10 re-globbed
+
+
+def test_a_data_column_named_filename_does_not_break_answers(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "rec" / "p.parquet",
+        f"({T0}, 'blueberry', true, 'cam0.jpg')",
+        "timestamp, fruit, success, filename",
+    )
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    body = edge_query.evaluate(request("b", aggregation="windows"), tmp_path, queries)
+    assert body["status"] == "answered" and body["count"] == 1
+    assert body["windows"][0]["source"] == "rec/p.parquet"
+
+
+def test_deadline_comes_from_the_gateway_budget_not_the_robot_clock() -> None:
+    skewed = request(deadline_s=8)
+    hour = timedelta(hours=1)
+    for key in ("issued_at", "deadline"):  # gateway clock an hour behind the robot's
+        skewed[key] = (datetime.fromisoformat(skewed[key]) - hour).isoformat()
+    assert edge_query.local_deadline(skewed, received=100.0) == pytest.approx(108.0)
+    assert edge_query.local_deadline(request(deadline_s=999), received=0.0) == 30.0
+
+
+class SlowGateway(Gateway):
+    """The first answer post hangs until its timeout; others return at once."""
+
+    def __init__(self, queries: list) -> None:
+        super().__init__(queries)
+        self.timeouts: list[float] = []
+
+    def request(
+        self, method: str, route: str, body: dict | None = None, timeout: float = 10
+    ) -> dict:
+        if method == "POST":
+            self.timeouts.append(timeout)
+            if body and body["query_id"] == "q_aaaaaaaaaaaa":
+                import time as _time
+
+                _time.sleep(timeout)
+                raise httpx.ReadTimeout("slow")
+        return super().request(method, route, body)
+
+
+def test_one_slow_answer_never_blocks_the_others(robot: tuple[Path, Path]) -> None:
+    import time as _time
+
+    root, sources = robot
+    slow, fast = request(deadline_s=2), request(deadline_s=2)
+    slow["query_id"], fast["query_id"] = "q_aaaaaaaaaaaa", "q_bbbbbbbbbbbb"
+    gateway = SlowGateway([slow, fast])
+    started = _time.monotonic()
+    assert edge_query.QueryLoop(gateway, root, sources).poll_once() == 1
+    assert _time.monotonic() - started < 3.5  # bounded by the 2 s deadline, not 10 s timeouts
+    assert [a["query_id"] for a in gateway.answers] == ["q_bbbbbbbbbbbb"]
+    assert max(gateway.timeouts) <= 2.0  # each post bounded by the time left
+
+
+def test_non_string_deadline_is_dropped_not_raised() -> None:
+    bad = {**request(), "deadline": 12345}
+    assert edge_query.valid_request(bad) is False
+
+
+SLOW_WHERE = "fruit = 'blueberry' AND (SELECT sum(range) FROM range(20000000000)) > 0"
+
+
+def test_slow_evaluation_is_interrupted_and_never_blocks_the_batch(
+    robot: tuple[Path, Path],
+) -> None:
+    import time as _time
+
+    root, sources = robot
+    config = json.loads(sources.read_text())
+    config["queries"]["slow_pick"] = {**QUERIES["blueberry_pick"], "where": SLOW_WHERE}
+    sources.write_text(json.dumps(config))
+    slow, fast = request("slow_pick", deadline_s=3), request(deadline_s=3)
+    slow["query_id"], fast["query_id"] = "q_aaaaaaaaaaaa", "q_bbbbbbbbbbbb"
+    gateway = Gateway([slow, fast])
+    started = _time.monotonic()
+    assert edge_query.QueryLoop(gateway, root, sources).poll_once() == 2
+    assert _time.monotonic() - started < 4.5  # bounded by the 3 s deadline
+    answers = {a["query_id"]: a for a in gateway.answers}
+    assert (
+        answers["q_bbbbbbbbbbbb"]["status"] == "answered"
+        and answers["q_bbbbbbbbbbbb"]["count"] == 4
+    )
+    assert answers["q_aaaaaaaaaaaa"]["status"] == "error"
+    assert answers["q_aaaaaaaaaaaa"]["errors"] == ["evaluation timed out"]
+
+
+def test_only_needed_columns_are_scanned(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "rec" / "p.parquet",
+        f"({T0}, 'blueberry', true, repeat('x', 100000), 1)",
+        "timestamp, fruit, success, payload, unused",
+    )
+    entry = {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}
+    scan = edge_query.Scan([tmp_path / "rec" / "p.parquet"], entry)
+    assert scan.columns == ["timestamp", "fruit", "success"]  # payload/unused never read
+    assert scan.relation().columns == ["timestamp", "fruit", "success"]
+    assert scan.relation(source=True).columns == [
+        "timestamp",
+        "fruit",
+        "success",
+        scan.source_column,
+    ]
+    assert scan.relation([scan.time_column]).columns == ["timestamp"]  # the span streams one column
+    assert scan.filter_columns == ["timestamp", "fruit", "success"]
+    quoted = {**entry, "where": '"fruit" = \'blueberry\' AND "success"', "evidence": None}
+    assert edge_query.needed_columns(["timestamp", "fruit", "success", "payload"], quoted) == [
+        "timestamp",
+        "fruit",
+        "success",
+    ]
+
+
+def test_type_change_in_an_unused_column_does_not_break_the_count(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "rec" / "a.parquet",
+        f"({T0}, 'blueberry', true, 1)",
+        "timestamp, fruit, success, extra",
+    )
+    _write(
+        tmp_path / "rec" / "b.parquet",
+        f"({T0 + 1}, 'blueberry', true, 'text')",
+        "timestamp, fruit, success, extra",
+    )
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    body = edge_query.evaluate(request("b"), tmp_path, queries)
+    assert body["status"] == "answered" and body["count"] == 2
+
+
+@pytest.mark.parametrize("name", ["star*.parquet", "q?.parquet", "b]x.parquet"])
+def test_every_glob_character_is_read_literally(tmp_path: Path, name: str) -> None:
+    rows = ", ".join(f"({T0 + i}, 'blueberry', true)" for i in range(10))
+    _write(tmp_path / "rec" / "a.parquet", rows, "timestamp, fruit, success")
+    _write(tmp_path / "rec" / name, f"({T0}, 'blueberry', true)", "timestamp, fruit, success")
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    assert edge_query.evaluate(request("b"), tmp_path, queries)["count"] == 11
+
+
+def test_counts_are_exact_over_many_record_batches(tmp_path: Path) -> None:
+    """More rows than one stream batch: every row must reach the sandboxed count."""
+    for i in range(3):
+        out = tmp_path / "rec" / f"f{i}.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        duckdb.sql(
+            f"COPY (SELECT range::DOUBLE + {i * 1e6} AS timestamp, "
+            "CASE WHEN range % 2 = 0 THEN 'blueberry' ELSE 'kiwi' END AS fruit, true AS success "
+            f"FROM range(100000)) TO '{out}' (FORMAT parquet)"
+        )
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    body = edge_query.evaluate(request("b", aggregation="windows"), tmp_path, queries)
+    assert body["count"] == 150000 and len(body["windows"]) == 50
+    assert body["coverage"]["to"] == _iso(2e6 + 99999)
+
+
+def test_scan_is_lazy_sql_with_an_inline_literal_file_list(tmp_path: Path) -> None:
+    """No bound parameters, and nothing is read when a relation is built: a file
+    rewritten after `relation()` is seen with its new contents when streamed."""
+    path = tmp_path / "rec" / "[a] b.parquet"
+    _write(path, f"({T0}, 'blueberry', true)", "timestamp, fruit, success")
+    entry = {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}
+    scan = edge_query.Scan([path], entry)
+    assert "$" not in scan.sql and "[[]a[]] b.parquet" in scan.sql
+    assert edge_query._sql_list(["it's"]) == "['it''s']"  # quotes are doubled, never injected
+    built = scan.relation()  # an eager relation would capture one row here
+    rows = ", ".join(f"({T0 + i}, 'blueberry', true)" for i in range(3))
+    _write(path, rows, "timestamp, fruit, success")
+    assert built.aggregate("count(*)").fetchone() == (3,)
+
+
+def _evaluate_threads() -> set[int]:
+    import threading
+
+    return {t.ident for t in threading.enumerate() if t.name == "edge-evaluate" and t.ident}
+
+
+def test_cancel_between_statements_when_no_statement_is_running(
+    robot: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The budget ends in the gap between two statements (here: a slow bind of the
+    count's relation). An interrupt alone is lost there; the cancel flag checked
+    right before the statement stops the slow count from running at all."""
+    import threading
+    import time as _time
+
+    root, sources = robot
+    queries = {"slow": {**QUERIES["blueberry_pick"], "where": SLOW_WHERE}}
+    real_relation = edge_query.Scan.relation
+    calls = []
+
+    def slow_second_bind(self, columns=None, *, source=False):  # noqa: ANN001, ANN202
+        calls.append(columns)
+        if len(calls) == 2:  # after the span ran, before the count starts
+            _time.sleep(1.0)
+        return real_relation(self, columns, source=source)
+
+    monkeypatch.setattr(edge_query.Scan, "relation", slow_second_bind)
+    before = _evaluate_threads()
+    started = _time.monotonic()
+    body = edge_query.evaluate_bounded(request("slow"), root, queries, budget=0.3)
+    assert body["errors"] == ["evaluation timed out"] and _time.monotonic() - started < 1.5
+    ours = [t for t in threading.enumerate() if t.ident in _evaluate_threads() - before]
+    for thread in ours:
+        thread.join(3.0)  # the slow count never starts, so this worker ends promptly
+    assert not any(t.is_alive() for t in ours)
+    assert len(calls) == 2  # the count statement was never issued
+
+
+def test_where_with_columns_selector_is_refused_clearly(robot: tuple[Path, Path]) -> None:
+    root, _ = robot
+    queries = {"b": {**QUERIES["blueberry_pick"], "where": "COLUMNS('^fru') = 'blueberry'"}}
+    body = edge_query.evaluate(request("b"), root, queries)
+    assert body["status"] == "error"
+    assert body["errors"] == ["where must name its columns directly; COLUMNS() is not supported"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "it's.parquet",
+        "back\\slash[1].parquet",
+        "b\\[a].parquet",
+        "new\nline.parquet",
+        "x'] -- .parquet",
+    ],
+)
+def test_awkward_file_names_read_exactly_their_own_file(tmp_path: Path, name: str) -> None:
+    import shutil
+
+    base = tmp_path / "base.parquet"
+    _write(base, f"({T0}, 'blueberry', true)", "timestamp, fruit, success")
+    (tmp_path / "rec").mkdir(exist_ok=True)
+    shutil.copy(base, tmp_path / "rec" / name)
+    rows = ", ".join(f"({T0 + i}, 'blueberry', true)" for i in range(10))
+    _write(tmp_path / "rec" / "plain.parquet", rows, "timestamp, fruit, success")
+    queries = {"b": {**QUERIES["blueberry_pick"], "files": "rec/*.parquet"}}
+    body = edge_query.evaluate(request("b", aggregation="windows"), tmp_path, queries)
+    assert body["status"] == "answered" and body["count"] == 11
+    assert f"rec/{name}" in {w["source"] for w in body["windows"]}
+    assert not list(Path(tempfile_dir()).glob("bagel-edge-query-*"))  # aliases cleaned up
+
+
+def tempfile_dir() -> str:
+    import tempfile
+
+    return tempfile.gettempdir()
+
+
+def test_no_budget_left_means_no_evaluation(robot: tuple[Path, Path]) -> None:
+    root, sources = robot
+    body = edge_query.evaluate_bounded(request(), root, edge_query.load_queries(sources), budget=0)
+    assert body["status"] == "error" and body["errors"] == ["evaluation timed out"]

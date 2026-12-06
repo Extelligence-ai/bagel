@@ -95,10 +95,12 @@ class Channel:
         context.load_cert_chain(paths[1], paths[2])
         return identity, url, context
 
-    def request(self, method: str, route: str, body: dict | None = None) -> dict:
+    def request(
+        self, method: str, route: str, body: dict | None = None, timeout: float = 10
+    ) -> dict:
         """Exchange one bounded control request using the current client certificate."""
         _, url, context = self.config()  # reload renewed certificates on each call
-        with httpx.Client(verify=context, trust_env=False, timeout=10) as client:
+        with httpx.Client(verify=context, trust_env=False, timeout=timeout) as client:
             response = client.request(
                 method,
                 url + "/v1/control/" + route,
@@ -374,6 +376,12 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
             upload_stop.wait(30)
 
     threading.Thread(target=upload_loop, daemon=True).start()
+    # bagel.query.v1: answer fleet questions within their short deadline, on
+    # their own thread so a slow capture reconcile never delays an answer.
+    from bagel_mcp.sink.publish.delivery.edge_query import QueryLoop
+
+    query_loop = QueryLoop(agent.channel, root, Path(args.sources).resolve())
+    threading.Thread(target=query_loop.run, daemon=True).start()
     stopping = False
 
     def stop(*_: object) -> None:
@@ -409,6 +417,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
                 time.sleep(0.2)
     finally:
         upload_stop.set()
+        query_loop.stopping.set()
         runtime.stop()
         lock.close()
 

@@ -15,6 +15,8 @@ import time
 import uuid
 from pathlib import Path
 
+log = logging.getLogger("fleet-agent")
+
 
 class RuntimeFailureError(RuntimeError):
     """A native worker could not prepare or activate the requested capture."""
@@ -212,12 +214,21 @@ class BagelRuntime:
             # An unreadable configuration permits no new capture, but must not
             # prevent stopping the already running managed capture.
             sources = {}
-        return {
+        inventory = {
             "protocol": 2,
             "runtime": contract.RUNTIME,
             "sources": sources,
             "current_digest": self.digest,
         }
+        try:  # an edge-query config problem must never break the capture tick
+            from bagel_mcp.sink.publish.delivery import edge_query
+
+            advertised = edge_query.capability(self.sources)
+            if advertised:
+                inventory["capabilities"] = {edge_query.SCHEMA: advertised}
+        except Exception:
+            log.warning("Edge query capability unavailable; inventory sent without it")
+        return inventory
 
     def reclaim_caches(self) -> None:
         """Reclaim only journaled caches whose owner and child released their lease."""
