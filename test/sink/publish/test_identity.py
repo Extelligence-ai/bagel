@@ -176,10 +176,14 @@ _BAD_RENEW_FIELDS = {
     "expires-garbage": {"expires_at": "next tuesday"},
     "renew-url-number": {"renew_url": 42},
     "renew-url-scheme": {"renew_url": "ftp://renew.example.com"},
-    "renew-url-null": {"renew_url": None},
+    "renew-url-no-host": {"renew_url": "https:///renew"},
     "renew-url-insecure": {"renew_url": "http://renew.example.com"},
     "ca-garbage": {"ca_pem": "not a certificate"},
     "ca-null": {"ca_pem": None},
+}
+
+_RENEW_FIELD_OVERRIDES = {f"renew-bad:{case}": v for case, v in _BAD_RENEW_FIELDS.items()} | {
+    "renew-url-null": {"renew_url": None},
 }
 
 
@@ -260,9 +264,8 @@ class _FakeRenewHandler(http.server.BaseHTTPRequestHandler):
         # A renew response that tries to change the installation id.
         if scenario == "renew-other-installation":
             response_fields["installation_id"] = "inst-other"
-        # "renew-bad:<case>" overrides fields with an invalid value.
-        if scenario.startswith("renew-bad:"):
-            response_fields.update(_BAD_RENEW_FIELDS[scenario[len("renew-bad:") :]])
+        # "renew-bad:<case>" and the other override scenarios replace fields.
+        response_fields.update(_RENEW_FIELD_OVERRIDES.get(scenario, {}))
         body = json.dumps(response_fields).encode()
         self._respond(200, body)
 
@@ -1671,6 +1674,26 @@ class TestRenewUrl:
 
         assert result is not None
         assert result.renew_url == fake_renew_server  # unchanged, not wiped
+        doc = yaml.safe_load((result.key_path.parent / "identity.yaml").read_text())
+        assert doc["renew_url"] == fake_renew_server
+
+    def test_null_renew_url_in_response_commits_and_preserves_existing_value(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    ) -> None:
+        # A server that serialises the optional renew_url as null means "no
+        # change" (as on enrolment): the renewal still commits.
+        identity = _identity_for_renew(
+            fake_server, fake_renew_server, tmp_path, f"renew-url:{fake_renew_server}"
+        )
+        rotated = identity_mod.renew(identity)
+        assert rotated is not None
+
+        result = identity_mod.renew(
+            _current(dataclasses.replace(rotated, robot_id="renew-url-null"))
+        )
+
+        assert result is not None
+        assert result.renew_url == fake_renew_server
         doc = yaml.safe_load((result.key_path.parent / "identity.yaml").read_text())
         assert doc["renew_url"] == fake_renew_server
 

@@ -1145,7 +1145,7 @@ def _commit_renewed_files(
     # keeps identity's current value, whatever that already was), present
     # means the server is rotating the renew base -- e.g. a staging->prod
     # cutover -- without requiring a fresh enrollment.
-    new_renew_url = payload.get("renew_url", identity.renew_url)
+    new_renew_url = payload.get("renew_url") or identity.renew_url
     _write_identity_yaml(
         identity,
         expires_at=payload["expires_at"],
@@ -1219,17 +1219,17 @@ def _renew_payload_problem(payload: dict) -> str | None:
         invalid.append("cert_pem")
     if not valid_expires_at(payload["expires_at"]):
         invalid.append("expires_at")
-    # Present means "rotate to this base": it must pass the same gate renew()
-    # applies at use time, or every later renewal would refuse to run. An
-    # explicit null would silently drop the stored renew base.
-    if "renew_url" in payload:
-        renew_url = payload["renew_url"]
-        if not (
-            isinstance(renew_url, str)
-            and renew_url.startswith(("https://", "http://"))
-            and _url_passes_scheme_gate(renew_url)
-        ):
-            invalid.append("renew_url")
+    # A non-null value means "rotate to this base": it must pass the same gate
+    # renew() applies at use time, or every later renewal would refuse to
+    # run. Absent or null means "no change", as on enrolment.
+    renew_url = payload.get("renew_url")
+    if renew_url is not None and not (
+        isinstance(renew_url, str)
+        and renew_url.startswith(("https://", "http://"))
+        and urlparse(renew_url).hostname
+        and _url_passes_scheme_gate(renew_url)
+    ):
+        invalid.append("renew_url")
     if "ca_pem" in payload and not _valid_ca_pem(payload["ca_pem"]):
         invalid.append("ca_pem")
     return f"has invalid fields: {invalid}" if invalid else None

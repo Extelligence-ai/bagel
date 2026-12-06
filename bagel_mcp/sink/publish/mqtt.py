@@ -485,8 +485,15 @@ class MqttPublisher(Publisher):
         self._finalizer = weakref.finalize(self, _finalize, client)
 
     def _retire_client(self, client: object) -> None:
-        """Release a torn-down client: no finalizer or callback keeps it reachable."""
-        self._finalizer.detach()
+        """Release a torn-down client: no finalizer or callback keeps it reachable.
+
+        Detaches the finalizer only while it still targets ``client``: a
+        connect() that overlapped this teardown may already have registered
+        its replacement's finalizer, which must stay armed.
+        """
+        registered = self._finalizer.peek()
+        if registered is not None and registered[2] and registered[2][0] is client:
+            self._finalizer.detach()
         _drop_callbacks(client)
 
     def _on_disconnect(

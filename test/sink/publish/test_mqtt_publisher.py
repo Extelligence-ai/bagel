@@ -726,6 +726,27 @@ class TestClientLifetime:
         with pytest.raises(PublishError, match="not connected"):
             p.publish_channels({"v": 1})
 
+    def test_retiring_an_old_client_keeps_the_replacement_finalizer(
+        self, fake: dict[str, FakeFleetPaho]
+    ) -> None:
+        """close() can finish retiring its client after an overlapping
+        connect() registered the replacement's finalizer."""
+        p = _publisher()
+        p.connect()
+        old = p._client
+        p._client = None  # close() has taken the old client ...
+        p.connect()  # ... and a reconnect installs a new one meanwhile
+        new = fake["client"]
+        p._retire_client(old)  # close() now finishes its teardown
+        registered = p._finalizer.peek()
+        assert registered is not None and registered[2][0] is new
+        del registered  # peek() also holds the publisher
+        publisher_ref = weakref.ref(p)
+        del p
+        gc.collect()
+        assert publisher_ref() is None
+        assert ("loop_stop",) in new.calls  # the replacement was still torn down
+
     def test_connected_reads_the_client_once(self, fake: dict[str, FakeFleetPaho]) -> None:
         """connect() clears _client before building the replacement; a status
         read racing it must see either the client or None, never both."""
