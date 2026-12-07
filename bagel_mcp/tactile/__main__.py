@@ -17,9 +17,12 @@ into a self-contained labelling folder; open <folder>/index.html, label, save
 labels.csv into the folder.
 uv run python -m bagel_mcp.tactile tune <pipeline.yaml> <folder> [--dry-run]
 Tune contact.on_thresh / off_thresh and slip.slip_thresh per sensor_id on part of
-the labelled clips, report precision and recall on the rest, and write the values
-as per-sensor_id `overrides` in the pipeline file (a .bak copy is kept; YAML
-comments in it are not preserved). Never changes Bagel's bundled defaults.
+the labelled clips, compare them with today's on the held-out rest, and write only
+the parts that beat today's there (by --min-gain) as per-sensor_id `overrides` in
+the pipeline file. Needs at least 6 labelled clips per sensor and, per part, 3
+labelled touches/slips for training and 2 held out. The file is replaced
+atomically and the previous one kept as a backup (never overwritten; YAML comments
+are not preserved). Never changes Bagel's bundled defaults.
 """
 
 from __future__ import annotations
@@ -113,6 +116,7 @@ def tune(args: argparse.Namespace) -> dict:
         dry_run=args.dry_run,
         holdout_every=args.holdout_every,
         tolerance=args.tolerance,
+        min_gain=args.min_gain,
     )
 
 
@@ -154,6 +158,12 @@ def _parser() -> argparse.ArgumentParser:
         "--holdout-every", type=int, default=3, help="hold out every Nth clip for scoring (3)"
     )
     tune_parser.add_argument("--json", action="store_true", help="print the full JSON report")
+    tune_parser.add_argument(
+        "--min-gain",
+        type=float,
+        default=0.02,
+        help="write a part only if its held-out F1 beats today's by this much (0.02)",
+    )
     tune_parser.add_argument(
         "--tolerance", type=int, default=3, help="slip match tolerance in frames (3)"
     )

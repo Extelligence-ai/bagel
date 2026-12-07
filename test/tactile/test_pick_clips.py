@@ -48,7 +48,7 @@ def pipeline(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib
 
 
 def _pick(pipeline: pathlib.Path, out: pathlib.Path) -> dict:
-    return clips.pick_clips(pipeline, out, count=8, seconds=1.5)
+    return clips.pick_clips(pipeline, out, count=8, seconds=0.5)
 
 
 def test_pick_writes_a_self_contained_folder(
@@ -60,21 +60,21 @@ def test_pick_writes_a_self_contained_folder(
     assert (out / "index.html").read_text() == clips.PAGE.read_text()
     assert (out / "clips.js").read_text().startswith("window.TACTILE_CLIPS = ")
     assert set(manifest["sensors"]) == set(PHASES)
-    assert 6 <= len(manifest["clips"]) <= 8  # 1.5 s clips do not always pack 4 into 7 s
+    assert 6 <= len(manifest["clips"]) <= 8  # clips a clip length apart may not all fit
     kinds = {c["picked_as"] for c in manifest["clips"]}
     assert {"press", "slip", "idle"} <= kinds
     for clip in manifest["clips"]:
         n = clip["n_frames"]
         assert len(list((out / "clips" / clip["id"]).glob("*.jpg"))) == n
         assert len(clip["contact_score"]) == len(clip["flow"]) == len(clip["timestamps_ns"]) == n
-    # Clips of one sensor never overlap.
     for sensor_id in PHASES:
         spans = sorted(
             (c["first_frame_index"], c["first_frame_index"] + c["n_frames"])
             for c in manifest["clips"]
             if c["sensor_id"] == sensor_id
         )
-        assert all(a[1] <= b[0] for a, b in itertools.pairwise(spans))
+        # At least one clip length apart, so one touch can't straddle the split.
+        assert all(b[0] - a[1] >= a[1] - a[0] for a, b in itertools.pairwise(spans))
     assert report["sensors"]["DIGIT-D20001"]["calibration"] == "in_memory"
     # Nothing stored: picking never writes a calibration.
     assert not (tmp_path / "artifacts").exists() or not any((tmp_path / "artifacts").rglob("*.npy"))
@@ -145,12 +145,19 @@ def _ground_truth_labels(out: pathlib.Path) -> None:
 def test_pick_label_tune_then_the_task_uses_the_override(
     pipeline: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:
+    """The whole flow on the fixture. It has one touch per sensor, so the default
+    minimums tune nothing; with them lowered, whatever is accepted loads in the task."""
     out = tmp_path / "lab"
-    _pick(pipeline, out)
+    clips.pick_clips(pipeline, out, count=12, seconds=0.5)
     _ground_truth_labels(out)
+    strict = tune.tune(pipeline, out, dry_run=True)
+    assert not strict["changed"]
+    for sensor in strict["sensors"]:
+        assert sensor["decisions"]["contact"].startswith("not tuned: ")
     defaults = DEFAULTS_FILE.read_bytes()
-    dry = tune.tune(pipeline, out, dry_run=True, holdout_every=2)
-    report = tune.tune(pipeline, out, holdout_every=2)
+    small = {"holdout_every": 2, "min_clips": 2, "min_train": 1, "min_test": 1}
+    dry = tune.tune(pipeline, out, dry_run=True, **small)
+    report = tune.tune(pipeline, out, **small)
     assert {k: v for k, v in dry.items() if k not in ("dry_run", "written")} == {
         k: v for k, v in report.items() if k not in ("dry_run", "written")
     }
@@ -158,15 +165,79 @@ def test_pick_label_tune_then_the_task_uses_the_override(
     args = yaml.safe_load(pipeline.read_text())["tasks"][0]["args"]
     task = ReduceTactile(**args)  # the written override loads in the real task
     for sensor in report["sensors"]:
+        assert set(sensor["decisions"]) == {"contact", "slip"}
         unit = task._config.for_unit(sensor["sensor_model"], sensor["sensor_id"])
         for key, change in sensor["changes"].items():
             section, name = key.split(".")
             assert getattr(getattr(unit, section), name) == change["to"]
-        for part in ("contact", "slip"):
-            after = sensor["metrics"]["train"]["after"][part]["f1"]
-            before = sensor["metrics"]["train"]["before"][part]["f1"]
-            if after is not None:
-                assert after >= before
+
+
+def test_manifest_paths_are_relative_to_the_folder(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    out = tmp_path / "deep" / "lab"
+    _pick(pipeline, out)
+    manifest = json.loads((out / "clips.json").read_text())
+    assert manifest["created_by"] == clips.CREATED_BY
+    assert manifest["pipeline"] == "../../p.yaml"
+    assert not pathlib.Path(manifest["log"]).is_absolute()
+    assert (out / manifest["log"]).resolve() == synthetic.FIXTURE.resolve()
+
+
+def test_force_replaces_only_a_previous_pick_clips_folder(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    out = tmp_path / "lab"
+    _pick(pipeline, out)
+    (out / "labels.csv").write_text("clip_id,label\n")
+    clips.pick_clips(pipeline, out, count=4, seconds=1.5, force=True)
+    assert json.loads((out / "clips.json").read_text())["created_by"] == clips.CREATED_BY
+    assert not (out / "labels.csv").exists()  # old labels moved aside, not deleted
+    (kept,) = out.glob("replaced-*-labels.csv")
+    assert kept.read_text() == "clip_id,label\n"
+
+
+@pytest.mark.parametrize("case", ["no_marker", "foreign_file", "cwd", "home", "git"])
+def test_force_never_deletes_what_pick_clips_did_not_make(
+    pipeline: pathlib.Path,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    out = tmp_path / "target"
+    out.mkdir()
+    precious = out / "precious.txt"
+    precious.write_text("keep me")
+    if case == "foreign_file":
+        _pick(pipeline, tmp_path / "lab")
+        out = tmp_path / "lab"
+        precious = out / "precious.txt"
+        precious.write_text("keep me")
+        match = "did not write"
+    elif case == "no_marker":
+        match = "no clips.json written by pick-clips"
+    elif case == "cwd":
+        monkeypatch.chdir(out)
+        match = "current directory"
+    elif case == "home":
+        monkeypatch.setenv("HOME", str(out))
+        match = "home directory"
+    else:
+        (out / ".git").mkdir()
+        match = "git checkout"
+    with pytest.raises(tune.TuneError, match=match):
+        clips.pick_clips(pipeline, out, count=4, seconds=1.5, force=True)
+    assert precious.read_text() == "keep me"
+
+
+def test_force_refuses_an_ancestor_of_the_current_directory(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "a" / "b")
+    with pytest.raises(tune.TuneError, match="current directory"):
+        clips.prepare_out(tmp_path / "a", force=True)
+    assert (tmp_path / "a" / "b").is_dir()
 
 
 def test_pick_works_without_dist_metadata(

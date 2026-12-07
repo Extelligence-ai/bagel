@@ -21,9 +21,11 @@ from __future__ import annotations
 import importlib.metadata
 import itertools
 import json
+import os
 import pathlib
 import shutil
 import statistics
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,7 +38,13 @@ from bagel_mcp.tactile.calibration import calibration_store
 from bagel_mcp.tactile.config import ModelConfig
 from bagel_mcp.tactile.dryrun import DryRunCalibrationStore
 from bagel_mcp.tactile.logs import TactileLog
-from bagel_mcp.tactile.tune import MANIFEST, TuneError, feature_settings, tactile_task
+from bagel_mcp.tactile.tune import (
+    MANIFEST,
+    TuneError,
+    check_replayable,
+    feature_settings,
+    tactile_task,
+)
 from bagel_mcp.tactile.vision import VisionDetector, preprocess
 
 PAGE = pathlib.Path(__file__).with_name("label_page") / "index.html"
@@ -52,6 +60,79 @@ class Clip:
     kind: str
     start: int
     stop: int
+
+
+CREATED_BY = "bagel_mcp.tactile pick-clips"
+# What pick-clips writes into a folder (labels*.csv: the user's labels, kept aside).
+OWN_ENTRIES = {MANIFEST, "clips.js", "index.html", "clips"}
+
+
+def _relative(path: pathlib.Path, folder: pathlib.Path) -> str:
+    return os.path.relpath(path, folder.resolve())
+
+
+def _protected(path: pathlib.Path) -> str | None:
+    """Why ``path`` must never be replaced, or None."""
+    here, home = pathlib.Path.cwd().resolve(), pathlib.Path.home().resolve()
+    if path == pathlib.Path(path.anchor):
+        return "the filesystem root"
+    if path == home or path in home.parents:
+        return "your home directory (or above it)"
+    if path == here or path in here.parents:
+        return "the current directory (or above it)"
+    if (path / ".git").exists():
+        return "a git checkout"
+    return None
+
+
+def prepare_out(out: pathlib.Path, *, force: bool) -> None:  # noqa: C901 -- one refusal per case
+    """Make ``out`` ready: absent or empty, or (with ``force``) a folder pick-clips made.
+
+    ``force`` never deletes a folder wholesale. It only replaces a folder whose
+    ``clips.json`` says pick-clips created it and that holds nothing but what
+    pick-clips writes plus label CSVs; it removes pick-clips' own entries and moves
+    any ``labels*.csv`` aside (they belong to the old clips), never deletes them.
+    """
+    if not out.exists():
+        return
+    if not out.is_dir():
+        raise TuneError(f"{out} exists and is not a folder")
+    entries = sorted(p.name for p in out.iterdir())
+    if not entries:
+        return
+    if not force:
+        raise TuneError(f"{out} is not empty; pass --force to replace a previous pick-clips folder")
+    resolved = out.resolve()
+    reason = _protected(resolved)
+    if reason:
+        raise TuneError(f"refusing to replace {out}: it is {reason}")
+    try:
+        made_by = json.loads((out / MANIFEST).read_text(encoding="utf-8")).get("created_by")
+    except (OSError, ValueError):
+        made_by = None
+    if made_by != CREATED_BY:
+        raise TuneError(
+            f"refusing to replace {out}: it has no {MANIFEST} written by pick-clips; "
+            "choose an empty or new --out"
+        )
+    foreign = [n for n in entries if n not in OWN_ENTRIES and not _is_labels(n)]
+    if foreign:
+        raise TuneError(
+            f"refusing to replace {out}: it holds files pick-clips did not write ({foreign})"
+        )
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    for name in entries:
+        path = out / name
+        if _is_labels(name):
+            path.rename(out / f"replaced-{stamp}-{name}")
+        elif path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+
+def _is_labels(name: str) -> bool:
+    return name.endswith(".csv") and ("labels" in name)
 
 
 def _version() -> str | None:
@@ -70,7 +151,7 @@ def _window(center: int, length: int, total: int) -> tuple[int, int]:
 def choose(
     sensor_id: str, frames: list[dict], events: list[dict], length: int, count: int
 ) -> list[Clip]:
-    """Pick up to ``count`` non-overlapping clips of ``length`` frames for one sensor.
+    """Pick up to ``count`` clips of ``length`` frames for one sensor, a clip length apart.
 
     Deterministic: candidates are ranked by strength, then by position.
     """
@@ -108,7 +189,9 @@ def choose(
             while cursors[kind] < len(candidates[kind]):
                 start, stop = _window(candidates[kind][cursors[kind]], length, total)
                 cursors[kind] += 1
-                if all(stop <= c.start or start >= c.stop for c in chosen):
+                # At least one clip length apart: neighbours of one touch would
+                # otherwise straddle the train/test split.
+                if all(stop + length <= c.start or start >= c.stop + length for c in chosen):
                     chosen.append(Clip(sensor_id, kind, start, stop))
                     break
             if len(chosen) >= count:
@@ -166,12 +249,14 @@ def pick_clips(  # noqa: C901, PLR0913 -- pick, measure, write, in order
     """
     pipeline = yaml.safe_load(pipeline_file.read_text(encoding="utf-8"))
     args = tactile_task(pipeline, pipeline_file)["args"]
-    if out.exists() and any(out.iterdir()):
-        if not force:
-            raise TuneError(f"{out} is not empty; pass --force to replace it")
-        shutil.rmtree(out)
+    prepare_out(out, force=force)
     task = ReduceTactile(**args)
     task.setup(path=pipeline["path"], **(pipeline.get("source_args") or {}))
+    for mapping in task._mappings:
+        # Refuse before the long pass: these units' scores depend on the thresholds.
+        unit = task._config.for_unit(mapping.sensor_model, mapping.sensor_id)
+        if isinstance(unit, ModelConfig) and "{" not in mapping.sensor_id:
+            check_replayable(unit, mapping.sensor_id)
     store = DryRunCalibrationStore(calibration_store().root)
     log, sensors, result = task.analyze(store)
     if sensor_ids:
@@ -232,6 +317,7 @@ def pick_clips(  # noqa: C901, PLR0913 -- pick, measure, write, in order
     sensor_info = {}
     for topic, sensor in sorted(sensors.items()):
         unit: ModelConfig = task._config.for_unit(sensor.sensor_model, sensor.sensor_id)
+        check_replayable(unit, sensor.sensor_id)
         sensor_info[sensor.sensor_id] = {
             "sensor_model": sensor.sensor_model,
             "topic": topic,
@@ -246,8 +332,10 @@ def pick_clips(  # noqa: C901, PLR0913 -- pick, measure, write, in order
     manifest = {
         "beta": True,
         "bagel_version": _version(),
-        "pipeline": str(pipeline_file.resolve()),
-        "log": str(pipeline["path"]),
+        "created_by": CREATED_BY,
+        # Relative to this folder, so the folder can be moved or shared as a whole.
+        "pipeline": _relative(pipeline_file.resolve(), out),
+        "log": _relative(pathlib.Path(pipeline["path"]).expanduser().resolve(), out),
         "sensors": sensor_info,
         "clips": manifest_clips,
     }

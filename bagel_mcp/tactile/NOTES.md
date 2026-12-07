@@ -313,13 +313,26 @@ decisions:
   refuse the clips.
 - **Replay is per clip, from a fresh state machine.** The first `m_on` frames of each
   clip are left out of the contact score; a clip that opens mid-touch reads as no
-  contact until then. Drift updates (`drift.enabled`) are not replayed.
+  contact until then.
+- **Only exact for the static reference with drift off.** With drift the reference
+  is updated on frames below `off_thresh`, and a time-local baseline (planned)
+  re-references and gates the score by the contact state, so the stored scores would
+  depend on the thresholds being tuned. Both `pick-clips` and `tune` refuse such
+  units (`check_replayable`); a time-local baseline needs its own replay.
 - **Search.** `on_thresh` candidates are midpoints between observed scores (at most
   64), `off_thresh` is 25/50/75/100 % of it; `slip_thresh` is searched after contact,
-  with the tuned contact. Objective: contact F1 per frame, slip F1 per labelled slip
+  with the accepted contact. Objective: contact F1 per frame, slip F1 per labelled slip
   (a detected run within `--tolerance` frames counts). Ties go to the value nearest
   the current one, so the result is deterministic and moves only as far as the labels
-  ask. Every third clip (by id) is held out and scored before and after.
+  ask.
+- **Held out by time, gated on the held-out score.** Clips are picked at least one
+  clip length apart, and clips closer than that stay on one side of the split, so one
+  touch can't be in both. Every third group is held out. A part is tuned only with 3+
+  labelled segments in training and 2+ held out (6+ labelled clips per sensor), and
+  written only if its held-out F1 beats today's by `--min-gain` (0.02): with a
+  64-candidate search and a dozen clips, a training-only gain is likely overfitting.
+- **Writes are atomic and keep every backup.** Temporary file plus `os.replace`;
+  the first backup is `<file>.bak`, later ones are timestamped.
 - **Camera only.** Taxel sensors have no frames to label by eye; their tuning needs a
   different labelling aid.
 

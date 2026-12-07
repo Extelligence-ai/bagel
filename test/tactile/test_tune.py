@@ -32,19 +32,28 @@ def _clip(
         "id": clip_id,
         "sensor_id": SENSOR,
         "n_frames": n,
-        "first_frame_index": 0,
+        # Clips far apart in the recording: each one is its own group in the split.
+        "first_frame_index": 1000 * int(clip_id[1:]),
         "contact_score": scores,
         "flow": flow,
     }
 
 
+# Held out with --holdout-every 3: c03, c06, c09, c12 (2 touches with slips, 1 touch
+# without, 1 idle), so both parts have 2+ held-out segments and 3+ for training.
 TRUTH = {
     "c01": ((5, 30), (12, 20)),
     "c02": ((8, 35), None),
     "c03": (None, None),
     "c04": ((3, 25), (10, 18)),
     "c05": ((10, 38), (20, 30)),
-    "c06": (None, None),
+    "c06": ((6, 30), None),
+    "c07": ((4, 33), (15, 24)),
+    "c08": (None, None),
+    "c09": ((7, 36), (14, 22)),
+    "c10": ((9, 31), None),
+    "c11": ((2, 28), (11, 19)),
+    "c12": ((5, 34), (18, 27)),
 }
 
 
@@ -164,11 +173,13 @@ def test_the_labelling_page_columns_are_what_tune_reads() -> None:
 # ---- tuning ---------------------------------------------------------------------
 
 
-def _examples(folder: pathlib.Path) -> list[tune.Example]:
-    clips = _clips(folder)
+def _examples(folder: pathlib.Path, clips: dict | None = None) -> list[tune.Example]:
+    clips = clips or _clips(folder)
     labels = tune.read_labels(folder / "labels.csv", clips)
     return [
-        tune.Example(c, clips[c]["contact_score"], clips[c]["flow"], labels[c])
+        tune.Example(
+            c, clips[c]["contact_score"], clips[c]["flow"], labels[c], clips[c]["first_frame_index"]
+        )
         for c in sorted(clips)
     ]
 
@@ -178,14 +189,16 @@ def test_tuning_is_deterministic_and_finds_the_labelled_separation(folder: pathl
     first = tune.tune_sensor(SENSOR, MODEL, _examples(folder), config, 3, 3)
     second = tune.tune_sensor(SENSOR, MODEL, _examples(folder), config, 3, 3)
     assert first == second
-    assert first.train_clips == ["c01", "c02", "c04", "c05"]
-    assert first.test_clips == ["c03", "c06"]
+    assert first.test_clips == ["c03", "c06", "c09", "c12"]
     assert 0.15 < first.after.slip_thresh < 1.2  # between hold flow and slip flow
     assert first.before.slip_thresh == 2.0
-    train = first.metrics["train"]
-    assert train["before"]["slip"]["recall"] == 0.0
-    assert train["after"]["slip"] == {"precision": 1.0, "recall": 1.0, "f1": 1.0}
-    assert train["after"]["contact"]["f1"] >= train["before"]["contact"]["f1"]
+    assert first.decisions["slip"].startswith("accepted: held-out F1 0.00 -> 1.00")
+    # Contact already separates the labels: today's values are kept.
+    assert first.decisions["contact"].startswith("kept")
+    assert (first.after.on_thresh, first.after.off_thresh) == (0.01, 0.005)
+    test = first.metrics["test"]
+    assert test["before"]["slip"]["recall"] == 0.0
+    assert test["after"]["slip"] == {"precision": 1.0, "recall": 1.0, "f1": 1.0}
 
 
 def test_contact_thresholds_move_above_a_noise_floor(folder: pathlib.Path) -> None:
@@ -193,23 +206,61 @@ def test_contact_thresholds_move_above_a_noise_floor(folder: pathlib.Path) -> No
     clips = _clips(folder)
     for clip in clips.values():  # idle noise at 0.02, contact at 0.06
         clip["contact_score"] = [0.06 if s > 0.05 else 0.02 for s in clip["contact_score"]]
-    labels = tune.read_labels(folder / "labels.csv", clips)
-    examples = [
-        tune.Example(c, clips[c]["contact_score"], clips[c]["flow"], labels[c])
-        for c in sorted(clips)
-    ]
-    result = tune.tune_sensor(SENSOR, MODEL, examples, _config(), 3, 3)
+    result = tune.tune_sensor(SENSOR, MODEL, _examples(folder, clips), _config(), 3, 3)
     assert 0.02 < result.after.off_thresh <= result.after.on_thresh < 0.06
-    # The held-out clips are idle: today every frame reads as contact, after tuning none.
-    assert result.metrics["test"]["before"]["contact"]["precision"] == 0.0
-    assert result.metrics["test"]["after"]["contact"]["precision"] is None
-    train = result.metrics["train"]
+    assert result.decisions["contact"].startswith("accepted")
+    test = result.metrics["test"]
     # Not 1.0: contact is causal and holds m_off frames past each labelled release.
-    assert train["after"]["contact"]["precision"] > 0.9 > train["before"]["contact"]["precision"]
+    assert test["after"]["contact"]["precision"] > 0.9 > test["before"]["contact"]["precision"]
 
 
-def test_split_is_every_nth_clip_by_id() -> None:
-    assert tune.split(["c03", "c01", "c02", "c04"], 2) == (["c01", "c03"], ["c02", "c04"])
+def test_a_proposal_that_does_not_beat_today_held_out_is_not_written(
+    folder: pathlib.Path,
+) -> None:
+    """Training-only gains are not enough: the held-out F1 must improve by min_gain."""
+    config = _config({SENSOR: {"slip": {"slip_thresh": 2.0}}})
+    result = tune.tune_sensor(SENSOR, MODEL, _examples(folder), config, 3, 3, min_gain=1.5)
+    assert result.proposed.slip_thresh != 2.0
+    assert result.after == result.before
+    assert "gain below 1.50" in result.decisions["slip"]
+
+
+def test_too_few_segments_per_part_is_reported_not_tuned(folder: pathlib.Path) -> None:
+    truth = {c: (contact, None) for c, (contact, _) in TRUTH.items()}  # no slips at all
+    (folder / "labels.csv").write_text(_labels_csv(truth))
+    config = _config({SENSOR: {"slip": {"slip_thresh": 2.0}}})
+    result = tune.tune_sensor(SENSOR, MODEL, _examples(folder), config, 3, 3)
+    assert result.decisions["slip"].startswith("not tuned: 0 labelled slip(s) in training")
+    assert "need 3 and 2" in result.decisions["slip"]
+    assert result.after.slip_thresh == 2.0
+
+
+def test_split_keeps_clips_adjacent_in_time_together() -> None:
+    def ex(clip_id: str, start: int) -> tune.Example:
+        return tune.Example(clip_id, [0.0] * 10, [None] * 10, tune.ClipLabels(), start)
+
+    examples = [ex("a", 0), ex("b", 10), ex("c", 100), ex("d", 200), ex("e", 205), ex("f", 400)]
+    # Groups: {a, b} (back to back), {c}, {d, e} (overlapping), {f}; every 2nd held out.
+    assert tune.split(examples, 2) == (["a", "b", "d", "e"], ["c", "f"])
+
+
+def test_drift_and_time_local_units_are_refused() -> None:
+    with pytest.raises(tune.TuneError, match="drift"):
+        tune.check_replayable(_config({SENSOR: {"drift": {"enabled": True}}}), SENSOR)
+
+    class TimeLocal:
+        drift = _config().drift
+        baseline = type("B", (), {"mode": "time_local"})()
+
+    with pytest.raises(tune.TuneError, match="time_local"):
+        tune.check_replayable(TimeLocal(), SENSOR)  # type: ignore[arg-type]
+    tune.check_replayable(_config(), SENSOR)  # the static default is fine
+
+
+def test_neutralised_cells_are_read_back() -> None:
+    assert tune._cell("'=c01") == "=c01"
+    assert tune._cell("'plain") == "'plain"
+    assert tune._cell(" c01 ") == "c01"
 
 
 # ---- writing the override ------------------------------------------------------
@@ -221,8 +272,9 @@ def test_dry_run_writes_nothing(folder: pathlib.Path) -> None:
     report = tune.tune(pipeline, folder, dry_run=True)
     assert report["changed"] and report["written"] == []
     assert pipeline.read_bytes() == before
-    assert not pipeline.with_name("p.yaml.bak").exists()
-    assert "Dry run" in tune.summary(report)
+    assert not list(folder.parent.glob("*.bak"))
+    text = tune.summary(report)
+    assert "Dry run" in text and "held-out today" in text
 
 
 def test_override_round_trips_through_config_and_defaults_stay(folder: pathlib.Path) -> None:
@@ -237,7 +289,6 @@ def test_override_round_trips_through_config_and_defaults_stay(folder: pathlib.P
     changes = report["sensors"][0]["changes"]
     assert unit["slip"]["slip_thresh"] == changes["slip.slip_thresh"]["to"]
     resolved = TactileConfig.load(overrides=args["overrides"]).for_unit(MODEL, SENSOR)
-    assert resolved.slip.slip_thresh == unit["slip"]["slip_thresh"]
     for key, change in changes.items():
         section, name = key.split(".")
         assert getattr(getattr(resolved, section), name) == change["to"]
@@ -247,6 +298,40 @@ def test_override_round_trips_through_config_and_defaults_stay(folder: pathlib.P
     # Tuning again from the written file changes nothing more.
     again = tune.tune(pipeline, folder)
     assert not again["changed"] and again["written"] == []
+
+
+def test_backups_are_never_overwritten(folder: pathlib.Path) -> None:
+    pipeline = folder.parent / "p.yaml"
+    original = pipeline.read_text()
+    tune.tune(pipeline, folder)
+    first = pipeline.read_text()
+    # Reset the slip override and tune again: a second, distinct backup is made.
+    data = yaml.safe_load(first)
+    data["tasks"][0]["args"]["overrides"][SENSOR]["slip"]["slip_thresh"] = 2.0
+    pipeline.write_text(yaml.safe_dump(data, sort_keys=False))
+    second_input = pipeline.read_text()
+    report = tune.tune(pipeline, folder)
+    assert pipeline.with_name("p.yaml.bak").read_text() == original
+    stamped = pathlib.Path(report["written"][1])
+    assert stamped.name.startswith("p.yaml.") and stamped.name.endswith(".bak")
+    assert stamped.read_text() == second_input
+    assert not list(folder.parent.glob(".p.yaml.*"))  # no temp file left behind
+
+
+def test_a_failed_write_leaves_the_pipeline_intact(
+    folder: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = folder.parent / "p.yaml"
+    original = pipeline.read_bytes()
+
+    def boom(*_: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tune.os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        tune.tune(pipeline, folder)
+    assert pipeline.read_bytes() == original
+    assert not list(folder.parent.glob(".p.yaml.*"))
 
 
 def test_changed_detection_settings_invalidate_the_clips(folder: pathlib.Path) -> None:
@@ -259,6 +344,7 @@ def test_changed_detection_settings_invalidate_the_clips(folder: pathlib.Path) -
 
 
 def test_too_few_labelled_clips_is_an_error(folder: pathlib.Path) -> None:
-    (folder / "labels.csv").write_text(_labels_csv({"c01": TRUTH["c01"]}))
-    with pytest.raises(tune.TuneError, match="label at least 3"):
+    few = {c: TRUTH[c] for c in ("c01", "c02", "c04", "c05", "c07")}
+    (folder / "labels.csv").write_text(_labels_csv(few))
+    with pytest.raises(tune.TuneError, match="5 labelled clip.s.; label at least 6"):
         tune.tune(folder.parent / "p.yaml", folder, dry_run=True)

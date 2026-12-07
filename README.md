@@ -464,8 +464,9 @@ on the gel, the lighting and the unit, so the walkthrough ends with an optional
 **tune on your own data** step (beta, camera sensors): `python -m bagel_mcp.tactile
 pick-clips` picks a dozen short clips from your recording, you label contact and slip
 in a local page (about 10-15 minutes), and `python -m bagel_mcp.tactile tune` writes
-per-`sensor_id` overrides into your pipeline file, with held-out precision and recall
-and a `--dry-run`. Bagel's bundled defaults are never changed by it. Thresholds, how
+per-`sensor_id` overrides into your pipeline file, only where they beat today's values
+on held-out clips (`--dry-run` shows the comparison first). Bagel's bundled defaults
+are never changed by it. Thresholds, how
 each default was chosen, and the known failure modes are in
 [bagel_mcp/tactile/NOTES.md](./bagel_mcp/tactile/NOTES.md).
 

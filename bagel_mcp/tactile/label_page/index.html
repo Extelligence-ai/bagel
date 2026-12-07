@@ -273,7 +273,13 @@
   $("save").onclick = () => {
     const rows = [COLUMNS];
     clips.forEach((c) => { const l = labels[c.id]; if (l) rowsFor(c, l).forEach((r) => rows.push([...r, who.value || "", "human"])); });
-    const csv = rows.map((r) => r.map((v) => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : v).join(",")).join("\n") + "\n";
+    // Neutralise text a spreadsheet would run as a formula, then quote as CSV needs.
+    const cell = (v) => {
+      let s = String(v);
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csv = rows.map((r) => r.map(cell).join(",")).join("\n") + "\n";
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([csv], {type: "text/csv"}));
     a.download = "labels.csv"; a.click(); URL.revokeObjectURL(a.href);
@@ -288,7 +294,8 @@
     const col = (r, k) => r[head.indexOf(k)];
     const loaded = {};
     lines.forEach((line) => {
-      const r = line.match(/("([^"]|"")*"|[^,]*)(,|$)/g).map((s) => s.replace(/,$/, "").replace(/^"|"$/g, "").replace(/""/g, '"'));
+      const r = line.match(/("([^"]|"")*"|[^,]*)(,|$)/g).map((s) => s.replace(/,$/, "").replace(/^"|"$/g, "").replace(/""/g, '"'))
+        .map((s) => /^'[=+\-@\t\r]/.test(s) ? s.slice(1) : s);
       const id = col(r, "clip_id"), kind = col(r, "label");
       if (!clips.some((c) => c.id === id)) return;
       const x = loaded[id] ||= fresh();

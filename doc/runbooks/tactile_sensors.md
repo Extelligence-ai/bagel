@@ -257,46 +257,66 @@ labels.csv** downloads the CSV: move it into `tactile_labels/`.
 uv run python -m bagel_mcp.tactile tune my_tactile.yaml tactile_labels/ --dry-run
 ```
 
-Every third labelled clip of each sensor (by id) is held out (`--holdout-every`).
-The values are chosen on the rest and scored on the held-out clips, before and
-after: contact precision and recall per frame, slip per labelled slip (a detected
-slip counts within `--tolerance` frames, default 3). It is deterministic: the same
-clips and labels give the same values. On the synthetic fixture, with labels
-generated from its ground truth (`--count 6 --seconds 1.5 --holdout-every 2`):
+The labelled clips are split by time: clips closer than one clip length to each
+other stay together (the picker already keeps clips a clip length apart), and
+every third such group is held out (`--holdout-every`). The values are chosen on
+the rest and compared with today's on the held-out clips: contact precision and
+recall per frame, slip per labelled slip (a detected slip counts within
+`--tolerance` frames, default 3).
+
+Guards against tuning on too little:
+
+- At least 6 labelled clips per sensor, or `tune` stops and says how many more.
+- A part (contact, or slip) is tuned only with at least 3 labelled touches (or
+  slips) in the training clips and 2 held out. Otherwise it is reported as not
+  tuned, with the counts.
+- A tuned part is written only when its held-out F1 beats today's by at least
+  `--min-gain` (default 0.02). A proposal that only helps the training clips, or
+  that has nothing held out to be judged on, is shown and kept out of the file.
+
+It is deterministic: the same clips and labels give the same values. On synthetic
+per-frame numbers (the 12 clips of `test/tactile/test_tune.py`, whose pipeline sets
+`slip_thresh: 2.0`, too high for its slips):
 
 ```text
 Tactile tune (BETA): per-sensor overrides from your labels
-DIGIT-D20001 (digit): train c01, c03; held out c02
-  no change (the current values score best)
-  slip not tuned: no labelled slip in the training clips
-  held-out contact: before P 0.97 R 1.00, after P 0.97 R 1.00
-  held-out slip: before P 1.00 R 1.00, after P 1.00 R 1.00
-GS-MINI-2412 (gelsight_mini): train c04, c06; held out c05
-  contact.on_thresh: 0.01 -> 0.1243
-  contact.off_thresh: 0.005 -> 0.09323
-  held-out contact: before P 1.00 R 0.90, after P 1.00 R 0.90
-  held-out slip: before P 1.00 R 1.00, after P 1.00 R 1.00
+GEL-1 (digit): train c01, c02, c04, c05, c07, c08, c10, c11; held out c03, c06, c09, c12
+  contact: held-out today P 0.93 R 0.96 F1 0.95, proposed P 0.93 R 0.96 F1 0.95
+    kept: the current values score best on the training clips
+  slip: held-out today P 1.00 R 0.00 F1 0.00, proposed P 1.00 R 1.00 F1 1.00
+    accepted: held-out F1 0.00 -> 1.00
+  slip.slip_thresh: 2.0 -> 0.675
 Dry run: my_tactile.yaml not written.
 ```
 
-Read the held-out lines before accepting: a handful of clips is a small sample,
-and a value that only improves the training clips is not worth writing. Label more
-clips (pick again with a larger `--count`) when the held-out numbers are thin.
+Read the held-out lines before writing: a dozen clips is a small sample. Label
+more clips (pick again with a larger `--count`) when parts come back as not tuned.
 `--json` prints the full report.
 
-**4. Write it.** The same command without `--dry-run` writes only the values that
-changed, under `overrides:` keyed by `sensor_id`, and keeps the previous file as
-`my_tactile.yaml.bak` (comments in the YAML are not kept; copy them back from the
-backup if you need them):
+**4. Write it.** The same command without `--dry-run` writes only the accepted
+values that changed, under `overrides:` keyed by `sensor_id`. The file is replaced
+atomically (written to a temporary file, then swapped in), and the previous version
+is kept: `my_tactile.yaml.bak` the first time, a timestamped
+`my_tactile.yaml.<time>.bak` after that, so no backup is ever overwritten. The
+YAML is rewritten, so comments are dropped and anchors expanded; copy them back
+from the backup if you need them.
 
 ```yaml
       overrides:
-        GS-MINI-2412:
-          contact:
-            on_thresh: 0.1243
-            off_thresh: 0.09323
+        GEL-1:
+          slip:
+            slip_thresh: 0.675
 ```
 
 Then rerun the dry run of step 3 and compare. If you change `k_sigma`, the
 calibration settings or the flow settings afterwards, `tune` refuses the old clips:
 pick them again.
+
+`tune` (and `pick-clips`) refuse a unit with `drift: {enabled: true}`: the drift
+update depends on `off_thresh`, so stored scores would not match what the tuned
+values produce. Disable drift for the unit while tuning.
+
+`pick-clips --force` only replaces a folder that `pick-clips` made (its `clips.json`
+says so) and that holds nothing else but label CSVs. Those are moved aside as
+`replaced-<time>-labels.csv`, never deleted. It refuses the current directory, your
+home directory, a git checkout, and anything above them.

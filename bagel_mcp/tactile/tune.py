@@ -25,11 +25,15 @@ from __future__ import annotations
 
 import copy
 import csv
+import datetime
 import hashlib
 import itertools
 import json
 import math
+import os
 import pathlib
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -60,10 +64,37 @@ REPLAYED = {
 }
 OFF_RATIOS = (0.25, 0.5, 0.75, 1.0)  # off_thresh candidates, as a fraction of on_thresh
 MAX_CANDIDATES = 64
+# Guards against tuning on too little: a part (contact or slip) is tuned only with
+# enough labelled segments on both sides of the split, and written only when its
+# held-out F1 beats today's by at least the margin.
+MIN_CLIPS = 6
+MIN_TRAIN_SEGMENTS = 3
+MIN_TEST_SEGMENTS = 2
+MIN_GAIN = 0.02
 
 
 class TuneError(ValueError):
     """The clips, labels or pipeline can't be tuned as given (message says why)."""
+
+
+def check_replayable(config: ModelConfig, sensor_id: str) -> None:
+    """Refuse a unit whose per-frame numbers depend on the thresholds being tuned.
+
+    The replay is exact only for the static reference with drift off: with drift the
+    reference is updated on frames below ``off_thresh``, and a time-local baseline
+    re-references and gates the score by the contact state.
+    """
+    if config.drift.enabled:
+        raise TuneError(
+            f"{sensor_id}: drift.enabled is true; tuning replays a fixed reference, which "
+            "drift updates depend on the tuned off_thresh. Disable drift to tune"
+        )
+    baseline = getattr(config, "baseline", None)
+    if baseline is not None and getattr(baseline, "mode", None) == "time_local":
+        raise TuneError(
+            f"{sensor_id}: baseline.mode is time_local; its score depends on the contact "
+            "state, so tuning on stored scores is not supported for it yet"
+        )
 
 
 def feature_settings(config: ModelConfig) -> str:
@@ -98,6 +129,12 @@ class ClipLabels:
         return bool(self.slip) or self.no_slip or self.no_contact
 
 
+def _cell(value: str | None) -> str:
+    """Return a CSV cell without the apostrophe the page prefixes to formula-like text."""
+    text = (value or "").strip()
+    return text[1:] if text[:1] == "'" and text[1:2] in ("=", "+", "-", "@") else text
+
+
 def _int(value: str, row: int, column: str) -> int:
     try:
         return int(value)
@@ -120,12 +157,12 @@ def read_labels(  # noqa: C901 -- one check per malformed-row case
         if missing:
             raise TuneError(f"{path} is missing column(s) {sorted(missing)}")
         for number, row in enumerate(reader, start=2):
-            clip_id, kind = (row["clip_id"] or "").strip(), (row["label"] or "").strip()
+            clip_id, kind = _cell(row["clip_id"]), _cell(row["label"])
             if clip_id not in clips:
                 raise TuneError(f"labels row {number}: unknown clip_id {clip_id!r}")
             if kind not in LABEL_KINDS:
                 raise TuneError(f"labels row {number}: label {kind!r} is not one of {LABEL_KINDS}")
-            sensor_id = (row.get("sensor_id") or "").strip()
+            sensor_id = _cell(row.get("sensor_id"))
             if sensor_id and sensor_id != clips[clip_id]["sensor_id"]:
                 raise TuneError(
                     f"labels row {number}: clip {clip_id} is sensor "
@@ -172,6 +209,7 @@ class Example:
     scores: list[float]
     flow: list[float | None]
     labels: ClipLabels
+    start: int = 0  # first frame_index of the clip on its topic (for the split)
 
 
 def replay(example: Example, t: Thresholds, config: ModelConfig) -> tuple[list[bool], list[bool]]:
@@ -341,26 +379,75 @@ def tune_slip(
     return best[1]
 
 
-def split(clip_ids: list[str], holdout_every: int) -> tuple[list[str], list[str]]:
-    """Deterministic split: every ``holdout_every``-th clip (by id) is held out."""
-    ordered = sorted(clip_ids)
-    held = [c for i, c in enumerate(ordered) if i % holdout_every == holdout_every - 1]
-    return [c for c in ordered if c not in held], held
+def split(examples: list[Example], holdout_every: int) -> tuple[list[str], list[str]]:
+    """Deterministic split by groups of clips adjacent in time.
+
+    Clips closer than one clip length to each other (on one sensor) form a group, so a
+    press clip and the release clip of the same touch stay on the same side. Groups
+    are ordered by time; every ``holdout_every``-th group is held out.
+    """
+    ordered = sorted(examples, key=lambda e: (e.start, e.clip_id))
+    groups: list[list[Example]] = []
+    stop = None
+    for ex in ordered:
+        length = len(ex.scores)
+        if stop is None or ex.start - stop >= length:
+            groups.append([])
+        groups[-1].append(ex)
+        stop = ex.start + length if stop is None else max(stop, ex.start + length)
+    train, test = [], []
+    for i, group in enumerate(groups):
+        side = test if i % holdout_every == holdout_every - 1 else train
+        side += [e.clip_id for e in group]
+    return sorted(train), sorted(test)
 
 
 @dataclass
 class SensorResult:
-    """What tuning one sensor found."""
+    """What tuning one sensor found, and what is accepted for writing."""
 
     sensor_id: str
     sensor_model: str
     before: Thresholds
-    after: Thresholds
-    tuned: list[str]
-    skipped: dict[str, str]
+    after: Thresholds  # accepted values (today's where a part was not accepted)
+    proposed: Thresholds  # best on the training clips, accepted or not
+    decisions: dict[str, str]  # part -> why it was written or kept
     train_clips: list[str]
     test_clips: list[str]
     metrics: dict
+
+
+def _segments(examples: list[Example], kind: str) -> int:
+    return sum(len(getattr(e.labels, kind)) for e in examples)
+
+
+def _f1(
+    examples: list[Example], t: Thresholds, config: ModelConfig, part: str, tol: int
+) -> float | None:
+    if part == "contact":
+        return contact_metrics(examples, t, config)["f1"]
+    return slip_metrics(examples, t, config, tol)["f1"]
+
+
+def _decide(  # noqa: PLR0913
+    part: str,
+    test: list[Example],
+    before: Thresholds,
+    candidate: Thresholds,
+    config: ModelConfig,
+    tolerance: int,
+    min_gain: float,
+) -> tuple[bool, str]:
+    """Accept a part only when its held-out F1 beats today's by ``min_gain``."""
+    if candidate == before:
+        return False, "kept: the current values score best on the training clips"
+    old = _f1(test, before, config, part, tolerance)
+    new = _f1(test, candidate, config, part, tolerance)
+    if old is None or new is None:
+        return False, "kept: no held-out score to compare"
+    if new < old + min_gain:
+        return False, f"kept: held-out F1 {old:.2f} -> {new:.2f}, gain below {min_gain:.2f}"
+    return True, f"accepted: held-out F1 {old:.2f} -> {new:.2f}"
 
 
 def tune_sensor(  # noqa: PLR0913
@@ -370,30 +457,55 @@ def tune_sensor(  # noqa: PLR0913
     config: ModelConfig,
     holdout_every: int,
     tolerance: int,
+    *,
+    min_train: int = MIN_TRAIN_SEGMENTS,
+    min_test: int = MIN_TEST_SEGMENTS,
+    min_gain: float = MIN_GAIN,
 ) -> SensorResult:
-    """Tune one sensor on its train clips and score before/after on the held-out ones."""
-    train_ids, test_ids = split([e.clip_id for e in examples], holdout_every)
+    """Tune one sensor on its train clips; accept each part only if held-out improves.
+
+    Contact first; slip is then tuned and judged with the accepted contact values.
+    """
+    train_ids, test_ids = split(examples, holdout_every)
     train = [e for e in examples if e.clip_id in train_ids]
     test = [e for e in examples if e.clip_id in test_ids]
     before = Thresholds(
         config.contact.on_thresh, config.contact.off_thresh, config.slip.slip_thresh
     )
-    on, off, slip = before.on_thresh, before.off_thresh, before.slip_thresh
-    tuned, skipped = [], {}
+    accepted, proposed, decisions = before, before, {}
 
-    touches = sum(len(e.labels.contact) for e in train if e.labels.has_contact_truth)
-    if touches:
+    def enough(kind: str) -> str | None:
+        have = (_segments(train, kind), _segments(test, kind))
+        if have[0] >= min_train and have[1] >= min_test:
+            return None
+        return (
+            f"not tuned: {have[0]} labelled {kind}(s) in training and {have[1]} held out; "
+            f"need {min_train} and {min_test} (label more clips, or pick more with --count)"
+        )
+
+    shortfall = enough("contact")
+    if shortfall:
+        decisions["contact"] = shortfall
+    else:
         on, off = tune_contact(train, config)
-        tuned += ["contact.on_thresh", "contact.off_thresh"]
+        proposed = Thresholds(on, off, before.slip_thresh)
+        ok, why = _decide("contact", test, before, proposed, config, tolerance, min_gain)
+        decisions["contact"] = why
+        if ok:
+            accepted = proposed
+
+    shortfall = enough("slip")
+    if shortfall:
+        decisions["slip"] = shortfall
     else:
-        skipped["contact"] = "no labelled touch in the training clips"
-    slips = sum(len(e.labels.slip) for e in train)
-    if slips:
-        slip = tune_slip(train, on, off, config, tolerance)
-        tuned.append("slip.slip_thresh")
-    else:
-        skipped["slip"] = "no labelled slip in the training clips"
-    after = Thresholds(on, off, slip)
+        base = Thresholds(accepted.on_thresh, accepted.off_thresh, before.slip_thresh)
+        value = tune_slip(train, base.on_thresh, base.off_thresh, config, tolerance)
+        candidate = Thresholds(base.on_thresh, base.off_thresh, value)
+        proposed = Thresholds(proposed.on_thresh, proposed.off_thresh, value)
+        ok, why = _decide("slip", test, base, candidate, config, tolerance, min_gain)
+        decisions["slip"] = why
+        if ok:
+            accepted = candidate
 
     def scores(t: Thresholds, part: list[Example]) -> dict:
         return {
@@ -402,11 +514,23 @@ def tune_sensor(  # noqa: PLR0913
         }
 
     metrics = {
-        "train": {"before": scores(before, train), "after": scores(after, train)},
-        "test": {"before": scores(before, test), "after": scores(after, test)},
+        "train": {"before": scores(before, train), "proposed": scores(proposed, train)},
+        "test": {
+            "before": scores(before, test),
+            "proposed": scores(proposed, test),
+            "after": scores(accepted, test),
+        },
     }
     return SensorResult(
-        sensor_id, sensor_model, before, after, tuned, skipped, train_ids, test_ids, metrics
+        sensor_id,
+        sensor_model,
+        before,
+        accepted,
+        proposed,
+        decisions,
+        train_ids,
+        test_ids,
+        metrics,
     )
 
 
@@ -431,9 +555,9 @@ def tactile_task(pipeline: dict, pipeline_file: object) -> dict:
 
 
 def merged_overrides(args: dict, results: list[SensorResult]) -> dict[str, dict[str, Any]]:
-    """Return the task's ``overrides`` with each changed value set under its sensor_id.
+    """Return the task's ``overrides`` with each accepted, changed value set.
 
-    A value tuning left as it was is not written (the override stays minimal).
+    A value tuning left as it was, or did not accept, is not written.
     """
     overrides = copy.deepcopy(args.get("overrides") or {})
     for r in results:
@@ -445,30 +569,33 @@ def merged_overrides(args: dict, results: list[SensorResult]) -> dict[str, dict[
     return overrides
 
 
+def _metric_text(m: dict) -> str:
+    if m["precision"] is None and m["recall"] is None:
+        return "n/a"
+    p = "-" if m["precision"] is None else f"{m['precision']:.2f}"
+    r = "-" if m["recall"] is None else f"{m['recall']:.2f}"
+    f = "-" if m["f1"] is None else f"{m['f1']:.2f}"
+    return f"P {p} R {r} F1 {f}"
+
+
 def summary(report: dict) -> str:
-    """Render the report as a few lines: what changed, and the held-out scores."""
-
-    def pr(m: dict) -> str:
-        if m["precision"] is None and m["recall"] is None:
-            return "n/a"
-        p = "-" if m["precision"] is None else f"{m['precision']:.2f}"
-        r = "-" if m["recall"] is None else f"{m['recall']:.2f}"
-        return f"P {p} R {r}"
-
+    """Render the report: held-out comparison, decisions and what was written."""
     lines = ["Tactile tune (BETA): per-sensor overrides from your labels"]
     for s in report["sensors"]:
         lines.append(f"{s['sensor_id']} ({s['sensor_model']}): train {', '.join(s['train_clips'])}"
                      f"; held out {', '.join(s['test_clips'])}")  # fmt: skip
+        test = s["metrics"]["test"]
+        for part in ("contact", "slip"):
+            lines.append(
+                f"  {part}: held-out today {_metric_text(test['before'][part])}, "
+                f"proposed {_metric_text(test['proposed'][part])}"
+            )
+            lines.append(f"    {s['decisions'][part]}")
+        for key, change in s["proposed"].items():
+            if key not in s["changes"]:
+                lines.append(f"    proposed, not written: {key} {change['from']} -> {change['to']}")
         for key, change in s["changes"].items():
             lines.append(f"  {key}: {change['from']} -> {change['to']}")
-        if not s["changes"]:
-            lines.append("  no change (the current values score best)")
-        for part, why in s["skipped"].items():
-            lines.append(f"  {part} not tuned: {why}")
-        test = s["metrics"]["test"]
-        for kind in ("contact", "slip"):
-            before, after = pr(test["before"][kind]), pr(test["after"][kind])
-            lines.append(f"  held-out {kind}: before {before}, after {after}")
     if not report["changed"]:
         lines.append("Nothing to write.")
     elif report["dry_run"]:
@@ -478,7 +605,35 @@ def summary(report: dict) -> str:
     return "\n".join(lines)
 
 
-def tune(  # noqa: PLR0913
+def _backup_path(pipeline_file: pathlib.Path) -> pathlib.Path:
+    """``<file>.bak`` the first time; a timestamped one after, so none is overwritten."""
+    first = pipeline_file.with_name(pipeline_file.name + ".bak")
+    if not first.exists():
+        return first
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    return pipeline_file.with_name(f"{pipeline_file.name}.{stamp}.bak")
+
+
+def write_atomically(pipeline_file: pathlib.Path, original: str, text: str) -> pathlib.Path:
+    """Back up ``original`` (never overwriting a backup), then replace the file atomically."""
+    backup = _backup_path(pipeline_file)
+    with open(backup, "x", encoding="utf-8") as stream:  # "x": never clobber a backup
+        stream.write(original)
+    fd, tmp = tempfile.mkstemp(prefix=f".{pipeline_file.name}.", dir=pipeline_file.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        shutil.copymode(pipeline_file, tmp)
+        os.replace(tmp, pipeline_file)
+    except BaseException:
+        pathlib.Path(tmp).unlink(missing_ok=True)
+        raise
+    return backup
+
+
+def tune(  # noqa: C901, PLR0913
     pipeline_file: pathlib.Path,
     folder: pathlib.Path,
     labels_file: pathlib.Path | None = None,
@@ -486,14 +641,21 @@ def tune(  # noqa: PLR0913
     dry_run: bool = False,
     holdout_every: int = 3,
     tolerance: int = 3,
+    min_gain: float = MIN_GAIN,
+    min_clips: int = MIN_CLIPS,
+    min_train: int = MIN_TRAIN_SEGMENTS,
+    min_test: int = MIN_TEST_SEGMENTS,
 ) -> dict:
-    """Tune every labelled sensor and (unless ``dry_run``) write the overrides.
+    """Tune every labelled sensor and (unless ``dry_run``) write the accepted overrides.
 
-    Returns a report: per sensor, the values before and after, what was tuned or
-    skipped and why, the train/test clips and precision/recall before and after.
+    Returns a report: per sensor, the held-out scores of today's and the proposed
+    values, the decision per part (written, or kept and why), the train/test clips,
+    and what was written.
     """
     if holdout_every < 2:  # noqa: PLR2004
         raise TuneError("--holdout-every must be at least 2 (1 would hold out every clip)")
+    if min_gain < 0:
+        raise TuneError("--min-gain must not be negative")
     manifest = load_manifest(folder)
     clips = {c["id"]: c for c in manifest["clips"]}
     labels = read_labels(labels_file or folder / "labels.csv", clips)
@@ -508,7 +670,13 @@ def tune(  # noqa: PLR0913
     results = []
     for sensor_id, info in sorted(manifest["sensors"].items()):
         examples = [
-            Example(cid, clips[cid]["contact_score"], clips[cid]["flow"], lab)
+            Example(
+                cid,
+                clips[cid]["contact_score"],
+                clips[cid]["flow"],
+                lab,
+                clips[cid].get("first_frame_index", 0),
+            )
             for cid, lab in sorted(labels.items())
             if clips[cid]["sensor_id"] == sensor_id
         ]
@@ -517,19 +685,36 @@ def tune(  # noqa: PLR0913
         unit = config.for_unit(info["sensor_model"], sensor_id)
         if not isinstance(unit, ModelConfig):
             raise TuneError(f"{sensor_id} is a taxel sensor; tuning is camera-only for now")
+        check_replayable(unit, sensor_id)
         if feature_settings(unit) != info["feature_settings"]:
             raise TuneError(
                 f"{sensor_id}: settings other than on_thresh/off_thresh/slip_thresh/m_* "
                 "changed since the clips were picked (e.g. k_sigma, calibration, flow); "
                 "pick the clips again"
             )
-        if len(examples) < holdout_every:
+        if len(examples) < max(min_clips, holdout_every):
             raise TuneError(
                 f"{sensor_id}: {len(examples)} labelled clip(s); label at least "
-                f"{holdout_every} so some are held out for scoring"
+                f"{max(min_clips, holdout_every)} so there is enough to tune and to hold out"
+            )
+        _, held = split(examples, holdout_every)
+        if not held:
+            raise TuneError(
+                f"{sensor_id}: the labelled clips form too few separate stretches of the "
+                "recording to hold any out; label clips from more of the recording"
             )
         results.append(
-            tune_sensor(sensor_id, info["sensor_model"], examples, unit, holdout_every, tolerance)
+            tune_sensor(
+                sensor_id,
+                info["sensor_model"],
+                examples,
+                unit,
+                holdout_every,
+                tolerance,
+                min_train=min_train,
+                min_test=min_test,
+                min_gain=min_gain,
+            )
         )
     if not results:
         raise TuneError("no labelled clips: label some in index.html and save the CSV first")
@@ -541,10 +726,8 @@ def tune(  # noqa: PLR0913
     changed = overrides != (args.get("overrides") or {})
     written: list[str] = []
     if changed and not dry_run:
-        backup = pipeline_file.with_name(pipeline_file.name + ".bak")
-        backup.write_text(text, encoding="utf-8")
         args["overrides"] = overrides
-        pipeline_file.write_text(yaml.safe_dump(pipeline, sort_keys=False), encoding="utf-8")
+        backup = write_atomically(pipeline_file, text, yaml.safe_dump(pipeline, sort_keys=False))
         written = [str(pipeline_file), str(backup)]
     return {
         "beta": True,
@@ -557,19 +740,23 @@ def tune(  # noqa: PLR0913
     }
 
 
-def _report(r: SensorResult) -> dict:
+def _changes(before: Thresholds, after: Thresholds) -> dict:
     changes = {}
     for name in ("on_thresh", "off_thresh", "slip_thresh"):
-        a, b = getattr(r.before, name), getattr(r.after, name)
+        a, b = getattr(before, name), getattr(after, name)
         if a != b:
             section = "slip" if name == "slip_thresh" else "contact"
             changes[f"{section}.{name}"] = {"from": a, "to": b}
+    return changes
+
+
+def _report(r: SensorResult) -> dict:
     return {
         "sensor_id": r.sensor_id,
         "sensor_model": r.sensor_model,
-        "changes": changes,
-        "tuned": r.tuned,
-        "skipped": r.skipped,
+        "changes": _changes(r.before, r.after),
+        "proposed": _changes(r.before, r.proposed),
+        "decisions": r.decisions,
         "train_clips": r.train_clips,
         "test_clips": r.test_clips,
         "metrics": r.metrics,
