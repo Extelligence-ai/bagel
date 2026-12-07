@@ -382,7 +382,9 @@ skills only (the directory accepts only public HTTPS MCP servers, and
 Bagel's runs on your machine), so also connect the server once with
 `codex mcp add bagel -- uvx bagel-mcp --transport stdio`, or for Docker
 `codex mcp add bagel --url http://localhost:8000/mcp`. Repo-marketplace Codex
-and Cursor installs start the server with `uvx` automatically.
+and Cursor installs carry the skills only too: connect the server once the same
+way (Cursor: add it to `~/.cursor/mcp.json`, see the
+[Cursor runbook](./doc/runbooks/setup/cursor.md)).
 
 Grok Build users install straight from this repo and connect the server once:
 

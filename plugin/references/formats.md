@@ -13,8 +13,7 @@ Docker; the server names the image if asked for one.
 **Docker** for everything: start the container matching the data format, then
 connect (default `http://localhost:8000/mcp`). Codex: `codex mcp add bagel --url
 http://localhost:8000/mcp` once. Claude Code: `claude mcp add --transport http bagel
-http://localhost:8000/mcp`. Codex and Cursor plugin installs launch the uvx
-server instead.
+http://localhost:8000/mcp`. Cursor: add the same URL to `~/.cursor/mcp.json`.
 
 | Data | Typical files | pip extra (`uvx`) | Compose service (Docker) | Extra args needed |
 |---|---|---|---|---|

@@ -43,7 +43,9 @@ Visit the [Codex CLI doc](https://developers.openai.com/codex/cli/) for more det
 Codex speaks MCP's streamable HTTP transport natively, and Bagel serves it at
 `/mcp` by default: no proxy or adapter needed. The easiest path is the bundled
 plugin: run Codex inside this repository and install `bagel` from `/plugins`
-(the repo carries the marketplace entry).
+(the repo carries the marketplace entry). The plugin carries the skills only, so
+also connect the server once: `codex mcp add bagel -- uvx bagel-mcp --transport stdio`
+for recorded data, or the URL below for Docker.
 
 To connect manually instead, open `~/.codex/config.toml` and add:
 
