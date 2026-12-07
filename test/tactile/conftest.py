@@ -11,6 +11,7 @@ package ("1 skipped"), sensor-agnostic tests included. The same plugin answers
 
 import importlib.util
 import pathlib
+import shutil
 
 import pytest
 
@@ -21,6 +22,7 @@ _NEEDS = {
     "test_vision.py": ("cv2",),
     "test_preview.py": ("cv2",),
     "test_cli.py": ("cv2",),
+    "test_pick_clips.py": ("cv2",),
     "test_converters.py": ("cv2",),
     "test_time_local.py": ("cv2",),
 }
@@ -29,6 +31,13 @@ _MISSING = {
     _HERE / name
     for name, modules in _NEEDS.items()
     if any(importlib.util.find_spec(module) is None for module in modules)
+}
+# Modules that need a program rather than a Python module.
+_NEEDS_PROGRAMS = {"test_label_page.py": ("node",)}
+_MISSING |= {
+    _HERE / name
+    for name, programs in _NEEDS_PROGRAMS.items()
+    if any(shutil.which(program) is None for program in programs)
 }
 
 

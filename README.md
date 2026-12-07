@@ -434,6 +434,9 @@ depends entirely on your workload.
 
 ### Tactile data (beta)
 
+**The whole tactile modality is in beta**: camera and taxel sensors, their tasks, the
+dry run, and the tune-on-your-own-data commands.
+
 Vision-based tactile sensors (GelSight Mini, DIGIT) are a supported modality, in beta. Bagel
 reads their image topics (`sensor_msgs/Image` or `CompressedImage`) from MCAP, ROS 1
 `.bag` or ROS 2 `.db3` recordings, calibrates each unit against a no-contact
@@ -458,7 +461,14 @@ ls ~/.bagel/artifacts/pipeline=tactile_reduce/task=reduce_tactile/*/*/*/*/
 The reduced log keeps the input's format, topics, message types and bytes, so it
 opens in the same viewers. For your own sensor (finding the topic, mapping it to
 `sensor_model` + `sensor_id`, checking the calibration, tuning) see
-[Bring your own tactile sensor](./doc/runbooks/tactile_sensors.md). Thresholds, how
+[Bring your own tactile sensor](./doc/runbooks/tactile_sensors.md). Thresholds depend
+on the gel, the lighting and the unit, so the walkthrough ends with an optional
+**tune on your own data** step (beta, camera sensors): `python -m bagel_mcp.tactile
+pick-clips` picks a dozen short clips from your recording, you label contact and slip
+in a local page (about 10-15 minutes), and `python -m bagel_mcp.tactile tune` writes
+per-`sensor_id` overrides into your pipeline file, only where they beat today's values
+on held-out clips (`--dry-run` shows the comparison first). Bagel's bundled defaults
+are never changed by it. Thresholds, how
 each default was chosen, and the known failure modes are in
 [bagel_mcp/tactile/NOTES.md](./bagel_mcp/tactile/NOTES.md).
 
@@ -529,7 +539,7 @@ edge-reduce win on long in-the-wild GelSight recordings:**
 - Details and the open problems are in
   [NOTES.md](./bagel_mcp/tactile/NOTES.md#benchmark-findings).
 
-Taxel sensors (**XELA uSkin**, **Contactile PapillArray**) use their own task,
+Taxel sensors (**XELA uSkin**, **Contactile PapillArray**; beta) use their own task,
 `bagel_mcp.pipeline.tasks.reduce.tactile_taxels`, with the same calibration by
 `sensor_id`, events table and reduction, and a `tactile_taxel_frames` table. It needs
 no extra and reads MCAP, ROS 1 `.bag` and ROS 2 `.db3` through the same readers: the

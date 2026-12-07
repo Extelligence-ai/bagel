@@ -1,6 +1,7 @@
 # Tactile detector notes (beta)
 
-Tactile support is **beta**: the detector, its defaults and the time-local baseline
+Tactile support is **beta** (camera and taxel sensors, the tasks, the dry run, and
+tuning on your own data): the detector, its defaults and the time-local baseline
 may change between releases, and the benchmark below shows where it still falls short.
 
 Vision-based tactile sensors (GelSight Mini, DIGIT), and taxel sensors (XELA uSkin,
@@ -35,7 +36,7 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
 | `contact.open_ksize` | 5 | Elliptical 5x5 open: removes isolated noise pixels and thin edges, keeps any contact larger than about 5 px across. |
 | `contact.on_thresh` / `off_thresh` | 0.01 / 0.005 | Spec defaults: enter at 1 % of the image active, leave below 0.5 %. The gap stops a contact near threshold from chattering. |
 | `contact.m_on` / `m_off` | 2 / 3 | Spec defaults: 2 frames to enter, 3 to leave. At 30 to 60 fps this adds 33 to 100 ms of latency, covered by the 200 ms padding. |
-| `slip.slip_thresh` | 0.5 px/frame | **Provisional, not tuned on any real data.** Tuning it needs slip ground truth; a planned feature will let users label slip on their own recordings and tune it per unit. Today's value separates the synthetic fixture cleanly (static contact flow 0.01 to 0.06, sliding 0.67 to 0.75 px/frame) and nothing more. Units are pixels per frame, so the right value scales with frame rate and resolution: a 30 fps stream of the same motion shows twice the flow of a 60 fps one. |
+| `slip.slip_thresh` | 0.5 px/frame | **Provisional, not tuned on any real data.** Tuning it needs slip ground truth: users can label slip on their own recordings and tune it per unit (beta; see "Tuning on your own data"). Today's value separates the synthetic fixture cleanly (static contact flow 0.01 to 0.06, sliding 0.67 to 0.75 px/frame) and nothing more. Units are pixels per frame, so the right value scales with frame rate and resolution: a 30 fps stream of the same motion shows twice the flow of a 60 fps one. |
 | `slip.m_slip` | 2 | Spec default. |
 | `slip.farneback.*` | 0.5 / 3 / 15 / 3 / 5 / 1.2 | OpenCV's documented example values for `calcOpticalFlowFarneback`. |
 | `drift.enabled` / `alpha` | false / 0.01 | Spec defaults: off everywhere, including `gelsight_markers` (the time-local baseline relies on re-referencing; on the Touch and Go dev split enabling drift changed idle by under 1 point). Static mode: the reference is EMA-updated on idle frames (score below `off_thresh`, not in contact). Time-local mode: on quiet idle frames only, skipped while the touch guard holds (the gel still pressed inside the last contact's region). Every update is logged at INFO, as is every time-local re-reference. Updates are in memory for that run only; the stored calibration is not rewritten. |
@@ -156,8 +157,12 @@ timestamp (`VisionDetector.update(gray, timestamp_ns)`).
   the last contact's region. A press too light to clear `touch_guard_ratio` there
   can still be taken as the reference while pressed; when it is lifted, the frame
   then matches the reference that re-reference replaced, so that one is restored
-  (logged) instead of starting a contact that would never end. A contact that slid
-  out of its region before stopping is not covered by either. Lower
+  (logged) instead of starting a contact that would never end. **Only one prior
+  reference is kept**: the one the latest re-reference replaced, dropped when a
+  contact starts. Two re-references with no contact between them (e.g. a long light
+  press re-referenced twice) leave only the second one's predecessor restorable, so
+  a restore goes back one step, never to the reference before that. A contact that
+  slid out of its region before stopping is not covered by either. Lower
   `release_ratio` for such units, at the cost of contacts that stay on after
   drifting releases.
 - **Time-local: drift larger than the touch.** After some Touch and Go releases the
@@ -184,6 +189,8 @@ timestamp (`VisionDetector.update(gray, timestamp_ns)`).
   resolution changes.
 
 ## Taxel sensors (XELA uSkin, Contactile PapillArray)
+
+Beta, like the rest of the modality; every taxel threshold is provisional.
 
 Task: `bagel_mcp.pipeline.tasks.reduce.tactile_taxels` (no OpenCV, no extra). Dry
 run: `preview_pipeline(path, tactile={sensors: [...]})` with taxel models, the same
@@ -290,12 +297,68 @@ only. No public XELA or Contactile recording has been run through them yet.
 - **Touched during calibration.** Same as the camera path: a held press during the
   whole search window becomes the baseline.
 
+## Tuning on your own data (beta)
+
+`python -m bagel_mcp.tactile pick-clips` / `tune` (`clips.py`, `tune.py`, the page in
+`label_page/`; walkthrough in `doc/runbooks/tactile_sensors.md`, step 6). Design
+decisions:
+
+- **Per unit, from the user's labels, never shipped labels.** Thresholds depend on the
+  gel, the lighting and the unit. The output is an `overrides` entry keyed by
+  `sensor_id` in the user's pipeline file; `defaults.yaml` is never written. Labels
+  made on Bagel's own dev clips (including agent-proposed ones) are not a basis for
+  changing the defaults.
+- **Only the thresholds that act after the per-frame numbers**: `on_thresh`,
+  `off_thresh`, `slip_thresh`. The picker stores each clip frame's `contact_score` and
+  the flow inside the contact mask (measured on every frame, not only in contact), so
+  tuning replays `Hysteresis` and the slip `RunFilter` on scalars for a grid of
+  candidates, with no OpenCV and no second read of the log. A fingerprint of every
+  other setting is stored with the clips; changing one (e.g. `k_sigma`) makes `tune`
+  refuse the clips.
+- **Replay is per clip, with its lead-in.** The picker stores the scores of up to two
+  clip lengths before each clip. The hysteresis is replayed over lead-in plus clip
+  from every state the detector could be in when the lead-in starts (idle or in
+  contact, with any partial run), and only frames where all of them agree are
+  scored. A clip that opens mid-touch with scores between `off_thresh` and
+  `on_thresh` is not misread as idle; its frames count once the scores settle the
+  state. The slip debounce has history too: the flow of the last 16 lead-in
+  frames is stored, and the run filter is replayed over it twice (frames whose
+  condition can't be told taken as true, then as false). Slip is scored only where
+  both agree, so a slip already running when the clip starts is flagged from its
+  first frame, as in the detector.
+- **Only exact for the static reference with drift off.** With drift the reference
+  is updated on frames below `off_thresh`. A time-local baseline re-references,
+  restores the prior reference and gates the score by the contact state. In both,
+  the stored scores would depend on the thresholds being tuned, so `tune` refuses
+  such units (`replay_blocker`), pointing at the runbook. `pick-clips` accepts them:
+  for these units its second pass runs the detector over every frame, exactly as the
+  first pass did, and reads back the mask each frame was scored with (`last_mask`),
+  so the flow trace follows the moving reference. The manifest marks them
+  `"tunable": false`. Tuning a time-local unit needs a replay through the detector
+  itself (every candidate re-runs the clip's full history), not yet built.
+- **Search.** `on_thresh` candidates are midpoints between observed scores (at most
+  64), `off_thresh` is 25/50/75/100 % of it; `slip_thresh` is searched after contact,
+  with the accepted contact. Objective: contact F1 per frame, slip F1 per labelled slip
+  (a detected run within `--tolerance` frames counts). Ties go to the value nearest
+  the current one, so the result is deterministic and moves only as far as the labels
+  ask.
+- **Held out by time, gated on the held-out score.** Clips are picked at least one
+  clip length apart, and clips closer than that stay on one side of the split, so one
+  touch can't be in both. Every third group is held out. A part is tuned only with 3+
+  labelled segments in training and 2+ held out (6+ labelled clips per sensor), and
+  written only if its held-out F1 beats today's by `--min-gain` (0.02): with a
+  64-candidate search and a dozen clips, a training-only gain is likely overfitting.
+- **Writes are atomic and keep every backup.** Temporary file plus `os.replace`;
+  the first backup is `<file>.bak`, later ones are timestamped.
+- **Camera only.** Taxel sensors have no frames to label by eye; their tuning needs a
+  different labelling aid.
+
 ## Planned
 
 - Taxel benchmark on public data (see the taxel PR for the datasets found) and
   tuning of the provisional taxel defaults.
 - `slip_thresh` tuned per unit against slip labels users make on their own
-  recordings (a separate feature; see below).
+  recordings: see "Tuning on your own data". The shipped default is unchanged.
 
 ## Benchmark findings
 

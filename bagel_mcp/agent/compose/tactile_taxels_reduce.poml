@@ -6,6 +6,8 @@
         mean the same thing: "drop the idle XELA frames", "only keep the grasps in the
         PapillArray data", "cut the tactile skin log down to the touches".
         For camera-based gels (GelSight, DIGIT) use `compose/tactile_reduce` instead.
+        Beta: tell the user the tactile modality is in beta and the taxel thresholds are
+        provisional (not yet tuned on real recordings).
         <stepwise-instructions>
             <list listStyle="decimal">
                 <item>

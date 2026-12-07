@@ -757,7 +757,7 @@ def list_pipeline_capabilities(include_unavailable: bool = False) -> list[dict[s
         "bagel_mcp.pipeline.tasks.reduce.tactile task (`sensors` plus options). It reports, per "
         "sensor, frames kept and dropped, contact/slip/release event counts, idle fraction and "
         "whether a stored calibration would be reused or a new one created, plus the detected "
-        "events and kept seconds. Taxel sensors (XELA uSkin, Contactile PapillArray) use the "
+        "events and kept seconds. Taxel sensors (beta; XELA uSkin, Contactile PapillArray) use the "
         "same `tactile` argument with the bagel_mcp.pipeline.tasks.reduce.tactile_taxels "
         "arguments and get the same report. The tactile dry run runs the full detection, so "
         "it takes about as long as the run's analysis."
