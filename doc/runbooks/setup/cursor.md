@@ -7,17 +7,17 @@ This runbook explains how to connect your Bagel MCP server to Cursor.
 The repository includes a Cursor marketplace manifest at
 `.cursor-plugin/marketplace.json`, pointing to the shared `plugin/` directory.
 Its Cursor manifest loads all four skills (log triage, pipeline authoring, live
-sinks, and visualization export) and the `mcp-servers.json` connection, which starts the server with
-`uvx bagel-mcp --transport stdio` (needs uv).
+sinks, and visualization export). The plugin carries the skills only: connect
+the server once with the manual MCP setup below (for recorded data, a
+`"command": "uvx"` entry running `bagel-mcp --transport stdio`; needs uv).
 
 The root `.cursor-plugin/plugin.json` exposes the same metadata and component
 paths for repository-level importers. This lets Cursor Directory import the
-full listing metadata as well as the nested skills and MCP connection.
+full listing metadata as well as the nested skills.
 
-The plugin connects to a local server; it does not install or start Docker.
+The plugin does not install or start Docker.
 Start the container for your data format using the Quickstart below before
-using the plugin. Bagel runs locally and requires no Matcha account. The manual
-MCP setup below remains available if you only need the server connection.
+using the plugin. Bagel runs locally and requires no Matcha account.
 
 ## ✅ Verify Bagel Is Running
 
