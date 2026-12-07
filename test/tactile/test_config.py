@@ -6,10 +6,16 @@ from pydantic import ValidationError
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
 
 
-def test_defaults_cover_both_models_with_sensor_kind() -> None:
+def test_defaults_cover_every_model_with_sensor_kind() -> None:
     config = TactileConfig.load()
-    assert config.model_names == ["digit", "gelsight_mini", "papillarray", "xela_uskin"]
-    for name in ("digit", "gelsight_mini"):
+    assert config.model_names == [
+        "digit",
+        "gelsight_markers",
+        "gelsight_mini",
+        "papillarray",
+        "xela_uskin",
+    ]
+    for name in ("digit", "gelsight_markers", "gelsight_mini"):
         assert config.model(name).sensor_kind == "vision"
     for name in ("papillarray", "xela_uskin"):
         assert config.model(name).sensor_kind == "taxel"

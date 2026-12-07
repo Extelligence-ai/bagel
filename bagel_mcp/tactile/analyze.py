@@ -72,7 +72,13 @@ def _calibration_settings(config: ModelConfig) -> dict:
         "max_search_frames": cal.max_search_frames,
         "sigma_floor": cal.sigma_floor,
         "blur_ksize": config.preprocess.blur_ksize,
+        "highpass_sigma": config.preprocess.highpass_sigma,
     }
+
+
+# Settings added after calibrations were first stored, with the value a stored
+# calibration that predates them was made with.
+_SETTINGS_BEFORE = {"highpass_sigma": 0.0}
 
 
 def _start_detector(unit: _Unit, store: CalibrationStore, calibration: Calibration | None) -> None:
@@ -84,7 +90,11 @@ def _start_detector(unit: _Unit, store: CalibrationStore, calibration: Calibrati
     sensor = unit.sensor
     if calibration is not None:
         expected = {"sensor_model": sensor.sensor_model, **_calibration_settings(unit.config)}
-        stored = {"sensor_model": calibration.sensor_model, **calibration.settings}
+        stored = {
+            "sensor_model": calibration.sensor_model,
+            **_SETTINGS_BEFORE,
+            **calibration.settings,
+        }
         if stored != expected:
             changed = sorted(k for k in expected if stored.get(k) != expected[k])
             raise ValueError(
@@ -116,7 +126,7 @@ def _start_detector(unit: _Unit, store: CalibrationStore, calibration: Calibrati
 def _measure(unit: _Unit, frame: TactileImage) -> None:
     if unit.detector is None:
         raise RuntimeError(f"tactile sensor {unit.sensor.sensor_id!r} measured before calibration")
-    m = unit.detector.update(frame.gray)
+    m = unit.detector.update(frame.gray, frame.timestamp_ns)
     unit.rows.append(
         {
             "timestamp_ns": frame.timestamp_ns,
@@ -137,6 +147,7 @@ def _measure(unit: _Unit, frame: TactileImage) -> None:
             "shear_x": m.shear_x,
             "shear_y": m.shear_y,
             "slip_flag": m.slip_flag,
+            "motion_score": m.motion_score,
             "_log_time_ns": frame.log_time_ns,
         }
     )

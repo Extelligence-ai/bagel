@@ -32,6 +32,8 @@ TACTILE_FRAMES = pa.schema(
         pa.field("shear_x", pa.float32()),
         pa.field("shear_y", pa.float32()),
         pa.field("slip_flag", pa.bool_(), nullable=False),
+        # Moved-pixel fraction against the previous frame (time_local baseline only).
+        pa.field("motion_score", pa.float32()),
         pa.field("event_id", pa.int64()),
     ]
 )

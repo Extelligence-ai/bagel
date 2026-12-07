@@ -1,4 +1,4 @@
-"""Keep contact and slip events of vision-based tactile sensors, drop idle frames.
+"""Keep contact and slip events of vision-based tactile sensors, drop idle frames (beta).
 
 For GelSight Mini and DIGIT ``sensor_msgs/Image`` / ``CompressedImage`` streams in
 MCAP (ROS 1 or ROS 2 encoded), ROS 1 ``.bag`` or ROS 2 ``.db3`` bags, read through
@@ -60,9 +60,9 @@ class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
 
         Args:
             sensors: Topic -> sensor mapping, one entry per tactile camera:
-                ``{topic | topic_regex, sensor_model: digit | gelsight_mini, sensor_id,
-                finger_id?}``. ``sensor_id`` (the unit serial when known) keys the
-                stored calibration.
+                ``{topic | topic_regex, sensor_model: digit | gelsight_mini |
+                gelsight_markers, sensor_id, finger_id?}``. ``sensor_id`` (the unit
+                serial when known) keys the stored calibration.
             pre_seconds: Seconds kept before each event (default: config, 0.2).
             post_seconds: Seconds kept after each event (default: config, 0.2).
             drop_other_topics: Drop non-tactile topics instead of passing them through.

@@ -752,7 +752,7 @@ def list_pipeline_capabilities(include_unavailable: bool = False) -> list[dict[s
         "windows, and returns event timestamps, intervals, total seconds, and kept "
         "seconds/fraction. Report these results and obtain user confirmation before executing "
         "the reduction with run_pipeline or run_pipeline_batch. Does not predict output byte "
-        "size. For tactile sensors (GelSight Mini, DIGIT), pass `tactile` instead of "
+        "size. For tactile sensors (GelSight Mini, DIGIT; beta), pass `tactile` instead of "
         "event_topic/predicate/pre_seconds: the arguments of the "
         "bagel_mcp.pipeline.tasks.reduce.tactile task (`sensors` plus options). It reports, per "
         "sensor, frames kept and dropped, contact/slip/release event counts, idle fraction and "

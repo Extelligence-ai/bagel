@@ -40,6 +40,8 @@ class PreprocessConfig(_Strict):
     """Image preprocessing before scoring."""
 
     blur_ksize: int = Field(ge=0)
+    # Optional so model blocks written before it stay valid; absent or 0 disables.
+    highpass_sigma: float = Field(default=0.0, ge=0)
 
     @model_validator(mode="after")
     def _odd(self) -> PreprocessConfig:
@@ -91,6 +93,47 @@ class DriftConfig(_Strict):
     alpha: float = Field(gt=0, lt=1)
 
 
+class MotionConfig(_Strict):
+    """Frame-to-frame change (temporal difference) inside the gel area.
+
+    ``motion_score`` = fraction of gel-area pixels with
+    ``|frame_t - frame_(t - lag)| > k_sigma * sigma_pixel`` after the morphological
+    open, where ``frame_(t - lag)`` is the newest frame at least ``lag_seconds`` old.
+    """
+
+    k_sigma: float = Field(gt=0)
+    lag_seconds: float = Field(gt=0)
+    max_lag_frames: int = Field(gt=0)
+    border_frac: float = Field(ge=0, lt=0.5)
+    onset_thresh: float = Field(gt=0, le=1)
+    quiet_thresh: float = Field(ge=0, le=1)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> MotionConfig:
+        if self.quiet_thresh > self.onset_thresh:
+            raise ValueError("motion quiet_thresh must not exceed onset_thresh")
+        return self
+
+
+class BaselineConfig(_Strict):
+    """Which no-contact reference contact is scored against.
+
+    ``static``: the unit's stored reference for the whole run (plus the optional EMA
+    drift update on idle frames). ``time_local``: the stored reference only to start;
+    it is re-taken from the gel's quiet idle frames after every motion episode, contact
+    may start only shortly after a motion onset, and a quiet spell after motion whose
+    score has fallen well below the touch's peak ends the contact.
+    """
+
+    mode: Literal["static", "time_local"]
+    quiet_seconds: float = Field(gt=0)
+    onset_seconds: float = Field(gt=0)
+    release_quiet_seconds: float = Field(ge=0)
+    release_ratio: float = Field(gt=0, lt=1)
+    touch_guard_ratio: float = Field(gt=0, le=1)
+    guard_max_region_frac: float = Field(gt=0, le=1)
+
+
 class ModelConfig(_Strict):
     """All thresholds for one sensor model (or one unit after overrides)."""
 
@@ -100,6 +143,16 @@ class ModelConfig(_Strict):
     contact: ContactConfig
     slip: SlipConfig
     drift: DriftConfig
+    # Optional so a model block written before the time-local baseline (or a taxel
+    # block, which has no frames to difference) stays valid; absent means static.
+    motion: MotionConfig | None = None
+    baseline: BaselineConfig | None = None
+
+    @model_validator(mode="after")
+    def _time_local_needs_motion(self) -> ModelConfig:
+        if self.baseline is not None and self.baseline.mode == "time_local" and self.motion is None:
+            raise ValueError("baseline mode time_local needs a motion block")
+        return self
 
 
 class TaxelSourceConfig(_Strict):

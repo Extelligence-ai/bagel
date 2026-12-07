@@ -12,6 +12,7 @@ from bagel_mcp.tactile.vision import VisionDetector, preprocess
 from test.tactile import synthetic
 
 W, H = 64, 48
+SECOND = 1_000_000_000
 
 
 def _gray(rgb: np.ndarray) -> np.ndarray:
@@ -36,8 +37,9 @@ def _detector(rng: np.random.Generator) -> VisionDetector:
 def test_idle_frames_score_zero_and_never_enter_contact() -> None:
     rng = np.random.default_rng(3)
     detector = _detector(rng)
-    for _ in range(60):
-        m = detector.update(_gray(synthetic.render(0.0, synthetic.DIGIT_PHASE, W, H, rng)))
+    for i in range(60):
+        frame = _gray(synthetic.render(0.0, synthetic.DIGIT_PHASE, W, H, rng))
+        m = detector.update(frame, round(i * SECOND / 30))
         assert not m.contact_state
         assert m.contact_score < 0.005
         assert m.flow_mag_mean is None and not m.slip_flag
@@ -50,7 +52,9 @@ def test_press_hold_slide_release() -> None:
     measures = {}
     for i in range(int(5.0 * 30)):
         t = i / 30
-        measures[t] = detector.update(_gray(synthetic.render(t, phase, W, H, rng)))
+        measures[t] = detector.update(
+            _gray(synthetic.render(t, phase, W, H, rng)), round(t * SECOND)
+        )
     hold = [m for t, m in measures.items() if phase.hold + 0.1 < t < phase.slide]
     slide = [m for t, m in measures.items() if phase.slide + 0.1 < t < phase.slide_end]
     after = [m for t, m in measures.items() if t > phase.lifted + 0.2]

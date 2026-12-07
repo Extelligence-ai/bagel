@@ -1,11 +1,24 @@
-# Tactile detector notes
+# Tactile detector notes (beta)
+
+Tactile support is **beta**: the detector, its defaults and the time-local baseline
+may change between releases, and the benchmark below shows where it still falls short.
 
 Vision-based tactile sensors (GelSight Mini, DIGIT), and taxel sensors (XELA uSkin,
 Contactile PapillArray; see [Taxel sensors](#taxel-sensors-xela-uskin-contactile-papillarray)). Every default lives in
 [`defaults.yaml`](./defaults.yaml), one block per sensor model; per-unit overrides go
 in the pipeline's `overrides` argument, keyed by `sensor_id`. Nothing here is a
 learned model: the detector is a reference difference, a noise threshold, a
-hysteresis state machine and dense optical flow.
+hysteresis state machine, a frame-to-frame motion cue and dense optical flow.
+
+Three model blocks: `digit`, `gelsight_mini`, and `gelsight_markers` (GelSight-type
+gels with printed markers used handheld or under ambient light, such as Touch and
+Go's sensor: `gelsight_mini` plus a high-pass and the time-local baseline). Only
+`gelsight_markers` uses the time-local baseline (below) by default; `digit` and
+`gelsight_mini` keep one static reference per run, as before. Switching
+`gelsight_mini` would change behaviour for existing users with no GelSight Mini
+data behind it, and the time-local baseline is known to hurt slow, smooth contact
+(YCB-Slide on DIGIT, below). Either is one override away:
+`baseline: {mode: time_local}`.
 
 ## Defaults and how they were chosen
 
@@ -16,15 +29,26 @@ hysteresis state machine and dense optical flow.
 | `calibration.search_seconds` | 5.0 | Spec default (T = 5 s). The stillest 30 consecutive frames inside the first 5 s become the reference. |
 | `calibration.max_search_frames` | 1000 | Not in the spec. A memory bound on the search window (5 s at 200 fps), for streams whose clocks stall. |
 | `calibration.sigma_floor` | 2.0 gray levels | Not in the spec. Per-pixel std is clamped up to this. Without it a pixel that never moved in the reference window (std 0, common after JPEG and blur) turns a one-level flicker into contact. 2.0 is a conservative guess, not a measurement; provisional until checked on real units. |
+| `preprocess.highpass_sigma` | 0 (`gelsight_markers`: 5.0 px) | Frame minus a Gaussian of this sigma, after the blur: removes the slow brightness gradients that ambient light through the gel adds, keeps marker displacement and local deformation. Tuned on the Touch and Go dev split, where it raises detector idle from 26 % to 53 % at the final code (labels: 75 %). It erases the smooth imprint of markerless gels (on YCB-Slide's DIGIT it left 99.9 % of frames idle; it also blanks the synthetic fixture), so it is off for `digit` and `gelsight_mini`. Changing it invalidates a stored calibration; calibrations stored before it existed count as 0. |
 | `preprocess.blur_ksize` | 5 | 5x5 Gaussian before scoring (and before calibration, so sigma matches). Suppresses pixel noise; small enough not to merge separate contacts at QVGA. Scoring is grayscale. Flow is also computed on grayscale, because Farneback is single-channel; RGB would need a per-channel flow and a fusion rule. |
 | `contact.k_sigma` | 4.0 | Spec default (k = 4). At 4 sigma a Gaussian-noise pixel is active about 0.006 % of the time, before the morphological open removes isolated pixels. |
 | `contact.open_ksize` | 5 | Elliptical 5x5 open: removes isolated noise pixels and thin edges, keeps any contact larger than about 5 px across. |
 | `contact.on_thresh` / `off_thresh` | 0.01 / 0.005 | Spec defaults: enter at 1 % of the image active, leave below 0.5 %. The gap stops a contact near threshold from chattering. |
 | `contact.m_on` / `m_off` | 2 / 3 | Spec defaults: 2 frames to enter, 3 to leave. At 30 to 60 fps this adds 33 to 100 ms of latency, covered by the 200 ms padding. |
-| `slip.slip_thresh` | 0.5 px/frame | **Provisional.** The spec asks for this to be tuned on YCB-Slide; that tuning belongs to the benchmark PR, which needs the dataset. Today's value separates the synthetic fixture cleanly (static contact flow 0.01 to 0.06, sliding 0.67 to 0.75 px/frame) and nothing more. Units are pixels per frame, so the right value scales with frame rate and resolution: a 30 fps stream of the same motion shows twice the flow of a 60 fps one. |
+| `slip.slip_thresh` | 0.5 px/frame | **Provisional, not tuned on any real data.** Tuning it needs slip ground truth; a planned feature will let users label slip on their own recordings and tune it per unit. Today's value separates the synthetic fixture cleanly (static contact flow 0.01 to 0.06, sliding 0.67 to 0.75 px/frame) and nothing more. Units are pixels per frame, so the right value scales with frame rate and resolution: a 30 fps stream of the same motion shows twice the flow of a 60 fps one. |
 | `slip.m_slip` | 2 | Spec default. |
 | `slip.farneback.*` | 0.5 / 3 / 15 / 3 / 5 / 1.2 | OpenCV's documented example values for `calcOpticalFlowFarneback`. |
-| `drift.enabled` / `alpha` | false / 0.01 | Spec defaults. When enabled, the reference is EMA-updated on idle frames (score below `off_thresh`, not in contact) and every update is logged. Updates are in memory for that run only; the stored calibration is not rewritten. |
+| `drift.enabled` / `alpha` | false / 0.01 | Spec defaults: off everywhere, including `gelsight_markers` (the time-local baseline relies on re-referencing; on the Touch and Go dev split enabling drift changed idle by under 1 point). Static mode: the reference is EMA-updated on idle frames (score below `off_thresh`, not in contact). Time-local mode: on quiet idle frames only, skipped while the touch guard holds (the gel still pressed inside the last contact's region). Every update is logged at INFO, as is every time-local re-reference. Updates are in memory for that run only; the stored calibration is not rewritten. |
+| `motion.k_sigma` | 4.0 | A pixel moved when `|frame_t - frame_(t-lag)|` exceeds k times its calibrated noise sigma. Dev sweep 3 vs 4: 4 gave higher idle at equal recall. |
+| `motion.lag_seconds` | 0.1 | Compare with the newest frame at least this old, not the previous frame. A one-frame difference missed slow presses entirely (the synthetic fixture's 0.3 s press never cleared the noise threshold, so contact never started); 0.05 / 0.1 / 0.2 s on dev: 0.1 best. |
+| `motion.border_frac` | 0.05 | The gel area is the frame minus this margin per side (housing edges, vignetting). Not tuned. |
+| `motion.onset_thresh` / `quiet_thresh` | 0.005 / 0.003 | `motion_score` (moved-pixel fraction after the open) above onset marks a press or release; below quiet the gel is still. Dev sweep over 0.002-0.01 / 0.001-0.005; idle moved 57-63 %, recall 0.88-0.92. |
+| `baseline.mode` | `static` (`digit`, `gelsight_mini`), `time_local` (`gelsight_markers`) | See "Time-local baseline". `digit` stays static because time-local raised YCB-Slide's detector idle from 3.8 % to 33 %: its slow slides over smooth objects never cross the motion onset, so contact cannot start. |
+| `baseline.quiet_seconds` | 0.5 | Quiet idle this long after a motion episode re-takes the reference (median of those quiet frames, at most `n_reference_frames`). From the diagnostic's proposal; Touch and Go gaps between touches are 1-3 s. |
+| `baseline.onset_seconds` | 0.5 | Contact may start only this soon after a motion onset. |
+| `baseline.release_quiet_seconds` / `release_ratio` | 0.0 / 0.6 | In contact, a quiet frame whose score is below `release_ratio` of the contact's peak ends it (drift keeps a released gel's score above `off_thresh`). First dev pass: 0.3 left contact stuck after most touches, 0.5 best, 0.4 and 0.6 worse, and a peak over a sliding 0.5-2 s window instead of the whole contact was worse. After the re-reference fix (touch guard), 0.6 edged out 0.5 at every guard tried. |
+| `baseline.touch_guard_ratio` / `guard_max_region_frac` | 0.4 / 0.8 | The touch guard: no re-reference, no EMA drift and no buffering of quiet frames while the gel is still pressed where the last contact was. Judged only inside the last contact's region (its active mask at the contact's peak): guarded while the active fraction inside minus the active fraction outside is at least `touch_guard_ratio`. A partly pressed gel is active inside and not outside; drift after a release is spread over the whole gel and raises both, so it no longer blocks re-referencing. A region wider than `guard_max_region_frac` of the frame cannot separate the two and is ignored (never reached on dev; 0.8 because the synthetic fixture's contacts cover half its small frame). Dev idle: 0.2 → 33 %, 0.25 → 53 %, 0.3-0.5 → 60.2-60.4 % (a plateau; 0.4 is its middle). The first guard compared the whole-frame score with the touch's peak; on the long test trials drift kept that above the guard and no re-reference happened (see "Benchmark findings"). |
+| `motion.max_lag_frames` | 30 | The lag buffer never holds more frames than this, so stalled or backwards header stamps cannot grow it (0.1 s at 300 fps). Not tuned. |
 | `reduction.pre_seconds` / `post_seconds` | 0.2 / 0.2 | Spec default (200 ms each side). |
 | `runtime.opencv_threads` | 1 | Farneback output changes with OpenCV's thread count. With one thread and the pinned `opencv-python-headless==4.10.0.84`, runs are bit-for-bit repeatable. |
 
@@ -41,7 +65,8 @@ hysteresis state machine and dense optical flow.
   (lossless) plus `reference.png` for people, and `calibration.json`. Saves are
   atomic and locked per unit. Later runs reuse it; `recalibrate: true` replaces it.
   Reuse is refused, with a hint to recalibrate, when the sensor model, sensor kind,
-  calibration method, N, T, `max_search_frames`, `sigma_floor` or `blur_ksize` differ
+  calibration method, N, T, `max_search_frames`, `sigma_floor`, `blur_ksize` or
+  `highpass_sigma` differ
   from what the stored reference was made with, or when the frame size differs.
 - Each run also copies the units' reference files next to its output; the paths in
   `tactile_calibration` are those file names, relative to the output.
@@ -70,8 +95,43 @@ hysteresis state machine and dense optical flow.
   decodes every image an extra time.
 - `timestamp_ns` is the message header stamp, falling back to the recorded (log)
   time when the stamp is zero.
+- `motion_score` in `tactile_frames` is the frame's moved-pixel fraction (time-local
+  mode only; null in static mode). Look at it next to `contact_score` when tuning
+  `motion.*`.
 - The `tactile` and `cv` extras conflict (two OpenCV builds that both provide `cv2`);
   uv refuses to install both.
+
+## Time-local baseline (beta)
+
+A static reference only holds for seconds on handheld or outdoor gels: light through
+the gel, marker offset and gel relaxation change the idle image, and after about
+10 s idle frames score like touches (dev-split diagnostic below). With
+`baseline.mode: time_local` the stored reference only starts the run:
+
+1. **Motion cue.** Per frame, `motion_score` = fraction of the gel area where the
+   preprocessed frame differs from the one `lag_seconds` earlier by more than
+   `motion.k_sigma` sigma, after the same morphological open as contact.
+2. **Onset gate.** Out of contact the hysteresis sees the contact score only within
+   `onset_seconds` of a motion onset, else 0: a gel that drifts while still cannot
+   start a contact. The release's own motion is not an onset.
+3. **Release.** In contact, a quiet frame (after `release_quiet_seconds`) whose score
+   is below `release_ratio` of the contact's peak counts as below `off_thresh`, so
+   the unchanged hysteresis exits after `m_off` such frames. The plain `off_thresh`
+   exit still works.
+4. **Re-reference.** After any motion episode, once the gel has been quiet and out
+   of contact for `quiet_seconds`, the reference becomes the median of those quiet
+   frames. Frames in contact, or where the gel is still pressed inside the last
+   contact's region (the touch guard, below), reset that quiet clock and are never
+   buffered. With
+   `drift` enabled, quiet idle frames EMA-update the reference in between, under the
+   same guard. Each re-reference and update is logged at INFO.
+5. **Calibration.** The stored per-unit calibration is the initial reference plus
+   the per-pixel noise model (which also scales the motion threshold). Re-references
+   live in memory for one run; storage and reuse are unchanged.
+
+The hysteresis machine and event extraction are the same code as before (they take
+scalar streams), so the taxel path is untouched. Time-local mode needs each frame's
+timestamp (`VisionDetector.update(gray, timestamp_ns)`).
 
 ## Known failure modes
 
@@ -80,9 +140,30 @@ hysteresis state machine and dense optical flow.
   touches then read as releases. Calibrate on an idle stretch (`median_first_n` on a
   known-idle start, or `recalibrate: true` on a clean recording).
 - **Lighting drift.** Gel LEDs warm up and room light leaks through thin gels, so
-  the reference drifts over minutes and idle frames creep toward `on_thresh`. Enable
-  `drift` or recalibrate per session. EMA drift also absorbs a very slow, steady
-  press, so leave it off when contacts can last minutes.
+  the reference drifts over minutes and idle frames creep toward `on_thresh`.
+  `gelsight_markers` handles this with the time-local baseline; for the static
+  blocks enable `drift`, switch to `baseline: {mode: time_local}`, or recalibrate
+  per session. In static mode EMA drift also absorbs a
+  very slow, steady press, so leave it off there when contacts can last minutes.
+- **Time-local: slow contact with no motion onset.** A press or slide too slow or
+  too smooth to move `onset_thresh` of the gel within `lag_seconds` never starts a
+  contact. This is why `digit` stays static (YCB-Slide). Lower `motion.onset_thresh`
+  or raise `lag_seconds`, or use `baseline.mode: static`.
+- **Time-local: release misread during contact.** If the score of an ongoing contact
+  falls below `release_ratio` (0.6) of its peak while the gel is quiet (a sliding contact moving onto a
+  smoother patch, a grasp loosening), the contact ends early. The touch guard keeps
+  the still-touching gel from becoming the reference while it stays pressed inside
+  the last contact's region; a contact that has slid out of that region, or a press
+  too light to clear `touch_guard_ratio` there, can still be absorbed. Lower
+  `release_ratio` for such units, at the cost of contacts that stay on after
+  drifting releases.
+- **Time-local: drift larger than the touch.** After some Touch and Go releases the
+  idle score keeps rising to above the touch's own peak (the handheld gel moving into
+  different light), and no release is seen until the next quiet idle spell after a
+  later contact. Contacts then run long.
+- **High-pass on smooth gels.** `highpass_sigma` keeps marker displacement and fine
+  texture but removes a smooth imprint; on markerless gels it hides contact. Use
+  `gelsight_markers` only for marker gels.
 - **Gel wear and permanent dents.** A worn or dented gel differs from the reference
   everywhere it changed; the morphological open hides small marks but not large ones.
   Recalibrate after replacing or damaging a gel.
@@ -210,23 +291,59 @@ only. No public XELA or Contactile recording has been run through them yet.
 
 - Taxel benchmark on public data (see the taxel PR for the datasets found) and
   tuning of the provisional taxel defaults.
-- A contact cue that survives marker gels and ambient light (see below).
-- `slip_thresh` tuned against slip ground truth (see below).
+- `slip_thresh` tuned per unit against slip labels users make on their own
+  recordings (a separate feature; see below).
 
 ## Benchmark findings
 
 Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tactile_reduction.md)
 (script output; 10 YCB-Slide real logs, 12 Touch and Go test trials).
 
-- **Idle fraction per dataset.** YCB-Slide (DIGIT, real): 3.8 % of frames are idle
-  according to the detector. Each log is a short approach followed by about a minute
-  of continuous sliding contact. Touch and Go (GelSight with printed markers, handheld
-  outdoors): 80.8 % of frames fall outside the dataset's labelled touch runs, an
-  upper bound on idle since the labels are not exhaustive. The detector calls only
-  1.6 % idle. Touch and Go is the dataset with approach / contact / release cycles,
-  and the current detector can't exploit them.
-- **Why contact never ends on Touch and Go (dev-split diagnostic).** In every test
-  trial contact starts at the first touch and ends 0-1 times. Three candidate causes
+- **Numbers** (script output; dev: `tactile_reduction.dev.md`, test:
+  `tactile_reduction.md`, both generated from the clean commit `a1d87f1`; the branch
+  was then rebased onto `main` with the taxel sensors, and the vision detection code
+  is unchanged since).
+  **This is the third run on the Touch and Go test split.** The first (`64d54a8`)
+  had a bug: a partly pressed gel could become the reference, turning its lift into
+  a contact that never ended. The second (`f391c39`) fixed that with a guard on the
+  whole-frame score, which also refused re-references when drift followed a
+  release, and regressed on the long walking trials. The third uses the guard judged
+  inside the last contact's region. All tuning was on the dev split; each test run
+  is reported as it came out.
+  - YCB-Slide (DIGIT, static baseline): 3.8 % idle by the detector, unchanged.
+  - Touch and Go **dev** (4 trials, 10,253 frames, `gelsight_markers`): detector
+    idle 60.3 % (labels 74.9 %; static reference 2.4 %), 115 contact events for 96
+    labelled touches (static 10), 0 spanning several touches, 19 overlapping none;
+    frame precision 57.2 %, frame recall 90.7 %.
+  - Touch and Go **test** (12 trials, 38,225 frames): detector idle 39.0 % (labels
+    80.8 %), 302 contact events for 266 labelled touches, 12 spanning several and 74
+    overlapping none; frame precision 31.1 %, frame recall 98.9 %. The script still
+    flags recall/precision as degenerate (idle 39.0 % is just under half the label
+    idle).
+
+    | Test trials | Frames | Static (#344) | Run 1 (bug) | Run 2 (whole-frame guard) | Run 3 (this code) | Labels |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 59.6 % |
+    | 6 long (walking, capped at 6,000) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 82.1 % |
+    | all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 80.8 % |
+
+    The short trials get one contact event per labelled touch in every time-local
+    run (29 / 29). On the long trials the region guard recovers most of run 2's loss
+    (4 of 6 trials back to or above run 1; 20220524_182402 22 % vs 28 %), but
+    20220512_201754 stays stuck (9 % idle, 13 events for 32 touches), and the long
+    trials carry most of the 74 events outside the labels.
+- **How the defaults were tuned (dev split only).** Time-local baseline without the
+  high-pass (`gelsight_mini` settings with `baseline.mode: time_local`): about 26 %
+  idle. With `highpass_sigma: 5` (`gelsight_markers`): 60.3 %. The high-pass alone,
+  with the static reference: 7 %. The time-local baseline is what ends contacts;
+  the high-pass removes the light gradients that kept the local score up.
+- **Remaining gap on Touch and Go.** The long walking trials: the handheld gel moves
+  and changes its light between touches, which the motion cue reads as onsets (some
+  are real unlabelled touches, many are not: 74 test events overlap no label), and
+  one trial still never re-references. The short trials match the labels.
+- **Why contact never ended with the static reference (dev-split diagnostic, the
+  basis of the time-local baseline).** In every test trial contact started at the
+  first touch and ended 0-1 times. Three candidate causes
   were tested on the dev split only (4 trials, read-only):
   (a) **touched reference:** the default window held labelled touch frames in 1 of
   4 dev trials, and rebuilding the reference from a known-idle window raised
@@ -245,14 +362,14 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
   10 of 12 trials and contact starts at the first labelled touch, consistent with
   (c). Earlier exploration: a temporal-difference cue (frame-to-frame change), which
   needs no long-lived reference, scored AUC 0.90 / 0.94 on two dev trials.
-  Planned fix (separate change): a time-local baseline. A motion cue marks press and
-  release; the reference is re-taken after a release once the gel is quiet; drift
-  updates are allowed during quiet idle. The defaults were not changed here.
-- **Recall/precision on Touch and Go are not evidence of good detection.** Recall
-  counts a labelled touch run as found if any of its frames is in contact; precision
-  counts a detected contact event as correct if it overlaps a labelled run. With
-  contact on for about 98 % of frames, both are high by construction. The labels are
-  material labels on touch runs, not exhaustive per-frame contact annotations.
+  The fix is the time-local baseline above.
+- **Reading recall/precision on Touch and Go.** Recall counts a labelled touch run
+  as found if any of its frames is in contact; precision counts a detected contact
+  event as correct if it overlaps a labelled run. With the static reference contact
+  was on for about 98 % of frames and both were high by construction. With event
+  counts now close to the labelled ones they mean more, but the labels are material
+  labels on touch runs, not exhaustive per-frame contact annotations, so
+  unlabelled real touches count against precision.
 - **Long trials are capped.** Some Touch and Go trials run for tens of minutes, one
   of them 44 GB as raw MCAP. Each trial is measured on at most 6,000 frames
   (`--max-trial-frames`); the JSON marks the capped ones.
@@ -267,11 +384,16 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
   In the one real log inspected during development (`004_sugar_box/dataset_0`),
   sampled contact-frame flow was 0.01 to 0.17 px/frame. So the default flags little
   slip on slow handheld sliding. Options: accept loading the dataset's pickles (it is
-  a known academic source), or hand-label a few clips, clearly marked as such.
+  a known academic source), or hand-label a few clips, clearly marked as such. The
+  planned route is the second, done by users on their own data in a separate
+  feature; until then the threshold stays provisional.
 - **Contact labels for YCB-Slide.** The real logs have none. The simulated logs ship
   per-frame contact masks, but in `004_sugar_box` sim every frame is in contact
   (0 % empty masks), so they cannot measure idle detection.
-- **Contact that never ends on in-the-wild GelSight data.** See above: the dev
-  diagnostic points to drift of the idle gel away from a static reference. The
-  time-local baseline fix is needed before the edge-reduce numbers mean anything
-  on such data.
+- **Touch guard vs drift.** The first whole-frame guard refused re-references on
+  drifting long trials (Touch and Go test idle 46.7 % → 15.8 %). The guard now
+  judges only the last contact's region against the rest of the gel; see
+  "Benchmark findings" for how the third test run came out.
+- **Time-local baseline for smooth gels.** It regressed YCB-Slide (slow slides on
+  DIGIT start no motion onset), so `digit` keeps the static reference. A second
+  entry path for slow, motion-free contacts would let smooth gels use it too.

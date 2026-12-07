@@ -1,4 +1,7 @@
-# Bring your own tactile sensor (GelSight Mini, DIGIT)
+# Bring your own tactile sensor (GelSight Mini, DIGIT) *(beta)*
+
+Tactile support is beta: detection defaults (including the time-local baseline of
+`gelsight_markers`) may change between releases.
 
 From a recording of your own sensor to a reduced log that keeps only touches and
 slips. Every command below runs from a checkout; the outputs shown are what they
@@ -57,7 +60,7 @@ tasks:
     args:
       sensors:
         - topic: /digit/image_raw
-          sensor_model: digit          # digit | gelsight_mini
+          sensor_model: digit          # digit | gelsight_mini | gelsight_markers
           sensor_id: DIGIT-D20001      # the unit's serial: keys its stored calibration
         - topic: /gelsight/image/compressed
           sensor_model: gelsight_mini
@@ -148,12 +151,15 @@ How to spot a bad reference:
 - Touches reading as releases (contact during the stretch where nothing touched the
   gel) are the same problem the other way round.
 
-The committed benchmark shows the second symptom on real data
-([results](../../benchmarks/results/tactile_reduction.md)): on Touch and Go's
-handheld marker gels, contact stays on for most of each log. There the cause is
-mostly drift of the idle gel away from its reference over tens of seconds, not a
-touched reference (see NOTES.md, "Benchmark findings"), so recalibrating doesn't
-fix it.
+On handheld or outdoor gels the idle image also drifts away from any single
+reference within seconds (light, marker offset), which gives the same symptom and
+which recalibrating doesn't fix. For a GelSight-type gel with printed markers used
+handheld or in ambient light, map it as `sensor_model: gelsight_markers`: it uses a
+time-local baseline, where the stored reference only starts the run and is re-taken
+from quiet idle frames after each touch (see NOTES.md, "Time-local baseline").
+`digit` and `gelsight_mini` keep the static reference by default; add
+`baseline: {mode: time_local}` to try it on them. A Mini with markers used indoors
+under steady LED light may do fine on `gelsight_mini`; compare the dry runs.
 
 How to recalibrate:
 
@@ -161,7 +167,7 @@ How to recalibrate:
 - If the stream is guaranteed to start idle, `model_overrides: {digit: {calibration:
   {method: median_first_n}}}` takes the first 30 frames, without searching.
 - Changing anything the reference depends on (sensor model, calibration method,
-  N, T, `sigma_floor`, `blur_ksize`) makes Bagel refuse the stored calibration
+  N, T, `sigma_floor`, `blur_ksize`, `highpass_sigma`) makes Bagel refuse the stored calibration
   until you pass `recalibrate: true`. So does a changed frame size.
 
 ## 5. Tune when detection is noisy or misses touches
@@ -182,7 +188,10 @@ unit (`overrides`, keyed by `sensor_id`) or per model (`model_overrides`):
 | Light touches missed | Lower `contact.on_thresh` (0.01 → 0.005) and `off_thresh` with it, or lower `k_sigma`. |
 | Touch onsets clipped | Lower `m_on`, or raise `reduction.pre_seconds` (`pre_seconds:` on the task). |
 | Slip never or always flagged | `slip.slip_thresh` is in pixels per frame and provisional. Look at `flow_mag_mean` in `tactile_frames` during known slides and holds, and put the threshold between them. Retune after any frame-rate or resolution change. |
-| Slow lighting drift over a long session | `drift: {enabled: true}` (EMA update on idle frames, each update logged), or recalibrate per session. |
+| Slow lighting drift over a long session | `gelsight_markers`: already handled (time-local baseline). Static blocks: `drift: {enabled: true}` (EMA update on idle frames, each update logged), `baseline: {mode: time_local}`, or recalibrate per session. |
+| Time-local: slow presses never start a contact | `motion_score` in `tactile_frames` stays under `motion.onset_thresh` during the press. Lower `motion.onset_thresh`, raise `motion.lag_seconds`, or `baseline: {mode: static}`. |
+| Time-local: a held contact ends early | Lower `baseline.release_ratio` (0.6 → 0.4) and `touch_guard_ratio` below it. |
+| Time-local: contact stays on after releases | Raise `baseline.touch_guard_ratio` toward `release_ratio`, or `release_ratio` itself; for marker gels in ambient light use `gelsight_markers`. |
 
 Then rerun the dry run and compare `frames_kept`, the event counts and
 `idle_fraction` with what you know about the recording.

@@ -1,4 +1,4 @@
-"""Tactile helpers for setting up your own sensor.
+"""Tactile helpers for setting up your own sensor (beta).
 
 uv run python -m bagel_mcp.tactile topics <log>
 List the log's image topics (candidate tactile cameras): type, frame count,
