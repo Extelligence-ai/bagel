@@ -101,7 +101,10 @@
 (() => {
   const data = window.TACTILE_CLIPS || {clips: [], sensors: {}};
   const clips = data.clips;
-  const KEY = "bagel-tactile-labels-v1:" + (data.pipeline || "") + ":" + clips.map((c) => c.id + c.first_frame_index).join(",");
+  // Saved labels belong to this exact clip set (recording, clips, content): a folder
+  // picked again, even from the same pipeline, gets a new dataset_id and starts empty.
+  const KEY = "bagel-tactile-labels-v2:" + (data.dataset_id ||
+    (data.pipeline || "") + ":" + clips.map((c) => c.id + c.first_frame_index + ":" + (c.timestamps_ns || [])[0]).join(","));
   const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
   const store = load();
   const labels = store.labels || {};

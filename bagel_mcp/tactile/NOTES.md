@@ -315,9 +315,13 @@ decisions:
   candidates, with no OpenCV and no second read of the log. A fingerprint of every
   other setting is stored with the clips; changing one (e.g. `k_sigma`) makes `tune`
   refuse the clips.
-- **Replay is per clip, from a fresh state machine.** The first `m_on` frames of each
-  clip are left out of the contact score; a clip that opens mid-touch reads as no
-  contact until then.
+- **Replay is per clip, with its lead-in.** The picker stores the scores of up to two
+  clip lengths before each clip. The hysteresis is replayed over lead-in plus clip
+  from every state the detector could be in when the lead-in starts (idle or in
+  contact, with any partial run), and only frames where all of them agree are
+  scored. A clip that opens mid-touch with scores between `off_thresh` and
+  `on_thresh` is not misread as idle; its frames count once the scores settle the
+  state.
 - **Only exact for the static reference with drift off.** With drift the reference
   is updated on frames below `off_thresh`. A time-local baseline re-references,
   restores the prior reference and gates the score by the contact state. In both,

@@ -251,6 +251,32 @@ def test_faint_touches_under_todays_threshold_are_found(folder: pathlib.Path) ->
     assert result.decisions["contact"].startswith("accepted: held-out F1 0.00")
 
 
+def test_a_clip_opening_mid_contact_is_replayed_from_its_lead_in() -> None:
+    """Codex's case: a press at 0.02 before the clip, then 0.007 (between today's
+    off 0.005 and on 0.01) inside it. The detector stays in contact; a replay from a
+    fresh idle machine would read no contact at all."""
+    config = _config()
+    t = tune.Thresholds(0.01, 0.005, 0.5)
+    labels = tune.ClipLabels(contact=[(0, 9)])
+    blind = tune.Example("c", [0.007] * 10, [None] * 10, labels)
+    state, _, known = tune.replay(blind, t, config)
+    assert not any(known)  # without history the state can't be told: nothing scored
+    assert tune.contact_metrics([blind], t, config)["recall"] is None
+    led = tune.Example("c", [0.007] * 10, [None] * 10, labels, lead_in=[0.02] * 5)
+    state, _, known = tune.replay(led, t, config)
+    assert all(known) and all(state)
+    assert tune.contact_metrics([led], t, config)["recall"] == 1.0
+
+
+def test_an_idle_lead_in_settles_the_state_quickly() -> None:
+    config = _config()
+    t = tune.Thresholds(0.01, 0.005, 0.5)
+    ex = tune.Example("c", [0.0] * 3 + [0.05] * 5, [None] * 8, tune.ClipLabels(), lead_in=[0.0] * 5)
+    state, _, known = tune.replay(ex, t, config)
+    assert all(known)
+    assert state == [False] * 3 + [False] + [True] * 4  # m_on = 2: on from the 2nd frame
+
+
 def test_split_keeps_clips_adjacent_in_time_together() -> None:
     def ex(clip_id: str, start: int) -> tune.Example:
         return tune.Example(clip_id, [0.0] * 10, [None] * 10, tune.ClipLabels(), start)

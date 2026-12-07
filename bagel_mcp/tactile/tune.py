@@ -40,7 +40,7 @@ from typing import Any
 import yaml
 
 from bagel_mcp.tactile.config import ModelConfig, TactileConfig
-from bagel_mcp.tactile.events import RunFilter, _runs, hysteresis
+from bagel_mcp.tactile.events import Hysteresis, RunFilter, _runs
 
 TASK = "bagel_mcp.pipeline.tasks.reduce.tactile"
 MANIFEST = "clips.json"
@@ -225,22 +225,41 @@ class Example:
     flow: list[float | None]
     labels: ClipLabels
     start: int = 0  # first frame_index of the clip on its topic (for the split)
+    lead_in: list[float] = field(default_factory=list)  # scores just before the clip
 
 
-def replay(example: Example, t: Thresholds, config: ModelConfig) -> tuple[list[bool], list[bool]]:
-    """Contact state and slip flag per frame, as ``VisionDetector`` would set them.
+def _states(scores: list[float], t: Thresholds, config: ModelConfig, start: tuple) -> list[bool]:
+    c = config.contact
+    machine = Hysteresis(t.on_thresh, t.off_thresh, c.m_on, c.m_off)
+    machine.state, machine._run = start
+    return [machine.update(score) for score in scores]
 
-    The clip is replayed from a fresh state machine, so the first ``m_on`` frames of a
-    clip that opens mid-touch read as no contact; metrics skip them.
+
+def replay(
+    example: Example, t: Thresholds, config: ModelConfig
+) -> tuple[list[bool], list[bool], list[bool]]:
+    """Contact state, slip flag and "known" per clip frame, as ``VisionDetector`` sets them.
+
+    The detector's state when a clip begins depends on frames before it, so the
+    hysteresis is replayed over the stored lead-in plus the clip from every state it
+    could be in (idle or in contact, with any partial run). Where all of them agree,
+    the state is the one the detector has whatever came before: those frames are
+    "known" and the only ones scored. A clip that opens mid-touch with scores between
+    ``off_thresh`` and ``on_thresh`` stays unknown until the scores settle it.
     """
     c = config.contact
-    state = hysteresis(example.scores, t.on_thresh, t.off_thresh, c.m_on, c.m_off)
+    scores = [*example.lead_in, *example.scores]
+    starts = [(False, 0), (False, c.m_on - 1), (True, 0), (True, c.m_off - 1)]
+    runs = [_states(scores, t, config, start) for start in starts]
+    lead = len(example.lead_in)
+    known = [all(r[i] == runs[0][i] for r in runs) for i in range(lead, len(scores))]
+    state = [runs[0][i] and k for i, k in zip(range(lead, len(scores)), known, strict=True)]
     run = RunFilter(config.slip.m_slip)
     slip = [
         run.update(s and f is not None and f > t.slip_thresh)
         for s, f in zip(state, example.flow, strict=True)
     ]
-    return state, slip
+    return state, slip, known
 
 
 @dataclass
@@ -270,13 +289,14 @@ def _ratio(num: int, den: int) -> float | None:
 def contact_metrics(examples: list[Example], t: Thresholds, config: ModelConfig) -> dict:
     """Frame-level precision and recall of contact over contact-labelled clips."""
     counts = Counts()
-    warmup = config.contact.m_on
     for ex in examples:
         if not ex.labels.has_contact_truth:
             continue
-        state, _ = replay(ex, t, config)
+        state, _, known = replay(ex, t, config)
         truth = _mask(len(state), ex.labels.contact)
-        for i in range(warmup, len(state)):
+        for i in range(len(state)):
+            if not known[i]:
+                continue  # the state here depends on frames before the clip
             counts.tp += state[i] and truth[i]
             counts.fp += state[i] and not truth[i]
             counts.fn += truth[i] and not state[i]
@@ -297,9 +317,11 @@ def slip_metrics(
     for ex in examples:
         if not ex.labels.has_slip_truth:
             continue
-        _, slip = replay(ex, t, config)
+        _, slip, known = replay(ex, t, config)
         runs = _runs(slip)
-        wide = [(a - tolerance, b + tolerance) for a, b in ex.labels.slip]
+        # A labelled slip whose frames are all of unknown state can't be judged.
+        scored = [(a, b) for a, b in ex.labels.slip if any(known[a : b + 1])]
+        wide = [(a - tolerance, b + tolerance) for a, b in scored]
         counts.runs += len(runs)
         counts.hit_runs += sum(any(_overlap(r, w) for w in wide) for r in runs)
         found = sum(any(_overlap(r, w) for r in runs) for w in wide)
@@ -394,7 +416,7 @@ def tune_slip(
     flows = []
     for ex in examples:
         if ex.labels.has_slip_truth:
-            state, _ = replay(ex, Thresholds(on, off, current), config)
+            state, _, _ = replay(ex, Thresholds(on, off, current), config)
             flows += [f for s, f in zip(state, ex.flow, strict=True) if s and f is not None]
     best: tuple | None = None
     for value in _candidates(flows, current, 0.0, math.inf):
@@ -703,6 +725,7 @@ def tune(  # noqa: C901, PLR0913
                 clips[cid]["flow"],
                 lab,
                 clips[cid].get("first_frame_index", 0),
+                clips[cid].get("lead_in_scores", []),
             )
             for cid, lab in sorted(labels.items())
             if clips[cid]["sensor_id"] == sensor_id

@@ -208,6 +208,22 @@ def test_tune_refuses_units_it_cannot_replay(
         tune.tune(pipeline, out, dry_run=True)
 
 
+def test_manifest_carries_lead_in_and_a_dataset_id(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    _pick(pipeline, tmp_path / "a")
+    clips.pick_clips(pipeline, tmp_path / "b", count=8, seconds=0.4)
+    a = json.loads((tmp_path / "a" / "clips.json").read_text())
+    b = json.loads((tmp_path / "b" / "clips.json").read_text())
+    for clip in a["clips"]:
+        assert len(clip["lead_in_scores"]) <= 2 * clip["n_frames"]
+        assert len(clip["lead_in_scores"]) == min(2 * clip["n_frames"], clip["first_frame_index"])
+    # Different clips, different key: the page never restores one set's labels on another.
+    assert a["dataset_id"] != b["dataset_id"]
+    assert '"dataset_id"' in (tmp_path / "a" / "clips.js").read_text()
+    assert "data.dataset_id" in clips.PAGE.read_text()
+
+
 def test_manifest_paths_are_relative_to_the_folder(
     pipeline: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:

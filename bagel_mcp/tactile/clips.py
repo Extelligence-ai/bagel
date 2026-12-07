@@ -18,6 +18,7 @@ reads only ``clips.json`` and the labels CSV (``bagel_mcp.tactile.tune``).
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import itertools
 import json
@@ -63,6 +64,7 @@ class Clip:
 
 
 CREATED_BY = "bagel_mcp.tactile pick-clips"
+LEAD_IN_CLIPS = 2  # lead-in kept before each clip, in clip lengths
 # What pick-clips writes into a folder (labels*.csv: the user's labels, kept aside).
 OWN_ENTRIES = {MANIFEST, "clips.js", "index.html", "clips"}
 
@@ -327,6 +329,12 @@ def pick_clips(  # noqa: PLR0913 -- pick, measure, write, in order
                 "fps": round(fps, 3),
                 "timestamps_ns": [r["timestamp_ns"] for r in part],
                 "contact_score": [round(r["contact_score"], 6) for r in part],
+                # Scores of the frames just before the clip: they settle the contact
+                # state the detector is in when the clip starts (see tune.replay).
+                "lead_in_scores": [
+                    round(r["contact_score"], 6)
+                    for r in frames[max(0, clip.start - LEAD_IN_CLIPS * len(part)) : clip.start]
+                ],
                 "flow": flow,
                 "contact_state_now": [bool(r["contact_state"]) for r in part],
                 "slip_flag_now": [bool(r["slip_flag"]) for r in part],
@@ -362,6 +370,11 @@ def pick_clips(  # noqa: PLR0913 -- pick, measure, write, in order
         "sensors": sensor_info,
         "clips": manifest_clips,
     }
+    # Identifies this clip set (recording, clips and their content): the labelling page
+    # keys its saved labels by it, so a re-picked folder never inherits old labels.
+    manifest["dataset_id"] = hashlib.sha256(
+        json.dumps([manifest["log"], manifest_clips], sort_keys=True).encode()
+    ).hexdigest()[:24]
     (out / MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
     (out / "clips.js").write_text(
         "window.TACTILE_CLIPS = " + json.dumps(manifest) + ";\n", encoding="utf-8"
