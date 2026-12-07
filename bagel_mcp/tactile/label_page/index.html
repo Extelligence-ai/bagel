@@ -97,6 +97,7 @@
   </section>
 </main>
 <script src="clips.js"></script>
+<script src="labels.js"></script>
 <script>
 (() => {
   const data = window.TACTILE_CLIPS || {clips: [], sensors: {}};
@@ -115,7 +116,7 @@
   let ci = 0, fi = 0, timer = null;
 
   const clip = () => clips[ci];
-  const fresh = () => ({contact: [], slip: [], openC: null, openS: null, noContact: false, noSlip: false, history: []});
+  const fresh = () => window.TactileLabels.fresh();
   const lab = () => (labels[clip().id] ||= fresh());
   const status = (msg) => { $("status").textContent = msg; };
   const contactDone = (l) => l && (l.contact.length > 0 || l.noContact);
@@ -213,42 +214,22 @@
     if (timer) { clearInterval(timer); timer = null; return; }
     timer = setInterval(() => { if (fi >= clip().n_frames - 1) { play(); return; } step(1); }, 1000 / clip().fps);
   }
-  const sortSegs = (s) => s.sort((a, b) => a[0] - b[0]);
-  function startMark(kind) {
-    const x = lab(), open = kind === "contact" ? "openC" : "openS";
-    if (kind === "contact") x.noContact = false; else { x.noSlip = false; x.noContact = false; }
-    x[open] = fi; x.history.push(open); status(`${kind} starts at ${fi}`);
-  }
-  function endMark(kind) {
-    const x = lab(), open = kind === "contact" ? "openC" : "openS";
-    const start = x[open] === null ? 0 : x[open];
-    if (fi < start) { status("the end must be at or after the start"); return false; }
-    x[kind].push([start, fi]); sortSegs(x[kind]); x[open] = null; x.history.push(kind);
-    if (kind === "contact") x.noContact = false; else x.noSlip = false;
-    status(`${kind} ${start}–${fi}` + (start === 0 && x.history.at(-2) !== open ? " (from the clip start)" : ""));
-    return true;
-  }
-  function undo() {
-    const x = lab(), last = x.history.pop();
-    if (!last) { status("nothing to undo"); return; }
-    if (last === "openC" || last === "openS") x[last] = null;
-    else if (last === "noContact" || last === "noSlip") x[last] = false;
-    else x[last].pop();
-    status(`undid ${last}`);
-  }
+  // The edits themselves live in labels.js (snapshot-based undo; tested headless).
+  const L = window.TactileLabels;
+  const apply = (result) => { status(result.message); return result.ok; };
   document.addEventListener("keydown", (e) => {
     if (e.target === who || e.metaKey || e.ctrlKey || e.altKey) return;
     switch (e.key) {
       case "ArrowRight": step(e.shiftKey ? 10 : 1); return e.preventDefault();
       case "ArrowLeft": step(e.shiftKey ? -10 : -1); return e.preventDefault();
       case " ": play(); break;
-      case "c": case "C": startMark("contact"); break;
-      case "r": case "R": if (!endMark("contact")) return; break;
-      case "s": case "S": startMark("slip"); break;
-      case "e": case "E": if (!endMark("slip")) return; break;
-      case "n": case "N": { const x = lab(); x.noSlip = true; x.slip = []; x.openS = null; x.history.push("noSlip"); status("no slip in this clip"); break; }
-      case "i": case "I": { const x = lab(); x.noContact = true; x.contact = []; x.slip = []; x.openC = x.openS = null; x.history.push("noContact"); status("no contact in this clip"); break; }
-      case "u": case "U": undo(); break;
+      case "c": case "C": apply(L.startMark(lab(), "contact", fi)); break;
+      case "r": case "R": if (!apply(L.endMark(lab(), "contact", fi))) return; break;
+      case "s": case "S": apply(L.startMark(lab(), "slip", fi)); break;
+      case "e": case "E": if (!apply(L.endMark(lab(), "slip", fi))) return; break;
+      case "n": case "N": apply(L.markNoSlip(lab())); break;
+      case "i": case "I": apply(L.markNoContact(lab())); break;
+      case "u": case "U": apply(L.undo(lab())); break;
       case "]": ci = Math.min(clips.length - 1, ci + 1); fi = 0; break;
       case "[": ci = Math.max(0, ci - 1); fi = 0; break;
       default: return;

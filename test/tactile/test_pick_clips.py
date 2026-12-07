@@ -58,6 +58,7 @@ def test_pick_writes_a_self_contained_folder(
     report = _pick(pipeline, out)
     manifest = json.loads((out / "clips.json").read_text())
     assert (out / "index.html").read_text() == clips.PAGE.read_text()
+    assert (out / "labels.js").read_text() == clips.PAGE.with_name("labels.js").read_text()
     assert (out / "clips.js").read_text().startswith("window.TACTILE_CLIPS = ")
     assert set(manifest["sensors"]) == set(PHASES)
     assert 6 <= len(manifest["clips"]) <= 8  # clips a clip length apart may not all fit

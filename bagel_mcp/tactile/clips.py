@@ -70,7 +70,7 @@ LEAD_IN_CLIPS = 2  # lead-in kept before each clip, in clip lengths
 # frames matter; more than any configured m_slip).
 LEAD_IN_FLOW_FRAMES = 16
 # What pick-clips writes into a folder (labels*.csv: the user's labels, kept aside).
-OWN_ENTRIES = {MANIFEST, "clips.js", "index.html", "clips"}
+OWN_ENTRIES = {MANIFEST, "clips.js", "index.html", "labels.js", "clips"}
 
 
 def _relative(path: pathlib.Path, folder: pathlib.Path) -> str:
@@ -392,6 +392,7 @@ def pick_clips(  # noqa: PLR0913 -- pick, measure, write, in order
         "window.TACTILE_CLIPS = " + json.dumps(manifest) + ";\n", encoding="utf-8"
     )
     shutil.copy(PAGE, out / "index.html")
+    shutil.copy(PAGE.with_name("labels.js"), out / "labels.js")
     return {
         "beta": True,
         "folder": str(out),
