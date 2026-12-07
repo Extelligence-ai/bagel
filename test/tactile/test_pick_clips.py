@@ -218,6 +218,7 @@ def test_manifest_carries_lead_in_and_a_dataset_id(
     for clip in a["clips"]:
         assert len(clip["lead_in_scores"]) <= 2 * clip["n_frames"]
         assert len(clip["lead_in_scores"]) == min(2 * clip["n_frames"], clip["first_frame_index"])
+        assert len(clip["lead_in_flow"]) == min(16, clip["first_frame_index"])
     # Different clips, different key: the page never restores one set's labels on another.
     assert a["dataset_id"] != b["dataset_id"]
     assert '"dataset_id"' in (tmp_path / "a" / "clips.js").read_text()

@@ -266,20 +266,43 @@ def test_a_clip_opening_mid_contact_is_replayed_from_its_lead_in() -> None:
     t = tune.Thresholds(0.01, 0.005, 0.5)
     labels = tune.ClipLabels(contact=[(0, 9)])
     blind = tune.Example("c", [0.007] * 10, [None] * 10, labels)
-    state, _, known = tune.replay(blind, t, config)
+    state, _, known, _ = tune.replay(blind, t, config)
     assert not any(known)  # without history the state can't be told: nothing scored
     assert tune.contact_metrics([blind], t, config)["recall"] is None
     led = tune.Example("c", [0.007] * 10, [None] * 10, labels, lead_in=[0.02] * 5)
-    state, _, known = tune.replay(led, t, config)
+    state, _, known, _ = tune.replay(led, t, config)
     assert all(known) and all(state)
     assert tune.contact_metrics([led], t, config)["recall"] == 1.0
+
+
+def test_a_slip_running_into_the_clip_keeps_its_debounce_history() -> None:
+    """Codex's case: with m_slip 2, flow over the threshold on the last lead-in frame
+    and on frame 0 flags slip on frame 0 in the detector. A replay that resets the
+    debounce at the clip start misses that slip entirely."""
+    config = _config()
+    assert config.slip.m_slip == 2
+    t = tune.Thresholds(0.01, 0.005, 0.5)
+    labels = tune.ClipLabels(contact=[(0, 5)], slip=[(0, 0)])
+    scores, flow = [0.05] * 6, [1.2] + [0.1] * 5
+    led = tune.Example(
+        "c", scores, flow, labels, lead_in=[0.05] * 4, lead_in_flow=[0.1, 0.1, 0.1, 1.2]
+    )
+    _, slip, _, slip_known = tune.replay(led, t, config)
+    assert slip[0] and all(slip_known)
+    assert tune.slip_metrics([led], t, config, 0)["recall"] == 1.0
+    # Without the lead-in's flow the first frame's slip can't be told: not scored,
+    # rather than counted as a miss.
+    blind = tune.Example("c", scores, flow, labels, lead_in=[0.05] * 4)
+    _, slip, _, slip_known = tune.replay(blind, t, config)
+    assert not slip_known[0] and all(slip_known[1:])
+    assert tune.slip_metrics([blind], t, config, 0)["recall"] is None
 
 
 def test_an_idle_lead_in_settles_the_state_quickly() -> None:
     config = _config()
     t = tune.Thresholds(0.01, 0.005, 0.5)
     ex = tune.Example("c", [0.0] * 3 + [0.05] * 5, [None] * 8, tune.ClipLabels(), lead_in=[0.0] * 5)
-    state, _, known = tune.replay(ex, t, config)
+    state, _, known, _ = tune.replay(ex, t, config)
     assert all(known)
     assert state == [False] * 3 + [False] + [True] * 4  # m_on = 2: on from the 2nd frame
 

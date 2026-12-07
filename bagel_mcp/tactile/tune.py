@@ -66,6 +66,7 @@ REPLAYED = {
 }
 OFF_RATIOS = (0.25, 0.5, 0.75, 1.0)  # off_thresh candidates, as a fraction of on_thresh
 MAX_CANDIDATES = 64
+_MISSING = object()  # a lead-in frame whose flow wasn't stored
 # Guards against tuning on too little: a part (contact or slip) is tuned only with
 # enough labelled segments on both sides of the split, and written only when its
 # held-out F1 beats today's by at least the margin.
@@ -264,6 +265,9 @@ class Example:
     labels: ClipLabels
     start: int = 0  # first frame_index of the clip on its topic (for the split)
     lead_in: list[float] = field(default_factory=list)  # scores just before the clip
+    # Flow of the last lead-in frames (aligned to the end of ``lead_in``; None where
+    # no flow was measured), for the slip debounce's history.
+    lead_in_flow: list[float | None] = field(default_factory=list)
 
 
 def _states(scores: list[float], t: Thresholds, config: ModelConfig, start: tuple) -> list[bool]:
@@ -275,29 +279,45 @@ def _states(scores: list[float], t: Thresholds, config: ModelConfig, start: tupl
 
 def replay(
     example: Example, t: Thresholds, config: ModelConfig
-) -> tuple[list[bool], list[bool], list[bool]]:
-    """Contact state, slip flag and "known" per clip frame, as ``VisionDetector`` sets them.
+) -> tuple[list[bool], list[bool], list[bool], list[bool]]:
+    """Contact state, slip flag, contact known and slip known per clip frame.
 
     The detector's state when a clip begins depends on frames before it, so the
     hysteresis is replayed over the stored lead-in plus the clip from every state it
     could be in (idle or in contact, with any partial run). Where all of them agree,
-    the state is the one the detector has whatever came before: those frames are
-    "known" and the only ones scored. A clip that opens mid-touch with scores between
-    ``off_thresh`` and ``on_thresh`` stays unknown until the scores settle it.
+    the contact state is the one the detector has whatever came before ("known").
+    A clip that opens mid-touch with scores between ``off_thresh`` and ``on_thresh``
+    stays unknown until the scores settle it.
+
+    The slip debounce (``m_slip`` frames over ``slip_thresh`` in contact) has history
+    too: a slip already running when the clip starts is flagged from its first frame.
+    It is replayed over the lead-in's stored flow as well, twice: once taking every
+    frame whose condition can't be told (flow not stored, or contact unknown) as
+    true, once as false. Where both agree the slip flag is known; only known frames
+    are scored.
     """
     c = config.contact
     scores = [*example.lead_in, *example.scores]
     starts = [(False, 0), (False, c.m_on - 1), (True, 0), (True, c.m_off - 1)]
     runs = [_states(scores, t, config, start) for start in starts]
     lead = len(example.lead_in)
-    known = [all(r[i] == runs[0][i] for r in runs) for i in range(lead, len(scores))]
-    state = [runs[0][i] and k for i, k in zip(range(lead, len(scores)), known, strict=True)]
-    run = RunFilter(config.slip.m_slip)
-    slip = [
-        run.update(s and f is not None and f > t.slip_thresh)
-        for s, f in zip(state, example.flow, strict=True)
-    ]
-    return state, slip, known
+    stored = list(example.lead_in_flow[-lead:]) if lead else []
+    flows = [_MISSING] * (lead - len(stored)) + stored + list(example.flow)
+    high, low = RunFilter(config.slip.m_slip), RunFilter(config.slip.m_slip)
+    state, slip, known, slip_known = [], [], [], []
+    for i, flow in enumerate(flows):
+        states = {r[i] for r in runs}
+        over = None if flow is _MISSING else (flow is not None and flow > t.slip_thresh)
+        surely = states == {True} and over is True
+        maybe = True in states and over is not False
+        hi, lo = high.update(maybe), low.update(surely)
+        if i >= lead:
+            settled = len(states) == 1
+            known.append(settled)
+            state.append(settled and runs[0][i])
+            slip_known.append(hi == lo)
+            slip.append(lo)
+    return state, slip, known, slip_known
 
 
 @dataclass
@@ -325,16 +345,21 @@ def _ratio(num: int, den: int) -> float | None:
 
 
 def _joint_known(
-    ex: Example, t: Thresholds, config: ModelConfig, common: tuple[Thresholds, ...]
+    ex: Example,
+    t: Thresholds,
+    config: ModelConfig,
+    common: tuple[Thresholds, ...],
+    index: int = 2,
 ) -> list[bool]:
     """Frames whose state is known under ``t`` and every threshold set in ``common``.
 
     Two threshold sets are compared on the same frames: otherwise a candidate whose
     wider band leaves more frames unknown could "improve" by dropping mistakes.
     """
-    known = replay(ex, t, config)[2]
+    known = replay(ex, t, config)[index]
     for other in common:
-        known = [a and b for a, b in zip(known, replay(ex, other, config)[2], strict=True)]
+        theirs = replay(ex, other, config)[index]
+        known = [a and b for a, b in zip(known, theirs, strict=True)]
     return known
 
 
@@ -399,7 +424,7 @@ def slip_metrics(
         if not ex.labels.has_slip_truth:
             continue
         slip = replay(ex, t, config)[1]
-        known = _joint_known(ex, t, config, common)
+        known = _joint_known(ex, t, config, common, index=3)  # slip flag settled
         runs = _runs([f and k for f, k in zip(slip, known, strict=True)])
         # A labelled slip whose frames are all of unknown state can't be judged.
         scored = [(a, b) for a, b in ex.labels.slip if any(known[a : b + 1])]
@@ -499,7 +524,7 @@ def tune_slip(
     flows = []
     for ex in examples:
         if ex.labels.has_slip_truth:
-            state, _, _ = replay(ex, Thresholds(on, off, current), config)
+            state = replay(ex, Thresholds(on, off, current), config)[0]
             flows += [f for s, f in zip(state, ex.flow, strict=True) if s and f is not None]
     best: tuple | None = None
     for value in _candidates(flows, current, 0.0, math.inf):
@@ -834,6 +859,7 @@ def tune(  # noqa: C901, PLR0913
                 lab,
                 clips[cid].get("first_frame_index", 0),
                 clips[cid].get("lead_in_scores", []),
+                clips[cid].get("lead_in_flow", []),
             )
             for cid, lab in sorted(labels.items())
             if clips[cid]["sensor_id"] == sensor_id

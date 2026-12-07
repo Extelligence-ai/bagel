@@ -321,7 +321,11 @@ decisions:
   contact, with any partial run), and only frames where all of them agree are
   scored. A clip that opens mid-touch with scores between `off_thresh` and
   `on_thresh` is not misread as idle; its frames count once the scores settle the
-  state.
+  state. The slip debounce has history too: the flow of the last 16 lead-in
+  frames is stored, and the run filter is replayed over it twice (frames whose
+  condition can't be told taken as true, then as false). Slip is scored only where
+  both agree, so a slip already running when the clip starts is flagged from its
+  first frame, as in the detector.
 - **Only exact for the static reference with drift off.** With drift the reference
   is updated on frames below `off_thresh`. A time-local baseline re-references,
   restores the prior reference and gates the score by the contact state. In both,

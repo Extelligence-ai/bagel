@@ -66,6 +66,9 @@ class Clip:
 
 CREATED_BY = "bagel_mcp.tactile pick-clips"
 LEAD_IN_CLIPS = 2  # lead-in kept before each clip, in clip lengths
+# Lead-in frames whose flow is stored too: the slip debounce's history (m_slip - 1
+# frames matter; more than any configured m_slip).
+LEAD_IN_FLOW_FRAMES = 16
 # What pick-clips writes into a folder (labels*.csv: the user's labels, kept aside).
 OWN_ENTRIES = {MANIFEST, "clips.js", "index.html", "clips"}
 
@@ -303,7 +306,8 @@ def pick_clips(  # noqa: PLR0913 -- pick, measure, write, in order
     wanted: dict[str, set[int]] = {t: set() for t in sensors}
     by_id = {s.sensor_id: t for t, s in sensors.items()}
     for clip, frames, _ in plan:
-        wanted[by_id[clip.sensor_id]] |= {f["frame_index"] for f in frames[clip.start : clip.stop]}
+        first = max(0, clip.start - LEAD_IN_FLOW_FRAMES)
+        wanted[by_id[clip.sensor_id]] |= {f["frame_index"] for f in frames[first : clip.stop]}
     measured = _flow_for_clips(task, log, sensors, result, wanted)
 
     out.mkdir(parents=True, exist_ok=True)
@@ -337,6 +341,11 @@ def pick_clips(  # noqa: PLR0913 -- pick, measure, write, in order
                     for r in frames[max(0, clip.start - LEAD_IN_CLIPS * len(part)) : clip.start]
                 ],
                 "flow": flow,
+                # Flow of the last lead-in frames, for the slip debounce's history.
+                "lead_in_flow": [
+                    measured[(topic, r["frame_index"])][0]
+                    for r in frames[max(0, clip.start - LEAD_IN_FLOW_FRAMES) : clip.start]
+                ],
                 "contact_state_now": [bool(r["contact_state"]) for r in part],
                 "slip_flag_now": [bool(r["slip_flag"]) for r in part],
             }
