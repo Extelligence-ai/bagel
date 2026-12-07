@@ -298,7 +298,9 @@ def slip_metrics(
 
 def _summary(precision: float | None, recall: float | None) -> dict:
     f1 = None
-    if precision is not None and recall is not None:
+    if recall == 0:  # labelled positives, none found (precision may be undefined): F1 is 0
+        f1 = 0.0
+    elif precision is not None and recall is not None:
         f1 = 0.0 if precision + recall == 0 else 2 * precision * recall / (precision + recall)
     return {
         "precision": None if precision is None else round(precision, 4),
@@ -323,12 +325,22 @@ def _overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
 
 
 def _candidates(values: list[float], current: float, low: float, high: float) -> list[float]:
-    """Thresholds midway between observed values (at most MAX_CANDIDATES), plus current."""
-    distinct = sorted({round(v, 6) for v in values if low < v <= high})
+    """Return candidate thresholds: today's, midpoints and two boundary values.
+
+    Midpoints between observed values (at most MAX_CANDIDATES), plus one just below
+    the smallest positive value and one above the largest. Observed zeros count (an
+    idle score of 0 next to a touch at 0.005 must give a threshold between them); a
+    candidate itself must lie in (low, high].
+    """
+    distinct = sorted({round(v, 6) for v in values if low <= v <= high})
     mids = [(a + b) / 2 for a, b in itertools.pairwise(distinct)]
     if len(mids) > MAX_CANDIDATES:
         step = (len(mids) - 1) / (MAX_CANDIDATES - 1)
         mids = [mids[round(i * step)] for i in range(MAX_CANDIDATES)]
+    if distinct:
+        positive = [v for v in distinct if v > 0]
+        if positive:
+            mids += [positive[0] / 2, distinct[-1] * 1.5]
     return sorted({_round(v) for v in mids if low < v <= high} | {current})
 
 

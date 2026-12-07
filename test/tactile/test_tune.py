@@ -235,6 +235,22 @@ def test_too_few_segments_per_part_is_reported_not_tuned(folder: pathlib.Path) -
     assert result.after.slip_thresh == 2.0
 
 
+def test_the_grid_reaches_below_today_and_past_the_extremes() -> None:
+    """Idle scores of exactly 0 and touches at 0.005 (under today's 0.01) separate."""
+    assert any(0 < c < 0.005 for c in tune._candidates([0.0, 0.005], 0.01, 0.0, 1.0))
+    constant = tune._candidates([0.8, 0.8], 2.0, 0.0, float("inf"))  # one flow value
+    assert any(c < 0.8 for c in constant) and any(0.8 < c < 2.0 for c in constant)
+
+
+def test_faint_touches_under_todays_threshold_are_found(folder: pathlib.Path) -> None:
+    clips = _clips(folder)
+    for clip in clips.values():  # idle exactly 0, touches at 0.005 (today: missed)
+        clip["contact_score"] = [0.005 if s > 0.05 else 0.0 for s in clip["contact_score"]]
+    result = tune.tune_sensor(SENSOR, MODEL, _examples(folder, clips), _config(), 3, 3)
+    assert result.after.on_thresh < 0.005
+    assert result.decisions["contact"].startswith("accepted: held-out F1 0.00")
+
+
 def test_split_keeps_clips_adjacent_in_time_together() -> None:
     def ex(clip_id: str, start: int) -> tune.Example:
         return tune.Example(clip_id, [0.0] * 10, [None] * 10, tune.ClipLabels(), start)
