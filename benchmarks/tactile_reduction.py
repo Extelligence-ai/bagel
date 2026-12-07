@@ -278,6 +278,8 @@ class LogResult:
     labelled_events: int | None = None
     labelled_events_detected: int | None = None
     detected_events_matching_labels: int | None = None
+    contact_frames_in_labels: int | None = None  # frames both in contact and labelled
+    detected_events_spanning_several_labels: int | None = None
     extra: dict = field(default_factory=dict)
 
 
@@ -388,6 +390,18 @@ def measure(  # noqa: PLR0913
             bool(in_label[index_of[e["t_start_ns"]] : index_of[e["t_end_ns"]] + 1].any())
             for e in contact
         )
+        # Frame level: contact frames inside labelled runs (precision and recall).
+        log.contact_frames_in_labels = int((np.asarray(state, bool) & in_label).sum())
+        # Detected events that cover more than one labelled run (merged touches).
+        log.detected_events_spanning_several_labels = sum(
+            sum(
+                1
+                for a, b in label_runs
+                if a <= index_of[e["t_end_ns"]] and b >= index_of[e["t_start_ns"]]
+            )
+            > 1
+            for e in contact
+        )
     return log
 
 
@@ -450,6 +464,17 @@ def summarize(logs: list[LogResult]) -> list[dict]:
                 else None
             )
             row["labelled_events"] = n_label
+            in_contact = sum(m.frames_in_contact for m in labelled)
+            both = sum(m.contact_frames_in_labels for m in labelled)
+            label_frames = sum(m.label_frames for m in labelled)
+            row["frame_precision"] = round(both / in_contact, 4) if in_contact else None
+            row["frame_recall"] = round(both / label_frames, 4) if label_frames else None
+            row["detected_events_spanning_several_labels"] = sum(
+                m.detected_events_spanning_several_labels for m in labelled
+            )
+            row["detected_events_outside_labels"] = n_det - sum(
+                m.detected_events_matching_labels for m in labelled
+            )
             # Recall/precision are degenerate when contact is on for most frames: a few
             # long events then "match" every labelled touch.
             idle_labels = row["idle_fraction_labels"]
@@ -534,6 +559,7 @@ def markdown(rows: list[dict], env: dict, datasets: dict) -> str:
         f"examples `{env['tree_examples']}` (git tree hashes; they survive a squash merge).",
         f"Input encoding: {env['encoding']}. H.264: `{env['h264']}`. zstd: {env['zstd']}.",
         f"Source pixels: {SOURCE_NOTE}",
+        *([f"**Run note:** {env['run_note']}"] if env.get("run_note") else []),
         "",
         "| Dataset | Sensor | Split | Logs | Frames | Idle (detector) | Idle (labels) "
         "| Frame red. | Raw MCAP in → out | Raw red. | zstd MCAP in → out | zstd red. "
@@ -565,6 +591,17 @@ def markdown(rows: list[dict], env: dict, datasets: dict) -> str:
         )
     if degenerate:
         lines += ["", *degenerate]
+    for r in rows:
+        if r.get("frame_precision") is not None:
+            lines += [
+                "",
+                f"{r['dataset']} ({r['split']}), against labels: {r['contact_events']} detected "
+                f"contact events for {r['labelled_events']} labelled touches; "
+                f"{r['detected_events_spanning_several_labels']} detected events span several "
+                f"labelled touches and {r['detected_events_outside_labels']} overlap none. "
+                f"Frame level: precision {pct(r['frame_precision'])}, "
+                f"recall {pct(r['frame_recall'])}.",
+            ]
     lines += ["", "Datasets:", ""]
     for name, meta in datasets.items():
         shown = {k: v for k, v in meta.items() if k != "file_sha256"}
@@ -593,7 +630,7 @@ def markdown(rows: list[dict], env: dict, datasets: dict) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
+def main() -> None:  # noqa: PLR0915 -- one linear CLI
     """CLI."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     default_data = pathlib.Path.home() / ".bagel" / "tactile-benchmark"
@@ -612,9 +649,22 @@ def main() -> None:
     parser.add_argument(
         "--split",
         default="test",
-        choices=["test", "dev", "all"],
+        choices=["test", "dev", "all", "holdout"],
         help="Touch and Go trials: every 4th sampled trial is 'dev' (for tuning), the rest "
         "'test' (reported). YCB-Slide is reported whole (nothing is tuned on it).",
+    )
+    parser.add_argument(
+        "--holdout-trials",
+        default="",
+        help="With --split holdout: comma-separated Touch and Go trial names, already "
+        "downloaded under --data-dir and in neither the dev nor the test sample. A clean "
+        "check of the final code on trials no decision looked at.",
+    )
+    parser.add_argument(
+        "--run-note",
+        default=None,
+        help="A sentence recorded at the top of the results (e.g. which run on the test "
+        "split this is, and why it was repeated).",
     )
     args = parser.parse_args()
     if shutil.which("ffmpeg") is None:
@@ -652,13 +702,24 @@ def main() -> None:
                 print(json.dumps(asdict(logs[-1])))  # noqa: T201
         if "touch_and_go" in wanted:
             trials, labels = fetch_tag(args.data_dir, args.tag_trials)
+            if args.split == "holdout":
+                sampled = {t.name for t in trials}
+                names = [n for n in args.holdout_trials.split(",") if n]
+                if not names or sampled & set(names):
+                    sys.exit("--holdout-trials must name trials outside the dev/test sample")
+                trials = [args.data_dir / "touch_and_go" / "trials" / n for n in names]
             datasets["touch_and_go"] = {
                 "source": "touch-and-go.github.io (CC BY 4.0)",
                 "drive_folder_id": TAG_ROOT_FOLDER,
                 "label_txt_sha256": _sha256(labels),
-                "trials": {t.name: ("dev" if i % 4 == 0 else "test") for i, t in enumerate(trials)},
+                "trials": {
+                    t.name: "holdout"
+                    if args.split == "holdout"
+                    else ("dev" if i % 4 == 0 else "test")
+                    for i, t in enumerate(trials)
+                },
                 "max_trial_frames": args.max_trial_frames,
-                "sensor": "GelSight with printed markers (run with the gelsight_mini defaults)",
+                "sensor": "GelSight with printed markers (run with the gelsight_markers defaults)",
                 "file_sha256": {
                     f"{t.name}/{f}": _sha256(t / f)
                     for t in trials
@@ -667,7 +728,7 @@ def main() -> None:
                 },
             }
             for i, trial in enumerate(trials):
-                split = "dev" if i % 4 == 0 else "test"
+                split = "holdout" if args.split == "holdout" else ("dev" if i % 4 == 0 else "test")
                 if args.split not in ("all", split):
                     continue
                 mcap_file = work / "log.mcap"
@@ -682,7 +743,7 @@ def main() -> None:
                         trial.name,
                         split,
                         mcap_file,
-                        "gelsight_mini",
+                        "gelsight_markers",
                         work,
                         label_runs=_label_runs(labels, trial.name),
                     )
@@ -691,6 +752,7 @@ def main() -> None:
                 print(json.dumps(asdict(logs[-1])))  # noqa: T201
 
     env = environment()
+    env["run_note"] = args.run_note
     rows = summarize(logs)
     args.out.mkdir(parents=True, exist_ok=True)
     suffix = "" if args.split == "test" else f".{args.split}"

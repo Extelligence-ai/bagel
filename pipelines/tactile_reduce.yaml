@@ -1,4 +1,5 @@
 # Keep tactile contact and slip events (plus 0.2 s each side) and drop idle frames.
+# Beta: tactile detection and its defaults may change between releases.
 # "keep contact and slip events, drop idle frames"
 #
 # Needs the `tactile` extra (`uv sync --extra tactile`) or the ros2-jazzy-tactile image.

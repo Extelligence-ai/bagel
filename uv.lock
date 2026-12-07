@@ -402,7 +402,7 @@ wheels = [
 
 [[package]]
 name = "bagel-mcp"
-version = "2.5.10"
+version = "2.5.11"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },

@@ -192,7 +192,7 @@ class CalibrationStore:
                 if calibration.sensor_kind == "vision" and calibration.reference.ndim == 2:  # noqa: PLR2004 -- an image
                     import cv2  # the tactile extra; only vision sensors reach this
 
-                    reference = np.clip(calibration.reference, 0, 255).astype(np.uint8)
+                    reference = _viewable(calibration.reference)
                     cv2.imwrite(str(staging / "reference.png"), reference)
                     calibration.reference_frame_path = f"{final.name}/reference.png"
                 meta = {**calibration.row(), "settings": calibration.settings}
@@ -218,6 +218,15 @@ class CalibrationStore:
             final,
         )
         return calibration
+
+
+def _viewable(reference: np.ndarray) -> np.ndarray:
+    """Return the reference as 8-bit gray for people (a high-passed one stretched to 0-255)."""
+    if reference.min() >= 0 and reference.max() <= 255:  # noqa: PLR2004 -- 8-bit range
+        return reference.astype(np.uint8)
+    low, high = float(reference.min()), float(reference.max())
+    scaled = (reference - low) * (255.0 / max(high - low, 1e-6))
+    return np.clip(scaled, 0, 255).astype(np.uint8)
 
 
 _READ_ATTEMPTS = 5

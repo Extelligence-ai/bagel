@@ -6,10 +6,16 @@ from pydantic import ValidationError
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
 
 
-def test_defaults_cover_both_models_with_sensor_kind() -> None:
+def test_defaults_cover_every_model_with_sensor_kind() -> None:
     config = TactileConfig.load()
-    assert config.model_names == ["digit", "gelsight_mini", "papillarray", "xela_uskin"]
-    for name in ("digit", "gelsight_mini"):
+    assert config.model_names == [
+        "digit",
+        "gelsight_markers",
+        "gelsight_mini",
+        "papillarray",
+        "xela_uskin",
+    ]
+    for name in ("digit", "gelsight_markers", "gelsight_mini"):
         assert config.model(name).sensor_kind == "vision"
     for name in ("papillarray", "xela_uskin"):
         assert config.model(name).sensor_kind == "taxel"
@@ -70,3 +76,28 @@ def test_mapping_refuses_ambiguity() -> None:
         resolve_topics(
             ["/a", "/b"], [SensorMapping(topic_regex="/.", sensor_model="digit", sensor_id="same")]
         )
+
+
+def test_config_blocks_are_optional_and_validated() -> None:
+    config = TactileConfig.load()
+    modes = {
+        name: config.model(name).baseline.mode
+        for name in config.model_names
+        if config.model(name).sensor_kind == "vision"
+    }
+    assert modes == {
+        "digit": "static",
+        "gelsight_mini": "static",
+        "gelsight_markers": "time_local",
+    }
+    assert config.model("gelsight_markers").preprocess.highpass_sigma > 0
+    assert config.model("gelsight_mini").preprocess.highpass_sigma == 0
+    raw = TactileConfig.load()._models["digit"]
+    legacy = {k: v for k, v in raw.items() if k not in ("motion", "baseline")}
+    legacy["preprocess"] = {"blur_ksize": 5}
+    old = TactileConfig({"old": legacy})
+    assert old.model("old").baseline is None and old.model("old").preprocess.highpass_sigma == 0
+    with pytest.raises(ValidationError, match="motion block"):
+        TactileConfig({"bad": {**legacy, "baseline": {**raw["baseline"], "mode": "time_local"}}})
+    with pytest.raises(ValidationError, match="quiet_thresh"):
+        TactileConfig.load(model_overrides={"digit": {"motion": {"quiet_thresh": 0.5}}})
