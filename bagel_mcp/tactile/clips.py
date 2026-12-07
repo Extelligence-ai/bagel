@@ -54,6 +54,14 @@ class Clip:
     stop: int
 
 
+def _version() -> str | None:
+    """Bagel's version; None where it runs from source without dist metadata (images)."""
+    try:
+        return importlib.metadata.version("bagel-mcp")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def _window(center: int, length: int, total: int) -> tuple[int, int]:
     start = max(0, min(center - length // 3, total - length))
     return start, min(total, start + length)
@@ -237,7 +245,7 @@ def pick_clips(  # noqa: C901, PLR0913 -- pick, measure, write, in order
         }
     manifest = {
         "beta": True,
-        "bagel_version": importlib.metadata.version("bagel-mcp"),
+        "bagel_version": _version(),
         "pipeline": str(pipeline_file.resolve()),
         "log": str(pipeline["path"]),
         "sensors": sensor_info,

@@ -167,3 +167,17 @@ def test_pick_label_tune_then_the_task_uses_the_override(
             before = sensor["metrics"]["train"]["before"][part]["f1"]
             if after is not None:
                 assert after >= before
+
+
+def test_pick_works_without_dist_metadata(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Docker images run Bagel from source, with no installed distribution."""
+    import importlib.metadata
+
+    def missing(name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", missing)
+    _pick(pipeline, tmp_path / "lab")
+    assert json.loads((tmp_path / "lab" / "clips.json").read_text())["bagel_version"] is None
