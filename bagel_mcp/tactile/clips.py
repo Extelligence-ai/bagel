@@ -43,6 +43,7 @@ from bagel_mcp.tactile.tune import (
     MANIFEST,
     TuneError,
     calibration_fingerprint,
+    check_task_args,
     feature_settings,
     replay_blocker,
     tactile_task,
@@ -256,7 +257,22 @@ def _flow_for_clips(
     return out
 
 
-def pick_clips(  # noqa: PLR0913 -- pick, measure, write, in order
+def _analyze(task: ReduceTactile, store: DryRunCalibrationStore) -> tuple:
+    """Run the task's dry-run analysis; a stale stored calibration is a TuneError."""
+    try:
+        return task.analyze(store)
+    except ValueError as error:
+        if "recalibrate: true" not in str(error):
+            raise
+        # The stored calibration was made with other settings. Tuning keeps the stored
+        # one, so it has to be renewed by a real run first.
+        raise TuneError(
+            f"{error}. To pick clips: run the pipeline once with recalibrate: true (it "
+            "stores a new calibration), then set recalibrate: false and pick again"
+        ) from error
+
+
+def pick_clips(  # noqa: PLR0913, PLR0915 -- check, pick, measure, write, in order
     pipeline_file: pathlib.Path,
     out: pathlib.Path,
     *,
@@ -279,11 +295,12 @@ def pick_clips(  # noqa: PLR0913 -- pick, measure, write, in order
     """
     pipeline = yaml.safe_load(pipeline_file.read_text(encoding="utf-8"))
     args = tactile_task(pipeline, pipeline_file)["args"]
+    check_task_args(args)
     prepare_out(out, force=force)
     task = ReduceTactile(**args)
     task.setup(path=pipeline["path"], **(pipeline.get("source_args") or {}))
     store = DryRunCalibrationStore(calibration_store().root)
-    log, sensors, result = task.analyze(store)
+    log, sensors, result = _analyze(task, store)
     if sensor_ids:
         unknown = sorted(set(sensor_ids) - {s.sensor_id for s in sensors.values()})
         if unknown:

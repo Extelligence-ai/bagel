@@ -279,6 +279,12 @@ Guards against tuning on too little:
 - The clips remember the calibration they were measured against. If the stored
   calibration has changed since (`recalibrate: true` on another recording), `tune`
   refuses them: pick the clips again.
+- Tuning needs a stored calibration that later runs keep: `pick-clips` and `tune`
+  refuse a task with `recalibrate: true`, which builds a new reference on every run
+  (tuned thresholds would not carry over). To renew the calibration, run the
+  pipeline once with `recalibrate: true`, then set it back to `false` and pick the
+  clips again. If the stored calibration was made with other settings, `pick-clips`
+  says so and gives the same steps.
 
 It is deterministic: the same clips and labels give the same values. On synthetic
 per-frame numbers (the 12 clips of `test/tactile/test_tune.py`, whose pipeline sets

@@ -178,7 +178,7 @@ def main() -> None:
 
         try:
             result = pick_clips(args) if args.command == "pick-clips" else tune(args)
-        except TuneError as error:
+        except (TuneError, ValueError) as error:  # ValueError: config validation
             raise SystemExit(f"error: {error}") from error
         if args.command == "tune" and not args.json:
             from bagel_mcp.tactile.tune import summary

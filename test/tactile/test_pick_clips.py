@@ -335,3 +335,128 @@ def test_pick_works_without_dist_metadata(
     monkeypatch.setattr(importlib.metadata, "version", missing)
     _pick(pipeline, tmp_path / "lab")
     assert json.loads((tmp_path / "lab" / "clips.json").read_text())["bagel_version"] is None
+
+
+# ---- combinations: recalibrate x stored calibration x overrides x drift/time_local ----
+
+SMALL = {"holdout_every": 2, "min_clips": 2, "min_train": 1, "min_test": 1}
+
+
+def _set_args(pipeline: pathlib.Path, **changes: object) -> None:
+    data = yaml.safe_load(pipeline.read_text())
+    data["tasks"][0]["args"].update(changes)
+    pipeline.write_text(yaml.safe_dump(data))
+
+
+def _store_a_calibration() -> None:
+    """What a real run with recalibrate false and no stored calibration leaves behind."""
+    task = ReduceTactile(sensors=SENSORS)
+    task.setup(path=str(synthetic.FIXTURE))
+    task.analyze()
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_pick_refuses_recalibrate_true(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path, stored: bool
+) -> None:
+    if stored:
+        _store_a_calibration()
+    _set_args(pipeline, recalibrate=True)
+    with pytest.raises(tune.TuneError, match="then set recalibrate: false"):
+        clips.pick_clips(pipeline, tmp_path / "lab", count=4, seconds=0.5)
+    assert not (tmp_path / "lab").exists()  # refused before writing anything
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_tune_refuses_recalibrate_true_set_after_picking(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path, stored: bool
+) -> None:
+    if stored:
+        _store_a_calibration()
+    out = tmp_path / "lab"
+    clips.pick_clips(pipeline, out, count=12, seconds=0.5)
+    _ground_truth_labels(out)
+    tune.tune(pipeline, out, dry_run=True, **SMALL)  # fine with recalibrate false
+    _set_args(pipeline, recalibrate=True)
+    with pytest.raises(tune.TuneError, match="set recalibrate: false"):
+        tune.tune(pipeline, out, dry_run=True, **SMALL)
+
+
+def test_recalibrate_in_a_per_unit_override_is_refused_with_its_place(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    out = tmp_path / "lab"
+    clips.pick_clips(pipeline, out, count=12, seconds=0.5)
+    _ground_truth_labels(out)
+    _set_args(pipeline, overrides={"DIGIT-D20001": {"recalibrate": False}})
+    for run in (
+        lambda: clips.pick_clips(pipeline, tmp_path / "lab2", count=4, seconds=0.5),
+        lambda: tune.tune(pipeline, out, dry_run=True, **SMALL),
+    ):
+        with pytest.raises(tune.TuneError, match="recalibrate is a task argument"):
+            run()
+
+
+def test_stored_calibration_reused_by_pick_matches_in_tune(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    _store_a_calibration()
+    out = tmp_path / "lab"
+    report = clips.pick_clips(pipeline, out, count=12, seconds=0.5)
+    assert {s["calibration"] for s in report["sensors"].values()} == {"reused"}
+    _ground_truth_labels(out)
+    result = tune.tune(pipeline, out, dry_run=True, **SMALL)
+    assert {s["calibration"] for s in result["sensors"]} == {"matches the stored calibration"}
+
+
+def test_a_stale_stored_calibration_says_how_to_renew_it(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    _store_a_calibration()
+    # A setting the reference depends on changes: the stored one no longer fits.
+    _set_args(pipeline, overrides={"DIGIT-D20001": {"preprocess": {"blur_ksize": 3}}})
+    with pytest.raises(tune.TuneError, match="run the pipeline once with recalibrate: true"):
+        clips.pick_clips(pipeline, tmp_path / "lab", count=4, seconds=0.5)
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [{"drift": {"enabled": True}}, {"baseline": {"mode": "time_local"}}],
+    ids=["drift", "time_local"],
+)
+def test_a_per_unit_drift_or_time_local_override_is_picked_but_not_tuned(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path, unit: dict
+) -> None:
+    _set_args(pipeline, overrides={"DIGIT-D20001": unit})
+    out = tmp_path / "lab"
+    report = clips.pick_clips(pipeline, out, count=12, seconds=0.5)
+    manifest = json.loads((out / "clips.json").read_text())
+    assert manifest["sensors"]["DIGIT-D20001"]["tunable"] is False
+    assert manifest["sensors"]["GS-MINI-2412"]["tunable"] is True
+    assert report["sensors"]["DIGIT-D20001"]["not_tunable_because"]
+    _ground_truth_labels(out)
+    with pytest.raises(tune.TuneError, match=r"DIGIT-D20001: .*step 6"):
+        tune.tune(pipeline, out, dry_run=True, **SMALL)
+
+
+def test_drift_switched_on_after_picking_is_refused_by_tune(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    out = tmp_path / "lab"
+    clips.pick_clips(pipeline, out, count=12, seconds=0.5)
+    _ground_truth_labels(out)
+    _set_args(pipeline, overrides={"GS-MINI-2412": {"drift": {"enabled": True}}})
+    with pytest.raises(tune.TuneError, match="GS-MINI-2412: drift.enabled is true"):
+        tune.tune(pipeline, out, dry_run=True, **SMALL)
+
+
+def test_cli_prints_config_errors_without_a_traceback(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_args(pipeline, overrides={"DIGIT-D20001": {"contact": {"bogus": 1}}})
+    monkeypatch.setattr(
+        "sys.argv",
+        ["bagel_mcp.tactile", "pick-clips", str(pipeline), "--out", str(tmp_path / "lab")],
+    )
+    with pytest.raises(SystemExit, match=r"(?s)^error: .*contact\.bogus"):
+        cli.main()

@@ -105,6 +105,29 @@ def replay_blocker(config: ModelConfig) -> str | None:
     return None
 
 
+def check_task_args(args: dict) -> None:
+    """Refuse task arguments whose calibration tuned thresholds can't rely on.
+
+    With ``recalibrate: true`` every run builds a new reference from its own log, so
+    the clips (and thresholds tuned on them) describe a calibration no later run
+    uses. ``recalibrate`` is a task argument; inside a per-unit override it would
+    only fail config validation, so say where it belongs.
+    """
+    if args.get("recalibrate"):
+        raise TuneError(
+            "the tactile task has recalibrate: true, so every run builds its own "
+            "calibration and tuned thresholds would not carry over. Run the pipeline "
+            "once with recalibrate: true to store a fresh calibration, then set "
+            f"recalibrate: false (keep the stored one) and pick and tune; see {RUNBOOK}"
+        )
+    for sensor_id, unit in sorted((args.get("overrides") or {}).items()):
+        if isinstance(unit, dict) and "recalibrate" in unit:
+            raise TuneError(
+                f"overrides.{sensor_id}.recalibrate: recalibrate is a task argument, not a "
+                "per-unit override; remove it (tuning needs recalibrate: false)"
+            )
+
+
 def check_replayable(config: ModelConfig, sensor_id: str) -> None:
     """Refuse a unit whose per-frame numbers depend on the thresholds being tuned."""
     reason = replay_blocker(config)
@@ -844,6 +867,7 @@ def tune(  # noqa: C901, PLR0913
     pipeline = yaml.safe_load(text)
     task = tactile_task(pipeline, pipeline_file)
     args = task["args"]
+    check_task_args(args)
     config = TactileConfig.load(
         model_overrides=args.get("model_overrides"), overrides=args.get("overrides")
     )
