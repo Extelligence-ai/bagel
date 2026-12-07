@@ -7,6 +7,7 @@
         what it detects and keeps, and only write after the user confirms. Paraphrases that mean the
         same thing: "only keep the frames where the gel is touched", "strip idle tactile
         frames", "cut the tactile log down to the grasps", "keep touches and slips".
+        Beta: tell the user the tactile modality is in beta.
         <stepwise-instructions>
             <list listStyle="decimal">
                 <item>
@@ -69,6 +70,16 @@
                     out of the total. Point the user at the reduced log (opens in Foxglove,
                     Rerun or PlotJuggler) and the Parquet tables, which `query_messages` can
                     read.
+                </item>
+                <item>
+                    If detection is noisy or misses touches on their gel, offer the beta
+                    "tune on your own data" flow (about 10-15 minutes of labelling, camera
+                    sensors only): <code lang="bash">uv run python -m bagel_mcp.tactile pick-clips &lt;file&gt; --out &lt;folder&gt;</code>,
+                    the user labels the clips in `&lt;folder&gt;/index.html`, then
+                    <code lang="bash">uv run python -m bagel_mcp.tactile tune &lt;file&gt; &lt;folder&gt; --dry-run</code>
+                    and, once they agree, the same without `--dry-run`, which writes
+                    per-`sensor_id` overrides into the pipeline file. See
+                    doc/runbooks/tactile_sensors.md.
                 </item>
             </list>
         </stepwise-instructions>

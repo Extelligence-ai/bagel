@@ -21,6 +21,7 @@ _NEEDS = {
     "test_vision.py": ("cv2",),
     "test_preview.py": ("cv2",),
     "test_cli.py": ("cv2",),
+    "test_pick_clips.py": ("cv2",),
     "test_converters.py": ("cv2",),
     "test_time_local.py": ("cv2",),
 }

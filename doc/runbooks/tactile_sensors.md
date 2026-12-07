@@ -3,6 +3,8 @@
 Tactile support is beta: detection defaults (including the time-local baseline of
 `gelsight_markers`) may change between releases.
 
+> **Beta.** The tactile modality (camera and taxel sensors) is in beta.
+
 From a recording of your own sensor to a reduced log that keeps only touches and
 slips. Every command below runs from a checkout; the outputs shown are what they
 print on the committed **synthetic** fixture
@@ -200,4 +202,101 @@ unit (`overrides`, keyed by `sensor_id`) or per model (`model_overrides`):
 | Time-local: contact stays on after releases | Raise `baseline.touch_guard_ratio` toward `release_ratio`, or `release_ratio` itself; for marker gels in ambient light use `gelsight_markers`. |
 
 Then rerun the dry run and compare `frames_kept`, the event counts and
-`idle_fraction` with what you know about the recording.
+`idle_fraction` with what you know about the recording. To set the thresholds from
+labels on your own recording instead, see step 6.
+
+## 6. Tune on your own data (beta, optional)
+
+> **Beta.** The commands, the labelling page and this section are in beta, like the
+> whole tactile modality. Camera sensors only for now (taxel sensors have no frames
+> to look at; their thresholds stay provisional).
+
+The right thresholds depend on your gel, your lighting and the unit, so instead of
+guessing from step 5's table you can tune them from a few labels on your own
+recording. Budget about 10-15 minutes of labelling. Bagel ships no labels for this
+and never changes its bundled defaults (`defaults.yaml`): the result is a
+per-`sensor_id` override in your pipeline file.
+
+What gets tuned: `contact.on_thresh`, `contact.off_thresh` and `slip.slip_thresh`.
+Everything else (`k_sigma`, the calibration, optical flow, `m_on` / `m_off` /
+`m_slip`) stays as it is in your pipeline; fix the calibration (step 4) first.
+
+**1. Pick clips.** From the pipeline file of step 2 (same log, same mapping):
+
+```bash
+uv run python -m bagel_mcp.tactile pick-clips my_tactile.yaml --out tactile_labels/
+```
+
+This runs the dry run's detection (nothing is stored, calibrations included) and
+writes a self-contained folder: about 12 clips of 4 s (`--count`, `--seconds`,
+`--sensor-id` to pick one unit), chosen to mix presses, releases, candidate slips,
+the steepest rises in contact score (touches today's thresholds miss) and idle.
+Each clip is the grayscale frames the detector sees, plus per frame its contact
+score and the optical flow inside the contact region.
+
+**2. Label.** Open `tactile_labels/index.html` in a browser (no server; nothing
+leaves your machine). Step through each clip frame by frame and mark:
+
+| Key | Marks |
+| --- | --- |
+| `C` / `R` | contact starts / ends (release). A clip that opens mid-touch: just `R`. |
+| `S` / `E` | slip starts / ends: the object moves across the gel while touching it. |
+| `N` | no slip in this clip |
+| `I` | no contact at all in this clip (idle) |
+| `←` `→` (`Shift`: 10), `Space`, `U`, `[` `]` | step, play, undo, previous/next clip |
+
+The trace under the frame shows the contact score and the flow, with today's
+thresholds dashed and today's detections as strips along the top, so you can see
+where the current values go wrong. A clip is done when contact (or `I`) and slip
+(or `N`) are marked; a ✓ shows in the list. Labels survive a reload; **Save
+labels.csv** downloads the CSV: move it into `tactile_labels/`.
+
+**3. Tune, dry run first.**
+
+```bash
+uv run python -m bagel_mcp.tactile tune my_tactile.yaml tactile_labels/ --dry-run
+```
+
+Every third labelled clip of each sensor (by id) is held out (`--holdout-every`).
+The values are chosen on the rest and scored on the held-out clips, before and
+after: contact precision and recall per frame, slip per labelled slip (a detected
+slip counts within `--tolerance` frames, default 3). It is deterministic: the same
+clips and labels give the same values. On the synthetic fixture, with labels
+generated from its ground truth (`--count 6 --seconds 1.5 --holdout-every 2`):
+
+```text
+Tactile tune (BETA): per-sensor overrides from your labels
+DIGIT-D20001 (digit): train c01, c03; held out c02
+  no change (the current values score best)
+  slip not tuned: no labelled slip in the training clips
+  held-out contact: before P 0.97 R 1.00, after P 0.97 R 1.00
+  held-out slip: before P 1.00 R 1.00, after P 1.00 R 1.00
+GS-MINI-2412 (gelsight_mini): train c04, c06; held out c05
+  contact.on_thresh: 0.01 -> 0.1243
+  contact.off_thresh: 0.005 -> 0.09323
+  held-out contact: before P 1.00 R 0.90, after P 1.00 R 0.90
+  held-out slip: before P 1.00 R 1.00, after P 1.00 R 1.00
+Dry run: my_tactile.yaml not written.
+```
+
+Read the held-out lines before accepting: a handful of clips is a small sample,
+and a value that only improves the training clips is not worth writing. Label more
+clips (pick again with a larger `--count`) when the held-out numbers are thin.
+`--json` prints the full report.
+
+**4. Write it.** The same command without `--dry-run` writes only the values that
+changed, under `overrides:` keyed by `sensor_id`, and keeps the previous file as
+`my_tactile.yaml.bak` (comments in the YAML are not kept; copy them back from the
+backup if you need them):
+
+```yaml
+      overrides:
+        GS-MINI-2412:
+          contact:
+            on_thresh: 0.1243
+            off_thresh: 0.09323
+```
+
+Then rerun the dry run of step 3 and compare. If you change `k_sigma`, the
+calibration settings or the flow settings afterwards, `tune` refuses the old clips:
+pick them again.

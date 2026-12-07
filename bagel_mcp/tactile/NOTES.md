@@ -1,6 +1,7 @@
 # Tactile detector notes (beta)
 
-Tactile support is **beta**: the detector, its defaults and the time-local baseline
+Tactile support is **beta** (camera and taxel sensors, the tasks, the dry run, and
+tuning on your own data): the detector, its defaults and the time-local baseline
 may change between releases, and the benchmark below shows where it still falls short.
 
 Vision-based tactile sensors (GelSight Mini, DIGIT), and taxel sensors (XELA uSkin,
@@ -185,6 +186,8 @@ timestamp (`VisionDetector.update(gray, timestamp_ns)`).
 
 ## Taxel sensors (XELA uSkin, Contactile PapillArray)
 
+Beta, like the rest of the modality; every taxel threshold is provisional.
+
 Task: `bagel_mcp.pipeline.tasks.reduce.tactile_taxels` (no OpenCV, no extra). Dry
 run: `preview_pipeline(path, tactile={sensors: [...]})` with taxel models, the same
 call and report as the camera dry run (`bagel_mcp/tactile/dryrun.py`); it writes
@@ -290,12 +293,42 @@ only. No public XELA or Contactile recording has been run through them yet.
 - **Touched during calibration.** Same as the camera path: a held press during the
   whole search window becomes the baseline.
 
+## Tuning on your own data (beta)
+
+`python -m bagel_mcp.tactile pick-clips` / `tune` (`clips.py`, `tune.py`, the page in
+`label_page/`; walkthrough in `doc/runbooks/tactile_sensors.md`, step 6). Design
+decisions:
+
+- **Per unit, from the user's labels, never shipped labels.** Thresholds depend on the
+  gel, the lighting and the unit. The output is an `overrides` entry keyed by
+  `sensor_id` in the user's pipeline file; `defaults.yaml` is never written. Labels
+  made on Bagel's own dev clips (including agent-proposed ones) are not a basis for
+  changing the defaults.
+- **Only the thresholds that act after the per-frame numbers**: `on_thresh`,
+  `off_thresh`, `slip_thresh`. The picker stores each clip frame's `contact_score` and
+  the flow inside the contact mask (measured on every frame, not only in contact), so
+  tuning replays `Hysteresis` and the slip `RunFilter` on scalars for a grid of
+  candidates, with no OpenCV and no second read of the log. A fingerprint of every
+  other setting is stored with the clips; changing one (e.g. `k_sigma`) makes `tune`
+  refuse the clips.
+- **Replay is per clip, from a fresh state machine.** The first `m_on` frames of each
+  clip are left out of the contact score; a clip that opens mid-touch reads as no
+  contact until then. Drift updates (`drift.enabled`) are not replayed.
+- **Search.** `on_thresh` candidates are midpoints between observed scores (at most
+  64), `off_thresh` is 25/50/75/100 % of it; `slip_thresh` is searched after contact,
+  with the tuned contact. Objective: contact F1 per frame, slip F1 per labelled slip
+  (a detected run within `--tolerance` frames counts). Ties go to the value nearest
+  the current one, so the result is deterministic and moves only as far as the labels
+  ask. Every third clip (by id) is held out and scored before and after.
+- **Camera only.** Taxel sensors have no frames to label by eye; their tuning needs a
+  different labelling aid.
+
 ## Planned
 
 - Taxel benchmark on public data (see the taxel PR for the datasets found) and
   tuning of the provisional taxel defaults.
 - `slip_thresh` tuned per unit against slip labels users make on their own
-  recordings (a separate feature; see below).
+  recordings: see "Tuning on your own data". The shipped default is unchanged.
 
 ## Benchmark findings
 

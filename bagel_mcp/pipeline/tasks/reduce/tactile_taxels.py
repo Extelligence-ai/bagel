@@ -1,4 +1,4 @@
-"""Keep contact and slip events of taxel tactile sensors, drop idle frames.
+"""Keep contact and slip events of taxel tactile sensors, drop idle frames (beta).
 
 For XELA uSkin (``xela_server`` / ``xela_server_ros2`` ``SensStream``) and Contactile
 PapillArray (``papillarray_ros_v2`` ``SensorState``) streams in MCAP, ROS 1 ``.bag`` or
@@ -38,6 +38,8 @@ from bagel_mcp.tactile.taxel_analyze import (
 
 class ReduceTactileTaxels(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
     """Keep taxel tactile contact and slip events (plus padding), drop idle frames.
+
+    Beta: the tactile modality is in beta, and the taxel thresholds are provisional.
 
     Natural-language triggers: "keep contact and slip events from the XELA skin",
     "drop idle PapillArray frames", "only keep the grasps in the taxel data".

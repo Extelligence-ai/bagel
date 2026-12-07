@@ -39,6 +39,9 @@ from bagel_mcp.tactile.logs import McapLog, TactileLog, open_log
 class ReduceTactile(base.ArtifactMixin, messages.TopicMessageMixin, base.Task):
     """Keep tactile contact and slip events (plus padding) and drop idle tactile frames.
 
+    Beta: the tactile modality is in beta; thresholds can be tuned per unit from your
+    own labels (``python -m bagel_mcp.tactile pick-clips`` / ``tune``).
+
     Natural-language triggers: "keep contact and slip events, drop idle frames",
     "only keep the frames where the gel is touched", "strip idle tactile frames".
     """

@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tactile labelling (beta)</title>
+<!--
+  Bagel tactile labelling page (BETA). Copied into the folder written by
+  `python -m bagel_mcp.tactile pick-clips`; open that folder's index.html directly in a
+  browser (no server). Label contact and slip on your own clips, save the CSV, then run
+  `python -m bagel_mcp.tactile tune`. Nothing leaves your machine.
+-->
+<style>
+  :root { --bg:#f6f5f2; --fg:#1d1d1b; --muted:#6b6a66; --line:#d9d7d0; --card:#fff;
+          --accent:#2f6fbf; --flow:#b5651d; --contact:#2f6fbf; --slip:#d9534f; --ok:#3c8d5a; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161615; --fg:#ecebe7; --muted:#9a9993; --line:#33322f; --card:#201f1d;
+            --accent:#6ea3e6; --flow:#e0a060; --contact:#6ea3e6; --slip:#ef7671; --ok:#6cbf8a; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:16px; display:grid;
+         grid-template-columns: 230px 1fr; gap:16px; }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; } }
+  aside { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px;
+          max-height:calc(100vh - 32px); overflow:auto; }
+  aside button { display:flex; width:100%; justify-content:space-between; gap:6px; text-align:left;
+                 background:none; border:0; color:inherit; padding:5px 6px; border-radius:5px;
+                 cursor:pointer; font:inherit; }
+  aside button.active { background:color-mix(in srgb, var(--accent) 18%, transparent); }
+  .tag { font-size:12px; color:var(--muted); }
+  .tag.done { color:var(--ok); }
+  .beta { display:inline-block; font-size:11px; font-weight:600; letter-spacing:.04em;
+          border:1px solid var(--slip); color:var(--slip); border-radius:4px; padding:0 5px;
+          vertical-align:middle; margin-left:6px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; }
+  h1 { font-size:16px; margin:0 0 4px; }
+  .meta { color:var(--muted); font-size:13px; margin-bottom:8px; overflow-wrap:anywhere; }
+  .viewer { display:flex; justify-content:center; background:#000; border-radius:6px; }
+  .viewer img { width:min(100%, 640px); max-height:52vh; object-fit:contain; image-rendering:pixelated; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0; }
+  .frame { font:600 15px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  canvas { width:100%; height:140px; display:block; border:1px solid var(--line); border-radius:6px;
+           cursor:crosshair; }
+  .legend span { margin-right:12px; font-size:12px; color:var(--muted); }
+  .legend i { display:inline-block; width:12px; height:3px; vertical-align:middle; margin-right:4px; }
+  button.b { font:inherit; padding:5px 10px; border:1px solid var(--line); border-radius:6px;
+             background:var(--bg); color:inherit; cursor:pointer; }
+  input[type=text] { font:inherit; padding:4px 8px; border:1px solid var(--line); border-radius:6px;
+                     background:var(--bg); color:inherit; width:12em; }
+  kbd { font:12px ui-monospace, monospace; border:1px solid var(--line); border-bottom-width:2px;
+        border-radius:4px; padding:0 4px; }
+  .keys { color:var(--muted); font-size:13px; }
+  .status { min-height:1.4em; font-size:13px; }
+  .segs span { display:inline-block; margin-right:8px; font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <aside id="list" aria-label="Clips"></aside>
+  <section>
+    <h1><span id="title">Tactile labelling</span><span class="beta">BETA</span></h1>
+    <div class="meta" id="meta"></div>
+    <div class="viewer"><img id="img" alt="tactile frame (grayscale, as the detector sees it)"></div>
+    <div class="row">
+      <span class="frame" id="frame"></span>
+      <span class="segs" id="segs"></span>
+    </div>
+    <canvas id="trace" aria-label="contact score and flow per frame"></canvas>
+    <div class="row legend">
+      <span><i style="background:var(--contact)"></i>contact score</span>
+      <span><i style="background:var(--flow)"></i>flow in contact (px/frame)</span>
+      <span>dashed: current thresholds · top strips: current detector (contact, slip)</span>
+    </div>
+    <div class="row status" id="status" role="status"></div>
+    <div class="row">
+      <label>Labeller <input type="text" id="who" placeholder="your name"></label>
+      <button class="b" id="load">Load CSV…</button>
+      <input type="file" id="file" accept=".csv,text/csv" hidden>
+      <button class="b" id="save">Save labels.csv</button>
+    </div>
+    <p class="keys">
+      <kbd>←</kbd>/<kbd>→</kbd> step a frame (<kbd>Shift</kbd>: 10) · <kbd>Space</kbd> play/pause ·
+      <kbd>C</kbd> contact starts · <kbd>R</kbd> contact ends (release) ·
+      <kbd>S</kbd> slip starts · <kbd>E</kbd> slip ends ·
+      <kbd>N</kbd> no slip in this clip · <kbd>I</kbd> no contact in this clip (idle) ·
+      <kbd>U</kbd> undo · <kbd>]</kbd>/<kbd>[</kbd> next/previous clip · click the trace to jump.
+    </p>
+    <p class="keys">
+      Contact = anything touching the gel. Slip = the object moves across the gel while in
+      contact, not pressing or lifting in place. A clip that starts mid-touch: press
+      <kbd>R</kbd> where it ends (the start is frame 0). One still open at the end of the clip
+      is saved up to its last frame. A clip is done when contact is marked (or <kbd>I</kbd>) and
+      slip is marked (or <kbd>N</kbd>). Save the CSV as <code>labels.csv</code> in this folder.
+    </p>
+  </section>
+</main>
+<script src="clips.js"></script>
+<script>
+(() => {
+  const data = window.TACTILE_CLIPS || {clips: [], sensors: {}};
+  const clips = data.clips;
+  const KEY = "bagel-tactile-labels-v1:" + (data.pipeline || "") + ":" + clips.map((c) => c.id + c.first_frame_index).join(",");
+  const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
+  const store = load();
+  const labels = store.labels || {};
+  const $ = (id) => document.getElementById(id);
+  const img = $("img"), trace = $("trace"), who = $("who");
+  who.value = store.who || "";
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify({labels, who: who.value})); } catch {} };
+  let ci = 0, fi = 0, timer = null;
+
+  const clip = () => clips[ci];
+  const fresh = () => ({contact: [], slip: [], openC: null, openS: null, noContact: false, noSlip: false, history: []});
+  const lab = () => (labels[clip().id] ||= fresh());
+  const status = (msg) => { $("status").textContent = msg; };
+  const contactDone = (l) => l && (l.contact.length > 0 || l.noContact);
+  const slipDone = (l) => l && (l.slip.length > 0 || l.noSlip || l.noContact);
+
+  function tagOf(id) {
+    const l = labels[id];
+    if (!l) return ["", ""];
+    const parts = [];
+    if (l.noContact) parts.push("idle");
+    else if (l.contact.length || l.openC !== null) parts.push(`${l.contact.length}c${l.openC !== null ? "+" : ""}`);
+    if (l.noSlip && !l.noContact) parts.push("no slip");
+    else if (l.slip.length || l.openS !== null) parts.push(`${l.slip.length}s${l.openS !== null ? "+" : ""}`);
+    const done = contactDone(l) && slipDone(l);
+    return [parts.join(" · ") + (done ? " ✓" : ""), done ? "done" : ""];
+  }
+  function renderList() {
+    $("list").innerHTML = "";
+    clips.forEach((c, i) => {
+      const b = document.createElement("button");
+      const [t, cls] = tagOf(c.id);
+      const name = document.createElement("span");
+      name.textContent = `${c.id} `;
+      const kind = document.createElement("span"); kind.className = "tag"; kind.textContent = c.picked_as;
+      name.appendChild(kind);
+      const tag = document.createElement("span"); tag.className = "tag " + cls; tag.textContent = t;
+      b.append(name, tag);
+      if (i === ci) b.className = "active";
+      b.onclick = () => { ci = i; fi = 0; render(); };
+      $("list").appendChild(b);
+    });
+  }
+  function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+  function drawTrace() {
+    const c = clip(), ctx = trace.getContext("2d"), dpr = devicePixelRatio || 1;
+    const w = trace.width = trace.clientWidth * dpr, h = trace.height = 140 * dpr;
+    ctx.clearRect(0, 0, w, h);
+    const n = c.n_frames, x = (i) => (i + 0.5) * w / n, col = w / n;
+    const strip = 6 * dpr, top = 2 * strip + 4 * dpr;
+    const now = data.sensors[c.sensor_id]?.thresholds_now || {};
+    const l = labels[c.id];
+    // label bands: contact over the whole height, slip over the lower half
+    ctx.fillStyle = css("--contact") + "2a";
+    (l?.contact || []).forEach(([a, b]) => ctx.fillRect(x(a) - col / 2, top, (b - a + 1) * col, h - top));
+    if (l && l.openC !== null) ctx.fillRect(x(l.openC) - col / 2, top, Math.max(1, (fi - l.openC + 1) * col), h - top);
+    ctx.fillStyle = css("--slip") + "55";
+    const mid = top + (h - top) / 2;
+    (l?.slip || []).forEach(([a, b]) => ctx.fillRect(x(a) - col / 2, mid, (b - a + 1) * col, h - mid));
+    if (l && l.openS !== null) ctx.fillRect(x(l.openS) - col / 2, mid, Math.max(1, (fi - l.openS + 1) * col), h - mid);
+    // current detector strips
+    (c.contact_state_now || []).forEach((v, i) => { if (v) { ctx.fillStyle = css("--contact"); ctx.fillRect(x(i) - col / 2, 0, col, strip - 1); } });
+    (c.slip_flag_now || []).forEach((v, i) => { if (v) { ctx.fillStyle = css("--slip"); ctx.fillRect(x(i) - col / 2, strip, col, strip - 1); } });
+    const series = (values, color, thresh) => {
+      const vals = values.map((v) => v ?? 0);
+      const max = Math.max(...vals, thresh || 0, 1e-9);
+      const y = (v) => h - 4 * dpr - (h - top - 8 * dpr) * v / max;
+      ctx.strokeStyle = color; ctx.lineWidth = 1.5 * dpr; ctx.setLineDash([]);
+      ctx.beginPath();
+      values.forEach((v, i) => { if (v === null) return; const yy = y(v); (i && values[i - 1] !== null) ? ctx.lineTo(x(i), yy) : ctx.moveTo(x(i), yy); });
+      ctx.stroke();
+      if (thresh !== undefined) {
+        ctx.setLineDash([4 * dpr, 4 * dpr]); ctx.lineWidth = 1 * dpr;
+        ctx.beginPath(); ctx.moveTo(0, y(thresh)); ctx.lineTo(w, y(thresh)); ctx.stroke(); ctx.setLineDash([]);
+      }
+    };
+    series(c.contact_score, css("--contact"), now.on_thresh);
+    series(c.flow, css("--flow"), now.slip_thresh);
+    ctx.strokeStyle = css("--fg"); ctx.lineWidth = 1 * dpr;
+    ctx.beginPath(); ctx.moveTo(x(fi), 0); ctx.lineTo(x(fi), h); ctx.stroke();
+  }
+  function segText(l) {
+    if (!l) return [];
+    const out = [];
+    if (l.noContact) out.push("no contact");
+    l.contact.forEach(([a, b]) => out.push(`contact ${a}–${b}`));
+    if (l.openC !== null) out.push(`contact ${l.openC}–…`);
+    if (l.noSlip) out.push("no slip");
+    l.slip.forEach(([a, b]) => out.push(`slip ${a}–${b}`));
+    if (l.openS !== null) out.push(`slip ${l.openS}–…`);
+    return out;
+  }
+  function render() {
+    const c = clip(), l = labels[c.id];
+    fi = Math.max(0, Math.min(c.n_frames - 1, fi));
+    img.src = `clips/${c.id}/${String(fi).padStart(4, "0")}.jpg`;
+    $("title").textContent = `${c.id} · ${c.sensor_id}`;
+    $("meta").textContent = `${c.topic}, frames ${c.first_frame_index}–${c.first_frame_index + c.n_frames - 1} of the topic, ${c.fps} fps, picked as ${c.picked_as}`;
+    const flow = c.flow[fi];
+    $("frame").textContent = `frame ${fi} / ${c.n_frames - 1}  (topic frame ${c.first_frame_index + fi})  score ${c.contact_score[fi].toFixed(4)}  flow ${flow === null ? "–" : flow.toFixed(3)}`;
+    $("segs").replaceChildren(...segText(l).map((t) => Object.assign(document.createElement("span"), {textContent: t})));
+    drawTrace(); renderList();
+  }
+  function step(d) { fi += d; render(); }
+  function play() {
+    if (timer) { clearInterval(timer); timer = null; return; }
+    timer = setInterval(() => { if (fi >= clip().n_frames - 1) { play(); return; } step(1); }, 1000 / clip().fps);
+  }
+  const sortSegs = (s) => s.sort((a, b) => a[0] - b[0]);
+  function startMark(kind) {
+    const x = lab(), open = kind === "contact" ? "openC" : "openS";
+    if (kind === "contact") x.noContact = false; else { x.noSlip = false; x.noContact = false; }
+    x[open] = fi; x.history.push(open); status(`${kind} starts at ${fi}`);
+  }
+  function endMark(kind) {
+    const x = lab(), open = kind === "contact" ? "openC" : "openS";
+    const start = x[open] === null ? 0 : x[open];
+    if (fi < start) { status("the end must be at or after the start"); return false; }
+    x[kind].push([start, fi]); sortSegs(x[kind]); x[open] = null; x.history.push(kind);
+    if (kind === "contact") x.noContact = false; else x.noSlip = false;
+    status(`${kind} ${start}–${fi}` + (start === 0 && x.history.at(-2) !== open ? " (from the clip start)" : ""));
+    return true;
+  }
+  function undo() {
+    const x = lab(), last = x.history.pop();
+    if (!last) { status("nothing to undo"); return; }
+    if (last === "openC" || last === "openS") x[last] = null;
+    else if (last === "noContact" || last === "noSlip") x[last] = false;
+    else x[last].pop();
+    status(`undid ${last}`);
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.target === who || e.metaKey || e.ctrlKey || e.altKey) return;
+    switch (e.key) {
+      case "ArrowRight": step(e.shiftKey ? 10 : 1); return e.preventDefault();
+      case "ArrowLeft": step(e.shiftKey ? -10 : -1); return e.preventDefault();
+      case " ": play(); break;
+      case "c": case "C": startMark("contact"); break;
+      case "r": case "R": if (!endMark("contact")) return; break;
+      case "s": case "S": startMark("slip"); break;
+      case "e": case "E": if (!endMark("slip")) return; break;
+      case "n": case "N": { const x = lab(); x.noSlip = true; x.slip = []; x.openS = null; x.history.push("noSlip"); status("no slip in this clip"); break; }
+      case "i": case "I": { const x = lab(); x.noContact = true; x.contact = []; x.slip = []; x.openC = x.openS = null; x.history.push("noContact"); status("no contact in this clip"); break; }
+      case "u": case "U": undo(); break;
+      case "]": ci = Math.min(clips.length - 1, ci + 1); fi = 0; break;
+      case "[": ci = Math.max(0, ci - 1); fi = 0; break;
+      default: return;
+    }
+    e.preventDefault(); save(); render();
+  });
+  trace.addEventListener("click", (e) => {
+    const r = trace.getBoundingClientRect();
+    fi = Math.floor((e.clientX - r.left) / r.width * clip().n_frames); render();
+  });
+  who.addEventListener("input", save);
+
+  const COLUMNS = ["clip_id","sensor_id","label","start_frame","end_frame","start_frame_index","end_frame_index","labeller","provenance"];
+  function rowsFor(c, l) {
+    const last = c.n_frames - 1, out = [];
+    const seg = (kind, a, b) => [c.id, c.sensor_id, kind, a, b, c.first_frame_index + a, c.first_frame_index + b];
+    const contact = [...l.contact, ...(l.openC !== null ? [[l.openC, last]] : [])];
+    const slip = [...l.slip, ...(l.openS !== null ? [[l.openS, last]] : [])];
+    if (l.noContact) out.push([c.id, c.sensor_id, "no_contact", "", "", "", ""]);
+    contact.forEach(([a, b]) => out.push(seg("contact", a, b)));
+    if (l.noSlip && !l.noContact) out.push([c.id, c.sensor_id, "no_slip", "", "", "", ""]);
+    slip.forEach(([a, b]) => out.push(seg("slip", a, b)));
+    return out;
+  }
+  $("save").onclick = () => {
+    const rows = [COLUMNS];
+    clips.forEach((c) => { const l = labels[c.id]; if (l) rowsFor(c, l).forEach((r) => rows.push([...r, who.value || "", "human"])); });
+    const csv = rows.map((r) => r.map((v) => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : v).join(",")).join("\n") + "\n";
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], {type: "text/csv"}));
+    a.download = "labels.csv"; a.click(); URL.revokeObjectURL(a.href);
+    const todo = clips.filter((c) => !(contactDone(labels[c.id]) && slipDone(labels[c.id]))).map((c) => c.id);
+    status(`saved ${rows.length - 1} rows` + (todo.length ? `; not fully labelled: ${todo.join(", ")}` : "; every clip labelled"));
+  };
+  $("load").onclick = () => $("file").click();
+  $("file").onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    const lines = (await f.text()).trim().split(/\r?\n/);
+    const head = lines.shift().split(",");
+    const col = (r, k) => r[head.indexOf(k)];
+    const loaded = {};
+    lines.forEach((line) => {
+      const r = line.match(/("([^"]|"")*"|[^,]*)(,|$)/g).map((s) => s.replace(/,$/, "").replace(/^"|"$/g, "").replace(/""/g, '"'));
+      const id = col(r, "clip_id"), kind = col(r, "label");
+      if (!clips.some((c) => c.id === id)) return;
+      const x = loaded[id] ||= fresh();
+      if (kind === "no_contact") x.noContact = true;
+      else if (kind === "no_slip") x.noSlip = true;
+      else if (kind === "contact" || kind === "slip") x[kind].push([+col(r, "start_frame"), +col(r, "end_frame")]);
+    });
+    Object.assign(labels, loaded); save(); render();
+    status(`loaded labels for ${Object.keys(loaded).length} clips from ${f.name}`);
+    e.target.value = "";
+  };
+  addEventListener("resize", drawTrace);
+  if (!clips.length) { $("title").textContent = "No clips: run python -m bagel_mcp.tactile pick-clips first"; return; }
+  render();
+})();
+</script>
+</body>
+</html>
