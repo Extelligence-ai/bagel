@@ -1,9 +1,7 @@
 # Bring your own tactile sensor (GelSight Mini, DIGIT) *(beta)*
 
-Tactile support is beta: detection defaults (including the time-local baseline of
-`gelsight_markers`) may change between releases.
-
-> **Beta.** The tactile modality (camera and taxel sensors) is in beta.
+Tactile support is beta (camera and taxel sensors): detection defaults (including
+the time-local baseline of `gelsight_markers`) may change between releases.
 
 From a recording of your own sensor to a reduced log that keeps only touches and
 slips. Every command below runs from a checkout; the outputs shown are what they
@@ -312,9 +310,15 @@ Then rerun the dry run of step 3 and compare. If you change `k_sigma`, the
 calibration settings or the flow settings afterwards, `tune` refuses the old clips:
 pick them again.
 
-`tune` (and `pick-clips`) refuse a unit with `drift: {enabled: true}`: the drift
-update depends on `off_thresh`, so stored scores would not match what the tuned
-values produce. Disable drift for the unit while tuning.
+**Time-local baseline and drift.** `tune` refuses a unit with `baseline: {mode:
+time_local}` (the default for `gelsight_markers`) or `drift: {enabled: true}`. In
+both, the reference changes during the run depending on the contact state and
+`off_thresh`, so stored scores would not match what the tuned values produce.
+`pick-clips` still picks and measures their clips: it follows the detector through
+the whole log, so the trace and the labelling page are right. In the manifest such a
+unit is marked `"tunable": false`, with the reason. To tune one, set `baseline:
+{mode: static}` and drift off for that unit (per-unit `overrides`), then pick the
+clips again and tune. Otherwise adjust its thresholds by hand (step 5).
 
 `pick-clips --force` only replaces a folder that `pick-clips` made (its `clips.json`
 says so) and that holds nothing else but label CSVs. Those are moved aside as

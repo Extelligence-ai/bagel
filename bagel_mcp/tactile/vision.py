@@ -59,6 +59,12 @@ class FrameMeasure:
     motion_score: float | None = None
 
 
+def _score(mask: np.ndarray) -> float:
+    """Contact score: active pixels over all pixels."""
+    height, width = mask.shape
+    return int(mask.sum()) / float(width * height)
+
+
 class VisionDetector:
     """Stateful detector for one unit; feed frames in time order."""
 
@@ -78,6 +84,7 @@ class VisionDetector:
         )
         self._slip = RunFilter(config.slip.m_slip)
         self._previous: np.ndarray | None = None
+        self.last_mask: np.ndarray | None = None
         self.drift_updates = 0
         self.rereferences = 0
         self.restores = 0
@@ -104,12 +111,20 @@ class VisionDetector:
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel)
         return mask
 
-    def _flow(self, gray: np.ndarray, mask: np.ndarray) -> tuple[float, float, float] | None:
-        if self._previous is None or not mask.any():
+    def _flow(
+        self, gray: np.ndarray, mask: np.ndarray, previous: np.ndarray | None = None
+    ) -> tuple[float, float, float] | None:
+        """Return the mean flow (magnitude, x, y) inside ``mask``, or None.
+
+        From ``previous`` (default: the last frame fed) to ``gray``; None without a
+        previous frame or with an empty mask.
+        """
+        previous = self._previous if previous is None else previous
+        if previous is None or not mask.any():
             return None
         fb = self.config.slip.farneback
         flow = cv2.calcOpticalFlowFarneback(
-            self._previous,
+            previous,
             gray,
             None,
             fb.pyr_scale,
@@ -124,32 +139,19 @@ class VisionDetector:
         magnitude = np.linalg.norm(vectors, axis=1)
         return float(magnitude.mean()), float(vectors[:, 0].mean()), float(vectors[:, 1].mean())
 
-    def update(self, gray: np.ndarray, timestamp_ns: int | None = None) -> FrameMeasure:  # noqa: C901
+    def update(self, gray: np.ndarray, timestamp_ns: int | None = None) -> FrameMeasure:
         """Measure one grayscale uint8 frame (``timestamp_ns`` needed for time_local)."""
         self._check_shape(gray)
         frame = preprocess(gray, self.config)
         mask = self.contact_mask(frame)
-        area = int(mask.sum())
-        height, width = gray.shape
-        score = area / float(width * height)
         motion = None
         if self._time_local:
-            if timestamp_ns is None:
-                raise ValueError("baseline mode time_local needs each frame's timestamp_ns")
-            motion = self._local.motion(frame, int(timestamp_ns), self._kernel)
-            if not self._hysteresis.state and score > self.config.contact.on_thresh:
-                restored = self._restore_prior(frame)
-                if restored is not None:
-                    mask = restored
-                    area = int(mask.sum())
-                    score = area / float(width * height)
-            gated = self._local.gate(score, motion, int(timestamp_ns), self._hysteresis.state)
-            state = self._hysteresis.update(gated)
-            if state:
-                self._prior_reference = None  # a real contact: keep the current reference
-            self._local.after(score, state, mask)
+            state, mask, motion = self._contact_time_local(frame, mask, timestamp_ns)
         else:
-            state = self._hysteresis.update(score)
+            state = self._hysteresis.update(_score(mask))
+        self.last_mask = mask  # the mask this frame was scored with (after any restore)
+        area = int(mask.sum())
+        score = _score(mask)
 
         centroid_x = centroid_y = None
         if area:
@@ -166,21 +168,9 @@ class VisionDetector:
             slip = self._slip.update(
                 flow_mag is not None and flow_mag > self.config.slip.slip_thresh
             )
-        elif self._time_local:
-            self._slip.update(False)
-            self._idle_time_local(frame, mask)
         else:
             self._slip.update(False)
-            drift = self.config.drift
-            if drift.enabled and score < self.config.contact.off_thresh:
-                self._reference = ema_update(self._reference, frame, drift.alpha)
-                self.drift_updates += 1
-                logging.info(
-                    "Tactile drift update #%d for %s (alpha %.4f)",
-                    self.drift_updates,
-                    self.calibration.sensor_id,
-                    drift.alpha,
-                )
+            self._idle(frame, mask, score)
 
         self._previous = gray
         return FrameMeasure(
@@ -195,6 +185,47 @@ class VisionDetector:
             slip_flag=slip,
             motion_score=motion,
         )
+
+    def _contact_time_local(
+        self, frame: np.ndarray, mask: np.ndarray, timestamp_ns: int | None
+    ) -> tuple[bool, np.ndarray, float]:
+        """Contact state under ``baseline.mode: time_local``: (state, mask, motion score).
+
+        Motion cue first; a frame that would start a contact may undo the latest
+        re-reference (:meth:`_restore_prior`), and is then scored against the restored
+        reference. The hysteresis sees the gated score (:meth:`_LocalBaseline.gate`).
+        """
+        if timestamp_ns is None:
+            raise ValueError("baseline mode time_local needs each frame's timestamp_ns")
+        now = int(timestamp_ns)
+        motion = self._local.motion(frame, now, self._kernel)
+        if not self._hysteresis.state and _score(mask) > self.config.contact.on_thresh:
+            restored = self._restore_prior(frame)
+            if restored is not None:
+                mask = restored
+        score = _score(mask)
+        gated = self._local.gate(score, motion, now, self._hysteresis.state)
+        state = self._hysteresis.update(gated)
+        if state:
+            self._prior_reference = None  # a real contact: keep the current reference
+        self._local.after(score, state, mask)
+        return state, mask, motion
+
+    def _idle(self, frame: np.ndarray, mask: np.ndarray, score: float) -> None:
+        """Out of contact: the time-local re-reference / drift, or the static drift EMA."""
+        if self._time_local:
+            self._idle_time_local(frame, mask)
+            return
+        drift = self.config.drift
+        if drift.enabled and score < self.config.contact.off_thresh:
+            self._reference = ema_update(self._reference, frame, drift.alpha)
+            self.drift_updates += 1
+            logging.info(
+                "Tactile drift update #%d for %s (alpha %.4f)",
+                self.drift_updates,
+                self.calibration.sensor_id,
+                drift.alpha,
+            )
 
     def _restore_prior(self, frame: np.ndarray) -> np.ndarray | None:
         """Undo the latest re-reference if this frame matches the reference it replaced.

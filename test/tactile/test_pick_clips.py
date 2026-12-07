@@ -95,14 +95,37 @@ def test_pick_refuses_a_non_empty_folder(pipeline: pathlib.Path, tmp_path: pathl
         _pick(pipeline, tmp_path / "lab")
 
 
+STATEFUL = {
+    "static": None,
+    "time_local": {m: {"baseline": {"mode": "time_local"}} for m in ("digit", "gelsight_mini")},
+    "drift": {m: {"drift": {"enabled": True}} for m in ("digit", "gelsight_mini")},
+}
+
+
+def _with_model_overrides(pipeline: pathlib.Path, overrides: dict | None) -> None:
+    if overrides is None:
+        return
+    data = yaml.safe_load(pipeline.read_text())
+    data["tasks"][0]["args"]["model_overrides"] = overrides
+    pipeline.write_text(yaml.safe_dump(data))
+
+
+@pytest.mark.parametrize("mode", list(STATEFUL))
 def test_flow_matches_the_detector_where_it_is_in_contact(
-    pipeline: pathlib.Path, tmp_path: pathlib.Path
+    pipeline: pathlib.Path, tmp_path: pathlib.Path, mode: str
 ) -> None:
-    """In contact, the picked flow is the detector's own flow_mag_mean."""
+    """In contact, the picked flow is the detector's own flow_mag_mean.
+
+    Also with a time-local baseline or drift, whose reference changes during the run:
+    the second pass must follow it, not measure against the stored reference.
+    """
+    _with_model_overrides(pipeline, STATEFUL[mode])
     out = tmp_path / "lab"
     _pick(pipeline, out)
     manifest = json.loads((out / "clips.json").read_text())
-    task = ReduceTactile(sensors=SENSORS)
+    for info in manifest["sensors"].values():
+        assert info["tunable"] is (mode == "static")
+    task = ReduceTactile(sensors=SENSORS, model_overrides=STATEFUL[mode])
     task.setup(path=str(synthetic.FIXTURE))
     _, _, result = task.analyze()
     frames = {(r["sensor_id"], r["frame_index"]): r for r in result.frames.to_pylist()}
@@ -170,6 +193,19 @@ def test_pick_label_tune_then_the_task_uses_the_override(
         for key, change in sensor["changes"].items():
             section, name = key.split(".")
             assert getattr(getattr(unit, section), name) == change["to"]
+
+
+@pytest.mark.parametrize("mode", ["time_local", "drift"])
+def test_tune_refuses_units_it_cannot_replay(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path, mode: str
+) -> None:
+    """Clips can be picked and labelled, but tune points at the runbook instead."""
+    _with_model_overrides(pipeline, STATEFUL[mode])
+    out = tmp_path / "lab"
+    clips.pick_clips(pipeline, out, count=12, seconds=0.5)
+    _ground_truth_labels(out)
+    with pytest.raises(tune.TuneError, match=r"doc/runbooks/tactile_sensors.md \(step 6\)"):
+        tune.tune(pipeline, out, dry_run=True)
 
 
 def test_manifest_paths_are_relative_to_the_folder(

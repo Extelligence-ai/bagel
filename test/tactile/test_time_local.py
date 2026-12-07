@@ -345,3 +345,91 @@ def test_guard_with_partial_overlap_compares_inside_against_outside() -> None:
     drift = np.zeros((10, 10), np.uint8)
     drift[:5, :] = 1
     assert not local.guarded(drift)
+
+
+# ---- prior-reference restore: negative cases ---------------------------------------
+
+
+def _second_touch(t: float, rng: np.random.Generator) -> np.ndarray:
+    """``_frame`` (touch, lift into a residual offset, re-reference), then a genuine
+    second touch at 6.0-7.4 s somewhere else on the gel."""
+    gray = _frame(t, rng).astype(np.float32)
+    t0 = 6.0
+    if t0 <= t < t0 + 1.4:
+        depth = min((t - t0) / 0.3, 1.0, (t0 + 1.4 - t) / 0.3)
+        y, x = np.mgrid[0:H, 0:W].astype(np.float32)
+        blob = np.exp(-((x - 0.75 * W) ** 2 + (y - 0.5 * H) ** 2) / (2 * (0.12 * W) ** 2))
+        gray = gray - depth * blob * 45
+    return np.clip(np.rint(gray), 0, 255).astype(np.uint8)
+
+
+def _run_watching_prior(frame: Callable, seconds: float, **model: dict) -> tuple[list, dict]:
+    """Like ``_run``, recording whether a prior reference is held before each frame."""
+    overrides = {"baseline": {"mode": "time_local"}, **model}
+    config = TactileConfig.load(model_overrides={"digit": overrides}).model("digit")
+    rng = np.random.default_rng(11)
+    detector = VisionDetector(config, _calibration(config, rng))
+    original = detector._reference.copy()
+    rows = []
+    for i in range(int(seconds * FPS)):
+        t = i / FPS
+        held = detector._prior_reference is not None
+        rows.append((t, held, detector.update(frame(t, rng), round(t * SECOND))))
+    return rows, {"detector": detector, "original": original}
+
+
+def test_a_genuine_touch_while_a_prior_is_held_is_detected_and_restores_nothing() -> None:
+    rows, run = _run_watching_prior(_second_touch, 7.2)  # stops inside the second touch
+    detector = run["detector"]
+    # The first lift was re-referenced, so a prior is held when the second touch starts.
+    assert any(held for t, held, _ in rows if 5.5 < t < 6.0)
+    assert all(m.contact_state for t, _, m in rows if 6.5 < t < 7.1)
+    assert detector.restores == 0
+    # The touch started a contact, which drops the prior: the replaced reference is
+    # never brought back, and the reference is not the original one.
+    assert detector._prior_reference is None
+    assert not np.array_equal(detector._reference, run["original"])
+
+
+def test_drift_after_a_rereference_does_not_restore() -> None:
+    def creeping(t: float, rng: np.random.Generator) -> np.ndarray:
+        # After the re-reference, a slow brightness creep moves the idle gel away from
+        # both the current and the replaced reference.
+        gray = _frame(t, rng).astype(np.float32)
+        y, x = np.mgrid[0:H, 0:W].astype(np.float32)
+        creep = float(np.clip((t - 5.0) / 3.0, 0.0, 1.0)) * 25.0 * np.cos(x * 0.2) * np.cos(y * 0.3)
+        return np.clip(np.rint(gray + creep), 0, 255).astype(np.uint8)
+
+    rows, run = _run_watching_prior(creeping, 10.0, drift={"enabled": True})
+    detector = run["detector"]
+    assert any(held for t, held, _ in rows if 4.5 < t < 5.0)
+    assert max(m.contact_score for t, _, m in rows if t > 7.0) > detector.config.contact.on_thresh
+    assert detector.restores == 0
+    assert not any(m.contact_state for t, _, m in rows if t > PHASE.lifted + 0.5)
+
+
+def test_two_rereferences_before_a_contact_keep_only_the_latest_prior() -> None:
+    """Only one prior reference is kept: a second re-reference (no contact between,
+    e.g. within one long light press) replaces it, and a restore goes back one step."""
+    config = TactileConfig.load(
+        model_overrides={"digit": {"baseline": {"mode": "time_local"}}}
+    ).model("digit")
+    detector = VisionDetector(config, _calibration(config, np.random.default_rng(3)))
+    original = detector._reference.copy()
+    first, second = original + 20.0, original + 40.0
+    references = iter([first, second])
+    detector._local.quiet = True
+    detector._local.take_reference = lambda: next(references)  # type: ignore[method-assign]
+    idle = np.zeros_like(original, dtype=np.uint8)
+    detector._idle_time_local(original, idle)
+    detector._idle_time_local(original, idle)
+    assert detector.rereferences == 2
+    assert np.array_equal(detector._reference, second)
+    assert np.array_equal(detector._prior_reference, first)  # not the original
+    # A frame matching the original reference is no longer restorable...
+    assert detector._restore_prior(original) is None
+    assert np.array_equal(detector._reference, second)
+    # ...while one matching the first re-reference restores exactly that one.
+    assert detector._restore_prior(first) is not None
+    assert np.array_equal(detector._reference, first)
+    assert detector._prior_reference is None and detector.restores == 1

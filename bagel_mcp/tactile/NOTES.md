@@ -157,8 +157,12 @@ timestamp (`VisionDetector.update(gray, timestamp_ns)`).
   the last contact's region. A press too light to clear `touch_guard_ratio` there
   can still be taken as the reference while pressed; when it is lifted, the frame
   then matches the reference that re-reference replaced, so that one is restored
-  (logged) instead of starting a contact that would never end. A contact that slid
-  out of its region before stopping is not covered by either. Lower
+  (logged) instead of starting a contact that would never end. **Only one prior
+  reference is kept**: the one the latest re-reference replaced, dropped when a
+  contact starts. Two re-references with no contact between them (e.g. a long light
+  press re-referenced twice) leave only the second one's predecessor restorable, so
+  a restore goes back one step, never to the reference before that. A contact that
+  slid out of its region before stopping is not covered by either. Lower
   `release_ratio` for such units, at the cost of contacts that stay on after
   drifting releases.
 - **Time-local: drift larger than the touch.** After some Touch and Go releases the
@@ -315,10 +319,15 @@ decisions:
   clip are left out of the contact score; a clip that opens mid-touch reads as no
   contact until then.
 - **Only exact for the static reference with drift off.** With drift the reference
-  is updated on frames below `off_thresh`, and a time-local baseline (planned)
-  re-references and gates the score by the contact state, so the stored scores would
-  depend on the thresholds being tuned. Both `pick-clips` and `tune` refuse such
-  units (`check_replayable`); a time-local baseline needs its own replay.
+  is updated on frames below `off_thresh`. A time-local baseline re-references,
+  restores the prior reference and gates the score by the contact state. In both,
+  the stored scores would depend on the thresholds being tuned, so `tune` refuses
+  such units (`replay_blocker`), pointing at the runbook. `pick-clips` accepts them:
+  for these units its second pass runs the detector over every frame, exactly as the
+  first pass did, and reads back the mask each frame was scored with (`last_mask`),
+  so the flow trace follows the moving reference. The manifest marks them
+  `"tunable": false`. Tuning a time-local unit needs a replay through the detector
+  itself (every candidate re-runs the clip's full history), not yet built.
 - **Search.** `on_thresh` candidates are midpoints between observed scores (at most
   64), `off_thresh` is 25/50/75/100 % of it; `slip_thresh` is searched after contact,
   with the accepted contact. Objective: contact F1 per frame, slip F1 per labelled slip

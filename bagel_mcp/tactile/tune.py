@@ -77,23 +77,38 @@ class TuneError(ValueError):
     """The clips, labels or pipeline can't be tuned as given (message says why)."""
 
 
-def check_replayable(config: ModelConfig, sensor_id: str) -> None:
-    """Refuse a unit whose per-frame numbers depend on the thresholds being tuned.
+RUNBOOK = "doc/runbooks/tactile_sensors.md (step 6)"
+
+
+def replay_blocker(config: ModelConfig) -> str | None:
+    """Why stored per-frame numbers can't be replayed for this unit, or None.
 
     The replay is exact only for the static reference with drift off: with drift the
     reference is updated on frames below ``off_thresh``, and a time-local baseline
-    re-references and gates the score by the contact state.
+    re-references, restores and gates the score by the contact state, so the scores a
+    real run produces depend on the thresholds being tuned.
     """
-    if config.drift.enabled:
-        raise TuneError(
-            f"{sensor_id}: drift.enabled is true; tuning replays a fixed reference, which "
-            "drift updates depend on the tuned off_thresh. Disable drift to tune"
-        )
     baseline = getattr(config, "baseline", None)
     if baseline is not None and getattr(baseline, "mode", None) == "time_local":
+        return (
+            "baseline.mode is time_local: its reference and gated score depend on the "
+            "contact state, so thresholds can't be tuned from stored scores"
+        )
+    if config.drift.enabled:
+        return (
+            "drift.enabled is true: the drift update depends on off_thresh, so thresholds "
+            "can't be tuned from stored scores"
+        )
+    return None
+
+
+def check_replayable(config: ModelConfig, sensor_id: str) -> None:
+    """Refuse a unit whose per-frame numbers depend on the thresholds being tuned."""
+    reason = replay_blocker(config)
+    if reason:
         raise TuneError(
-            f"{sensor_id}: baseline.mode is time_local; its score depends on the contact "
-            "state, so tuning on stored scores is not supported for it yet"
+            f"{sensor_id}: {reason}. Tune it with baseline.mode static and drift off for "
+            f"this unit, or tune it by hand; see {RUNBOOK}"
         )
 
 

@@ -41,8 +41,8 @@ from bagel_mcp.tactile.logs import TactileLog
 from bagel_mcp.tactile.tune import (
     MANIFEST,
     TuneError,
-    check_replayable,
     feature_settings,
+    replay_blocker,
     tactile_task,
 )
 from bagel_mcp.tactile.vision import VisionDetector, preprocess
@@ -206,19 +206,43 @@ def _flow_for_clips(
     result: TactileAnalysis,
     wanted: dict[str, set[int]],
 ) -> dict[tuple[str, int], tuple[float | None, Any]]:
-    """Second pass: (topic, frame_index) -> (flow in the contact mask, gray frame)."""
+    """Second pass: (topic, frame_index) -> (flow in the contact mask, gray frame).
+
+    The flow is the detector's own, inside the mask the detector scored the frame
+    with, measured on every clip frame (the detector skips it out of contact). For a
+    static reference with drift off that mask needs no state, so only clip frames are
+    scored. Otherwise (time-local baseline, drift) the reference changes as the run
+    goes, so the detector is run over every frame, exactly as in the first pass, and
+    its mask is read back.
+    """
     detectors: dict[str, VisionDetector] = {}
+    stateful: dict[str, bool] = {}
     for topic, sensor in sensors.items():
         config = task._config.for_unit(sensor.sensor_model, sensor.sensor_id)
         detectors[topic] = VisionDetector(config, result.calibrations[sensor.sensor_id])
+        stateful[topic] = replay_blocker(config) is not None
     cv2.setNumThreads(task._config.opencv_threads)
     out: dict[tuple[str, int], tuple[float | None, Any]] = {}
     for frame in log.iter_frames(sorted(wanted)):
-        detector = detectors[frame.topic]
-        if frame.frame_index in wanted[frame.topic]:
+        detector, topic = detectors[frame.topic], frame.topic
+        wanted_here = frame.frame_index in wanted[topic]
+        if stateful[topic]:
+            previous = detector._previous
+            measure = detector.update(frame.gray, frame.timestamp_ns)
+            if wanted_here:
+                flow = measure.flow_mag_mean
+                if flow is None and detector.last_mask is not None:
+                    measured = detector._flow(frame.gray, detector.last_mask, previous)
+                    flow = None if measured is None else measured[0]
+                out[(topic, frame.frame_index)] = (
+                    None if flow is None else round(flow, 5),
+                    frame.gray,
+                )
+            continue
+        if wanted_here:
             mask = detector.contact_mask(preprocess(frame.gray, detector.config))
             measured = detector._flow(frame.gray, mask)
-            out[(frame.topic, frame.frame_index)] = (
+            out[(topic, frame.frame_index)] = (
                 None if measured is None else round(measured[0], 5),
                 frame.gray,
             )
@@ -226,7 +250,7 @@ def _flow_for_clips(
     return out
 
 
-def pick_clips(  # noqa: C901, PLR0913 -- pick, measure, write, in order
+def pick_clips(  # noqa: PLR0913 -- pick, measure, write, in order
     pipeline_file: pathlib.Path,
     out: pathlib.Path,
     *,
@@ -252,11 +276,6 @@ def pick_clips(  # noqa: C901, PLR0913 -- pick, measure, write, in order
     prepare_out(out, force=force)
     task = ReduceTactile(**args)
     task.setup(path=pipeline["path"], **(pipeline.get("source_args") or {}))
-    for mapping in task._mappings:
-        # Refuse before the long pass: these units' scores depend on the thresholds.
-        unit = task._config.for_unit(mapping.sensor_model, mapping.sensor_id)
-        if isinstance(unit, ModelConfig) and "{" not in mapping.sensor_id:
-            check_replayable(unit, mapping.sensor_id)
     store = DryRunCalibrationStore(calibration_store().root)
     log, sensors, result = task.analyze(store)
     if sensor_ids:
@@ -317,8 +336,12 @@ def pick_clips(  # noqa: C901, PLR0913 -- pick, measure, write, in order
     sensor_info = {}
     for topic, sensor in sorted(sensors.items()):
         unit: ModelConfig = task._config.for_unit(sensor.sensor_model, sensor.sensor_id)
-        check_replayable(unit, sensor.sensor_id)
+        blocker = replay_blocker(unit)
         sensor_info[sensor.sensor_id] = {
+            # Clips can be picked and labelled for any unit; tune needs a static,
+            # drift-off unit (see tune.replay_blocker).
+            "tunable": blocker is None,
+            "not_tunable_because": blocker,
             "sensor_model": sensor.sensor_model,
             "topic": topic,
             "feature_settings": feature_settings(unit),
