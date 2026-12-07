@@ -37,8 +37,10 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import yaml
 
+from bagel_mcp.tactile.calibration import Calibration, CalibrationStore
 from bagel_mcp.tactile.config import ModelConfig, TactileConfig
 from bagel_mcp.tactile.events import Hysteresis, RunFilter, _runs
 
@@ -110,6 +112,42 @@ def check_replayable(config: ModelConfig, sensor_id: str) -> None:
             f"{sensor_id}: {reason}. Tune it with baseline.mode static and drift off for "
             f"this unit, or tune it by hand; see {RUNBOOK}"
         )
+
+
+def calibration_fingerprint(calibration: Calibration) -> str:
+    """Identify a calibration by its arrays (the reference and per-pixel noise)."""
+    digest = hashlib.sha256()
+    for array in (calibration.reference, calibration.noise_sigma):
+        contiguous = np.ascontiguousarray(array)
+        digest.update(f"{contiguous.dtype}{contiguous.shape}".encode())
+        digest.update(contiguous.tobytes())
+    return digest.hexdigest()[:16]
+
+
+def check_calibration(sensor_id: str, info: dict, store: CalibrationStore) -> str:
+    """Refuse clips measured against a calibration other than the stored one.
+
+    Returns a note for the report. Production runs load the stored calibration; if
+    it changed since the clips were picked (``recalibrate: true`` on another log),
+    the clips' scores no longer describe what the detector will see.
+    """
+    expected = info.get("calibration_id")
+    if expected is None:
+        raise TuneError(
+            f"{sensor_id}: the clips predate calibration fingerprints; pick the clips again"
+        )
+    stored = store.read(sensor_id)
+    if stored is None:
+        return (
+            "no calibration stored yet: the next run calibrates from its own log; the "
+            "clips were measured against the one built from the picked log"
+        )
+    if calibration_fingerprint(stored) != expected:
+        raise TuneError(
+            f"{sensor_id}: the stored calibration is not the one the clips were measured "
+            f"against (recalibrated since picking?); pick the clips again, see {RUNBOOK}"
+        )
+    return "matches the stored calibration"
 
 
 def feature_settings(config: ModelConfig) -> str:
@@ -286,13 +324,52 @@ def _ratio(num: int, den: int) -> float | None:
     return num / den if den else None
 
 
-def contact_metrics(examples: list[Example], t: Thresholds, config: ModelConfig) -> dict:
-    """Frame-level precision and recall of contact over contact-labelled clips."""
+def _joint_known(
+    ex: Example, t: Thresholds, config: ModelConfig, common: tuple[Thresholds, ...]
+) -> list[bool]:
+    """Frames whose state is known under ``t`` and every threshold set in ``common``.
+
+    Two threshold sets are compared on the same frames: otherwise a candidate whose
+    wider band leaves more frames unknown could "improve" by dropping mistakes.
+    """
+    known = replay(ex, t, config)[2]
+    for other in common:
+        known = [a and b for a, b in zip(known, replay(ex, other, config)[2], strict=True)]
+    return known
+
+
+def unknown_frames(
+    examples: list[Example], config: ModelConfig, thresholds: tuple[Thresholds, ...]
+) -> tuple[int, int]:
+    """Count contact-labelled frames left out of a comparison: (excluded, total).
+
+    A frame is left out when its state isn't settled under every set in ``thresholds``.
+    """
+    excluded = total = 0
+    for ex in examples:
+        if ex.labels.has_contact_truth and thresholds:
+            known = _joint_known(ex, thresholds[0], config, thresholds[1:])
+            excluded += known.count(False)
+            total += len(known)
+    return excluded, total
+
+
+def contact_metrics(
+    examples: list[Example],
+    t: Thresholds,
+    config: ModelConfig,
+    common: tuple[Thresholds, ...] = (),
+) -> dict:
+    """Frame-level precision and recall of contact over contact-labelled clips.
+
+    Only frames whose state is known under ``t`` and every set in ``common`` count.
+    """
     counts = Counts()
     for ex in examples:
         if not ex.labels.has_contact_truth:
             continue
-        state, _, known = replay(ex, t, config)
+        state = replay(ex, t, config)[0]
+        known = _joint_known(ex, t, config, common)
         truth = _mask(len(state), ex.labels.contact)
         for i in range(len(state)):
             if not known[i]:
@@ -306,7 +383,11 @@ def contact_metrics(examples: list[Example], t: Thresholds, config: ModelConfig)
 
 
 def slip_metrics(
-    examples: list[Example], t: Thresholds, config: ModelConfig, tolerance: int
+    examples: list[Example],
+    t: Thresholds,
+    config: ModelConfig,
+    tolerance: int,
+    common: tuple[Thresholds, ...] = (),
 ) -> dict:
     """Segment-level precision and recall of slip over slip-labelled clips.
 
@@ -317,8 +398,9 @@ def slip_metrics(
     for ex in examples:
         if not ex.labels.has_slip_truth:
             continue
-        _, slip, known = replay(ex, t, config)
-        runs = _runs(slip)
+        slip = replay(ex, t, config)[1]
+        known = _joint_known(ex, t, config, common)
+        runs = _runs([f and k for f, k in zip(slip, known, strict=True)])
         # A labelled slip whose frames are all of unknown state can't be judged.
         scored = [(a, b) for a, b in ex.labels.slip if any(known[a : b + 1])]
         wide = [(a - tolerance, b + tolerance) for a, b in scored]
@@ -400,7 +482,8 @@ def tune_contact(examples: list[Example], config: ModelConfig) -> tuple[float, f
             {_round(on * r) for r in OFF_RATIOS} | ({c.off_thresh} if c.off_thresh <= on else set())
         ):
             t = Thresholds(on, off, config.slip.slip_thresh)
-            f1 = contact_metrics(examples, t, config)["f1"] or 0.0
+            today = Thresholds(c.on_thresh, c.off_thresh, config.slip.slip_thresh)
+            f1 = contact_metrics(examples, t, config, (today,))["f1"] or 0.0
             key = (-f1, _closeness(on, c.on_thresh), _closeness(off, c.off_thresh), on, off)
             if best is None or key < best[0]:
                 best = (key, on, off)
@@ -470,12 +553,17 @@ def _segments(examples: list[Example], kind: str) -> int:
     return sum(len(getattr(e.labels, kind)) for e in examples)
 
 
-def _f1(
-    examples: list[Example], t: Thresholds, config: ModelConfig, part: str, tol: int
+def _f1(  # noqa: PLR0913
+    examples: list[Example],
+    t: Thresholds,
+    config: ModelConfig,
+    part: str,
+    tol: int,
+    common: tuple[Thresholds, ...] = (),
 ) -> float | None:
     if part == "contact":
-        return contact_metrics(examples, t, config)["f1"]
-    return slip_metrics(examples, t, config, tol)["f1"]
+        return contact_metrics(examples, t, config, common)["f1"]
+    return slip_metrics(examples, t, config, tol, common)["f1"]
 
 
 def _decide(  # noqa: PLR0913
@@ -490,13 +578,18 @@ def _decide(  # noqa: PLR0913
     """Accept a part only when its held-out F1 beats today's by ``min_gain``."""
     if candidate == before:
         return False, "kept: the current values score best on the training clips"
-    old = _f1(test, before, config, part, tolerance)
-    new = _f1(test, candidate, config, part, tolerance)
+    # Both on the same held-out frames: those whose state is known under both.
+    old = _f1(test, before, config, part, tolerance, (candidate,))
+    new = _f1(test, candidate, config, part, tolerance, (before,))
+    excluded, total = unknown_frames(test, config, (before, candidate))
+    note = f" ({excluded} of {total} labelled frames unsettled, excluded)" if excluded else ""
     if old is None or new is None:
-        return False, "kept: no held-out score to compare"
+        return False, "kept: no held-out score to compare" + note
     if new < old + min_gain:
-        return False, f"kept: held-out F1 {old:.2f} -> {new:.2f}, gain below {min_gain:.2f}"
-    return True, f"accepted: held-out F1 {old:.2f} -> {new:.2f}"
+        return False, (
+            f"kept: held-out F1 {old:.2f} -> {new:.2f}, gain below {min_gain:.2f}" + note
+        )
+    return True, f"accepted: held-out F1 {old:.2f} -> {new:.2f}" + note
 
 
 def tune_sensor(  # noqa: PLR0913
@@ -556,18 +649,24 @@ def tune_sensor(  # noqa: PLR0913
         if ok:
             accepted = candidate
 
+    # Every reported score is over the same frames: known under all three sets.
+    every = (before, proposed, accepted)
+
     def scores(t: Thresholds, part: list[Example]) -> dict:
         return {
-            "contact": contact_metrics(part, t, config),
-            "slip": slip_metrics(part, t, config, tolerance),
+            "contact": contact_metrics(part, t, config, every),
+            "slip": slip_metrics(part, t, config, tolerance, every),
         }
 
+    excluded, total = unknown_frames(test, config, every)
     metrics = {
         "train": {"before": scores(before, train), "proposed": scores(proposed, train)},
         "test": {
             "before": scores(before, test),
             "proposed": scores(proposed, test),
             "after": scores(accepted, test),
+            "unsettled_frames_excluded": excluded,
+            "labelled_frames": total,
         },
     }
     return SensorResult(
@@ -633,7 +732,14 @@ def summary(report: dict) -> str:
     for s in report["sensors"]:
         lines.append(f"{s['sensor_id']} ({s['sensor_model']}): train {', '.join(s['train_clips'])}"
                      f"; held out {', '.join(s['test_clips'])}")  # fmt: skip
+        if s.get("calibration"):
+            lines.append(f"  calibration: {s['calibration']}")
         test = s["metrics"]["test"]
+        if test.get("unsettled_frames_excluded"):
+            lines.append(
+                f"  {test['unsettled_frames_excluded']} of {test['labelled_frames']} held-out "
+                "labelled frames excluded: their contact state depends on frames before the clip"
+            )
         for part in ("contact", "slip"):
             lines.append(
                 f"  {part}: held-out today {_metric_text(test['before'][part])}, "
@@ -694,6 +800,7 @@ def tune(  # noqa: C901, PLR0913
     min_clips: int = MIN_CLIPS,
     min_train: int = MIN_TRAIN_SEGMENTS,
     min_test: int = MIN_TEST_SEGMENTS,
+    calibrations: CalibrationStore | None = None,
 ) -> dict:
     """Tune every labelled sensor and (unless ``dry_run``) write the accepted overrides.
 
@@ -716,6 +823,7 @@ def tune(  # noqa: C901, PLR0913
         model_overrides=args.get("model_overrides"), overrides=args.get("overrides")
     )
 
+    calibration_notes: dict[str, str] = {}
     results = []
     for sensor_id, info in sorted(manifest["sensors"].items()):
         examples = [
@@ -736,6 +844,11 @@ def tune(  # noqa: C901, PLR0913
         if not isinstance(unit, ModelConfig):
             raise TuneError(f"{sensor_id} is a taxel sensor; tuning is camera-only for now")
         check_replayable(unit, sensor_id)
+        if calibrations is None:
+            from bagel_mcp.tactile.calibration import calibration_store
+
+            calibrations = calibration_store()
+        calibration_notes[sensor_id] = check_calibration(sensor_id, info, calibrations)
         if feature_settings(unit) != info["feature_settings"]:
             raise TuneError(
                 f"{sensor_id}: settings other than on_thresh/off_thresh/slip_thresh/m_* "
@@ -783,7 +896,7 @@ def tune(  # noqa: C901, PLR0913
         "beta": True,
         "dry_run": dry_run,
         "pipeline": str(pipeline_file),
-        "sensors": [_report(r) for r in results],
+        "sensors": [{**_report(r), "calibration": calibration_notes[r.sensor_id]} for r in results],
         "overrides": overrides,
         "changed": changed,
         "written": written,

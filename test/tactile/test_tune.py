@@ -76,8 +76,14 @@ def _config(overrides: dict | None = None) -> ModelConfig:
 
 
 @pytest.fixture
-def folder(tmp_path: pathlib.Path) -> pathlib.Path:
-    """A labelling folder (manifest + labels.csv) and a pipeline file next to it."""
+def folder(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """A labelling folder (manifest + labels.csv) and a pipeline file next to it.
+
+    The calibration store is an empty one of this test's own (nothing stored yet).
+    """
+    from bagel_mcp.settings import settings
+
+    monkeypatch.setattr(settings, "ARTIFACT_DIRECTORY", str(tmp_path / "artifacts"))
     out = tmp_path / "lab"
     out.mkdir()
     manifest = {
@@ -87,6 +93,7 @@ def folder(tmp_path: pathlib.Path) -> pathlib.Path:
                 "sensor_model": MODEL,
                 "topic": "/gel/image_raw",
                 "feature_settings": tune.feature_settings(_config()),
+                "calibration_id": "synthetic-clips",
             }
         },
         "clips": [_clip(c, *TRUTH[c]) for c in TRUTH],
@@ -275,6 +282,35 @@ def test_an_idle_lead_in_settles_the_state_quickly() -> None:
     state, _, known = tune.replay(ex, t, config)
     assert all(known)
     assert state == [False] * 3 + [False] + [True] * 4  # m_on = 2: on from the 2nd frame
+
+
+def test_today_and_the_candidate_are_compared_on_the_same_frames() -> None:
+    """Codex's case: today 0.02/0.01 reads weak touches (0.007) as known idle; a candidate
+    with off 0.005 leaves them unknown. Scored on different frames the candidate would
+    "improve" by dropping its misses; on the common frames it gains nothing."""
+    config = _config()
+    today, wider = tune.Thresholds(0.02, 0.01, 0.5), tune.Thresholds(0.02, 0.005, 0.5)
+    weak = tune.ClipLabels(contact=[(0, 19)])
+    clips = [
+        tune.Example("weak", [0.007] * 20, [None] * 20, weak, lead_in=[0.007] * 10),
+        tune.Example("idle", [0.0] * 20, [None] * 20, tune.ClipLabels(no_contact=True)),
+        tune.Example(
+            "clear",
+            [0.0] * 5 + [0.05] * 10 + [0.0] * 5,
+            [None] * 20,
+            tune.ClipLabels(contact=[(5, 14)]),
+            lead_in=[0.0] * 10,
+        ),
+    ]
+    alone = tune.contact_metrics(clips, wider, config)["f1"]
+    assert alone > tune.contact_metrics(clips, today, config)["f1"]  # the trap
+    old = tune.contact_metrics(clips, today, config, (wider,))["f1"]
+    new = tune.contact_metrics(clips, wider, config, (today,))["f1"]
+    assert new == old
+    ok, why = tune._decide("contact", clips, today, wider, config, 3, 0.02)
+    assert not ok and "gain below" in why
+    # The 20 weak-touch frames, plus the 2 the idle clip (no lead-in) needs to settle.
+    assert "22 of 60 labelled frames unsettled, excluded" in why
 
 
 def test_split_keeps_clips_adjacent_in_time_together() -> None:

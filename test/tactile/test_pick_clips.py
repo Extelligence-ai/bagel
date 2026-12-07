@@ -224,6 +224,35 @@ def test_manifest_carries_lead_in_and_a_dataset_id(
     assert "data.dataset_id" in clips.PAGE.read_text()
 
 
+def test_tune_checks_the_stored_calibration_is_the_one_the_clips_used(
+    pipeline: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    import numpy as np
+
+    from bagel_mcp.tactile.calibration import calibration_store
+
+    out = tmp_path / "lab"
+    clips.pick_clips(pipeline, out, count=12, seconds=0.5)
+    _ground_truth_labels(out)
+    small = {"holdout_every": 2, "min_clips": 2, "min_train": 1, "min_test": 1}
+    # Nothing stored yet (the picker stores nothing): accepted, and said so.
+    report = tune.tune(pipeline, out, dry_run=True, **small)
+    assert all(s["calibration"].startswith("no calibration stored") for s in report["sensors"])
+    # A real run on the same log stores the same calibration: it matches.
+    task = ReduceTactile(sensors=SENSORS)
+    task.setup(path=str(synthetic.FIXTURE))
+    _, _, result = task.analyze()  # the real store
+    report = tune.tune(pipeline, out, dry_run=True, **small)
+    assert all(s["calibration"] == "matches the stored calibration" for s in report["sensors"])
+    # Recalibrated since (another reference stored): refused, pointing at the runbook.
+    store = calibration_store()
+    changed = result.calibrations["DIGIT-D20001"]
+    changed.reference = np.clip(changed.reference + 7.0, 0, 255).astype(changed.reference.dtype)
+    store.save(changed)
+    with pytest.raises(tune.TuneError, match="stored calibration is not the one"):
+        tune.tune(pipeline, out, dry_run=True, **small)
+
+
 def test_manifest_paths_are_relative_to_the_folder(
     pipeline: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:

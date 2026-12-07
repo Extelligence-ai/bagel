@@ -42,6 +42,7 @@ from bagel_mcp.tactile.logs import TactileLog
 from bagel_mcp.tactile.tune import (
     MANIFEST,
     TuneError,
+    calibration_fingerprint,
     feature_settings,
     replay_blocker,
     tactile_task,
@@ -354,6 +355,8 @@ def pick_clips(  # noqa: PLR0913 -- pick, measure, write, in order
             "topic": topic,
             "feature_settings": feature_settings(unit),
             "calibration": "reused" if sensor.sensor_id in store.reused else "in_memory",
+            # tune checks the stored calibration is still this one.
+            "calibration_id": calibration_fingerprint(result.calibrations[sensor.sensor_id]),
             "thresholds_now": {
                 "on_thresh": unit.contact.on_thresh,
                 "off_thresh": unit.contact.off_thresh,

@@ -172,11 +172,12 @@ How to recalibrate:
 
 ## 5. Tune when detection is noisy or misses touches
 
-`gelsight_markers` (time-local baseline) units are tuned by hand with the table
-below. The planned threshold tuner that fits thresholds to your own labels (in
-review in #346) refuses `baseline.mode: time_local` and enabled `drift`, because the
-time-local scores depend on the detector's own contact decisions. So marker-gel
-users can't use it yet.
+Two ways: by hand with the table below, or (beta) from a few labels on your own
+recording with `pick-clips` and `tune` (step 6). The tuner refuses units with
+`baseline.mode: time_local` (the `gelsight_markers` default) or enabled `drift`,
+because their scores depend on the detector's own contact decisions. Tune those by
+hand, or switch the unit to a static reference with drift off first (step 6
+explains how).
 
 Start from the dry run's per-sensor numbers and change one thing at a time, per
 unit (`overrides`, keyed by `sensor_id`) or per model (`model_overrides`):
@@ -271,18 +272,28 @@ Guards against tuning on too little:
 - A tuned part is written only when its held-out F1 beats today's by at least
   `--min-gain` (default 0.02). A proposal that only helps the training clips, or
   that has nothing held out to be judged on, is shown and kept out of the file.
+- Today's and the proposed values are scored on the same frames. A clip that opens
+  mid-touch is replayed from the scores just before it. Frames whose contact state
+  still depends on what came before are left out of both, and the summary says how
+  many.
+- The clips remember the calibration they were measured against. If the stored
+  calibration has changed since (`recalibrate: true` on another recording), `tune`
+  refuses them: pick the clips again.
 
 It is deterministic: the same clips and labels give the same values. On synthetic
 per-frame numbers (the 12 clips of `test/tactile/test_tune.py`, whose pipeline sets
-`slip_thresh: 2.0`, too high for its slips):
+`slip_thresh: 2.0`, too high for its slips; they carry no lead-in, so the first frames
+of a few clips are excluded):
 
 ```text
 Tactile tune (BETA): per-sensor overrides from your labels
 GEL-1 (digit): train c01, c02, c04, c05, c07, c08, c10, c11; held out c03, c06, c09, c12
+  calibration: no calibration stored yet: the next run calibrates from its own log; the clips were measured against the one built from the picked log
+  8 of 160 held-out labelled frames excluded: their contact state depends on frames before the clip
   contact: held-out today P 0.93 R 0.96 F1 0.95, proposed P 0.93 R 0.96 F1 0.95
     kept: the current values score best on the training clips
   slip: held-out today P 1.00 R 0.00 F1 0.00, proposed P 1.00 R 1.00 F1 1.00
-    accepted: held-out F1 0.00 -> 1.00
+    accepted: held-out F1 0.00 -> 1.00 (8 of 160 labelled frames unsettled, excluded)
   slip.slip_thresh: 2.0 -> 0.675
 Dry run: my_tactile.yaml not written.
 ```
