@@ -158,8 +158,8 @@ def test_highpass_removes_a_brightness_gradient() -> None:
     assert diff.max() < 2.0
 
 
-def _slow_partial_unload(t: float, rng: np.random.Generator) -> np.ndarray:
-    """Press, slow unload to 40 % depth, still partial hold, then the real lift."""
+def _slow_partial_unload(t: float, rng: np.random.Generator, residual: float = 0.4) -> np.ndarray:
+    """Press, slow unload to ``residual`` depth, still partial hold, then the real lift."""
     if t < 1.5:
         depth = 0.0
     elif t < 1.8:
@@ -167,11 +167,11 @@ def _slow_partial_unload(t: float, rng: np.random.Generator) -> np.ndarray:
     elif t < 3.0:
         depth = 1.0
     elif t < 6.0:
-        depth = 1.0 - 0.6 * (t - 3.0) / 3.0
+        depth = 1.0 - (1.0 - residual) * (t - 3.0) / 3.0
     elif t < 8.0:
-        depth = 0.4
+        depth = residual
     elif t < 8.2:
-        depth = 0.4 * (1 - (t - 8.0) / 0.2)
+        depth = residual * (1 - (t - 8.0) / 0.2)
     else:
         depth = 0.0
     frame = synthetic._background(W, H)
@@ -240,3 +240,78 @@ def test_global_drift_after_a_release_still_rereferences() -> None:
     assert not any(m.contact_state for t, m in measures if 4.5 < t < 7.0)
     assert not any(m.contact_state for t, m in measures if t > 9.5)
     assert detector.rereferences >= 2
+
+
+def _probe_frame(t: float, rng: np.random.Generator, residual: float) -> np.ndarray:
+    """The reviewer's probe: press, slow unload to ``residual``, still hold, lift at 8 s."""
+    if t < 1.5:
+        depth = 0.0
+    elif t < 1.8:
+        depth = (t - 1.5) / 0.3
+    elif t < 3.0:
+        depth = 1.0
+    elif t < 6.0:
+        depth = 1.0 - (1.0 - residual) * (t - 3.0) / 3.0
+    elif t < 8.0:
+        depth = residual
+    elif t < 8.2:
+        depth = residual * (1 - (t - 8.0) / 0.2)
+    else:
+        depth = 0.0
+    base = synthetic._background(W, H)
+    if depth > 0:
+        y, x = np.mgrid[0:H, 0:W].astype(np.float32)
+        blob = np.exp(-((x - 0.4 * W) ** 2 + (y - 0.5 * H) ** 2) / (2 * (0.18 * W) ** 2))
+        base = base - (depth * blob * 50)[..., None]
+    base = base + rng.normal(0, 1.5, base.shape)
+    return _gray(np.clip(np.rint(base), 0, 255).astype(np.uint8))
+
+
+@pytest.mark.parametrize("residual", [0.3, 0.25, 0.15])
+def test_a_light_residual_press_taken_as_idle_is_undone_by_its_lift(residual: float) -> None:
+    # Review round 2 probe: a residual press below the touch guard is re-referenced
+    # while still pressed; without undoing that, its lift (8.0-8.2 s) became a contact
+    # that lasted to the end of the log.
+    overrides = {"gelsight_mini": {"baseline": {"mode": "time_local"}}}
+    config = TactileConfig.load(model_overrides=overrides).model("gelsight_mini")
+    rng = np.random.default_rng(1)
+    idle = [_probe_frame(0.0, rng, residual) for _ in range(30)]
+    calibration = calibrate(
+        np.stack([preprocess(f, config) for f in idle]),
+        sensor_id="p",
+        sensor_model="gelsight_mini",
+        sensor_kind="vision",
+        method="median_first_n",
+        n_reference_frames=30,
+        sigma_floor=config.calibration.sigma_floor,
+    )
+    detector = VisionDetector(config, calibration)
+    measures = []
+    for i in range(int(11 * FPS)):
+        t = i / FPS
+        measures.append((t, detector.update(_probe_frame(t, rng, residual), int(t * SECOND))))
+    assert any(m.contact_state for t, m in measures if 2.0 < t < 3.0)
+    assert not any(m.contact_state for t, m in measures if t > 9.0)
+
+
+def test_rereferencing_clears_the_guard_region() -> None:
+    measures, detector = _run("time_local", 6.0)
+    assert detector.rereferences >= 1
+    assert detector._local._region is None
+
+
+def test_a_region_wider_than_the_cap_is_not_used() -> None:
+    # The 40 % residual hold is guarded by its region; with a cap below the region's
+    # size the region is ignored, so the still-pressed gel is re-referenced before
+    # the lift at 8 s.
+    def rereferences_before_lift(cap: float) -> int:
+        _, detector = _run(
+            "time_local",
+            7.9,
+            _slow_partial_unload,
+            baseline={"mode": "time_local", "guard_max_region_frac": cap},
+        )
+        return detector.rereferences
+
+    assert rereferences_before_lift(1.0) == 0
+    assert rereferences_before_lift(0.1) >= 1

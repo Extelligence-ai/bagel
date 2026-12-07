@@ -630,7 +630,7 @@ def markdown(rows: list[dict], env: dict, datasets: dict) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
+def main() -> None:  # noqa: PLR0915 -- one linear CLI
     """CLI."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     default_data = pathlib.Path.home() / ".bagel" / "tactile-benchmark"
@@ -649,9 +649,16 @@ def main() -> None:
     parser.add_argument(
         "--split",
         default="test",
-        choices=["test", "dev", "all"],
+        choices=["test", "dev", "all", "holdout"],
         help="Touch and Go trials: every 4th sampled trial is 'dev' (for tuning), the rest "
         "'test' (reported). YCB-Slide is reported whole (nothing is tuned on it).",
+    )
+    parser.add_argument(
+        "--holdout-trials",
+        default="",
+        help="With --split holdout: comma-separated Touch and Go trial names, already "
+        "downloaded under --data-dir and in neither the dev nor the test sample. A clean "
+        "check of the final code on trials no decision looked at.",
     )
     parser.add_argument(
         "--run-note",
@@ -695,11 +702,22 @@ def main() -> None:
                 print(json.dumps(asdict(logs[-1])))  # noqa: T201
         if "touch_and_go" in wanted:
             trials, labels = fetch_tag(args.data_dir, args.tag_trials)
+            if args.split == "holdout":
+                sampled = {t.name for t in trials}
+                names = [n for n in args.holdout_trials.split(",") if n]
+                if not names or sampled & set(names):
+                    sys.exit("--holdout-trials must name trials outside the dev/test sample")
+                trials = [args.data_dir / "touch_and_go" / "trials" / n for n in names]
             datasets["touch_and_go"] = {
                 "source": "touch-and-go.github.io (CC BY 4.0)",
                 "drive_folder_id": TAG_ROOT_FOLDER,
                 "label_txt_sha256": _sha256(labels),
-                "trials": {t.name: ("dev" if i % 4 == 0 else "test") for i, t in enumerate(trials)},
+                "trials": {
+                    t.name: "holdout"
+                    if args.split == "holdout"
+                    else ("dev" if i % 4 == 0 else "test")
+                    for i, t in enumerate(trials)
+                },
                 "max_trial_frames": args.max_trial_frames,
                 "sensor": "GelSight with printed markers (run with the gelsight_markers defaults)",
                 "file_sha256": {
@@ -710,7 +728,7 @@ def main() -> None:
                 },
             }
             for i, trial in enumerate(trials):
-                split = "dev" if i % 4 == 0 else "test"
+                split = "holdout" if args.split == "holdout" else ("dev" if i % 4 == 0 else "test")
                 if args.split not in ("all", split):
                     continue
                 mcap_file = work / "log.mcap"

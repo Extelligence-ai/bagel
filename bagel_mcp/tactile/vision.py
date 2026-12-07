@@ -80,6 +80,9 @@ class VisionDetector:
         self._previous: np.ndarray | None = None
         self.drift_updates = 0
         self.rereferences = 0
+        self.restores = 0
+        # The reference replaced by the latest re-reference, kept until a contact starts.
+        self._prior_reference: np.ndarray | None = None
         baseline = config.baseline
         self._time_local = baseline is not None and baseline.mode == "time_local"
         if self._time_local:
@@ -134,8 +137,16 @@ class VisionDetector:
             if timestamp_ns is None:
                 raise ValueError("baseline mode time_local needs each frame's timestamp_ns")
             motion = self._local.motion(frame, int(timestamp_ns), self._kernel)
+            if not self._hysteresis.state and score > self.config.contact.on_thresh:
+                restored = self._restore_prior(frame)
+                if restored is not None:
+                    mask = restored
+                    area = int(mask.sum())
+                    score = area / float(width * height)
             gated = self._local.gate(score, motion, int(timestamp_ns), self._hysteresis.state)
             state = self._hysteresis.update(gated)
+            if state:
+                self._prior_reference = None  # a real contact: keep the current reference
             self._local.after(score, state, mask)
         else:
             state = self._hysteresis.update(score)
@@ -185,6 +196,34 @@ class VisionDetector:
             motion_score=motion,
         )
 
+    def _restore_prior(self, frame: np.ndarray) -> np.ndarray | None:
+        """Undo the latest re-reference if this frame matches the reference it replaced.
+
+        A light residual press can pass the touch guard and become the reference; its
+        later lift then differs from that reference everywhere it was pressed and would
+        start a contact that never ends. A frame that scores as contact against the
+        current reference but as idle (below ``off_thresh``) against the one it replaced
+        is that lift: the previous reference is restored and the frame scored against
+        it. Returns the frame's mask against the restored reference, or None.
+        """
+        prior = self._prior_reference
+        if prior is None:
+            return None
+        mask = (np.abs(frame - prior) > self._threshold).astype(np.uint8)
+        if self._kernel is not None:
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel)
+        if mask.mean() >= self.config.contact.off_thresh:
+            return None
+        self._reference, self._prior_reference = prior, None
+        self.restores += 1
+        logging.info(
+            "Tactile re-reference #%d of %s undone: the gel matches the reference it replaced "
+            "(a light press had been taken as idle)",
+            self.rereferences,
+            self.calibration.sensor_id,
+        )
+        return mask
+
     def _idle_time_local(self, frame: np.ndarray, mask: np.ndarray) -> None:
         """On quiet idle frames: re-reference after a motion episode, else EMA drift.
 
@@ -198,7 +237,7 @@ class VisionDetector:
             return
         fresh = local.take_reference()
         if fresh is not None:
-            self._reference = fresh
+            self._prior_reference, self._reference = self._reference, fresh
             self.rereferences += 1
             logging.info(
                 "Tactile re-reference #%d for %s (median of %d quiet idle frames)",
@@ -358,5 +397,6 @@ class _LocalBaseline:
         if since is None or self._now - since < self.cfg.quiet_seconds * 1e9:
             return None
         self._motion_since_reference = False
+        self._region = None  # the new reference already reflects the last contact's spot
         self.last_reference_frames = len(self._quiet_frames)
         return np.median(np.stack(self._quiet_frames), axis=0).astype(np.float32)
