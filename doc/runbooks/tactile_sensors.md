@@ -172,6 +172,12 @@ How to recalibrate:
 
 ## 5. Tune when detection is noisy or misses touches
 
+`gelsight_markers` (time-local baseline) units are tuned by hand with the table
+below. The planned threshold tuner that fits thresholds to your own labels (in
+review in #346) refuses `baseline.mode: time_local` and enabled `drift`, because the
+time-local scores depend on the detector's own contact decisions. So marker-gel
+users can't use it yet.
+
 Start from the dry run's per-sensor numbers and change one thing at a time, per
 unit (`overrides`, keyed by `sensor_id`) or per model (`model_overrides`):
 

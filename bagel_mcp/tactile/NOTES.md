@@ -47,7 +47,7 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
 | `baseline.quiet_seconds` | 0.5 | Quiet idle this long after a motion episode re-takes the reference (median of those quiet frames, at most `n_reference_frames`). From the diagnostic's proposal; Touch and Go gaps between touches are 1-3 s. |
 | `baseline.onset_seconds` | 0.5 | Contact may start only this soon after a motion onset. |
 | `baseline.release_quiet_seconds` / `release_ratio` | 0.0 / 0.6 | In contact, a quiet frame whose score is below `release_ratio` of the contact's peak ends it (drift keeps a released gel's score above `off_thresh`). First dev pass: 0.3 left contact stuck after most touches, 0.5 best, 0.4 and 0.6 worse, and a peak over a sliding 0.5-2 s window instead of the whole contact was worse. After the re-reference fix (touch guard), 0.6 edged out 0.5 at every guard tried. |
-| `baseline.touch_guard_ratio` / `guard_max_region_frac` | 0.4 / 0.8 | The touch guard: no re-reference, no EMA drift and no buffering of quiet frames while the gel is still pressed where the last contact was. Judged only inside the last contact's region (its active mask at the contact's peak): guarded while the active fraction inside minus the active fraction outside is at least `touch_guard_ratio`. A partly pressed gel is active inside and not outside; drift after a release is spread over the whole gel and raises both, so it no longer blocks re-referencing. A region wider than `guard_max_region_frac` of the frame cannot separate the two and is ignored (never reached on dev; 0.8 because the synthetic fixture's contacts cover half its small frame). Dev idle: 0.2 → 33 %, 0.25 → 53 %, 0.3-0.5 → 60.2-60.4 % (a plateau; 0.4 is its middle). The first guard compared the whole-frame score with the touch's peak; on the long test trials drift kept that above the guard and no re-reference happened (see "Benchmark findings"). |
+| `baseline.touch_guard_ratio` / `guard_max_region_frac` | 0.4 / 0.8 | The touch guard: no re-reference, no EMA drift and no buffering of quiet frames while the gel is still pressed where the last contact was. Judged only inside the last contact's region (its active mask at the contact's peak): guarded while the active fraction inside minus the active fraction outside is at least `touch_guard_ratio`. A partly pressed gel is active inside and not outside; drift after a release is spread over the whole gel and raises both, so it no longer blocks re-referencing. The region is cleared when a re-reference is taken. A region wider than `guard_max_region_frac` of the frame cannot separate the two and is ignored (never reached on dev; 0.8 because the synthetic fixture's contacts cover half its small frame). Dev idle: 0.2 → 33 %, 0.25 → 53 %, 0.3-0.5 → 60.2-60.4 % (a plateau; 0.4 is its middle). The first guard compared the whole-frame score with the touch's peak; on the long test trials drift kept that above the guard and no re-reference happened (see "Benchmark findings"). Below the guard, the detector keeps the reference each re-reference replaced until the next contact starts, and restores it when a would-be contact frame scores below `off_thresh` against it (a light residual press taken as idle, then lifted); this uses no new threshold. |
 | `motion.max_lag_frames` | 30 | The lag buffer never holds more frames than this, so stalled or backwards header stamps cannot grow it (0.1 s at 300 fps). Not tuned. |
 | `reduction.pre_seconds` / `post_seconds` | 0.2 / 0.2 | Spec default (200 ms each side). |
 | `runtime.opencv_threads` | 1 | Farneback output changes with OpenCV's thread count. With one thread and the pinned `opencv-python-headless==4.10.0.84`, runs are bit-for-bit repeatable. |
@@ -153,8 +153,11 @@ timestamp (`VisionDetector.update(gray, timestamp_ns)`).
   falls below `release_ratio` (0.6) of its peak while the gel is quiet (a sliding contact moving onto a
   smoother patch, a grasp loosening), the contact ends early. The touch guard keeps
   the still-touching gel from becoming the reference while it stays pressed inside
-  the last contact's region; a contact that has slid out of that region, or a press
-  too light to clear `touch_guard_ratio` there, can still be absorbed. Lower
+  the last contact's region. A press too light to clear `touch_guard_ratio` there
+  can still be taken as the reference while pressed; when it is lifted, the frame
+  then matches the reference that re-reference replaced, so that one is restored
+  (logged) instead of starting a contact that would never end. A contact that slid
+  out of its region before stopping is not covered by either. Lower
   `release_ratio` for such units, at the cost of contacts that stay on after
   drifting releases.
 - **Time-local: drift larger than the touch.** After some Touch and Go releases the
@@ -299,39 +302,48 @@ only. No public XELA or Contactile recording has been run through them yet.
 Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tactile_reduction.md)
 (script output; 10 YCB-Slide real logs, 12 Touch and Go test trials).
 
-- **Numbers** (script output; dev: `tactile_reduction.dev.md`, test:
-  `tactile_reduction.md`, both generated from the clean commit `a1d87f1`; the branch
-  was then rebased onto `main` with the taxel sensors, and the vision detection code
-  is unchanged since).
-  **This is the third run on the Touch and Go test split.** The first (`64d54a8`)
-  had a bug: a partly pressed gel could become the reference, turning its lift into
-  a contact that never ended. The second (`f391c39`) fixed that with a guard on the
-  whole-frame score, which also refused re-references when drift followed a
-  release, and regressed on the long walking trials. The third uses the guard judged
-  inside the last contact's region. All tuning was on the dev split; each test run
+- **Numbers** (script output: `tactile_reduction.dev.md`, `tactile_reduction.md`
+  for test, `tactile_reduction.holdout.md`, all generated from the clean commit
+  `0450826`; earlier test runs in `benchmarks/results/history/`; since then
+  `vision.py` only gained a lint `noqa` comment, so the numbers describe this code).
+  **This is the fourth run on the Touch and Go test split, and it is
+  test-informed.** Run 1 (`64d54a8`) had a bug: a partly pressed gel could become
+  the reference, turning its lift into a contact that never ended. Run 2 (`f391c39`)
+  fixed that with a guard on the whole-frame score, which also refused re-references
+  when drift followed a release and regressed on the long walking trials. The region
+  guard of run 3 (`a1d87f1`) was designed **after seeing run 2 on the test split**,
+  so runs 3 and 4 are not unbiased held-out estimates. Run 4 adds a review fix
+  (undoing a re-reference whose lift matches the replaced reference); it did not
+  change the dev numbers. Thresholds were tuned on the dev split only, and each run
   is reported as it came out.
   - YCB-Slide (DIGIT, static baseline): 3.8 % idle by the detector, unchanged.
   - Touch and Go **dev** (4 trials, 10,253 frames, `gelsight_markers`): detector
     idle 60.3 % (labels 74.9 %; static reference 2.4 %), 115 contact events for 96
     labelled touches (static 10), 0 spanning several touches, 19 overlapping none;
     frame precision 57.2 %, frame recall 90.7 %.
-  - Touch and Go **test** (12 trials, 38,225 frames): detector idle 39.0 % (labels
-    80.8 %), 302 contact events for 266 labelled touches, 12 spanning several and 74
-    overlapping none; frame precision 31.1 %, frame recall 98.9 %. The script still
-    flags recall/precision as degenerate (idle 39.0 % is just under half the label
-    idle).
+  - Touch and Go **test** (12 trials, 38,225 frames, run 4): detector idle 39.0 %
+    (labels 80.8 %), 303 contact events for 266 labelled touches, 11 spanning several
+    and 74 overlapping none; frame precision 31.1 %, frame recall 98.9 %. The script
+    still flags recall/precision as degenerate (39.0 % idle is just under half the
+    label idle).
+  - **Clean check** (`tactile_reduction.holdout.md`): trial 20220318_022611, the
+    only downloaded labelled trial outside the dev and test sample, which no
+    decision looked at. 436 frames: idle 43.6 % (labels 60.3 %), all 6 labelled
+    touches found in 5 contact events (one spans two touches), none outside the
+    labels; frame precision 58.5 %, frame recall 83.2 %. One short trial; it says
+    nothing about the long walking trials.
 
-    | Test trials | Frames | Static (#344) | Run 1 (bug) | Run 2 (whole-frame guard) | Run 3 (this code) | Labels |
-    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-    | 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 59.6 % |
-    | 6 long (walking, capped at 6,000) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 82.1 % |
-    | all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 80.8 % |
+    | Test trials | Frames | Static (#344) | Run 1 (bug) | Run 2 (whole-frame guard) | Run 3 (region guard, test-informed) | Run 4 (this code, test-informed) | Labels |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+    | 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 59.6 % |
+    | 6 long (walking, capped at 6,000) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 38.2 % | 82.1 % |
+    | all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 39.0 % | 80.8 % |
 
     The short trials get one contact event per labelled touch in every time-local
-    run (29 / 29). On the long trials the region guard recovers most of run 2's loss
-    (4 of 6 trials back to or above run 1; 20220524_182402 22 % vs 28 %), but
-    20220512_201754 stays stuck (9 % idle, 13 events for 32 touches), and the long
-    trials carry most of the 74 events outside the labels.
+    run (29 / 29). On the long trials the region guard recovers most of run 2's loss,
+    but 20220512_201754 stays stuck (9 % idle, 13 events for 32 touches) in runs 3
+    and 4 alike, so the light-residual case that run 4 fixes is not what holds it;
+    the long trials also carry most of the 74 events outside the labels.
 - **How the defaults were tuned (dev split only).** Time-local baseline without the
   high-pass (`gelsight_mini` settings with `baseline.mode: time_local`): about 26 %
   idle. With `highpass_sigma: 5` (`gelsight_markers`): 60.3 %. The high-pass alone,
@@ -393,7 +405,7 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
 - **Touch guard vs drift.** The first whole-frame guard refused re-references on
   drifting long trials (Touch and Go test idle 46.7 % → 15.8 %). The guard now
   judges only the last contact's region against the rest of the gel; see
-  "Benchmark findings" for how the third test run came out.
+  "Benchmark findings" for how the third and fourth test runs came out.
 - **Time-local baseline for smooth gels.** It regressed YCB-Slide (slow slides on
   DIGIT start no motion onset), so `digit` keeps the static reference. A second
   entry path for slow, motion-free contacts would let smooth gels use it too.

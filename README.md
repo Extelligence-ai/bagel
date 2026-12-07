@@ -467,32 +467,44 @@ raw `sensor_msgs/Image` rgb8 in MCAP; every byte number is that encoding.
 
 | Dataset | Sensor | Split | Logs | Frames | Idle (detector) | Idle (labels) | Frame red. | Raw MCAP in → out | Raw red. | zstd MCAP in → out | zstd red. | H.264 full → kept | H.264 red. | Recall | Precision | Frames/s |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| touch_and_go | gelsight_markers | test | 12 | 38,225 | 39.0 % | 80.8 % | 31.2 % | 35,234.9 MB → 24,239.0 MB | 31.2 % | 9,419.9 MB → 7,319.0 MB | 22.3 % | 60.9 MB → 52.3 MB | 14.1 % | 100.0 % ⚠ | 75.5 % ⚠ | 37.1 |
-| ycb_slide | digit | all | 10 | 36,599 | 3.8 % | n/a | 3.5 % | 8,437.1 MB → 8,145.7 MB | 3.5 % | 6,058.6 MB → 5,850.5 MB | 3.4 % | 9.6 MB → 9.4 MB | 2.2 % | n/a | n/a | 95.5 |
+| touch_and_go | gelsight_markers | test | 12 | 38,225 | 39.0 % | 80.8 % | 31.2 % | 35,234.9 MB → 24,235.4 MB | 31.2 % | 9,419.9 MB → 7,318.3 MB | 22.3 % | 60.9 MB → 52.3 MB | 14.1 % | 100.0 % ⚠ | 75.6 % ⚠ | 40.7 |
+| ycb_slide | digit | all | 10 | 36,599 | 3.8 % | n/a | 3.5 % | 8,437.1 MB → 8,145.7 MB | 3.5 % | 6,058.6 MB → 5,850.5 MB | 3.4 % | 9.6 MB → 9.4 MB | 2.2 % | n/a | n/a | 94.1 |
 
-⚠ touch_and_go (test): recall/precision are degenerate, not evidence of good detection: detector idle 39.0% vs label idle 80.8%. Against labels: 302 detected contact events for 266 labelled touches, 12 spanning several touches and 74 overlapping none; frame precision 31.1 %, frame recall 98.9 %.
+⚠ touch_and_go (test): recall/precision are degenerate, not evidence of good detection: detector idle 39.0% vs label idle 80.8%. Against labels: 303 detected contact events for 266 labelled touches, 11 spanning several touches and 74 overlapping none; frame precision 31.1 %, frame recall 98.9 %.
 
-**This is the third run on the Touch and Go test split.** The first had a bug (a
-partly pressed gel could become the reference, so its lift read as a contact that
-never ended); the second fixed it with a guard that also blocked re-referencing
-after drift and regressed on the long trials; the third judges that guard only
-inside the last contact's region. Thresholds were tuned on the dev split only
-([tactile_reduction.dev.md](./benchmarks/results/tactile_reduction.dev.md)); every
-test run is reported as it came out, and both result files come from a clean tree
-at the same commit (`a1d87f1`), with git tree hashes and the sha256 of every input.
-The branch was later rebased onto `main` (with the taxel sensors) and released as
-2.5.11; the vision detection code (`vision.py`, the hysteresis and the vision model
-blocks of `defaults.yaml`) is unchanged since `a1d87f1`, so the recorded tree hashes
-no longer match but the numbers still describe this code.
+**This is the fourth run on the Touch and Go test split, and it is test-informed.**
+- **Run 1** had a bug: a partly pressed gel could become the reference, so its lift
+  read as a contact that never ended.
+- **Run 2** fixed the bug with a guard that also blocked re-referencing after drift,
+  and it regressed on the long trials.
+- **Run 3:** the guard was redesigned to look only inside the last contact's region,
+  **after seeing run 2 on the test split**.
+- **Run 4** adds a review fix that did not move the dev numbers.
+
+So runs 3 and 4 are not unbiased held-out estimates. Thresholds were tuned on the
+dev split only ([tactile_reduction.dev.md](./benchmarks/results/tactile_reduction.dev.md)),
+and each run is reported as it came out. Earlier runs' output is in
+[benchmarks/results/history](./benchmarks/results/history/). All current result
+files come from a clean tree at one commit, with git tree hashes and the sha256 of
+every input.
+
+**Clean check** ([tactile_reduction.holdout.md](./benchmarks/results/tactile_reduction.holdout.md)):
+one labelled trial outside the dev and test sample, which no decision looked at (436
+frames):
+- idle 43.6 % (labels 60.3 %);
+- all 6 labelled touches found, in 5 contact events, none outside the labels;
+- frame precision 58.5 %, frame recall 83.2 %.
+
+It is one short trial and says nothing about the long walking trials.
 
 Read the idle fractions first. **The detector does not yet deliver the
 edge-reduce win on long in-the-wild GelSight recordings:**
 
-| Touch and Go test trials | Frames | Static reference | Run 1 (bug) | Run 2 | Run 3 (this code) | Labels |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 59.6 % |
-| 6 long (walking, first 6,000 frames) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 82.1 % |
-| all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 80.8 % |
+| Touch and Go test trials | Frames | Static reference | Run 1 (bug) | Run 2 | Run 3 (test-informed) | Run 4 (this code, test-informed) | Labels |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 59.6 % |
+| 6 long (walking, first 6,000 frames) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 38.2 % | 82.1 % |
+| all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 39.0 % | 80.8 % |
 
 - **Touch and Go** (GelSight with printed markers, handheld outdoors, run as
   `gelsight_markers`): label idle is an **upper bound**, because the labels mark

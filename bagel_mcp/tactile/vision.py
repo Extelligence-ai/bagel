@@ -124,7 +124,7 @@ class VisionDetector:
         magnitude = np.linalg.norm(vectors, axis=1)
         return float(magnitude.mean()), float(vectors[:, 0].mean()), float(vectors[:, 1].mean())
 
-    def update(self, gray: np.ndarray, timestamp_ns: int | None = None) -> FrameMeasure:
+    def update(self, gray: np.ndarray, timestamp_ns: int | None = None) -> FrameMeasure:  # noqa: C901
         """Measure one grayscale uint8 frame (``timestamp_ns`` needed for time_local)."""
         self._check_shape(gray)
         frame = preprocess(gray, self.config)
