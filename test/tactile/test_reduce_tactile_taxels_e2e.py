@@ -171,6 +171,30 @@ def test_a_calibration_stored_before_the_window_rule_is_recomputed(
     assert reused["created_at_ns"] == redone["created_at_ns"]
 
 
+def test_a_median_first_n_calibration_stored_by_2_5_12_is_reused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``median_first_n`` has no window rule: its 2.5.12 settings still match."""
+    import json
+
+    from bagel_mcp.settings import settings
+
+    first_n = {"papillarray": {"calibration": {"method": "median_first_n"}}}
+    first = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS, model_overrides=first_n)
+    created = pq.read_table(first["tactile_calibration"], partitioning=None).to_pylist()[0]
+    root = pathlib.Path(settings.ARTIFACT_DIRECTORY) / "tactile_calibration"
+    (meta_path,) = root.glob("PTS-0042-*/calibration.json")
+    meta = json.loads(meta_path.read_text())
+    meta["settings"].pop("window_rule", None)  # as 2.5.12 stored it
+    meta_path.write_text(json.dumps(meta))
+
+    with caplog.at_level("WARNING"):
+        second = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS, model_overrides=first_n)
+    assert "recalibrating" not in caplog.text
+    reused = pq.read_table(second["tactile_calibration"], partitioning=None).to_pylist()[0]
+    assert reused["created_at_ns"] == created["created_at_ns"]
+
+
 def test_papillarray_with_vendor_flags_beside_ours() -> None:
     out = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
     frames = pq.read_table(out["tactile_taxel_frames"], partitioning=None).to_pylist()

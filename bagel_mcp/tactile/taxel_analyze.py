@@ -159,7 +159,7 @@ def _check_overrides_early(config: TactileConfig, topics: dict[str, TaxelTopic])
 def _settings(config: TaxelModelConfig, n_taxels: int) -> dict:
     """Return the settings a stored baseline depends on (changing one invalidates it)."""
     cal = config.calibration
-    return {
+    settings = {
         "sensor_kind": config.sensor_kind,
         "method": cal.method,
         "n_reference_frames": cal.n_reference_frames,
@@ -169,11 +169,14 @@ def _settings(config: TaxelModelConfig, n_taxels: int) -> dict:
         "format": config.source.format,
         "signal": config.source.signal,
         "n_taxels": n_taxels,
+    }
+    if cal.method == "lowest_variance_window":
         # Which still window the baseline came from. Calibrations stored before the
         # key existed (2.5.12 and earlier picked the least-variance window, which can
-        # be a held press) count as a mismatch and are recomputed.
-        "window_rule": WINDOW_RULE if cal.method == "lowest_variance_window" else None,
-    }
+        # be a held press) count as a mismatch and are recomputed. Only this method
+        # has the key, so a stored median_first_n calibration still matches.
+        settings["window_rule"] = WINDOW_RULE
+    return settings
 
 
 def _outdated_window_rule(unit: _Unit, calibration: Calibration) -> bool:
