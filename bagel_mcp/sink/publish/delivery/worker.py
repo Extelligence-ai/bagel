@@ -156,7 +156,8 @@ def capture_once(  # noqa: PLR0913 -- the worker's per-release capture context
     except Exception as exc:
         event = {
             "type": "execution",
-            "event_id": uuid.uuid4().hex,
+            # Once allocated, the event id is the one uploads already carry.
+            "event_id": event_id or uuid.uuid4().hex,
             "release_id": directory.name,
             "digest": job["digest"],
             "asof": asof,

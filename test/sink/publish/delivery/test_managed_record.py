@@ -175,6 +175,13 @@ def test_capture_quota_refusal_reports_the_stable_code(release: dict) -> None:
     assert "run_record" not in event and "run_records_omitted" in event
 
 
+def test_a_failure_after_allocation_reuses_the_event_id(release: dict) -> None:
+    release["enqueue"].side_effect = OSError("receipt disk full")
+    event = capture(release, recorder(release["directory"]))
+    assert event["status"] == "failed" and event["event_id"] == EVENT.hex
+    assert "run_record" not in event
+
+
 def test_records_sublimit_defaults_to_five_percent_and_never_fails_preparation() -> None:
     assert records_limit({}, 512 * 1024 * 1024) == int(512 * 1024 * 1024 * 0.05)
     assert records_limit({"run_records_max_bytes": 1000}, 10_000) == 1000
