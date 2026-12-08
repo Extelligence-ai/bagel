@@ -1,5 +1,6 @@
 {
   "question_id": "h-xela-taxels-per-sensor",
+  "prompt_sha256": "987231a335d56f67021286787801523ec26720899ed72a3998dd2de310a1ab07",
   "agent": {
     "kind": "claude-code",
     "model": "claude-opus-5-5",
@@ -37,13 +38,13 @@
       "input": {
         "path": "test/tactile/fixtures/synthetic_xela_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT s.sensor_pos, s.model, len(s.taxels) AS n_taxels, len(s.forces) AS n_forces, count(*) AS n FROM (SELECT unnest(\"/xServTopic\".sensors) AS s FROM \"/xServTopic\") GROUP BY ALL ORDER BY 1"
+        "sql_statement": "SELECT s.sensor_pos AS pos, s.model AS model, len(s.taxels) AS n_taxels, len(s.forces) AS n_forces, count(*) AS n FROM (SELECT unnest(\"/xServTopic\".sensors) AS s FROM \"/xServTopic\") GROUP BY ALL ORDER BY pos"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"sensor_pos\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"n\":600},{\"sensor_pos\":2,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"n\":600}]}"
+      "result_excerpt": "{\"result\":[{\"pos\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"n\":600},{\"pos\":2,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"n\":600}]}"
     }
   ],
-  "final_text": "Each XELA sensor has **16 taxels**.\n\nThe recording has two XELA sensors on the `/xServTopic` topic (`xela_server_ros2/msg/SensStream`), at positions 1 and 2. Both are model `uSPa44`, which is a 4\u00d74 grid. I counted the taxel array of each sensor in every message:\n\n```sql\nSELECT s.sensor_pos, s.model, len(s.taxels) AS n_taxels, len(s.forces) AS n_forces, count(*) AS n\nFROM (SELECT unnest(\"/xServTopic\".sensors) AS s FROM \"/xServTopic\")\nGROUP BY ALL ORDER BY 1\n```\n\n| sensor_pos | model | taxels | forces | messages |\n|---|---|---|---|---|\n| 1 | uSPa44 | 16 | 0 | 600 |\n| 2 | uSPa44 | 16 | 0 | 600 |\n\nBoth sensors report 16 taxels in all 600 messages. The `forces` arrays are empty, so this recording has raw taxel readings only, with no calibrated forces.\n\n{\"answer\": 16}",
+  "final_text": "Each XELA sensor in this recording has **16 taxels**.\n\nThe `/xServTopic` topic (`xela_server_ros2/msg/SensStream`) carries two sensors, at positions 1 and 2, and both are model `uSPa44`. A 4\u00d74 grid gives 16 taxels, which matches the model name. I unpacked the per-message sensor array and counted the taxel entries with this query:\n\n```sql\nSELECT s.sensor_pos AS pos, s.model AS model, len(s.taxels) AS n_taxels,\n       len(s.forces) AS n_forces, count(*) AS n\nFROM (SELECT unnest(\"/xServTopic\".sensors) AS s FROM \"/xServTopic\")\nGROUP BY ALL ORDER BY pos\n```\n\n| sensor_pos | model  | taxels | forces | messages |\n|-----------:|--------|-------:|-------:|---------:|\n| 1          | uSPa44 | 16     | 0      | 600      |\n| 2          | uSPa44 | 16     | 0      | 600      |\n\nThe count is 16 in all 600 messages for both sensors. The `forces` arrays are empty, so the recording has raw taxel readings but no calibrated force data.\n\n{\"answer\": 16}",
   "error": null,
-  "elapsed_s": 10.1
+  "elapsed_s": 10.7
 }

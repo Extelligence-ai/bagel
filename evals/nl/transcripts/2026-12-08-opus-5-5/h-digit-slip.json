@@ -1,5 +1,6 @@
 {
   "question_id": "h-digit-slip",
+  "prompt_sha256": "0eeb401fae1950ad61d0086d88b0770a001bc7bb59ad57730bd1ca2ece0bce5a",
   "agent": {
     "kind": "claude-code",
     "model": "claude-opus-5-5",
@@ -40,7 +41,8 @@
               "model": "digit"
             }
           ],
-          "per_sensor_windows": true
+          "pre_seconds": 0,
+          "post_seconds": 0
         }
       },
       "is_error": true,
@@ -57,7 +59,8 @@
               "sensor_model": "digit"
             }
           ],
-          "per_sensor_windows": true
+          "pre_seconds": 0,
+          "post_seconds": 0
         }
       },
       "is_error": true,
@@ -75,14 +78,15 @@
               "sensor_id": "digit"
             }
           ],
-          "per_sensor_windows": true
+          "pre_seconds": 0,
+          "post_seconds": 0
         }
       },
       "is_error": false,
-      "result_excerpt": "{\"kept_seconds\":2.7,\"total_seconds\":6.967,\"sensors\":[{\"sensor_id\":\"digit\",\"sensor_model\":\"digit\",\"topic\":\"/digit/image_raw\",\"frames_total\":210,\"frames_kept\":82,\"frames_dropped\":128,\"kept_fraction\":0.3905,\"idle_fraction\":0.6667,\"events\":{\"contact\":1,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000001.6,\"end_seconds\":1700000003.9},{\"type\":\"slip\",\"start_seconds\":1700000002.6666667,\"end_seconds\":1700000003.4},{\"type\":\"release\",\"start_seconds\":1700000003.8666666,\"end_seconds\":1700000003.9333334}],\"event_window_seconds\":2.7,\"calibration\":\"would_create\"}],\"frames_total\":210,\"frames_kept\":82,\"kept_fraction\":0.3905,\"output_format\":\"mcap\",\"drop_other_topics\":false,\"written\":[]}"
+      "result_excerpt": "{\"kept_seconds\":2.3,\"total_seconds\":6.967,\"sensors\":[{\"sensor_id\":\"digit\",\"sensor_model\":\"digit\",\"topic\":\"/digit/image_raw\",\"frames_total\":210,\"frames_kept\":70,\"frames_dropped\":140,\"kept_fraction\":0.3333,\"idle_fraction\":0.6667,\"events\":{\"contact\":1,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000001.6,\"end_seconds\":1700000003.9},{\"type\":\"slip\",\"start_seconds\":1700000002.6666667,\"end_seconds\":1700000003.4},{\"type\":\"release\",\"start_seconds\":1700000003.8666666,\"end_seconds\":1700000003.9333334}],\"event_window_seconds\":2.3,\"calibration\":\"would_create\"}],\"frames_total\":210,\"frames_kept\":70,\"kept_fraction\":0.3333,\"output_format\":\"mcap\",\"drop_other_topics\":false,\"written\":[]}"
     }
   ],
-  "final_text": "The DIGIT registered **one slip**, from about **2.667 s to 3.400 s** after the first message. It lasted roughly 0.73 s.\n\nI got this from a dry run of Bagel's tactile detector (`preview_pipeline`) on `/digit/image_raw`, with the sensor model set to `digit`. The dry run wrote no files.\n\n| Event | Start (s) | End (s) |\n|---|---|---|\n| contact | 1.600 | 3.900 |\n| **slip** | **2.667** | **3.400** |\n| release | 3.867 | 3.933 |\n\n- **When it happened:** the slip falls inside the single contact. It starts about 1 s after the DIGIT first touched something and ends about 0.5 s before the release.\n- **Calibration:** no saved calibration existed for this sensor, so the detector made its own for this run. The slip is what Bagel's detector found under that calibration; it isn't a label stored in the recording.\n- **Timing:** the recording's first message is at 1700000000.0 s, so I subtracted that from the detector's timestamps.\n\n{\"answer\": [[2.667, 3.4]]}",
+  "final_text": "The DIGIT (`/digit/image_raw`) saw **one slip**, from about **2.667 s to 3.400 s** after the start of the recording.\n\nI found it with Bagel's tactile event detector, run as a dry run so nothing was written. On the DIGIT topic it found one contact from 1.600 to 3.900 s, one slip from 2.667 to 3.400 s inside that contact, and one release at 3.867 s. The recording starts at 1700000000.000 s, so the slip's raw times are 1700000002.667 to 1700000003.400.\n\nThe slip and contact times come from the detector, not from a hand-written SQL query. The DIGIT had no saved calibration, so these times rely on a new calibration made during the dry run (not saved).\n\n{\"answer\": [[2.667, 3.4]]}",
   "error": null,
-  "elapsed_s": 13.5
+  "elapsed_s": 13.1
 }

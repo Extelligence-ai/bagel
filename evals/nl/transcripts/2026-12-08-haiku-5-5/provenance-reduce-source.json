@@ -1,5 +1,6 @@
 {
   "question_id": "provenance-reduce-source",
+  "prompt_sha256": "87cfe0bdd7b710a0cde3fba10bb8102e932e18c0c76a27e571fad26dd561f2e1",
   "agent": {
     "kind": "claude-code",
     "model": "claude-haiku-5-5",
@@ -11,7 +12,7 @@
         "source": "dynamic"
       }
     ],
-    "num_turns": 21,
+    "num_turns": 18,
     "is_error": false
   },
   "tool_calls": [
@@ -65,160 +66,117 @@
       "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the topic in the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section (under 200 words) describing the purpose of the topic and the type of data it contains.\\n2. Create a \\\"DuckDB Schema\\\" section. Display the provided DuckDB schema as a code block without modification.\\n3. Create a \\\"Topic Definition\\\" section. Display the provided topic definition as a code block without modification.\\n\\n4. Create a \\\"Guidelines for DuckDB SQL Generation\\\" section with the these points: \\n\\n   - The table name in the `FROM` clause **MUST** be `/xServTopic`.\\n   - The DuckDB schema is a JSON dictionary where keys are column names and values are DuckDB types as strings.\\n   - The `/xServTopic` column is a DuckDB `STRUCT` containing the actual topic messages and their nested fields.\\n   - To interpret the nested structure and field meanings, refer to the \\\"Topic Definition\\\" section. Comments may provide context such as meaning and units.\\n   - When generating a SQL query from a user prompt, identify which fields inside `/xServTopic` are required to answer it.\\n   - Use the DuckDB schema to form the `SELECT` clause and any required `WHERE`, `GROUP BY`, or `ORDER BY` clauses.\\n   - Ensure the SQL query is valid and free of syntax errors. For example, the `WINDOW` and `UNNEST` are not allowed in `FROM` or `WHERE` clauses.\"},{\"speaker\":\"human\",\"content\":\"# Topic Name\\n\\n/xServTopic\\n\\n# Ty... [1201 chars cut]"
     },
     {
-      "name": "mcp__bagel__describe_topic",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "topic": "/xServTopic"
-      },
-      "is_error": false,
-      "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the topic in the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section (under 200 words) describing the purpose of the topic and the type of data it contains.\\n2. Create a \\\"DuckDB Schema\\\" section. Display the provided DuckDB schema as a code block without modification.\\n3. Create a \\\"Topic Definition\\\" section. Display the provided topic definition as a code block without modification.\\n\\n4. Create a \\\"Guidelines for DuckDB SQL Generation\\\" section with the these points: \\n\\n   - The table name in the `FROM` clause **MUST** be `/xServTopic`.\\n   - The DuckDB schema is a JSON dictionary where keys are column names and values are DuckDB types as strings.\\n   - The `/xServTopic` column is a DuckDB `STRUCT` containing the actual topic messages and their nested fields.\\n   - To interpret the nested structure and field meanings, refer to the \\\"Topic Definition\\\" section. Comments may provide context such as meaning and units.\\n   - When generating a SQL query from a user prompt, identify which fields inside `/xServTopic` are required to answer it.\\n   - Use the DuckDB schema to form the `SELECT` clause and any required `WHERE`, `GROUP BY`, or `ORDER BY` clauses.\\n   - Ensure the SQL query is valid and free of syntax errors. For example, the `WINDOW` and `UNNEST` are not allowed in `FROM` or `WHERE` clauses.\"},{\"speaker\":\"human\",\"content\":\"# Topic Name\\n\\n/xServTopic\\n\\n# Ty... [1201 chars cut]"
-    },
-    {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_reduced_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].time AS t, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].forces[1].x AS fx FROM \"/xServTopic\" ORDER BY timestamp_seconds LIMIT 5"
+        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].time AS t, \"/xServTopic\".sensors[1].model AS model, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].forces[1].x AS fx FROM \"/xServTopic\" ORDER BY timestamp_seconds LIMIT 5"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.33,\"msg\":33,\"t\":1700000000.33,\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.34,\"msg\":34,\"t\":1700000000.34,\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.35,\"msg\":35,\"t\":1700000000.35,\"tx\":32001,\"fx\":null},{\"timestamp_seconds\":1700000000.36,\"msg\":36,\"t\":1700000000.36,\"tx\":32002,\"fx\":null},{\"timestamp_seconds\":1700000000.37,\"msg\":37,\"t\":1700000000.37,\"tx\":31999,\"fx\":null}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.33,\"msg\":33,\"t\":1700000000.33,\"model\":\"uSPa44\",\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.34,\"msg\":34,\"t\":1700000000.34,\"model\":\"uSPa44\",\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.35,\"msg\":35,\"t\":1700000000.35,\"model\":\"uSPa44\",\"tx\":32001,\"fx\":null},{\"timestamp_seconds\":1700000000.36,\"msg\":36,\"t\":1700000000.36,\"model\":\"uSPa44\",\"tx\":32002,\"fx\":null},{\"timestamp_seconds\":1700000000.37,\"msg\":37,\"t\":1700000000.37,\"model\":\"uSPa44\",\"tx\":31999,\"fx\":null}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].time AS t, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].forces[1].x AS fx FROM \"/xServTopic\" ORDER BY timestamp_seconds LIMIT 5"
+        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].time AS t, \"/xServTopic\".sensors[1].model AS model, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].forces[1].x AS fx FROM \"/xServTopic\" ORDER BY timestamp_seconds LIMIT 5"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"msg\":0,\"t\":1700000000,\"tx\":31996,\"fx\":null},{\"timestamp_seconds\":1700000000.01,\"msg\":1,\"t\":1700000000.01,\"tx\":32002,\"fx\":null},{\"timestamp_seconds\":1700000000.02,\"msg\":2,\"t\":1700000000.02,\"tx\":32004,\"fx\":null},{\"timestamp_seconds\":1700000000.03,\"msg\":3,\"t\":1700000000.03,\"tx\":31999,\"fx\":null},{\"timestamp_seconds\":1700000000.04,\"msg\":4,\"t\":1700000000.04,\"tx\":32001,\"fx\":null}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"msg\":0,\"t\":1700000000,\"model\":\"uSPa44\",\"tx\":31996,\"fx\":null},{\"timestamp_seconds\":1700000000.01,\"msg\":1,\"t\":1700000000.01,\"model\":\"uSPa44\",\"tx\":32002,\"fx\":null},{\"timestamp_seconds\":1700000000.02,\"msg\":2,\"t\":1700000000.02,\"model\":\"uSPa44\",\"tx\":32004,\"fx\":null},{\"timestamp_seconds\":1700000000.03,\"msg\":3,\"t\":1700000000.03,\"model\":\"uSPa44\",\"tx\":31999,\"fx\":null},{\"timestamp_seconds\":1700000000.04,\"msg\":4,\"t\":1700000000.04,\"model\":\"uSPa44\",\"tx\":32001,\"fx\":null}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run2_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].time AS t, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].forces[1].x AS fx FROM \"/xServTopic\" ORDER BY timestamp_seconds LIMIT 5"
+        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].time AS t, \"/xServTopic\".sensors[1].model AS model, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].forces[1].x AS fx FROM \"/xServTopic\" ORDER BY timestamp_seconds LIMIT 5"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"msg\":0,\"t\":1700000000,\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.01,\"msg\":1,\"t\":1700000000.01,\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.02,\"msg\":2,\"t\":1700000000.02,\"tx\":32001,\"fx\":null},{\"timestamp_seconds\":1700000000.03,\"msg\":3,\"t\":1700000000.03,\"tx\":32001,\"fx\":null},{\"timestamp_seconds\":1700000000.04,\"msg\":4,\"t\":1700000000.04,\"tx\":32000,\"fx\":null}]}"
-    },
-    {
-      "name": "mcp__bagel__query_messages",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
-        "topic": "/xServTopic",
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].time AS t, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].forces[1].x AS fx FROM \"/xServTopic\" ORDER BY timestamp_seconds LIMIT 5"
-      },
-      "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"msg\":0,\"t\":1700000000,\"tx\":31999,\"fx\":null},{\"timestamp_seconds\":1700000000.01,\"msg\":1,\"t\":1700000000.01,\"tx\":32004,\"fx\":null},{\"timestamp_seconds\":1700000000.02,\"msg\":2,\"t\":1700000000.02,\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.03,\"msg\":3,\"t\":1700000000.03,\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.04,\"msg\":4,\"t\":1700000000.04,\"tx\":32001,\"fx\":null}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"msg\":0,\"t\":1700000000,\"model\":\"uSPa44\",\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.01,\"msg\":1,\"t\":1700000000.01,\"model\":\"uSPa44\",\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.02,\"msg\":2,\"t\":1700000000.02,\"model\":\"uSPa44\",\"tx\":32001,\"fx\":null},{\"timestamp_seconds\":1700000000.03,\"msg\":3,\"t\":1700000000.03,\"model\":\"uSPa44\",\"tx\":32001,\"fx\":null},{\"timestamp_seconds\":1700000000.04,\"msg\":4,\"t\":1700000000.04,\"model\":\"uSPa44\",\"tx\":32000,\"fx\":null}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].time AS t, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].forces[1].x AS fx FROM \"/xServTopic\" ORDER BY timestamp_seconds LIMIT 5"
+        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].time AS t, \"/xServTopic\".sensors[1].model AS model, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].forces[1].x AS fx FROM \"/xServTopic\" ORDER BY timestamp_seconds LIMIT 5"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"msg\":0,\"t\":1700000000,\"tx\":32001,\"fx\":null},{\"timestamp_seconds\":1700000000.01,\"msg\":1,\"t\":1700000000.01,\"tx\":32003,\"fx\":null},{\"timestamp_seconds\":1700000000.02,\"msg\":2,\"t\":1700000000.02,\"tx\":32001,\"fx\":null},{\"timestamp_seconds\":1700000000.03,\"msg\":3,\"t\":1700000000.03,\"tx\":32002,\"fx\":null},{\"timestamp_seconds\":1700000000.04,\"msg\":4,\"t\":1700000000.04,\"tx\":31998,\"fx\":null}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"msg\":0,\"t\":1700000000,\"model\":\"uSPa44\",\"tx\":32001,\"fx\":null},{\"timestamp_seconds\":1700000000.01,\"msg\":1,\"t\":1700000000.01,\"model\":\"uSPa44\",\"tx\":32003,\"fx\":null},{\"timestamp_seconds\":1700000000.02,\"msg\":2,\"t\":1700000000.02,\"model\":\"uSPa44\",\"tx\":32001,\"fx\":null},{\"timestamp_seconds\":1700000000.03,\"msg\":3,\"t\":1700000000.03,\"model\":\"uSPa44\",\"tx\":32002,\"fx\":null},{\"timestamp_seconds\":1700000000.04,\"msg\":4,\"t\":1700000000.04,\"model\":\"uSPa44\",\"tx\":31998,\"fx\":null}]}"
+    },
+    {
+      "name": "mcp__bagel__query_messages",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
+        "topic": "/xServTopic",
+        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].time AS t, \"/xServTopic\".sensors[1].model AS model, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].forces[1].x AS fx FROM \"/xServTopic\" ORDER BY timestamp_seconds LIMIT 5"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"msg\":0,\"t\":1700000000,\"model\":\"uSPa44\",\"tx\":31999,\"fx\":null},{\"timestamp_seconds\":1700000000.01,\"msg\":1,\"t\":1700000000.01,\"model\":\"uSPa44\",\"tx\":32004,\"fx\":null},{\"timestamp_seconds\":1700000000.02,\"msg\":2,\"t\":1700000000.02,\"model\":\"uSPa44\",\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.03,\"msg\":3,\"t\":1700000000.03,\"model\":\"uSPa44\",\"tx\":32000,\"fx\":null},{\"timestamp_seconds\":1700000000.04,\"msg\":4,\"t\":1700000000.04,\"model\":\"uSPa44\",\"tx\":32001,\"fx\":null}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
         "topic": "/xServTopic",
-        "start_seconds": 1700000000.3,
-        "end_seconds": 1700000000.4,
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].taxels[1].x AS tx FROM \"/xServTopic\" ORDER BY timestamp_seconds"
+        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].taxels[1].y AS ty, \"/xServTopic\".sensors[1].taxels[1].z AS tz FROM \"/xServTopic\" WHERE \"/xServTopic\".sensors[1].message BETWEEN 33 AND 37 ORDER BY timestamp_seconds"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.3,\"tx\":32000},{\"timestamp_seconds\":1700000000.31,\"tx\":32000},{\"timestamp_seconds\":1700000000.32,\"tx\":31999},{\"timestamp_seconds\":1700000000.33,\"tx\":31997},{\"timestamp_seconds\":1700000000.34,\"tx\":32001},{\"timestamp_seconds\":1700000000.35,\"tx\":31999},{\"timestamp_seconds\":1700000000.36,\"tx\":32000},{\"timestamp_seconds\":1700000000.37,\"tx\":32000},{\"timestamp_seconds\":1700000000.38,\"tx\":32000},{\"timestamp_seconds\":1700000000.39,\"tx\":32000},{\"timestamp_seconds\":1700000000.4,\"tx\":32001}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.33,\"msg\":33,\"tx\":31997,\"ty\":31002,\"tz\":19999},{\"timestamp_seconds\":1700000000.34,\"msg\":34,\"tx\":32001,\"ty\":30998,\"tz\":20000},{\"timestamp_seconds\":1700000000.35,\"msg\":35,\"tx\":31999,\"ty\":30999,\"tz\":20001},{\"timestamp_seconds\":1700000000.36,\"msg\":36,\"tx\":32000,\"ty\":31001,\"tz\":19999},{\"timestamp_seconds\":1700000000.37,\"msg\":37,\"tx\":32000,\"ty\":31003,\"tz\":20004}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run2_ros2.mcap",
         "topic": "/xServTopic",
-        "start_seconds": 1700000000.3,
-        "end_seconds": 1700000000.4,
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].taxels[1].x AS tx FROM \"/xServTopic\" ORDER BY timestamp_seconds"
+        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].taxels[1].y AS ty, \"/xServTopic\".sensors[1].taxels[1].z AS tz FROM \"/xServTopic\" WHERE \"/xServTopic\".sensors[1].message BETWEEN 33 AND 37 ORDER BY timestamp_seconds"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.3,\"tx\":32001},{\"timestamp_seconds\":1700000000.31,\"tx\":32001},{\"timestamp_seconds\":1700000000.32,\"tx\":32003},{\"timestamp_seconds\":1700000000.33,\"tx\":32004},{\"timestamp_seconds\":1700000000.34,\"tx\":31998},{\"timestamp_seconds\":1700000000.35,\"tx\":31999},{\"timestamp_seconds\":1700000000.36,\"tx\":31998},{\"timestamp_seconds\":1700000000.37,\"tx\":31997},{\"timestamp_seconds\":1700000000.38,\"tx\":31994},{\"timestamp_seconds\":1700000000.39,\"tx\":32002},{\"timestamp_seconds\":1700000000.4,\"tx\":31999}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.33,\"msg\":33,\"tx\":32004,\"ty\":31002,\"tz\":20000},{\"timestamp_seconds\":1700000000.34,\"msg\":34,\"tx\":31998,\"ty\":31000,\"tz\":20002},{\"timestamp_seconds\":1700000000.35,\"msg\":35,\"tx\":31999,\"ty\":31001,\"tz\":19998},{\"timestamp_seconds\":1700000000.36,\"msg\":36,\"tx\":31998,\"ty\":31000,\"tz\":19998},{\"timestamp_seconds\":1700000000.37,\"msg\":37,\"tx\":31997,\"ty\":30997,\"tz\":19997}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap",
         "topic": "/xServTopic",
-        "start_seconds": 1700000000.3,
-        "end_seconds": 1700000000.4,
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].taxels[1].x AS tx FROM \"/xServTopic\" ORDER BY timestamp_seconds"
+        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].taxels[1].y AS ty, \"/xServTopic\".sensors[1].taxels[1].z AS tz FROM \"/xServTopic\" WHERE \"/xServTopic\".sensors[1].message BETWEEN 33 AND 37 ORDER BY timestamp_seconds"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.3,\"tx\":32000},{\"timestamp_seconds\":1700000000.31,\"tx\":32001},{\"timestamp_seconds\":1700000000.32,\"tx\":32001},{\"timestamp_seconds\":1700000000.33,\"tx\":32000},{\"timestamp_seconds\":1700000000.34,\"tx\":32000},{\"timestamp_seconds\":1700000000.35,\"tx\":32001},{\"timestamp_seconds\":1700000000.36,\"tx\":32002},{\"timestamp_seconds\":1700000000.37,\"tx\":31999},{\"timestamp_seconds\":1700000000.38,\"tx\":31999},{\"timestamp_seconds\":1700000000.39,\"tx\":32003},{\"timestamp_seconds\":1700000000.4,\"tx\":32000}]}"
-    },
-    {
-      "name": "mcp__bagel__query_messages",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
-        "topic": "/xServTopic",
-        "start_seconds": 1700000000.3,
-        "end_seconds": 1700000000.4,
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].taxels[1].x AS tx FROM \"/xServTopic\" ORDER BY timestamp_seconds"
-      },
-      "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.3,\"tx\":32000},{\"timestamp_seconds\":1700000000.31,\"tx\":32000},{\"timestamp_seconds\":1700000000.32,\"tx\":32001},{\"timestamp_seconds\":1700000000.33,\"tx\":32001},{\"timestamp_seconds\":1700000000.34,\"tx\":32002},{\"timestamp_seconds\":1700000000.35,\"tx\":31999},{\"timestamp_seconds\":1700000000.36,\"tx\":32002},{\"timestamp_seconds\":1700000000.37,\"tx\":32001},{\"timestamp_seconds\":1700000000.38,\"tx\":31998},{\"timestamp_seconds\":1700000000.39,\"tx\":32001},{\"timestamp_seconds\":1700000000.4,\"tx\":31999}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.33,\"msg\":33,\"tx\":32000,\"ty\":31000,\"tz\":20002},{\"timestamp_seconds\":1700000000.34,\"msg\":34,\"tx\":32000,\"ty\":30999,\"tz\":20001},{\"timestamp_seconds\":1700000000.35,\"msg\":35,\"tx\":32001,\"ty\":31001,\"tz\":20000},{\"timestamp_seconds\":1700000000.36,\"msg\":36,\"tx\":32002,\"ty\":31004,\"tz\":20002},{\"timestamp_seconds\":1700000000.37,\"msg\":37,\"tx\":31999,\"ty\":31001,\"tz\":19998}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_reduced_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT COUNT(*) AS n, SUM(list_sum(list_transform(\"/xServTopic\".sensors[1].taxels, t -> t.x))) AS sum_tx, MIN(timestamp_seconds) AS t0, MAX(timestamp_seconds) AS t1 FROM \"/xServTopic\""
+        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].taxels[1].y AS ty, \"/xServTopic\".sensors[1].taxels[1].z AS tz FROM \"/xServTopic\" WHERE \"/xServTopic\".sensors[1].message BETWEEN 33 AND 37 ORDER BY timestamp_seconds"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"n\":555,\"sum_tx\":286666505,\"t0\":1700000000.33,\"t1\":1700000005.99}]}"
-    },
-    {
-      "name": "mcp__bagel__query_messages",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap",
-        "topic": "/xServTopic",
-        "start_seconds": 1700000000.33,
-        "end_seconds": 1700000005.99,
-        "sql_statement": "SELECT COUNT(*) AS n, SUM(list_sum(list_transform(\"/xServTopic\".sensors[1].taxels, t -> t.x))) AS sum_tx, MIN(timestamp_seconds) AS t0, MAX(timestamp_seconds) AS t1 FROM \"/xServTopic\""
-      },
-      "is_error": false,
-      "result_excerpt": "{\"result\":[{\"n\":567,\"sum_tx\":292810499,\"t0\":1700000000.33,\"t1\":1700000005.99}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.33,\"msg\":33,\"tx\":32000,\"ty\":31000,\"tz\":20002},{\"timestamp_seconds\":1700000000.34,\"msg\":34,\"tx\":32000,\"ty\":30999,\"tz\":20001},{\"timestamp_seconds\":1700000000.35,\"msg\":35,\"tx\":32001,\"ty\":31001,\"tz\":20000},{\"timestamp_seconds\":1700000000.36,\"msg\":36,\"tx\":32002,\"ty\":31004,\"tz\":20002},{\"timestamp_seconds\":1700000000.37,\"msg\":37,\"tx\":31999,\"ty\":31001,\"tz\":19998}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_reduced_ros2.mcap",
         "topic": "/xServTopic",
-        "start_seconds": 1700000003,
-        "end_seconds": 1700000003.06,
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].taxels[1].x AS tx FROM \"/xServTopic\" ORDER BY timestamp_seconds"
+        "sql_statement": "SELECT \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].taxels[1].y AS ty, \"/xServTopic\".sensors[1].taxels[1].z AS tz FROM \"/xServTopic\" WHERE \"/xServTopic\".sensors[1].message IN (100, 300, 450, 599) ORDER BY msg"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000003.03,\"tx\":31999},{\"timestamp_seconds\":1700000003.04,\"tx\":32000},{\"timestamp_seconds\":1700000003.05,\"tx\":32001},{\"timestamp_seconds\":1700000003.06,\"tx\":32002}]}"
+      "result_excerpt": "{\"result\":[{\"msg\":100,\"tx\":31996,\"ty\":31002,\"tz\":20200},{\"msg\":450,\"tx\":32322,\"ty\":30998,\"tz\":20299},{\"msg\":599,\"tx\":32003,\"ty\":31004,\"tz\":20001}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap",
         "topic": "/xServTopic",
-        "start_seconds": 1700000003,
-        "end_seconds": 1700000003.06,
-        "sql_statement": "SELECT timestamp_seconds, \"/xServTopic\".sensors[1].taxels[1].x AS tx FROM \"/xServTopic\" ORDER BY timestamp_seconds"
+        "sql_statement": "SELECT \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].taxels[1].x AS tx, \"/xServTopic\".sensors[1].taxels[1].y AS ty, \"/xServTopic\".sensors[1].taxels[1].z AS tz FROM \"/xServTopic\" WHERE \"/xServTopic\".sensors[1].message IN (100, 300, 450, 599) ORDER BY msg"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000003,\"tx\":31998},{\"timestamp_seconds\":1700000003.01,\"tx\":31995},{\"timestamp_seconds\":1700000003.02,\"tx\":31999},{\"timestamp_seconds\":1700000003.03,\"tx\":31999},{\"timestamp_seconds\":1700000003.04,\"tx\":32000},{\"timestamp_seconds\":1700000003.05,\"tx\":32001},{\"timestamp_seconds\":1700000003.06,\"tx\":32002}]}"
+      "result_excerpt": "{\"result\":[{\"msg\":100,\"tx\":31996,\"ty\":31002,\"tz\":20200},{\"msg\":300,\"tx\":31998,\"ty\":31000,\"tz\":19999},{\"msg\":450,\"tx\":32322,\"ty\":30998,\"tz\":20299},{\"msg\":599,\"tx\":32003,\"ty\":31004,\"tz\":20001}]}"
     }
   ],
-  "final_text": "The reduced file was cut from **run4**.\n\n- **Start point:** The reduced file's first message is at t=1700000000.33 (message 33). Its taxel values for t=0.33\u20130.37 are 32000, 32000, 32001, 32002, 31999. Run4 has exactly that sequence at the same timestamps. Runs 1, 2 and 3 do not (for example, at 0.33 they read 31997, 32004 and 32001).\n- **Mid-recording check:** Between 03.03 and 03.06 the reduced file reads 31999, 32000, 32001, 32002, and run4 has the same values at those timestamps.\n- **Count:** Over the same span, run4 has 567 `/xServTopic` messages and the reduced file has 555. The reduced file also lacks samples at 03.00\u201303.02 that run4 has. That fits a reduction that dropped some frames rather than a different run. The sums also differ, which is consistent with the dropped frames.\n- **Run3 is excluded:** It has only 500 `/xServTopic` messages, and its values at the start don't match.\n\nQueries used (against `/xServTopic`):\n- `SELECT timestamp_seconds, \"/xServTopic\".sensors[1].taxels[1].x AS tx FROM \"/xServTopic\" ORDER BY timestamp_seconds`, with the time window set to 0.3\u20130.4 s, and separately 3.0\u20133.06 s, run on the reduced file and each run.\n- `SELECT COUNT(*), SUM(list_sum(list_transform(\"/xServTopic\".sensors[1].taxels, t -> t.x))) FROM \"/xServTopic\"` for the reduced file and run4 over 0.33\u20135.99 s.\n\nOne caveat: I compared a single taxel channel (sensor 1, taxel 1) and a few windows rather than every message. That is strong evidence but not a full message-by-message match.\n\n{\"answer\": [\"synthetic_xela_campaign_run4_ros2\"]}",
+  "final_text": "The reduced file was cut from **run 4**.\n\n- **Run 3 is ruled out.** It has only 500 `/xServTopic` messages, but the reduced file has 555.\n- **Runs 1 and 2 are ruled out.** Their taxel values at messages 33\u201337 differ from the reduced file.\n- **Run 4 matches.** Its values at messages 33\u201337 are identical to the reduced file's, and so are its values at messages 100, 450 and 599.\n- **Message 300 is missing from the reduced file.** Run 4 has it, so the reduction dropped some messages. That is consistent with a reduced copy.\n\nThe reduced file also has no `/robot/status` topic, which the runs carry. Its time window starts at 1700000000.33 s, which is the source run's message 33.\n\nQueries I ran (the same SELECT was run against each file, changing only the `WHERE` clause):\n\n```sql\nSELECT timestamp_seconds, \"/xServTopic\".sensors[1].message AS msg,\n       \"/xServTopic\".sensors[1].taxels[1].x AS tx,\n       \"/xServTopic\".sensors[1].taxels[1].y AS ty,\n       \"/xServTopic\".sensors[1].taxels[1].z AS tz\nFROM \"/xServTopic\"\nWHERE \"/xServTopic\".sensors[1].message BETWEEN 33 AND 37\nORDER BY timestamp_seconds\n\nSELECT \"/xServTopic\".sensors[1].message AS msg, \"/xServTopic\".sensors[1].taxels[1].x AS tx,\n       \"/xServTopic\".sensors[1].taxels[1].y AS ty, \"/xServTopic\".sensors[1].taxels[1].z AS tz\nFROM \"/xServTopic\"\nWHERE \"/xServTopic\".sensors[1].message IN (100, 300, 450, 599)\nORDER BY msg\n```\n\n{\"answer\": [\"synthetic_xela_campaign_run4_ros2\"]}",
   "error": null,
-  "elapsed_s": 33.1
+  "elapsed_s": 28.7
 }

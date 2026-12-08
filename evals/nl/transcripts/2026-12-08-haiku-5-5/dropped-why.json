@@ -1,5 +1,6 @@
 {
   "question_id": "dropped-why",
+  "prompt_sha256": "1d2f87f7df114da267e7ae3dba45f7f4d41e85c804fe957b79f9f13183d83e8f",
   "agent": {
     "kind": "claude-code",
     "model": "claude-haiku-5-5",
@@ -64,13 +65,13 @@
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT timestamp_seconds - LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) AS gap_s, timestamp_seconds FROM \"/xServTopic\" QUALIFY gap_s > 0.05 ORDER BY timestamp_seconds"
+        "sql_statement": "SELECT timestamp_seconds, LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) AS prev_ts FROM \"/xServTopic\" ORDER BY timestamp_seconds"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"gap_s\":1.0099999904632568,\"timestamp_seconds\":1700000004.5}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"prev_ts\":null},{\"timestamp_seconds\":1700000000.01,\"prev_ts\":1700000000},{\"timestamp_seconds\":1700000000.02,\"prev_ts\":1700000000.01},{\"timestamp_seconds\":1700000000.03,\"prev_ts\":1700000000.02},{\"timestamp_seconds\":1700000000.04,\"prev_ts\":1700000000.03},{\"timestamp_seconds\":1700000000.05,\"prev_ts\":1700000000.04},{\"timestamp_seconds\":1700000000.06,\"prev_ts\":1700000000.05},{\"timestamp_seconds\":1700000000.07,\"prev_ts\":1700000000.06},{\"timestamp_seconds\":1700000000.08,\"prev_ts\":1700000000.07},{\"timestamp_seconds\":1700000000.09,\"prev_ts\":1700000000.08},{\"timestamp_seconds\":1700000000.1,\"prev_ts\":1700000000.09},{\"timestamp_seconds\":1700000000.11,\"prev_ts\":1700000000.1},{\"timestamp_seconds\":1700000000.12,\"prev_ts\":1700000000.11},{\"timestamp_seconds\":1700000000.13,\"prev_ts\":1700000000.12},{\"timestamp_seconds\":1700000000.14,\"prev_ts\":1700000000.13},{\"timestamp_seconds\":1700000000.15,\"prev_ts\":1700000000.14},{\"timestamp_seconds\":1700000000.16,\"prev_ts\":1700000000.15},{\"timestamp_seconds\":1700000000.17,\"prev_ts\":1700000000.16},{\"timestamp_seconds\":1700000000.18,\"prev_ts\":1700000000.17},{\"timestamp_seconds\":1700000000.19,\"prev_ts\":1700000000.18},{\"timestamp_seconds\":1700000000.2,\"prev_ts\":1700000000.19},{\"timestamp_seconds\":1700000000.21,\"prev_ts\":1700000000.2},{\"timestamp_seconds\":1700000000.22,\"prev_ts\":1700000000.21},{\"timestamp_seconds\":1700000000.23,\"prev_ts\":1700000000.22},{\"timestamp_seconds\":1700000000.24,\"prev_ts\":1700000000.23},{\"timest... [28383 chars cut]"
     }
   ],
-  "final_text": "The tactile data was dropped because the USB link to the sensor bus was lost.\n\n- **Status log (`/robot/status`):** At t\u22483.503 s the xela_server reported \"USB link to the sensor bus lost, reconnecting\". At t\u22484.503 s it reported \"USB link restored, streaming resumed\".\n- **Sensor stream (`/xServTopic`):** Messages stop for about 1.01 s, from roughly 3.49 s to 4.50 s. Every other gap between messages is under 0.05 s, so this is the only dropout.\n\nThe file contains a single recording, not separate runs, so I took \"run 3\" to mean this file. The log doesn't mention overheating or disk space, so those reasons are not supported by the data.\n\nQueries run:\n\n```sql\nSELECT timestamp_seconds, \"/robot/status\".data AS status FROM \"/robot/status\" ORDER BY timestamp_seconds\n```\n\n```sql\nSELECT timestamp_seconds - LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) AS gap_s, timestamp_seconds FROM \"/xServTopic\" QUALIFY gap_s > 0.05 ORDER BY timestamp_seconds\n```\n\n{\"answer\": [\"usb_disconnect\"]}",
+  "final_text": "Run 3 dropped tactile data because the USB link to the sensor bus was lost.\n\n- **Status log (`/robot/status`, 60 messages):** At about 3.503 s the xela_server reported \"USB link to the sensor bus lost, reconnecting.\" At about 4.503 s it reported \"USB link restored, streaming resumed.\" The log has no messages about overheating or disk space.\n- **Sensor stream (`/xServTopic`, 500 messages):** Samples arrive every 0.01 s, except for one gap from 3.49 s to 4.50 s, about 1 second with no tactile samples. That gap lines up with the USB outage.\n\nQuery used for the status log:\n`SELECT timestamp_seconds, \"/robot/status\".data AS status FROM \"/robot/status\" ORDER BY timestamp_seconds`\n\nQuery used for the sensor gaps:\n`SELECT timestamp_seconds, LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) AS prev_ts FROM \"/xServTopic\" ORDER BY timestamp_seconds`\n\n{\"answer\": [\"usb_disconnect\"]}",
   "error": null,
-  "elapsed_s": 11.7
+  "elapsed_s": 11.3
 }

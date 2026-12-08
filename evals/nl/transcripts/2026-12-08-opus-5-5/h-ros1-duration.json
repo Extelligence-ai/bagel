@@ -1,5 +1,6 @@
 {
   "question_id": "h-ros1-duration",
+  "prompt_sha256": "c3635df5ee3733b8816962ee634c9c5fd28c7e1626dbe891c44ba1faec83c494",
   "agent": {
     "kind": "claude-code",
     "model": "claude-opus-5-5",
@@ -24,7 +25,7 @@
       "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section that describes the overall purpose of the data source. Under 200 words.\\n2. Create a \\\"Metadata\\\" section. Group related metadata fields together by their semantic meaning (e.g., time-related fields, setting parameters, etc.), and list each group with its fields and values.\\n3. Create a \\\"Topics\\\" section. Group the available topics by their semantic meaning (e.g., control, sensor, camera, etc.), list each group with its topics.\"},{\"speaker\":\"human\",\"content\":\"# Metadata in the Data Source\\n\\n```json\\n{\\n  \\\"total_message_count\\\": 34,\\n  \\\"start_seconds\\\": 1660676075.8220897,\\n  \\\"end_seconds\\\": 1660676084.8992772,\\n  \\\"duration_seconds\\\": 9.077187538146973,\\n  \\\"path\\\": \\\"data/sample/ros1/sample.bag\\\",\\n  \\\"size_bytes\\\": 12464,\\n  \\\"version\\\": 2,\\n  \\\"duration\\\": 9.077188,\\n  \\\"start\\\": 1660676075.82209,\\n  \\\"end\\\": 1660676084.899277,\\n  \\\"size\\\": 12464,\\n  \\\"messages\\\": 34,\\n  \\\"indexed\\\": true,\\n  \\\"compression\\\": \\\"none\\\",\\n  \\\"types\\\": [\\n    {\\n      \\\"type\\\": \\\"geometry_msgs/Twist\\\",\\n      \\\"md5\\\": \\\"9f195f881246fdfa2798d1d3eebca84a\\\"\\n    },\\n    {\\n      \\\"type\\\": \\\"rosgraph_msgs/Log\\\",\\n      \\\"md5\\\": \\\"acffd30cd6b6de30f120938c17c593fb\\\"\\n    }\\n  ],\\n  \\\"topics\\\": [\\n    {\\n      \\\"topic\\\": \\\"/rosout\\\",\\n      \\\"type\\\": \\\"rosgraph_msgs/Log\\\",\\n      \\\"messages\\\": 1\\n    },\\n    {\\n      \\\"topic\\\": \\\"/... [414 chars cut]"
     }
   ],
-  "final_text": "The bag is about **9.08 seconds** long.\n\nI read this from the bag's metadata using Bagel's `describe_data_source`:\n- **First message:** 1660676075.8221 s\n- **Last message:** 1660676084.8993 s\n- **Duration:** 9.0772 s\n\nIt holds 34 messages: 33 on `/turtle1/cmd_vel` (velocity commands) and 1 on `/rosout` (log output).\n\n{\"answer\": 9.077}",
+  "final_text": "The bag is about **9.08 seconds** long. I read this from the recording's metadata with `describe_data_source`, not from a SQL query.\n\n- **Start:** 1660676075.822 s\n- **End:** 1660676084.899 s\n- **Duration:** 9.077 s (end minus start)\n\nIt holds 34 messages: 33 on `/turtle1/cmd_vel` (geometry_msgs/Twist, about 5.5 Hz) and 1 on `/rosout`.\n\n{\"answer\": 9.077}",
   "error": null,
-  "elapsed_s": 4.6
+  "elapsed_s": 4.5
 }

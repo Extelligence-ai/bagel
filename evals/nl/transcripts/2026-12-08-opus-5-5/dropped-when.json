@@ -1,5 +1,6 @@
 {
   "question_id": "dropped-when",
+  "prompt_sha256": "8ee6b9bae4441fd9c0b9dd530bf743f8620c99c5c2ea631879f12b1d6f201686",
   "agent": {
     "kind": "claude-code",
     "model": "claude-opus-5-5",
@@ -11,7 +12,7 @@
         "source": "dynamic"
       }
     ],
-    "num_turns": 6,
+    "num_turns": 5,
     "is_error": false
   },
   "tool_calls": [
@@ -37,33 +38,23 @@
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT prev - 1700000000 AS gap_start, t - 1700000000 AS gap_end, t - prev AS dt FROM (SELECT timestamp_seconds AS t, LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) AS prev FROM \"/xServTopic\") WHERE t - prev > 0.05 ORDER BY gap_start"
+        "sql_statement": "WITH t AS (SELECT timestamp_seconds - 1700000000 AS t, timestamp_seconds - LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) AS gap FROM \"/xServTopic\") SELECT (SELECT MIN(t) FROM t) AS first_t, (SELECT MAX(t) FROM t) AS last_t, (SELECT MEDIAN(gap) FROM t) AS med_gap, t - gap AS gap_start, t AS gap_end, gap FROM t WHERE gap > 0.05 ORDER BY gap_start"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"gap_start\":3.490000009536743,\"gap_end\":4.5,\"dt\":1.0099999904632568}]}"
+      "result_excerpt": "{\"result\":[{\"first_t\":null,\"last_t\":null,\"med_gap\":null,\"gap_start\":3.490000009536743,\"gap_end\":4.5,\"gap\":1.0099999904632568}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT MIN(timestamp_seconds)-1700000000 AS first, MAX(timestamp_seconds)-1700000000 AS last, COUNT(*) n, MEDIAN(dt) med_dt FROM (SELECT timestamp_seconds, timestamp_seconds - LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) dt FROM \"/xServTopic\")"
+        "sql_statement": "WITH g AS (SELECT timestamp_seconds AS ts, timestamp_seconds - LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) AS gap FROM \"/xServTopic\") SELECT MIN(ts)-1700000000 AS first_t, MAX(ts)-1700000000 AS last_t, MEDIAN(gap) AS med_gap, MAX(gap) AS max_gap, COUNT(*) AS n FROM g"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"first\":0,\"last\":5.990000009536743,\"n\":500,\"med_dt\":0.009999990463256836}]}"
-    },
-    {
-      "name": "mcp__bagel__query_messages",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
-        "topic": "/robot/status",
-        "sql_statement": "SELECT timestamp_seconds-1700000000 t, \"/robot/status\".data AS d FROM \"/robot/status\" WHERE timestamp_seconds BETWEEN 1700000003 AND 1700000005 ORDER BY t"
-      },
-      "is_error": false,
-      "result_excerpt": "{\"result\":[{\"t\":3.003000020980835,\"d\":\"tick 30\"},{\"t\":3.1029999256134033,\"d\":\"tick 31\"},{\"t\":3.203000068664551,\"d\":\"tick 32\"},{\"t\":3.302999973297119,\"d\":\"tick 33\"},{\"t\":3.4030001163482666,\"d\":\"tick 34\"},{\"t\":3.503000020980835,\"d\":\"xela_server: USB link to the sensor bus lost, reconnecting\"},{\"t\":3.6029999256134033,\"d\":\"tick 36\"},{\"t\":3.703000068664551,\"d\":\"tick 37\"},{\"t\":3.802999973297119,\"d\":\"tick 38\"},{\"t\":3.9030001163482666,\"d\":\"tick 39\"},{\"t\":4.003000020980835,\"d\":\"tick 40\"},{\"t\":4.102999925613403,\"d\":\"tick 41\"},{\"t\":4.203000068664551,\"d\":\"tick 42\"},{\"t\":4.302999973297119,\"d\":\"tick 43\"},{\"t\":4.403000116348267,\"d\":\"tick 44\"},{\"t\":4.503000020980835,\"d\":\"xela_server: USB link restored, streaming resumed\"},{\"t\":4.602999925613403,\"d\":\"tick 46\"},{\"t\":4.703000068664551,\"d\":\"tick 47\"},{\"t\":4.802999973297119,\"d\":\"tick 48\"},{\"t\":4.903000116348267,\"d\":\"tick 49\"}]}"
+      "result_excerpt": "{\"result\":[{\"first_t\":0,\"last_t\":5.990000009536743,\"med_gap\":0.009999990463256836,\"max_gap\":1.0099999904632568,\"n\":500}]}"
     }
   ],
-  "final_text": "In run 3, the tactile stream (`/xServTopic`, the XELA sensor) was down once, from about **3.49 s to 4.50 s**, a gap of about 1.01 s.\n\n**How I found it:** The stream normally sends a message every 0.01 s (about 100 Hz) for the whole recording, which runs from 0 to 5.99 s. I looked for any gap between consecutive messages longer than 0.05 s:\n\n```sql\nSELECT prev - 1700000000 AS gap_start, t - 1700000000 AS gap_end, t - prev AS dt\nFROM (SELECT timestamp_seconds AS t,\n             LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) AS prev\n      FROM \"/xServTopic\")\nWHERE t - prev > 0.05\n```\n\nThere was only one such gap. The last message before it is at 3.49 s and the next one is at 4.50 s. About 100 of the expected 600 messages are missing, which matches a gap of roughly 1 s.\n\n**Supporting evidence:** The `/robot/status` topic logs the cause at the same times:\n- At 3.503 s: \"xela_server: USB link to the sensor bus lost, reconnecting\"\n- At 4.503 s: \"xela_server: USB link restored, streaming resumed\"\n\n{\"answer\": [[3.49, 4.5]]}",
+  "final_text": "The tactile stream was down once in run 3: from about **3.49 s to 4.50 s**, a gap of roughly 1.01 s.\n\n- **Topic checked:** `/xServTopic` (XELA `SensStream`, 500 messages). The recording starts at source time 1700000000.000 s and ends at 1700000005.990 s.\n- **Normal rate:** messages usually arrive every 0.01 s (100 Hz), counting from 0.00 s through 5.99 s.\n- **The outage:** only one gap is longer than 0.05 s. The last message before it is at 3.49 s and the next one is at 4.50 s. The stream also starts and ends with the recording, so it isn't missing at either end.\n\nQuery used:\n```sql\nWITH t AS (\n  SELECT timestamp_seconds - 1700000000 AS t,\n         timestamp_seconds - LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) AS gap\n  FROM \"/xServTopic\")\nSELECT t - gap AS gap_start, t AS gap_end, gap FROM t WHERE gap > 0.05 ORDER BY gap_start\n-- \u2192 gap_start 3.49, gap_end 4.50, gap 1.01\n```\n\n{\"answer\": [[3.49, 4.5]]}",
   "error": null,
-  "elapsed_s": 16.6
+  "elapsed_s": 15.9
 }

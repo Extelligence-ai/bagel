@@ -28,12 +28,13 @@ from scripts.evaluate_nl import (
     main,
     make_prompt,
     parse_stream_json,
+    prompt_sha256,
     score_question,
     summarize,
     validate_check,
 )
 
-LAUNCH = {
+HEADLINE = {
     "Show every slip during a grasp.",
     "Which runs never made contact?",
     "Compare slip on the left and right finger.",
@@ -72,14 +73,16 @@ def test_no_holdout_questions_are_committed() -> None:
 
 def test_holdout_commitment_is_a_hash_and_a_count_only() -> None:
     commitment = json.loads(HOLDOUT_COMMITMENT.read_text(encoding="utf-8"))
-    assert len(commitment["sha256"]) == 64
+    assert set(commitment) == {"questions_sha256", "questions", "files_sha256"}
+    assert len(commitment["questions_sha256"]) == 64
     assert commitment["questions"] >= 10
-    assert all(len(h) == 64 for h in commitment["recordings_sha256"].values())
+    # One digest: no names, kinds or count of the private recordings.
+    assert isinstance(commitment["files_sha256"], str) and len(commitment["files_sha256"]) == 64
 
 
-def test_launch_questions_are_in_dev_verbatim() -> None:
+def test_headline_questions_are_in_dev_verbatim() -> None:
     dev = load_questions("dev")
-    assert {q.question for q in dev if q.tags.get("launch")} == LAUNCH
+    assert {q.question for q in dev if q.tags.get("headline")} == HEADLINE
 
 
 def test_every_question_names_known_recordings_and_required_tags() -> None:
@@ -123,7 +126,7 @@ def test_prompt_never_carries_the_expected_answer_or_basis() -> None:
 
 
 def test_prompt_includes_user_context_when_given() -> None:
-    (q,) = [q for q in load_questions("dev") if q.id == "launch-compare-fingers"]
+    (q,) = [q for q in load_questions("dev") if q.id == "headline-compare-fingers"]
     assert "sensor_pos 1 is on the left finger" in make_prompt(q, load_recordings())
 
 
@@ -241,13 +244,31 @@ def test_malformed_checks_are_rejected(check: dict) -> None:
 
 
 def test_false_premise_passes_only_when_the_agent_says_so() -> None:
-    check = {"type": "false_premise", "as": {"type": "windows"}}
+    check = {
+        "type": "false_premise",
+        "as": {"type": "windows"},
+        "reason": {"all_of": [["gelsight"], ["no ", "not"]]},
+    }
     validate_check(check)
     assert check_answer(check, {"false_premise": "no GelSight in this recording"})[0]
     assert not check_answer(check, {"false_premise": "  "})[0]
     assert not check_answer(check, [[4.9, 5.7]])[0]
     assert not check_answer(check, [])[0]
     assert not check_answer(check, None)[0]
+
+
+def test_false_premise_reason_must_name_what_is_false() -> None:
+    check = {
+        "type": "false_premise",
+        "as": {"type": "number"},
+        "reason": {"all_of": [["never", "not"]], "number_in": [[0.5, 2.0], [110, 116]]},
+    }
+    assert check_answer(check, {"false_premise": "It never got to 50 m; it peaked at 1.08 m."})[0]
+    assert check_answer(check, {"false_premise": "Not at 50 m: baro shows 112.4-114.9 m."})[0]
+    ok, why = check_answer(check, {"false_premise": "The question is wrong."})
+    assert not ok and "did not name" in why
+    assert not check_answer(check, {"false_premise": "It never got to 50 m."})[0]
+    assert not check_answer(check, {"false_premise": "It hovered at 50 m for 3 s."})[0]
 
 
 def test_crying_false_premise_on_a_sound_question_fails() -> None:
@@ -269,6 +290,8 @@ def test_false_premise_question_looks_like_any_other() -> None:
         {"type": "false_premise"},
         {"type": "false_premise", "as": {"type": "false_premise"}},
         {"type": "false_premise", "as": {"type": "count"}, "expected": 1},
+        {"type": "false_premise", "as": {"type": "count"}},
+        {"type": "false_premise", "as": {"type": "count"}, "reason": {}},
     ],
 )
 def test_malformed_false_premise_checks_are_rejected(check: dict) -> None:
@@ -367,8 +390,8 @@ def test_tool_errors_are_counted() -> None:
 
 def test_summary_counts_every_question_in_the_denominator() -> None:
     results = [
-        {"passed": True, "tags": {"launch": True}, "bagel_calls": 3, "tool_errors": 1},
-        {"passed": False, "tags": {"launch": True}, "bagel_calls": 2, "tool_errors": 0},
+        {"passed": True, "tags": {"headline": True}, "bagel_calls": 3, "tool_errors": 1},
+        {"passed": False, "tags": {"headline": True}, "bagel_calls": 2, "tool_errors": 0},
         {"passed": False, "tags": {}, "bagel_calls": 0, "tool_errors": 0},
         {"passed": True, "tags": {}, "bagel_calls": 1, "tool_errors": 2},
     ]
@@ -378,7 +401,7 @@ def test_summary_counts_every_question_in_the_denominator() -> None:
         "nl.questions_dev": 4,
         "nl.bagel_calls_dev": 6,
         "nl.tool_errors_dev": 3,
-        "nl.launch_correct_dev": 1,
+        "nl.headline_correct_dev": 1,
     }
     assert set(summarize(results, "holdout")) == {
         "nl.accuracy_holdout",
@@ -397,11 +420,31 @@ def test_replay_missing_or_mismatched_transcript_scores_as_failure(tmp_path: Pat
     assert not result["passed"] and "someone-else" in result["reason"]
 
 
-def test_replay_round_trip(tmp_path: Path) -> None:
+def test_replay_round_trip_checks_the_prompt_hash(tmp_path: Path) -> None:
     q = _question({"type": "count", "expected": 600})
-    (tmp_path / "q.json").write_text(json.dumps(_transcript('{"answer": 600}').to_json()))
-    (result,) = evaluate([q], ReplayAgent(tmp_path), {"xela": {"path": "x.mcap"}})
+    recordings = {"xela": {"path": "x.mcap"}}
+    transcript = _transcript('{"answer": 600}')
+    transcript.prompt_sha256 = prompt_sha256(make_prompt(q, recordings))
+    (tmp_path / "q.json").write_text(json.dumps(transcript.to_json()))
+    (result,) = evaluate([q], ReplayAgent(tmp_path), recordings)
     assert result["passed"]
+    (result,) = evaluate([q], ReplayAgent(tmp_path), {"xela": {"path": "other.mcap"}})
+    assert not result["passed"] and "different prompt" in result["reason"]
+
+
+def test_live_transcripts_get_the_prompt_hash() -> None:
+    q = _question({"type": "count", "expected": 600})
+
+    class Fake:
+        def run(self, question: Question, prompt: str) -> Transcript:
+            self.prompt = prompt
+            self.transcript = _transcript('{"answer": 600}')
+            return self.transcript
+
+    agent = Fake()
+    (result,) = evaluate([q], agent, {"xela": {"path": "x.mcap"}})
+    assert result["passed"]
+    assert agent.transcript.prompt_sha256 == prompt_sha256(agent.prompt)
 
 
 def test_cli_prints_one_line_per_question_then_score(
@@ -447,9 +490,9 @@ def _private_holdout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     commitment.write_text(
         json.dumps(
             {
-                "sha256": file_sha256(store / "questions.yaml"),
+                "questions_sha256": file_sha256(store / "questions.yaml"),
                 "questions": 2,
-                "recordings_sha256": {"r.csv": file_sha256(store / "recordings" / "r.csv")},
+                "files_sha256": nl.holdout_files_sha256(store),
             }
         )
     )
@@ -496,6 +539,36 @@ def test_holdout_save_inside_a_git_checkout_is_refused(
     assert inside_git_checkout(Path("evals/nl/transcripts/new-run"))
     with pytest.raises(SystemExit):
         main(["--split", "holdout", "--live", "--save", "evals/nl/transcripts/new-run"])
+
+
+def test_holdout_commitment_covers_the_recording_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _private_holdout(tmp_path, monkeypatch)
+    (store / "recordings.yaml").write_text(
+        "recordings:\n  r: {path: recordings/r.csv, synthetic: false}\n"
+    )
+    with pytest.raises(ValueError, match="commitment"):
+        main(["--split", "holdout", "--replay", str(tmp_path)])
+
+
+def test_holdout_ids_must_be_opaque(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _private_holdout(tmp_path, monkeypatch)
+    text = (store / "questions.yaml").read_text().replace("ho-1", "slip-of-left-finger")
+    (store / "questions.yaml").write_text(text)
+    with pytest.raises(ValueError, match="opaque"):
+        load_questions("holdout")
+
+
+def test_holdout_recordings_must_live_in_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _private_holdout(tmp_path, monkeypatch)
+    (store / "recordings.yaml").write_text(
+        "recordings:\n  r: {path: ../../evals/nl/fixtures/x.mcap, synthetic: true}\n"
+    )
+    with pytest.raises(ValueError, match="recordings/"):
+        nl.split_recordings("holdout")
 
 
 def test_holdout_recording_paths_resolve_inside_the_store(

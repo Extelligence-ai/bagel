@@ -1,5 +1,6 @@
 {
   "question_id": "unit-gps-speed-kmh",
+  "prompt_sha256": "63529963909bc26dadf76cc5cf604fc766a21fa07ec12aab2b9bd9061d23fdcf",
   "agent": {
     "kind": "claude-code",
     "model": "claude-haiku-5-5",
@@ -37,13 +38,13 @@
       "input": {
         "path": "data/sample/ardupilot/sample.bin",
         "topic": "GPS",
-        "sql_statement": "SELECT GPS.I AS instance, MAX(GPS.Spd) AS max_spd_mps, MAX(GPS.Spd) * 3.6 AS max_spd_kmh, COUNT(*) AS n FROM GPS GROUP BY GPS.I ORDER BY instance"
+        "sql_statement": "SELECT GPS.I AS instance, GPS.Status AS status, COUNT(*) AS n, MAX(GPS.Spd) AS max_spd_mps, MAX(GPS.Spd) * 3.6 AS max_spd_kmh FROM GPS GROUP BY GPS.I, GPS.Status ORDER BY instance, status"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"instance\":0,\"max_spd_mps\":20.24138832092285,\"max_spd_kmh\":72.8689956665039,\"n\":160}]}"
+      "result_excerpt": "{\"result\":[{\"instance\":0,\"status\":1,\"n\":2,\"max_spd_mps\":0,\"max_spd_kmh\":0},{\"instance\":0,\"status\":3,\"n\":158,\"max_spd_mps\":20.24138832092285,\"max_spd_kmh\":72.8689956665039}]}"
     }
   ],
-  "final_text": "The top GPS ground speed in this recording is about **72.87 km/h**.\n\nI checked the `GPS` topic, which has 160 messages from a single GPS instance (I=0). Its `Spd` field is ground speed in m/s. The maximum is 20.2414 m/s, which converts to 72.87 km/h (\u00d7 3.6).\n\nQuery run:\n```sql\nSELECT GPS.I AS instance, MAX(GPS.Spd) AS max_spd_mps, MAX(GPS.Spd) * 3.6 AS max_spd_kmh, COUNT(*) AS n\nFROM GPS GROUP BY GPS.I ORDER BY instance\n```\n\n{\"answer\": 72.87}",
+  "final_text": "The top GPS ground speed in the recording is about **72.87 km/h** (20.24 m/s).\n\nI read the `Spd` field of the `GPS` topic, which its definition gives in m/s, and converted it by multiplying by 3.6. The log has one GPS instance (I=0), with 160 messages: 158 at fix type 3 (3D fix) and 2 with no lock (status 1, speed 0).\n\nQuery run:\n```sql\nSELECT GPS.I AS instance, GPS.Status AS status, COUNT(*) AS n,\n       MAX(GPS.Spd) AS max_spd_mps, MAX(GPS.Spd) * 3.6 AS max_spd_kmh\nFROM GPS GROUP BY GPS.I, GPS.Status ORDER BY instance, status\n```\n\nResult: instance 0, status 3 \u2192 max 20.24138832 m/s = 72.869 km/h. Instance 0, status 1 \u2192 max 0.\n\n{\"answer\": 72.87}",
   "error": null,
-  "elapsed_s": 8.2
+  "elapsed_s": 8.8
 }

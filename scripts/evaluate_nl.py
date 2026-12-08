@@ -82,9 +82,12 @@ def split_recordings(split: str) -> dict[str, dict]:
         return load_recordings()
     store = holdout_dir()
     recordings = load_recordings(store / "recordings.yaml")
-    for rec in recordings.values():
-        path = Path(rec["path"]).expanduser()
-        rec["path"] = str(path if path.is_absolute() else (store / path).resolve())
+    inside = (store / "recordings").resolve()
+    for rid, rec in recordings.items():
+        path = (store / rec["path"]).resolve()
+        if inside not in path.parents:
+            raise ValueError(f"holdout recording {rid} must live under the store's recordings/")
+        rec["path"] = str(path)
     return recordings
 
 
@@ -93,20 +96,33 @@ def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def prompt_sha256(prompt: str) -> str:
+    """Hash the exact prompt text, so a transcript names the wording it answered."""
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def holdout_files_sha256(store: Path) -> str:
+    """Return one digest over the store's recording index and recordings.
+
+    It is the sha256 of the sorted per-file hashes, so the commitment reveals neither
+    the files' names nor how many there are.
+    """
+    files = [store / "recordings.yaml"]
+    recordings = store / "recordings"
+    if recordings.is_dir():
+        files += [f for f in recordings.rglob("*") if f.is_file()]
+    hashes = sorted(file_sha256(f) for f in files if f.is_file())
+    return hashlib.sha256("\n".join(hashes).encode("ascii")).hexdigest()
+
+
 def verify_holdout_commitment(path: Path) -> None:
-    """Refuse a holdout whose file does not match the committed sha256 and count."""
+    """Refuse a holdout that does not match the committed hashes and count."""
     commitment = json.loads(HOLDOUT_COMMITMENT.read_text(encoding="utf-8"))
     count = len(yaml.safe_load(path.read_text(encoding="utf-8"))["questions"])
-    recordings = path.parent / "recordings"
-    hashes = (
-        {f.name: file_sha256(f) for f in sorted(recordings.iterdir()) if f.is_file()}
-        if recordings.is_dir()
-        else {}
-    )
     if (
-        file_sha256(path) != commitment["sha256"]
+        file_sha256(path) != commitment["questions_sha256"]
         or count != commitment["questions"]
-        or hashes != commitment.get("recordings_sha256", {})
+        or holdout_files_sha256(path.parent) != commitment["files_sha256"]
     ):
         raise ValueError(
             f"{path} does not match {HOLDOUT_COMMITMENT.name}; a changed holdout needs a "
@@ -169,6 +185,8 @@ def load_questions(split: str, path: Path | None = None) -> list[Question]:
     for q in questions:
         validate_check(q.check, where=q.id)
     ids = [q.id for q in questions]
+    if split == "holdout" and not all(re.fullmatch(r"ho-\d+", i) for i in ids):
+        raise ValueError(f"{path}: holdout ids must be opaque (ho-<n>); they are printed")
     if len(set(ids)) != len(ids):
         raise ValueError(f"{path}: duplicate question ids")
     return questions
@@ -180,11 +198,7 @@ def validate_check(check: dict, where: str = "check") -> None:
     if kind not in CHECK_TYPES:
         raise ValueError(f"{where}: unknown check type {kind!r}")
     if kind == FALSE_PREMISE:
-        shape = check.get("as")
-        if not isinstance(shape, dict) or shape.get("type") not in CHECK_TYPES - {FALSE_PREMISE}:
-            raise ValueError(f"{where}: a false_premise check needs `as`, the answer shape shown")
-        if "expected" in check:
-            raise ValueError(f"{where}: a false_premise check has no expected answer")
+        _validate_false_premise(check, where)
         return
     if kind != "keyed" and "expected" not in check:
         raise ValueError(f"{where}: check has no expected answer")
@@ -196,6 +210,20 @@ def validate_check(check: dict, where: str = "check") -> None:
         raise ValueError(f"{where}: a windows check needs tolerance_s")
     if kind == "keyed":
         _validate_keyed(check, where)
+
+
+def _validate_false_premise(check: dict, where: str) -> None:
+    shape = check.get("as")
+    if not isinstance(shape, dict) or shape.get("type") not in CHECK_TYPES - {FALSE_PREMISE}:
+        raise ValueError(f"{where}: a false_premise check needs `as`, the answer shape shown")
+    if "expected" in check:
+        raise ValueError(f"{where}: a false_premise check has no expected answer")
+    reason = check.get("reason")
+    if not isinstance(reason, dict) or not (reason.get("all_of") or reason.get("number_in")):
+        raise ValueError(
+            f"{where}: a false_premise check needs `reason` (all_of terms or number_in "
+            "ranges) naming what is false"
+        )
 
 
 def _validate_keyed(check: dict, where: str) -> None:
@@ -327,10 +355,26 @@ def _is_false_premise(answer: object) -> bool:
     )
 
 
+_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _reason_names_the_premise(spec: dict, text: str) -> bool:
+    """Every ``all_of`` group has a term in the text, and a number is in a range."""
+    low = text.lower()
+    groups_ok = all(any(term.lower() in low for term in group) for group in spec.get("all_of", []))
+    ranges = spec.get("number_in")
+    if not ranges:
+        return groups_ok
+    numbers = [float(n) for n in _NUMBER.findall(text)]
+    return groups_ok and any(lo <= n <= hi for n in numbers for lo, hi in ranges)
+
+
 def _check_false_premise(check: dict, answer: object) -> tuple[bool, str]:
-    if _is_false_premise(answer):
-        return True, ""
-    return False, f"the question's premise is false; got {answer!r}"
+    if not _is_false_premise(answer):
+        return False, f"the question's premise is false; got {answer!r}"
+    if not _reason_names_the_premise(check["reason"], answer[FALSE_PREMISE]):
+        return False, "flagged a false premise but did not name what is false"
+    return True, ""
 
 
 _CHECKERS = {
@@ -448,11 +492,13 @@ class Transcript:
     agent: dict = field(default_factory=dict)
     error: str | None = None
     elapsed_s: float | None = None
+    prompt_sha256: str | None = None  # the exact prompt the agent answered
 
     def to_json(self) -> dict:
         """Serialise for a transcript file."""
         return {
             "question_id": self.question_id,
+            "prompt_sha256": self.prompt_sha256,
             "agent": self.agent,
             "tool_calls": self.tool_calls,
             "final_text": self.final_text,
@@ -470,6 +516,7 @@ class Transcript:
             agent=data.get("agent", {}),
             error=data.get("error"),
             elapsed_s=data.get("elapsed_s"),
+            prompt_sha256=data.get("prompt_sha256"),
         )
 
 
@@ -501,6 +548,8 @@ class ReplayAgent:
                 "",
                 error=f"{path.name} is the transcript of {transcript.question_id!r}",
             )
+        if transcript.prompt_sha256 != prompt_sha256(prompt):
+            return Transcript(question.id, [], "", error=f"{path.name} answered a different prompt")
         return transcript
 
 
@@ -764,9 +813,9 @@ def summarize(results: list[dict], split: str) -> dict:
         return summary
     summary[f"nl.bagel_calls_{split}"] = sum(r["bagel_calls"] for r in results)
     summary[f"nl.tool_errors_{split}"] = sum(r["tool_errors"] for r in results)
-    launch = [r for r in results if r["tags"].get("launch")]
-    if launch:
-        summary[f"nl.launch_correct_{split}"] = sum(r["passed"] for r in launch)
+    headline = [r for r in results if r["tags"].get("headline")]
+    if headline:
+        summary[f"nl.headline_correct_{split}"] = sum(r["passed"] for r in headline)
     return summary
 
 
@@ -779,7 +828,10 @@ def evaluate(
     """Run every question through ``agent``; optionally save transcripts."""
     results = []
     for question in questions:
-        transcript = agent.run(question, make_prompt(question, recordings))
+        prompt = make_prompt(question, recordings)
+        transcript = agent.run(question, prompt)
+        if transcript.prompt_sha256 is None:
+            transcript.prompt_sha256 = prompt_sha256(prompt)
         if save_dir is not None:
             save_dir.mkdir(parents=True, exist_ok=True)
             (save_dir / f"{question.id}.json").write_text(

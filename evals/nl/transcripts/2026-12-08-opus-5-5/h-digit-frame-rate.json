@@ -1,5 +1,6 @@
 {
   "question_id": "h-digit-frame-rate",
+  "prompt_sha256": "7f4ee735e923fcb556f33deb744d2fb281cb75faab58b8f6b6666f8786180714",
   "agent": {
     "kind": "claude-code",
     "model": "claude-opus-5-5",
@@ -37,13 +38,13 @@
       "input": {
         "path": "test/tactile/fixtures/synthetic_tactile.mcap",
         "topic": "/digit/image_raw",
-        "sql_statement": "WITH d AS (SELECT timestamp_seconds t, ((\"/digit/image_raw\").header.stamp.sec + (\"/digit/image_raw\").header.stamp.nanosec/1e9) hs, timestamp_seconds - LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) dt FROM \"/digit/image_raw\") SELECT COUNT(*) n, MIN(t) t0, MAX(t) t1, (COUNT(*)-1)/(MAX(t)-MIN(t)) fps, MIN(dt) mindt, MAX(dt) maxdt, MEDIAN(dt) meddt, MIN(hs) h0, MAX(hs) h1 FROM d"
+        "sql_statement": "WITH t AS (SELECT timestamp_seconds ts, \"/digit/image_raw\".header.stamp.sec + \"/digit/image_raw\".header.stamp.nanosec/1e9 hs, timestamp_seconds - LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) dt FROM \"/digit/image_raw\") SELECT COUNT(*) n, MIN(ts) t0, MAX(ts) t1, MIN(hs) h0, MAX(hs) h1, MIN(dt) mindt, MAX(dt) maxdt, MEDIAN(dt) meddt, AVG(dt) avgdt FROM t"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"n\":210,\"t0\":1700000000,\"t1\":1700000006.9666667,\"fps\":29.99999986310895,\"mindt\":0.03333330154418945,\"maxdt\":0.033333539962768555,\"meddt\":0.03333330154418945,\"h0\":1700000000,\"h1\":1700000006.9666667}]}"
+      "result_excerpt": "{\"result\":[{\"n\":210,\"t0\":1700000000,\"t1\":1700000006.9666667,\"h0\":1700000000,\"h1\":1700000006.9666667,\"mindt\":0.03333330154418945,\"maxdt\":0.033333539962768555,\"meddt\":0.03333330154418945,\"avgdt\":0.0333333334854345}]}"
     }
   ],
-  "final_text": "The DIGIT camera topic, `/digit/image_raw`, runs at **30 frames per second**.\n\nI measured this from the message timestamps:\n\n```sql\nWITH d AS (\n  SELECT timestamp_seconds t,\n         (\"/digit/image_raw\").header.stamp.sec + (\"/digit/image_raw\").header.stamp.nanosec/1e9 hs,\n         timestamp_seconds - LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) dt\n  FROM \"/digit/image_raw\")\nSELECT COUNT(*) n, MIN(t) t0, MAX(t) t1, (COUNT(*)-1)/(MAX(t)-MIN(t)) fps,\n       MIN(dt) mindt, MAX(dt) maxdt, MEDIAN(dt) meddt, MIN(hs) h0, MAX(hs) h1\nFROM d\n```\n\n- **Frame count:** 210 frames between 0 s and 6.967 s, which works out to 29.99999 fps.\n- **Frame spacing:** every gap between frames is 0.0333 s (shortest 0.03333330 s, longest 0.03333354 s), so there are no dropped frames.\n- **Header timestamps:** the timestamps inside the messages cover the same span.\n\n{\"answer\": 30}",
+  "final_text": "The DIGIT camera (`/digit/image_raw`) runs at **30 fps**.\n\nI got this from the message timestamps:\n\n```sql\nWITH t AS (\n  SELECT timestamp_seconds ts,\n         \"/digit/image_raw\".header.stamp.sec + \"/digit/image_raw\".header.stamp.nanosec/1e9 hs,\n         timestamp_seconds - LAG(timestamp_seconds) OVER (ORDER BY timestamp_seconds) dt\n  FROM \"/digit/image_raw\")\nSELECT COUNT(*) n, MIN(ts) t0, MAX(ts) t1, MIN(hs) h0, MAX(hs) h1,\n       MIN(dt) mindt, MAX(dt) maxdt, MEDIAN(dt) meddt, AVG(dt) avgdt\nFROM t\n```\n\n- **Frame count:** 210 frames, from 0 s to 6.967 s.\n- **Spacing:** every gap between frames is 0.033333 s (minimum, maximum, median and mean all agree), which is 1/30 s.\n- **Header stamps:** the stamps inside the messages give the same times as the recording timestamps.\n\n{\"answer\": 30}",
   "error": null,
-  "elapsed_s": 12.5
+  "elapsed_s": 11.8
 }

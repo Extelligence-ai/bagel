@@ -1,5 +1,6 @@
 {
   "question_id": "campaign-slip-seconds-per-finger",
+  "prompt_sha256": "ff26c5b51ef93a5723dd8f6944193d841c3802b9652e6e9daa15c835f5267135",
   "agent": {
     "kind": "claude-code",
     "model": "claude-haiku-5-5",
@@ -11,7 +12,7 @@
         "source": "dynamic"
       }
     ],
-    "num_turns": 22,
+    "num_turns": 15,
     "is_error": false
   },
   "tool_calls": [
@@ -70,10 +71,40 @@
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
         "topic": "/robot/status",
-        "sql_statement": "SELECT timestamp_seconds, \"/robot/status\".data AS data FROM \"/robot/status\" ORDER BY timestamp_seconds LIMIT 200"
+        "sql_statement": "SELECT timestamp_seconds, \"/robot/status\".data AS data FROM \"/robot/status\" ORDER BY timestamp_seconds"
       },
       "is_error": false,
       "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.003,\"data\":\"tick 0\"},{\"timestamp_seconds\":1700000000.103,\"data\":\"tick 1\"},{\"timestamp_seconds\":1700000000.203,\"data\":\"tick 2\"},{\"timestamp_seconds\":1700000000.303,\"data\":\"tick 3\"},{\"timestamp_seconds\":1700000000.403,\"data\":\"tick 4\"},{\"timestamp_seconds\":1700000000.503,\"data\":\"tick 5\"},{\"timestamp_seconds\":1700000000.603,\"data\":\"tick 6\"},{\"timestamp_seconds\":1700000000.703,\"data\":\"tick 7\"},{\"timestamp_seconds\":1700000000.803,\"data\":\"tick 8\"},{\"timestamp_seconds\":1700000000.903,\"data\":\"tick 9\"},{\"timestamp_seconds\":1700000001.003,\"data\":\"tick 10\"},{\"timestamp_seconds\":1700000001.103,\"data\":\"tick 11\"},{\"timestamp_seconds\":1700000001.203,\"data\":\"tick 12\"},{\"timestamp_seconds\":1700000001.303,\"data\":\"tick 13\"},{\"timestamp_seconds\":1700000001.403,\"data\":\"tick 14\"},{\"timestamp_seconds\":1700000001.503,\"data\":\"tick 15\"},{\"timestamp_seconds\":1700000001.603,\"data\":\"tick 16\"},{\"timestamp_seconds\":1700000001.703,\"data\":\"tick 17\"},{\"timestamp_seconds\":1700000001.803,\"data\":\"tick 18\"},{\"timestamp_seconds\":1700000001.903,\"data\":\"tick 19\"},{\"timestamp_seconds\":1700000002.003,\"data\":\"tick 20\"},{\"timestamp_seconds\":1700000002.103,\"data\":\"tick 21\"},{\"timestamp_seconds\":1700000002.203,\"data\":\"tick 22\"},{\"timestamp_seconds\":1700000002.303,\"data\":\"tick 23\"},{\"timestamp_seconds\":1700000002.403,\"data\":\"tick 24\"},{\"timestamp_seconds\":1700000002.503,\"data\":\"tick 25\"},{\"timestamp_seconds\":1700000002.603,\"data\":\"tick 26\"},{\"timestamp_seconds\":1700000002.703,\"data... [1742 chars cut]"
+    },
+    {
+      "name": "mcp__bagel__query_messages",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "topic": "/xServTopic",
+        "sql_statement": "SELECT timestamp_seconds, s.sensor_pos, s.time, s.message, s.model, len(s.taxels) AS n_taxels, len(s.forces) AS n_forces, s.forces[1].x AS fx, s.forces[1].y AS fy, s.forces[1].z AS fz FROM \"/xServTopic\" LIMIT 12"
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool query_messages: Binder Error: Referenced table \"s\" not found!\nCandidate tables: \"/xServTopic\""
+    },
+    {
+      "name": "mcp__bagel__query_messages",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "topic": "/xServTopic",
+        "sql_statement": "SELECT timestamp_seconds, u.sensor_pos, u.time, u.message, u.model, len(u.taxels) AS n_taxels, len(u.forces) AS n_forces FROM (SELECT timestamp_seconds, UNNEST(\"/xServTopic\".sensors) AS u FROM \"/xServTopic\") ORDER BY timestamp_seconds LIMIT 12"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"sensor_pos\":1,\"time\":1700000000,\"message\":0,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000,\"sensor_pos\":2,\"time\":1700000000,\"message\":0,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000.01,\"sensor_pos\":1,\"time\":1700000000.01,\"message\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000.01,\"sensor_pos\":2,\"time\":1700000000.01,\"message\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000.02,\"sensor_pos\":1,\"time\":1700000000.02,\"message\":2,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000.02,\"sensor_pos\":2,\"time\":1700000000.02,\"message\":2,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000.03,\"sensor_pos\":1,\"time\":1700000000.03,\"message\":3,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000.03,\"sensor_pos\":2,\"time\":1700000000.03,\"message\":3,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000.04,\"sensor_pos\":1,\"time\":1700000000.04,\"message\":4,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000.04,\"sensor_pos\":2,\"time\":1700000000.04,\"message\":4,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000.05,\"sensor_pos\":1,\"time\":1700000000.05,\"message\":5,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0},{\"timestamp_seconds\":1700000000.05,\"sensor_pos\":2,\"time\":1700000000.05,\"message\":5,\"model\":\"u... [36 chars cut]"
+    },
+    {
+      "name": "mcp__bagel__query_messages",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "topic": "/xServTopic",
+        "sql_statement": "SELECT u.sensor_pos, count(*) AS frames, sum(CASE WHEN len(u.forces)>0 THEN 1 ELSE 0 END) AS frames_with_forces, sum(len(u.taxels)) AS taxel_rows, min(timestamp_seconds) AS t0, max(timestamp_seconds) AS t1 FROM (SELECT timestamp_seconds, UNNEST(\"/xServTopic\".sensors) AS u FROM \"/xServTopic\") GROUP BY u.sensor_pos ORDER BY u.sensor_pos"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"sensor_pos\":1,\"frames\":600,\"frames_with_forces\":0,\"taxel_rows\":9600,\"t0\":1700000000,\"t1\":1700000005.99},{\"sensor_pos\":2,\"frames\":600,\"frames_with_forces\":0,\"taxel_rows\":9600,\"t0\":1700000000,\"t1\":1700000005.99}]}"
     },
     {
       "name": "mcp__bagel__read_loggings",
@@ -87,232 +118,34 @@
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run2_ros2.mcap",
-        "topic": "/robot/status",
-        "sql_statement": "SELECT COUNT(*) AS n, COUNT(DISTINCT \"/robot/status\".data) AS distinct_vals, MIN(\"/robot/status\".data) AS mn, MAX(\"/robot/status\".data) AS mx FROM \"/robot/status\" WHERE \"/robot/status\".data NOT LIKE 'tick %'"
+        "topic": "/xServTopic",
+        "sql_statement": "SELECT u.sensor_pos, count(*) AS frames, sum(CASE WHEN len(u.forces)>0 THEN 1 ELSE 0 END) AS frames_with_forces, sum(len(u.taxels)) AS taxel_rows FROM (SELECT UNNEST(\"/xServTopic\".sensors) AS u FROM \"/xServTopic\") GROUP BY u.sensor_pos ORDER BY u.sensor_pos"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"n\":0,\"distinct_vals\":0,\"mn\":null,\"mx\":null}]}"
+      "result_excerpt": "{\"result\":[{\"sensor_pos\":1,\"frames\":600,\"frames_with_forces\":0,\"taxel_rows\":9600},{\"sensor_pos\":2,\"frames\":600,\"frames_with_forces\":0,\"taxel_rows\":9600}]}"
     },
     {
-      "name": "mcp__bagel__preview_pipeline",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            "/xServTopic"
-          ]
-        }
-      },
-      "is_error": true,
-      "result_excerpt": "Error executing tool preview_pipeline: string indices must be integers, not 'str'"
-    },
-    {
-      "name": "mcp__bagel__list_pipeline_capabilities",
-      "input": {},
-      "is_error": false,
-      "result_excerpt": "{\"result\":[{\"module\":\"bagel_mcp.pipeline.gates.anomaly\",\"kind\":\"gate\",\"class\":\"Anomaly\",\"summary\":\"Detect anomalies on the robot and ask Jev to label them. BETA.\",\"parameters\":[{\"name\":\"anomalies\",\"required\":true,\"default\":null,\"type\":\"dict\"},{\"name\":\"topics\",\"required\":false,\"default\":null,\"type\":\"list[str] | None\"},{\"name\":\"signals\",\"required\":false,\"default\":null,\"type\":\"list[str] | None\"},{\"name\":\"max_signals\",\"required\":false,\"default\":64,\"type\":\"int\"},{\"name\":\"mode\",\"required\":false,\"default\":\"screen\",\"type\":\"str\"},{\"name\":\"z_threshold\",\"required\":false,\"default\":3,\"type\":\"float\"},{\"name\":\"dropout_seconds\",\"required\":false,\"default\":2,\"type\":\"float\"},{\"name\":\"baseline_window_minutes\",\"required\":false,\"default\":30,\"type\":\"float\"},{\"name\":\"warmup_minutes\",\"required\":false,\"default\":5,\"type\":\"float\"},{\"name\":\"min_probability\",\"required\":false,\"default\":0.6,\"type\":\"float\"},{\"name\":\"question\",\"required\":false,\"default\":\"Compared with this robot's baseline, does this window of sensor data show one of these anomalies, something else unusual, or normal operation?\",\"type\":\"str\"},{\"name\":\"backend\",\"required\":false,\"default\":\"jev\",\"type\":\"str\"},{\"name\":\"model\",\"required\":false,\"default\":null,\"type\":\"str | None\"},{\"name\":\"url\",\"required\":false,\"default\":null,\"type\":\"str | None\"},{\"name\":\"api_key_env\",\"required\":false,\"default\":null,\"type\":\"str | None\"},{\"name\":\"timeout_seconds\",\"required\":false,\"default\":10,\"type\":\"float\"}],\"available\":true},{\"module\":\"bagel_mcp.pipeline.gates.deci... [11720 chars cut]"
-    },
-    {
-      "name": "mcp__bagel__preview_pipeline",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            {
-              "topic": "/xServTopic",
-              "sensor_pos": 1,
-              "name": "left"
-            },
-            {
-              "topic": "/xServTopic",
-              "sensor_pos": 2,
-              "name": "right"
-            }
-          ]
-        }
-      },
-      "is_error": true,
-      "result_excerpt": "Error executing tool preview_pipeline: 'sensor_model'"
-    },
-    {
-      "name": "mcp__bagel__preview_pipeline",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela",
-              "sensor_pos": 1,
-              "name": "left"
-            },
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela",
-              "sensor_pos": 2,
-              "name": "right"
-            }
-          ]
-        }
-      },
-      "is_error": true,
-      "result_excerpt": "Error executing tool preview_pipeline: Unknown sensor_model 'xela'; configured: ['digit', 'gelsight_markers', 'gelsight_mini', 'papillarray', 'xela_uskin']"
-    },
-    {
-      "name": "mcp__bagel__preview_pipeline",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_pos": 1,
-              "name": "left"
-            },
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_pos": 2,
-              "name": "right"
-            }
-          ]
-        }
-      },
-      "is_error": true,
-      "result_excerpt": "Error executing tool preview_pipeline: 3 validation errors for SensorMapping\nsensor_id\n  Field required [type=missing, input_value={'topic': '/xServTopic', ...pos': 1, 'name': 'left'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.11/v/missing\nsensor_pos\n  Extra inputs are not permitted [type=extra_forbidden, input_value=1, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.11/v/extra_forbidden\nname\n  Extra inputs are not permitted [type=extra_forbidden, input_value='left', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.11/v/extra_forbidden"
-    },
-    {
-      "name": "mcp__bagel__preview_pipeline",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_id": "left"
-            },
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_id": "right"
-            }
-          ]
-        }
-      },
-      "is_error": true,
-      "result_excerpt": "Error executing tool preview_pipeline: Topic '/xServTopic' matches more than one sensor mapping"
-    },
-    {
-      "name": "mcp__bagel__preview_pipeline",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_id": "1"
-            },
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_id": "2"
-            }
-          ]
-        }
-      },
-      "is_error": true,
-      "result_excerpt": "Error executing tool preview_pipeline: Topic '/xServTopic' matches more than one sensor mapping"
-    },
-    {
-      "name": "mcp__bagel__preview_pipeline",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_id": "1"
-            }
-          ]
-        }
-      },
-      "is_error": true,
-      "result_excerpt": "Error executing tool preview_pipeline: sensor_id '1' is mapped to both ('/xServTopic', 1) and ('/xServTopic', 2) (topic, sensor_pos); give each unit its own id, e.g. with {sensor_pos}"
-    },
-    {
-      "name": "mcp__bagel__preview_pipeline",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_id": "finger_{sensor_pos}"
-            }
-          ]
-        }
-      },
-      "is_error": false,
-      "result_excerpt": "{\"kept_seconds\":5.99,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"finger_1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":600,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.2883,\"events\":{\"contact\":2,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.01,\"end_seconds\":1700000001.3},{\"type\":\"release\",\"start_seconds\":1700000001.29,\"end_seconds\":1700000001.31},{\"type\":\"contact\",\"start_seconds\":1700000003.03,\"end_seconds\":1700000005.99},{\"type\":\"slip\",\"start_seconds\":1700000003.04,\"end_seconds\":1700000003.34}],\"event_window_seconds\":4.66,\"calibration\":\"would_create\"},{\"sensor_id\":\"finger_2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":600,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.62,\"events\":{\"contact\":1,\"slip\":0,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000001.03,\"end_seconds\":1700000003.3},{\"type\":\"release\",\"start_seconds\":1700000003.29,\"end_seconds\":1700000003.31}],\"event_window_seconds\":2.67,\"calibration\":\"would_create\"}],\"frames_total\":1200,\"frames_kept\":1200,\"kept_fraction\":1,\"output_format\":\"mcap\",\"drop_other_topics\":false,\"written\":[]}"
-    },
-    {
-      "name": "mcp__bagel__preview_pipeline",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run2_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_id": "finger_{sensor_pos}"
-            }
-          ]
-        }
-      },
-      "is_error": false,
-      "result_excerpt": "{\"kept_seconds\":5.99,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"finger_1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":600,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.3717,\"events\":{\"contact\":2,\"slip\":0,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.01,\"end_seconds\":1700000001.8},{\"type\":\"release\",\"start_seconds\":1700000001.79,\"end_seconds\":1700000001.81},{\"type\":\"contact\",\"start_seconds\":1700000004.03,\"end_seconds\":1700000005.99}],\"event_window_seconds\":4.16,\"calibration\":\"would_create\"},{\"sensor_id\":\"finger_2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":600,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.5367,\"events\":{\"contact\":1,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000001.53,\"end_seconds\":1700000004.3},{\"type\":\"slip\",\"start_seconds\":1700000002.53,\"end_seconds\":1700000003.53},{\"type\":\"release\",\"start_seconds\":1700000004.29,\"end_seconds\":1700000004.31}],\"event_window_seconds\":3.17,\"calibration\":\"would_create\"}],\"frames_total\":1200,\"frames_kept\":1200,\"kept_fraction\":1,\"output_format\":\"mcap\",\"drop_other_topics\":false,\"written\":[]}"
-    },
-    {
-      "name": "mcp__bagel__preview_pipeline",
+      "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_id": "finger_{sensor_pos}"
-            }
-          ]
-        }
+        "topic": "/xServTopic",
+        "sql_statement": "SELECT u.sensor_pos, count(*) AS frames, sum(CASE WHEN len(u.forces)>0 THEN 1 ELSE 0 END) AS frames_with_forces, sum(len(u.taxels)) AS taxel_rows FROM (SELECT UNNEST(\"/xServTopic\".sensors) AS u FROM \"/xServTopic\") GROUP BY u.sensor_pos ORDER BY u.sensor_pos"
       },
       "is_error": false,
-      "result_excerpt": "{\"kept_seconds\":5.99,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"finger_1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":500,\"frames_kept\":500,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.306,\"events\":{\"contact\":2,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.01,\"end_seconds\":1700000001.3},{\"type\":\"release\",\"start_seconds\":1700000001.29,\"end_seconds\":1700000001.31},{\"type\":\"contact\",\"start_seconds\":1700000002.83,\"end_seconds\":1700000005.99},{\"type\":\"slip\",\"start_seconds\":1700000002.84,\"end_seconds\":1700000003.14}],\"event_window_seconds\":4.86,\"calibration\":\"would_create\"},{\"sensor_id\":\"finger_2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":500,\"frames_kept\":500,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.584,\"events\":{\"contact\":1,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000001.03,\"end_seconds\":1700000003.1},{\"type\":\"slip\",\"start_seconds\":1700000002.02,\"end_seconds\":1700000002.44},{\"type\":\"release\",\"start_seconds\":1700000003.09,\"end_seconds\":1700000003.11}],\"event_window_seconds\":2.47,\"calibration\":\"would_create\"}],\"frames_total\":1000,\"frames_kept\":1000,\"kept_fraction\":1,\"output_format\":\"mcap\",\"drop_other_topics\":false,\"written\":[]}"
+      "result_excerpt": "{\"result\":[{\"sensor_pos\":1,\"frames\":500,\"frames_with_forces\":0,\"taxel_rows\":8000},{\"sensor_pos\":2,\"frames\":500,\"frames_with_forces\":0,\"taxel_rows\":8000}]}"
     },
     {
-      "name": "mcp__bagel__preview_pipeline",
+      "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap",
-        "tactile": {
-          "sensors": [
-            {
-              "topic": "/xServTopic",
-              "sensor_model": "xela_uskin",
-              "sensor_id": "finger_{sensor_pos}"
-            }
-          ]
-        }
+        "topic": "/xServTopic",
+        "sql_statement": "SELECT u.sensor_pos, count(*) AS frames, sum(CASE WHEN len(u.forces)>0 THEN 1 ELSE 0 END) AS frames_with_forces, sum(len(u.taxels)) AS taxel_rows FROM (SELECT UNNEST(\"/xServTopic\".sensors) AS u FROM \"/xServTopic\") GROUP BY u.sensor_pos ORDER BY u.sensor_pos"
       },
       "is_error": false,
-      "result_excerpt": "{\"kept_seconds\":4.34,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"finger_1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":436,\"frames_dropped\":164,\"kept_fraction\":0.7267,\"idle_fraction\":0.4067,\"events\":{\"contact\":2,\"slip\":2,\"release\":2},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.83,\"end_seconds\":1700000002.4},{\"type\":\"slip\",\"start_seconds\":1700000001.42,\"end_seconds\":1700000001.74},{\"type\":\"release\",\"start_seconds\":1700000002.39,\"end_seconds\":1700000002.41},{\"type\":\"contact\",\"start_seconds\":1700000003.53,\"end_seconds\":1700000005.5},{\"type\":\"slip\",\"start_seconds\":1700000004.23,\"end_seconds\":1700000004.93},{\"type\":\"release\",\"start_seconds\":1700000005.49,\"end_seconds\":1700000005.51}],\"event_window_seconds\":4.34,\"calibration\":\"would_create\"},{\"sensor_id\":\"finger_2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":436,\"frames_dropped\":164,\"kept_fraction\":0.7267,\"idle_fraction\":0.4067,\"events\":{\"contact\":2,\"slip\":1,\"release\":2},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.83,\"end_seconds\":1700000002.4},{\"type\":\"release\",\"start_seconds\":1700000002.39,\"end_seconds\":1700000002.41},{\"type\":\"contact\",\"start_seconds\":1700000003.53,\"end_seconds\":1700000005.5},{\"type\":\"slip\",\"start_seconds\":1700000004.32,\"end_seconds\":1700000004.54},{\"type\":\"release\",\"start_seconds\":1700000005.49,\"end_seconds\":1700000005.51}],\"event_window_seconds\":4.34,\"calibration\":\"would_create\"}],\"frames_tota... [111 chars cut]"
+      "result_excerpt": "{\"result\":[{\"sensor_pos\":1,\"frames\":600,\"frames_with_forces\":0,\"taxel_rows\":9600},{\"sensor_pos\":2,\"frames\":600,\"frames_with_forces\":0,\"taxel_rows\":9600}]}"
     }
   ],
-  "final_text": "Across the four runs, the left finger (sensor_pos 1) spent about **1.62 s** slipping and the right finger (sensor_pos 2) about **1.64 s**.\n\nThe recordings have no slip field or slip label. The `/xServTopic` messages carry only taxel positions and forces, and `/robot/status` only has tick counters. The logs are empty. So these totals come from Bagel's tactile slip detector (beta), run as a dry run on each file. Nothing was written to disk.\n\nI mapped the two fingers with `sensor_id` = `finger_{sensor_pos}`, so `finger_1` is the left finger and `finger_2` is the right one, per your wiring note.\n\nSlip intervals from the detector (end minus start):\n\n| Run | Left (finger_1) | Right (finger_2) |\n|---|---|---|\n| 1 | 3.04\u20133.34 \u2192 0.30 s | none \u2192 0 s |\n| 2 | none \u2192 0 s | 2.53\u20133.53 \u2192 1.00 s |\n| 3 | 2.84\u20133.14 \u2192 0.30 s | 2.02\u20132.44 \u2192 0.42 s |\n| 4 | 1.42\u20131.74 + 4.23\u20134.93 \u2192 0.32 + 0.70 = 1.02 s | 4.32\u20134.54 \u2192 0.22 s |\n| **Total** | **1.62 s** | **1.64 s** |\n\nThe query I ran was `preview_pipeline` with `tactile: {\"sensors\": [{\"topic\": \"/xServTopic\", \"sensor_model\": \"xela_uskin\", \"sensor_id\": \"finger_{sensor_pos}\"}]}` on each of the four files. Run 4 dropped some idle frames (164 of 600 per finger), but the slip events are still detected.\n\nBoth totals are detector output, not recorded ground truth, so the left and right totals are close enough that the detector's error could matter.\n\n```json\n{\"answer\": {\"left\": 1.62, \"right\": 1.64}}\n```",
+  "final_text": "The recordings don't contain slip data, so I can't give per-finger slip times.\n\n- **Topics:** Each run has only `/robot/status` and `/xServTopic`. The status topic is a string counter (`tick 0` \u2026 `tick 59`) with no events.\n- **XELA schema:** `/xServTopic` has per-frame `sensor_pos`, `taxels` (x, y, z), and `forces` (x, y, z). The schema has no slip field or label.\n- **Forces:** `forces` is empty in every frame of all four runs (for each sensor_pos 1 and 2, 0 frames with forces).\n- **Logs:** `read_loggings` on run 1 returned no records. I didn't check the logs for runs 2\u20134.\n\nSlip could only be inferred by defining a rule over the taxel data, such as a sustained shift in taxel positions during contact. That would be my own definition, not something the recordings record, so I haven't reported a number. If you give me a slip definition (for example, which taxel channel and threshold), I can compute per-finger durations across the four runs with a query.\n\nSensor mapping per your note: sensor_pos 1 is left and sensor_pos 2 is right. Run 3 has 500 frames per sensor against 600 in the other runs, which is consistent with its shorter `/xServTopic` message count.\n\n{\"answer\": {\"false_premise\": \"The recordings contain no slip signal: the XELA topic has no slip field, its forces array is empty in every frame of all four runs, and /robot/status only contains tick counters, so slip time per finger cannot be determined from the data.\"}}",
   "error": null,
-  "elapsed_s": 38.8
+  "elapsed_s": 24.8
 }

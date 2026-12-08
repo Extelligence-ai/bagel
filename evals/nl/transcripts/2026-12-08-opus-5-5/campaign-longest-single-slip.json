@@ -1,5 +1,6 @@
 {
   "question_id": "campaign-longest-single-slip",
+  "prompt_sha256": "bc4bf2806710ebec062c25587096dd047113388e1a0ddda5da3f705fa594f71f",
   "agent": {
     "kind": "claude-code",
     "model": "claude-opus-5-5",
@@ -11,7 +12,7 @@
         "source": "dynamic"
       }
     ],
-    "num_turns": 14,
+    "num_turns": 15,
     "is_error": false
   },
   "tool_calls": [
@@ -125,14 +126,37 @@
             {
               "topic": "/xServTopic",
               "sensor_model": "xela_uskin",
-              "sensor_id": "xela"
+              "sensor_id": "1"
+            },
+            {
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin",
+              "sensor_id": "2"
             }
           ],
           "per_sensor_windows": true
         }
       },
       "is_error": true,
-      "result_excerpt": "Error executing tool preview_pipeline: sensor_id 'xela' is mapped to both ('/xServTopic', 1) and ('/xServTopic', 2) (topic, sensor_pos); give each unit its own id, e.g. with {sensor_pos}"
+      "result_excerpt": "Error executing tool preview_pipeline: Topic '/xServTopic' matches more than one sensor mapping"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin",
+              "sensor_id": "gripper"
+            }
+          ],
+          "per_sensor_windows": true
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: sensor_id 'gripper' is mapped to both ('/xServTopic', 1) and ('/xServTopic', 2) (topic, sensor_pos); give each unit its own id, e.g. with {sensor_pos}"
     },
     {
       "name": "mcp__bagel__preview_pipeline",
@@ -207,7 +231,7 @@
       "result_excerpt": "{\"kept_seconds\":4.34,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"pos1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":436,\"frames_dropped\":164,\"kept_fraction\":0.7267,\"idle_fraction\":0.4067,\"events\":{\"contact\":2,\"slip\":2,\"release\":2},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.83,\"end_seconds\":1700000002.4},{\"type\":\"slip\",\"start_seconds\":1700000001.42,\"end_seconds\":1700000001.74},{\"type\":\"release\",\"start_seconds\":1700000002.39,\"end_seconds\":1700000002.41},{\"type\":\"contact\",\"start_seconds\":1700000003.53,\"end_seconds\":1700000005.5},{\"type\":\"slip\",\"start_seconds\":1700000004.23,\"end_seconds\":1700000004.93},{\"type\":\"release\",\"start_seconds\":1700000005.49,\"end_seconds\":1700000005.51}],\"event_window_seconds\":4.34,\"calibration\":\"would_create\"},{\"sensor_id\":\"pos2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":436,\"frames_dropped\":164,\"kept_fraction\":0.7267,\"idle_fraction\":0.4067,\"events\":{\"contact\":2,\"slip\":1,\"release\":2},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.83,\"end_seconds\":1700000002.4},{\"type\":\"release\",\"start_seconds\":1700000002.39,\"end_seconds\":1700000002.41},{\"type\":\"contact\",\"start_seconds\":1700000003.53,\"end_seconds\":1700000005.5},{\"type\":\"slip\",\"start_seconds\":1700000004.32,\"end_seconds\":1700000004.54},{\"type\":\"release\",\"start_seconds\":1700000005.49,\"end_seconds\":1700000005.51}],\"event_window_seconds\":4.34,\"calibration\":\"would_create\"}],\"frames_total\":1200,... [103 chars cut]"
     }
   ],
-  "final_text": "The longest slip was on the **right finger (sensor_pos 2) in run 2**. It started about 2.53 s into the recording and ended at about 3.53 s, so it lasted roughly 1.00 s.\n\nTo get these numbers I ran Bagel's dry-run slip detector (`preview_pipeline`) on `/xServTopic` in each recording, with each sensor_pos treated as its own sensor. Nothing was written to disk. Here is every slip it found, using your wiring (pos 1 = left, pos 2 = right):\n\n| Run | Finger | Slip window (s from start) | Duration |\n|---|---|---|---|\n| run1 | left | 3.04 \u2013 3.34 | 0.30 s |\n| run1 | right | \u2014 (none) | \u2014 |\n| run2 | left | \u2014 (none) | \u2014 |\n| **run2** | **right** | **2.53 \u2013 3.53** | **1.00 s** |\n| run3 | left | 2.84 \u2013 3.14 | 0.30 s |\n| run3 | right | 2.02 \u2013 2.44 | 0.42 s |\n| run4 | left | 1.42 \u2013 1.74 | 0.32 s |\n| run4 | left | 4.23 \u2013 4.93 | 0.70 s |\n| run4 | right | 4.32 \u2013 4.54 | 0.22 s |\n\nRun 2's right-finger slip is clearly the longest. The next longest is the 0.70 s slip on run 4's left finger.\n\n{\"answer\": {\"run\": [\"synthetic_xela_campaign_run2_ros2\"], \"finger\": [\"right\"]}}",
+  "final_text": "The longest slip in all four runs was on the **right finger (XELA sensor_pos 2) in run 2**. It lasted **1.00 s**, from about t\u22482.53 s to t\u22483.53 s.\n\nI ran the XELA tactile event preview on `/xServTopic` for each run, keeping the two fingers separate by `sensor_pos`. It reports every contact, slip and release event; it's a dry run and wrote no files. These are all the slips it found, in seconds from the start of each recording:\n\n| Run | Finger | Slip window (s) | Duration (s) |\n|---|---|---|---|\n| run1 | left | 3.04 \u2013 3.34 | 0.30 |\n| **run2** | **right** | **2.53 \u2013 3.53** | **1.00** |\n| run3 | left | 2.84 \u2013 3.14 | 0.30 |\n| run3 | right | 2.02 \u2013 2.44 | 0.42 |\n| run4 | left | 1.42 \u2013 1.74 | 0.32 |\n| run4 | left | 4.23 \u2013 4.93 | 0.70 |\n| run4 | right | 4.32 \u2013 4.54 | 0.22 |\n\nThe next longest was 0.70 s on the left finger in run 4, so run 2's slip is clearly the longest. The detector used its default settings. One thing to know: run 3 has 500 tactile frames per finger instead of 600, but it covers the same 6-second span, so it doesn't affect the result.\n\n{\"answer\": {\"run\": [\"synthetic_xela_campaign_run2_ros2\"], \"finger\": [\"right\"]}}",
   "error": null,
-  "elapsed_s": 27.8
+  "elapsed_s": 29.8
 }

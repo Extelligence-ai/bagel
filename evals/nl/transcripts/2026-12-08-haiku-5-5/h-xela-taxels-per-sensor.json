@@ -1,5 +1,6 @@
 {
   "question_id": "h-xela-taxels-per-sensor",
+  "prompt_sha256": "987231a335d56f67021286787801523ec26720899ed72a3998dd2de310a1ab07",
   "agent": {
     "kind": "claude-code",
     "model": "claude-haiku-5-5",
@@ -37,7 +38,7 @@
       "input": {
         "path": "test/tactile/fixtures/synthetic_xela_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT s.sensor_pos, s.model, len(s.taxels) AS n_taxels, COUNT(*) AS n_sensor_msgs FROM (SELECT unnest(\\\"/xServTopic\\\".sensors) AS s FROM \"/xServTopic\") GROUP BY s.sensor_pos, s.model, n_taxels ORDER BY s.sensor_pos"
+        "sql_statement": "SELECT s.sensor_pos, s.model, COUNT(*) AS n_msgs, MIN(len(s.taxels)) AS min_taxels, MAX(len(s.taxels)) AS max_taxels, MIN(len(s.forces)) AS min_forces, MAX(len(s.forces)) AS max_forces FROM (SELECT unnest(\\\"/xServTopic\\\".sensors) AS s FROM \"/xServTopic\") GROUP BY s.sensor_pos, s.model ORDER BY s.sensor_pos"
       },
       "is_error": true,
       "result_excerpt": "Error executing tool query_messages: SQL does not parse: Parser Error: syntax error at or near \"\\\""
@@ -47,13 +48,13 @@
       "input": {
         "path": "test/tactile/fixtures/synthetic_xela_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT s.sensor_pos, s.model, len(s.taxels) AS n_taxels, COUNT(*) AS n_sensor_msgs FROM (SELECT unnest(\"/xServTopic\".sensors) AS s FROM \"/xServTopic\") GROUP BY s.sensor_pos, s.model, n_taxels ORDER BY s.sensor_pos"
+        "sql_statement": "SELECT s.sensor_pos, s.model, COUNT(*) AS n_sensor_msgs, MIN(len(s.taxels)) AS min_taxels, MAX(len(s.taxels)) AS max_taxels FROM (SELECT unnest(\"/xServTopic\".sensors) AS s FROM \"/xServTopic\") GROUP BY s.sensor_pos, s.model ORDER BY s.sensor_pos"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"sensor_pos\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_sensor_msgs\":600},{\"sensor_pos\":2,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_sensor_msgs\":600}]}"
+      "result_excerpt": "{\"result\":[{\"sensor_pos\":1,\"model\":\"uSPa44\",\"n_sensor_msgs\":600,\"min_taxels\":16,\"max_taxels\":16},{\"sensor_pos\":2,\"model\":\"uSPa44\",\"n_sensor_msgs\":600,\"min_taxels\":16,\"max_taxels\":16}]}"
     }
   ],
-  "final_text": "Each XELA sensor has 16 taxels.\n\nThe recording has two sensors (`sensor_pos` 1 and 2, both model `uSPa44`). Across all 600 messages on `/xServTopic`, each sensor reported exactly 16 taxels in every message.\n\nQuery used:\n```sql\nSELECT s.sensor_pos, s.model, len(s.taxels) AS n_taxels, COUNT(*) AS n_sensor_msgs\nFROM (SELECT unnest(\"/xServTopic\".sensors) AS s FROM \"/xServTopic\")\nGROUP BY s.sensor_pos, s.model, n_taxels\nORDER BY s.sensor_pos\n```\n\nResult:\n- sensor_pos 1, uSPa44: 16 taxels, 600 messages\n- sensor_pos 2, uSPa44: 16 taxels, 600 messages\n\n{\"answer\": 16}",
+  "final_text": "Each XELA sensor in this recording has **16 taxels**.\n\nThe `/xServTopic` messages (type `xela_server_ros2/msg/SensStream`) carry two sensors (`sensor_pos` 1 and 2, both model `uSPa44`). I ran this query over the topic:\n\n```sql\nSELECT s.sensor_pos, s.model, COUNT(*) AS n_sensor_msgs,\n       MIN(len(s.taxels)) AS min_taxels, MAX(len(s.taxels)) AS max_taxels\nFROM (SELECT unnest(\"/xServTopic\".sensors) AS s FROM \"/xServTopic\")\nGROUP BY s.sensor_pos, s.model\nORDER BY s.sensor_pos\n```\n\nResult:\n\n| sensor_pos | model | sensor messages | min taxels | max taxels |\n|---|---|---|---|---|\n| 1 | uSPa44 | 600 | 16 | 16 |\n| 2 | uSPa44 | 600 | 16 | 16 |\n\nThe taxel count is 16 in every message for both sensors.\n\n{\"answer\": 16}",
   "error": null,
-  "elapsed_s": 10.3
+  "elapsed_s": 10.6
 }

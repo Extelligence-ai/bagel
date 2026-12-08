@@ -5,18 +5,18 @@
   "scored_at": "2026-12-08",
   "split": "dev",
   "score": {
-    "nl.accuracy_dev": 0.9667,
-    "nl.bagel_calls_dev": 417,
-    "nl.correct_dev": 58,
-    "nl.launch_correct_dev": 3,
-    "nl.questions_dev": 60,
-    "nl.tool_errors_dev": 112
+    "nl.accuracy_dev": 0.9661,
+    "nl.bagel_calls_dev": 402,
+    "nl.correct_dev": 57,
+    "nl.headline_correct_dev": 3,
+    "nl.questions_dev": 59,
+    "nl.tool_errors_dev": 109
   },
   "bagel": {
-    "commit": "8db88b044557e3a42b7394577e5aee2a4e699380",
+    "commit": "2d39c2fe8532a72c9ca0869310aad564271be137",
     "dirty": false,
     "version": "2.5.12"
   },
-  "questions_sha256": "661956ae6f957357c230956703cb0cc9068f277079f7d02fb646a603af36cf3d",
-  "note": "Bagel ran from PR #350's head. The two empty_answer questions were reworded mid-run and rerun alone; every transcript answers the current wording."
+  "questions_sha256": "6dff3c5468c16747917879f1e213b668a45d0f8337c70594e1e61f2e112fff92",
+  "note": "Bagel ran from PR #350's head. campaign-held-without-slipping was reworded after the full run and rerun alone; every transcript's prompt_sha256 matches the current prompt."
 }

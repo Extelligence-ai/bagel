@@ -9,7 +9,7 @@ questions through Bagel. It is built in-repo, with no external eval framework. I
 | Path | What |
 | --- | --- |
 | `questions.dev.yaml` | Dev split. A tuning loop may read it. |
-| `holdout.commitment.json` | The private holdout's sha256, question count and recording hashes. The questions themselves are not in this repository. |
+| `holdout.commitment.json` | The private holdout's question-file sha256, question count and one digest over its recording files. The questions themselves are not in this repository. |
 | `recordings.yaml` | The recordings dev questions run over, each marked `synthetic` or not. |
 | `fixtures/` | Synthetic runs built for this set (see Fixtures). |
 | `transcripts/<run>/` | Recorded agent transcripts, one JSON per question. |
@@ -24,7 +24,7 @@ Each question has:
 - the recordings it runs over (committed files only);
 - a `check` holding the expected answer and how it is compared;
 - a `basis` saying where that answer came from;
-- tags: `modality`, `difficulty`, `multi_run`, `finger_id`, `provenance` (synthetic or recorded), `launch` on the three launch questions, and on harder questions a `category`.
+- tags: `modality`, `difficulty`, `multi_run`, `finger_id`, `provenance` (synthetic or recorded), `headline` on the three headline questions, and on harder questions a `category`.
 
 Every expected answer was derived without Bagel. Each comes from the synthetic generators' ground truth, from the settings a file was built with, or from an independent reader (mcap, rosbags, pyulog, pymavlink, awk).
 
@@ -46,10 +46,10 @@ Check types:
 - `count`: an exact integer.
 - `number`: a value within `abs_tol` or `rel_tol`.
 - `set`: order-free; `match: exact | lower | stem`, where `stem` accepts a path or a file name.
-- `windows`: a list of `[start, end]` in seconds from the first message. The count must match, and each end must be within `tolerance_s` (0.1 s).
+- `windows`: a list of `[start, end]` in seconds from the first message. The count must match, and each end must be within `tolerance_s`: 0.1 s for slips and dropouts. Contact windows are scored against the observable threshold crossing, not the generator's ramp start and end, with 0.15 s, because where a ramp starts to count as contact is a threshold choice. A slip is the stretch where tangential load is rising (the object sliding); held shear before release is not a slip.
 - `boolean`.
 - `keyed`: an object of any of the above, e.g. per run or per finger. Extra keys pass only when empty.
-- `false_premise`: passes only when the agent answers `{"false_premise": "<why>"}`. The prompt shows the shape given in `as`, so it looks like any other question. Calling a false premise on a sound question fails.
+- `false_premise`: passes only when the agent answers `{"false_premise": "<why>"}` and the reason names what is false: every `reason.all_of` group must have a term in it, and when `reason.number_in` is given, a number in it must fall in one of the ranges (e.g. the real altitude). The prompt shows the shape given in `as`, so it looks like any other question. Calling a false premise on a sound question fails.
 
 The agent sees the question, the recording paths, the question's `context` (what a user would have said, e.g. which sensor is the left finger), the answer's shape, and the standing instruction to flag a false premise. It never sees `check`, `basis` or the recording notes. Fixture file names are neutral (no "idle", "slip" or reduce settings in them) because the agent sees the paths.
 
@@ -58,10 +58,19 @@ The agent sees the question, the recording paths, the question's `context` (what
 The holdout exists to catch a tuning loop that overfits dev. It only works while nothing the loop can read contains it. So the holdout is never committed:
 
 - **Store.** It lives in the evaluator principal's private store: `$BAGEL_NL_HOLDOUT_DIR`, default `~/.bagel-eval/holdout/`, outside any repository. That is `questions.yaml`, `recordings.yaml`, `recordings/`, and the generator with its private seeds. Only the evaluator reads it; a tuning loop and the agents it writes never get the path. This matches the experiment-runner design, where the evaluator, not the candidate, holds the test set.
-- **Commitment.** The repository holds only `holdout.commitment.json`: the sha256 of the question file, the question count and the sha256 of each recording. The scorer refuses a holdout that does not match it, so a changed holdout needs a new commitment, committed before it is scored.
-- **Output.** A holdout run prints `{"id", "passed"}` per question and the aggregate `nl.accuracy_holdout`. It never prints answers, expected values, reasons or tags. Pass only the aggregate back to a loop.
+- **Commitment.** The repository holds only `holdout.commitment.json`: the sha256 of the question file, the question count, and one sha256 over the sorted hashes of `recordings.yaml` and every file under `recordings/`, which reveals no file names, kinds or count. The scorer refuses a holdout that does not match it, and refuses recording paths outside the store's `recordings/`. A changed holdout needs a new commitment, committed before it is scored.
+- **Output.** Holdout question ids are opaque (`ho-01` ...). A holdout run prints `{"id", "passed"}` per question and the aggregate `nl.accuracy_holdout`. It never prints answers, expected values, reasons or tags. Pass only the aggregate back to a loop.
 - **Saving.** `--save` refuses any directory inside a git checkout, so holdout transcripts cannot land in `evals/nl/transcripts`.
-- **Independence.** It uses its own recordings (new grasp patterns, flipped finger wiring, a vision run with no slip, a CSV), not the dev ones.
+- **Independence.** It uses independent recordings and facts, not shared with dev. Nothing public describes its content; keep it that way.
+
+### Before any tuning loop runs
+
+`~/.bagel-eval/holdout` is mode 0700, but it belongs to the same OS user every agent runs as, so any loop with a shell can read it. That makes "evaluator principal" a convention, not a boundary. Before a tuning loop runs, do one of these:
+
+- **Best:** move the store under a separate OS user, or into a bucket or private repository whose credential only the evaluator holds. The experiment runner's evaluator principal is the real fix.
+- **At minimum:** deny read on `~/.bagel-eval/**` in the loop's permission settings, and run the loop sandboxed.
+
+If the holdout's content is ever described anywhere a loop can read, regenerate it (new scenarios, new seeds) and commit a new commitment.
 
 ## Scoring
 
@@ -76,7 +85,7 @@ The reply's last non-empty line, a closing code fence aside, must be `{"answer":
 Dev prints one JSON line per question (answer, expected, pass or fail, reason, tags, Bagel calls, tool errors), then one line:
 
 ```
-SCORE {"nl.accuracy_dev": 0.5, "nl.bagel_calls_dev": 312, "nl.correct_dev": 30, "nl.launch_correct_dev": 3, "nl.questions_dev": 60, "nl.tool_errors_dev": 41}
+SCORE {"nl.accuracy_dev": 0.5, "nl.bagel_calls_dev": 312, "nl.correct_dev": 30, "nl.headline_correct_dev": 3, "nl.questions_dev": 60, "nl.tool_errors_dev": 41}
 ```
 
 `nl.bagel_calls_dev` and `nl.tool_errors_dev` let a loop improve efficiency once accuracy is pinned.
@@ -87,7 +96,7 @@ SCORE {"nl.accuracy_dev": 0.5, "nl.bagel_calls_dev": 312, "nl.correct_dev": 30, 
 uv run python scripts/evaluate_nl.py --split dev --replay evals/nl/transcripts/<run>
 ```
 
-`test/test_nl_eval.py` checks that every committed baseline was scored on the current dev file (`questions_sha256`) and that each transcript's `question_id` matches its file. It then checks that the baseline replays to its recorded score. Replay is a regression test of the scorer, not evidence of Bagel's quality.
+`test/test_nl_eval.py` checks that every committed baseline was scored on the current dev file (`questions_sha256`), that each transcript's `question_id` matches its file, and that each transcript's `prompt_sha256` matches the prompt the current set builds, so a transcript always names the wording it answered. It then checks that the baseline replays to its recorded score. Replay is a regression test of the scorer, not evidence of Bagel's quality.
 
 ### Live (not run in CI)
 

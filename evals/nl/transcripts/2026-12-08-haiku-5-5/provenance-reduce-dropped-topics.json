@@ -1,5 +1,6 @@
 {
   "question_id": "provenance-reduce-dropped-topics",
+  "prompt_sha256": "c6e3aec564961fd3852e18821bada4177c26c614980654cebd58958f890ef120",
   "agent": {
     "kind": "claude-code",
     "model": "claude-haiku-5-5",
@@ -32,7 +33,7 @@
       "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section that describes the overall purpose of the data source. Under 200 words.\\n2. Create a \\\"Metadata\\\" section. Group related metadata fields together by their semantic meaning (e.g., time-related fields, setting parameters, etc.), and list each group with its fields and values.\\n3. Create a \\\"Topics\\\" section. Group the available topics by their semantic meaning (e.g., control, sensor, camera, etc.), list each group with its topics.\"},{\"speaker\":\"human\",\"content\":\"# Metadata in the Data Source\\n\\n```json\\n{\\n  \\\"total_message_count\\\": 555,\\n  \\\"start_seconds\\\": 1700000000.33,\\n  \\\"end_seconds\\\": 1700000005.99,\\n  \\\"duration_seconds\\\": 5.6600000858306885,\\n  \\\"path\\\": \\\"evals/nl/fixtures/synthetic_xela_campaign_reduced_ros2.mcap\\\",\\n  \\\"size_bytes\\\": 73268,\\n  \\\"profiles\\\": [\\n    \\\"\\\"\\n  ],\\n  \\\"relative_file_paths\\\": [\\n    \\\"synthetic_xela_campaign_reduced_ros2.mcap\\\"\\n  ],\\n  \\\"topic_information\\\": [\\n    {\\n      \\\"name\\\": \\\"/xServTopic\\\",\\n      \\\"type\\\": \\\"xela_server_ros2/msg/SensStream\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 555\\n    }\\n  ]\\n}\\n```\\n\\n# Available Topics in the Data Source\\n\\n```json\\n[\\n  \\\"/xServTopic\\\"\\n]\\n```\\n\\n# Output Format\\n\\nRespond with the markdown document with the \\\"Summary\\\", \\\"Metadata\\\", and \\\"Topics\\\" section... [61 chars cut]"
     }
   ],
-  "final_text": "The reduced recording has only `/xServTopic`. The original run4 recording has two topics: `/robot/status` (60 messages) and `/xServTopic` (600 messages). So the reduction dropped `/robot/status` entirely, and `/xServTopic` was kept but thinned from 600 to 555 messages.\n\nI got this from the metadata returned by `describe_data_source` for each file. I didn't run a per-topic SQL query, so I haven't checked message contents.\n\n{\"answer\": [\"/robot/status\"]}",
+  "final_text": "The reduced recording contains only `/xServTopic`. The run4 recording has two topics, `/robot/status` (60 messages) and `/xServTopic` (600 messages). `/robot/status` has no messages in the reduced copy, so the reduction dropped it entirely. `/xServTopic` was kept but thinned from 600 to 555 messages.\n\nI checked this from the topic metadata returned by `describe_data_source` for both files. I did not run a per-topic SQL query.\n\n{\"answer\": [\"/robot/status\"]}",
   "error": null,
-  "elapsed_s": 6.5
+  "elapsed_s": 5.0
 }

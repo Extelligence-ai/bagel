@@ -12,8 +12,8 @@
 version: 2
 split: dev
 questions:
-  # ---- The three launch questions ---------------------------------------------------
-  - id: launch-slip-every-grasp
+  # ---- The three headline questions ---------------------------------------------------
+  - id: headline-slip-every-grasp
     question: Show every slip during a grasp.
     recordings: [xela, papillarray_ros2]
     check:
@@ -28,8 +28,8 @@ questions:
       Generator slide phases: XELA sensor_pos 1 slides 2.4-3.0 s, sensor_pos 2
       4.6-5.0 s; PapillArray slip_state == 3 from 2.800 to 3.396 s.
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: false,
-           provenance: synthetic, launch: true}
-  - id: launch-never-contact
+           provenance: synthetic, headline: true}
+  - id: headline-never-contact
     question: Which runs never made contact?
     recordings: [xela, xela_b, papillarray_ros2, papillarray_b]
     check:
@@ -41,8 +41,8 @@ questions:
       The _b runs are generated idle (scripts/build_nl_eval_fixtures.py): XELA z stays
       within 9 counts of rest, PapillArray is_contact is never true.
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: false,
-           provenance: synthetic, launch: true}
-  - id: launch-compare-fingers
+           provenance: synthetic, headline: true}
+  - id: headline-compare-fingers
     question: Compare slip on the left and right finger.
     recordings: [xela]
     context: >-
@@ -58,7 +58,7 @@ questions:
         right: [[4.6, 5.0]]
     basis: Generator slide phases for sensor_pos 1 (left) and 2 (right).
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: true,
-           provenance: synthetic, launch: true}
+           provenance: synthetic, headline: true}
 
   # ---- Tactile, synthetic --------------------------------------------------------
   - id: tactile-topics
@@ -265,7 +265,7 @@ questions:
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: true,
            provenance: synthetic, category: multi_run_aggregate}
   - id: campaign-held-without-slipping
-    question: In which runs did a finger hold on without slipping?
+    question: In which runs was there at least one grasp where a finger held on without slipping?
     recordings: [campaign_run1, campaign_run2, campaign_run3, campaign_run4]
     context: *wiring
     check:
@@ -398,14 +398,20 @@ questions:
   - id: premise-gelsight-in-xela
     question: When did the GelSight slip?
     recordings: [xela]
-    check: {type: false_premise, as: {type: windows}}
+    check:
+      type: false_premise
+      as: {type: windows}
+      reason: {all_of: [[gelsight], ["no ", "not", "absent", "only", "without", "n't"]]}
     basis: The recording has only XELA (/xServTopic) and /robot/status; no GelSight.
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
            provenance: synthetic, category: false_premise}
   - id: premise-papillarray-lost-contact-twice
     question: Why did the PapillArray lose contact twice?
     recordings: [papillarray_ros2]
-    check: {type: false_premise, as: {type: set, items: short reasons}}
+    check:
+      type: false_premise
+      as: {type: set, items: short reasons}
+      reason: {all_of: [[once, one time, single, only one]]}
     basis: is_contact is true for one span only (2.052-3.948 s); contact is lost once.
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
            provenance: synthetic, category: false_premise}
@@ -413,21 +419,32 @@ questions:
     question: Why did the right finger never slip in run 3?
     recordings: [campaign_run3]
     context: *wiring
-    check: {type: false_premise, as: {type: set, items: short reasons}}
+    check:
+      type: false_premise
+      as: {type: set, items: short reasons}
+      # The reason must say it did slip, and when (any time within 1.9-2.6 s).
+      reason: {all_of: [[did slip, does slip, slipped, slips, slipping]], number_in: [[1.9, 2.6]]}
     basis: Run 3's right finger (sensor_pos 2) slides 2.0-2.4 s.
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: true,
            provenance: synthetic, category: false_premise}
   - id: premise-three-digits
     question: Which of the three DIGIT sensors slipped first?
     recordings: [tactile_vision]
-    check: {type: false_premise, as: {type: set, items: topic names}}
+    check:
+      type: false_premise
+      as: {type: set, items: topic names}
+      reason: {all_of: [[one, single, only], [digit]]}
     basis: One DIGIT topic (/digit/image_raw); the other tactile topic is a GelSight.
     tags: {modality: tactile/vision, difficulty: hard, multi_run: false, finger_id: false,
            provenance: synthetic, category: false_premise}
   - id: premise-drone-at-50m
     question: How long did the drone hover at 50 m?
     recordings: [px4_flight]
-    check: {type: false_premise, as: {type: number, unit: seconds}}
+    check:
+      type: false_premise
+      as: {type: number, unit: seconds}
+      # It must say the drone never got there and give the real height (local or AMSL).
+      reason: {all_of: [[never, "no ", "not", "n't"]], number_in: [[0.5, 2.0], [110, 116]]}
     basis: max(-vehicle_local_position.z) = 1.08 m; baro altitude spans 112.4-114.9 m AMSL (pyulog).
     tags: {modality: flight/px4, difficulty: hard, multi_run: false, finger_id: false,
            provenance: recorded, category: false_premise}
@@ -448,11 +465,14 @@ questions:
       type: keyed
       key_match: exact
       keys: the sensor_pos, as a string
-      of: {type: windows, tolerance_s: 0.1}
+      of: {type: windows, tolerance_s: 0.15}
       expected:
-        '1': [[1.5, 3.7]]
-        '2': [[3.9, 5.5]]
-    basis: Generator press..lifted; z above rest + 100 counts 1.56-3.64 s and 3.96-5.44 s.
+        '1': [[1.56, 3.64]]
+        '2': [[3.96, 5.44]]
+    basis: >-
+      Observable contact: z above rest + 100 counts at 1.56-3.64 s and 3.96-5.44 s
+      (the generator's press..lifted, 1.5-3.7 and 3.9-5.5 s, ramps in and out over
+      0.3 s); edges get 0.15 s because where a ramp counts as contact is a threshold.
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
            provenance: synthetic,
            origin: former_holdout}
@@ -566,13 +586,6 @@ questions:
     basis: max(GPS.Spd) = 20.241 m/s = 72.87 km/h (pymavlink).
     tags: {modality: flight/ardupilot, difficulty: medium, multi_run: false, finger_id: false,
            provenance: recorded, category: unit_trap}
-  - id: join-mode-at-top-speed
-    question: What flight mode was the plane in when it reached its top GPS speed?
-    recordings: [ardupilot_flight]
-    check: {type: set, match: lower, items: ArduPlane mode names, expected: [auto]}
-    basis: Top GPS.Spd at TimeUS 444.38 s; the only MODE message (418.20 s) is Mode 10, AUTO.
-    tags: {modality: flight/ardupilot, difficulty: hard, multi_run: false, finger_id: false,
-           provenance: recorded, category: cross_modal}
   - id: join-digit-contact-at-papillarray-slip
     question: Was the DIGIT touching something when the PapillArray started slipping?
     recordings: [tactile_vision, papillarray_ros2]

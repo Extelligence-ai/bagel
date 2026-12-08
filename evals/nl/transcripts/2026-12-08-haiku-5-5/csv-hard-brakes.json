@@ -1,5 +1,6 @@
 {
   "question_id": "csv-hard-brakes",
+  "prompt_sha256": "89f6bdc3712e1bdf55fc0fa0c628073ebbe177f2adb33c75b25b3e551fcd9dbe",
   "agent": {
     "kind": "claude-code",
     "model": "claude-haiku-5-5",
@@ -37,23 +38,23 @@
       "input": {
         "path": "data/sample/pyarrow/csv/flight.csv",
         "topic": "message",
-        "sql_statement": "WITH ordered AS (\n  SELECT timestamp_seconds AS ts, message.accel_x AS accel_x,\n         LAG(message.accel_x) OVER (ORDER BY timestamp_seconds) AS prev_accel_x\n  FROM message\n)\nSELECT\n  COUNT(*) AS total_rows,\n  COUNT(*) FILTER (WHERE accel_x < -10) AS rows_below_minus10,\n  COUNT(*) FILTER (WHERE accel_x < -10 AND (prev_accel_x IS NULL OR prev_accel_x >= -10)) AS onsets,\n  MIN(accel_x) AS min_accel_x,\n  MIN(ts) AS first_ts,\n  MAX(ts) AS last_ts\nFROM ordered"
+        "sql_statement": "WITH s AS (SELECT timestamp_seconds AS ts, message.accel_x AS ax, LAG(message.accel_x) OVER (ORDER BY timestamp_seconds) AS prev FROM message) SELECT COUNT(*) AS total_rows, SUM(CASE WHEN ax < -10 THEN 1 ELSE 0 END) AS rows_below, SUM(CASE WHEN ax < -10 AND (prev IS NULL OR prev >= -10) THEN 1 ELSE 0 END) AS onsets, MIN(ax) AS min_ax FROM s"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"total_rows\":120,\"rows_below_minus10\":9,\"onsets\":2,\"min_accel_x\":-13,\"first_ts\":1796736605.529367,\"last_ts\":1796736605.529687}]}"
+      "result_excerpt": "{\"result\":[{\"total_rows\":120,\"rows_below\":9,\"onsets\":2,\"min_ax\":-13}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "data/sample/pyarrow/csv/flight.csv",
         "topic": "message",
-        "sql_statement": "WITH ordered AS (\n  SELECT timestamp_seconds AS ts, message.accel_x AS accel_x,\n         LAG(message.accel_x) OVER (ORDER BY timestamp_seconds) AS prev_accel_x\n  FROM message\n)\nSELECT ts, accel_x, prev_accel_x\nFROM ordered\nWHERE accel_x < -10 AND (prev_accel_x IS NULL OR prev_accel_x >= -10)\nORDER BY ts"
+        "sql_statement": "SELECT timestamp_seconds AS ts, message.t AS t, message.accel_x AS accel_x FROM message WHERE message.accel_x < -10 ORDER BY timestamp_seconds"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"ts\":1796736605.529378,\"accel_x\":-13,\"prev_accel_x\":-0.5},{\"ts\":1796736605.529684,\"accel_x\":-11.5,\"prev_accel_x\":-0.5}]}"
+      "result_excerpt": "{\"result\":[{\"ts\":1796738723.9051661,\"t\":20,\"accel_x\":-13},{\"ts\":1796738723.9051661,\"t\":20.5,\"accel_x\":-13},{\"ts\":1796738723.9051661,\"t\":21,\"accel_x\":-13},{\"ts\":1796738723.9051661,\"t\":21.5,\"accel_x\":-13},{\"ts\":1796738723.9051661,\"t\":22,\"accel_x\":-13},{\"ts\":1796738723.905418,\"t\":45,\"accel_x\":-11.5},{\"ts\":1796738723.905419,\"t\":45.5,\"accel_x\":-11.5},{\"ts\":1796738723.905419,\"t\":46,\"accel_x\":-11.5},{\"ts\":1796738723.905422,\"t\":46.5,\"accel_x\":-11.5}]}"
     }
   ],
-  "final_text": "There are **2 hard-braking events** in this log, using accel_x < -10.\n\n- The log has 120 rows, all on the `message` topic. Each row has `timestamp_seconds` and `message.accel_x`.\n- Nine rows have accel_x below -10, with a minimum of -13.\n- Those nine rows form two contiguous runs. The first starts at t = 1796736605.529378 s (accel_x = -13, previous sample -0.5). The second starts at t = 1796736605.529684 s (accel_x = -11.5, previous sample -0.5).\n\nThe query I ran counted rows where accel_x < -10 and the previous sample was not, which gives one count per run:\n\n```sql\nWITH ordered AS (\n  SELECT timestamp_seconds AS ts, message.accel_x AS accel_x,\n         LAG(message.accel_x) OVER (ORDER BY timestamp_seconds) AS prev_accel_x\n  FROM message\n)\nSELECT COUNT(*) FILTER (WHERE accel_x < -10 AND (prev_accel_x IS NULL OR prev_accel_x >= -10)) AS onsets\nFROM ordered\n```\n\nThe timestamps in this file are very closely spaced: both events fall within about 0.0003 s. I counted events as contiguous runs below the threshold, which is the usual reading, but I did not apply a debounce window.\n\n{\"answer\": 2}",
+  "final_text": "The log has **2 hard-braking events**, using accel_x < -10 as the threshold.\n\nQuery used on `message` (the `flight.csv` topic):\n\n```sql\nWITH s AS (\n  SELECT timestamp_seconds AS ts,\n         message.accel_x AS ax,\n         LAG(message.accel_x) OVER (ORDER BY timestamp_seconds) AS prev\n  FROM message\n)\nSELECT COUNT(*) AS total_rows,\n       SUM(CASE WHEN ax < -10 THEN 1 ELSE 0 END) AS rows_below,\n       SUM(CASE WHEN ax < -10 AND (prev IS NULL OR prev >= -10) THEN 1 ELSE 0 END) AS onsets,\n       MIN(ax) AS min_ax\nFROM s\n```\n\nResult: 120 rows, 9 samples below -10, 2 onsets, minimum accel_x of -13.\n\nThe 9 samples form two contiguous runs:\n- **Event 1:** t = 20.0 to 22.0 s (5 samples, accel_x = -13)\n- **Event 2:** t = 45.0 to 46.5 s (4 samples, accel_x = -11.5)\n\nTimes are the `message.t` field, which is the recording-relative time. The data does not contradict the question.\n\n{\"answer\": 2}",
   "error": null,
-  "elapsed_s": 10.8
+  "elapsed_s": 10.6
 }

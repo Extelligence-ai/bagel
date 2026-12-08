@@ -1,5 +1,6 @@
 {
   "question_id": "campaign-both-fingers-slip-together",
+  "prompt_sha256": "126b2b224b06c0b7ac7f43a693020cc9b1ab1df5b51475dffd2593c629ca294d",
   "agent": {
     "kind": "claude-code",
     "model": "claude-haiku-5-5",
@@ -11,7 +12,7 @@
         "source": "dynamic"
       }
     ],
-    "num_turns": 20,
+    "num_turns": 28,
     "is_error": false
   },
   "tool_calls": [
@@ -51,66 +52,26 @@
       "name": "mcp__bagel__describe_topic",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "topic": "/robot/status"
-      },
-      "is_error": false,
-      "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the topic in the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section (under 200 words) describing the purpose of the topic and the type of data it contains.\\n2. Create a \\\"DuckDB Schema\\\" section. Display the provided DuckDB schema as a code block without modification.\\n3. Create a \\\"Topic Definition\\\" section. Display the provided topic definition as a code block without modification.\\n\\n4. Create a \\\"Guidelines for DuckDB SQL Generation\\\" section with the these points: \\n\\n   - The table name in the `FROM` clause **MUST** be `/robot/status`.\\n   - The DuckDB schema is a JSON dictionary where keys are column names and values are DuckDB types as strings.\\n   - The `/robot/status` column is a DuckDB `STRUCT` containing the actual topic messages and their nested fields.\\n   - To interpret the nested structure and field meanings, refer to the \\\"Topic Definition\\\" section. Comments may provide context such as meaning and units.\\n   - When generating a SQL query from a user prompt, identify which fields inside `/robot/status` are required to answer it.\\n   - Use the DuckDB schema to form the `SELECT` clause and any required `WHERE`, `GROUP BY`, or `ORDER BY` clauses.\\n   - Ensure the SQL query is valid and free of syntax errors. For example, the `WINDOW` and `UNNEST` are not allowed in `FROM` or `WHERE` clauses.\"},{\"speaker\":\"human\",\"content\":\"# Topic Name\\n\\n/robot/status... [470 chars cut]"
-    },
-    {
-      "name": "mcp__bagel__describe_topic",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
         "topic": "/xServTopic"
       },
       "is_error": false,
       "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the topic in the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section (under 200 words) describing the purpose of the topic and the type of data it contains.\\n2. Create a \\\"DuckDB Schema\\\" section. Display the provided DuckDB schema as a code block without modification.\\n3. Create a \\\"Topic Definition\\\" section. Display the provided topic definition as a code block without modification.\\n\\n4. Create a \\\"Guidelines for DuckDB SQL Generation\\\" section with the these points: \\n\\n   - The table name in the `FROM` clause **MUST** be `/xServTopic`.\\n   - The DuckDB schema is a JSON dictionary where keys are column names and values are DuckDB types as strings.\\n   - The `/xServTopic` column is a DuckDB `STRUCT` containing the actual topic messages and their nested fields.\\n   - To interpret the nested structure and field meanings, refer to the \\\"Topic Definition\\\" section. Comments may provide context such as meaning and units.\\n   - When generating a SQL query from a user prompt, identify which fields inside `/xServTopic` are required to answer it.\\n   - Use the DuckDB schema to form the `SELECT` clause and any required `WHERE`, `GROUP BY`, or `ORDER BY` clauses.\\n   - Ensure the SQL query is valid and free of syntax errors. For example, the `WINDOW` and `UNNEST` are not allowed in `FROM` or `WHERE` clauses.\"},{\"speaker\":\"human\",\"content\":\"# Topic Name\\n\\n/xServTopic\\n\\n# Ty... [1201 chars cut]"
     },
     {
-      "name": "mcp__bagel__query_messages",
+      "name": "mcp__bagel__describe_topic",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
-        "topic": "/robot/status",
-        "sql_statement": "SELECT timestamp_seconds, \"/robot/status\".data AS data FROM \"/robot/status\" WHERE \"/robot/status\".data ILIKE '%slip%' ORDER BY timestamp_seconds"
+        "topic": "/robot/status"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[]}"
-    },
-    {
-      "name": "mcp__bagel__query_messages",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run2_ros2.mcap",
-        "topic": "/robot/status",
-        "sql_statement": "SELECT timestamp_seconds, \"/robot/status\".data AS data FROM \"/robot/status\" WHERE \"/robot/status\".data ILIKE '%slip%' ORDER BY timestamp_seconds"
-      },
-      "is_error": false,
-      "result_excerpt": "{\"result\":[]}"
-    },
-    {
-      "name": "mcp__bagel__query_messages",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
-        "topic": "/robot/status",
-        "sql_statement": "SELECT timestamp_seconds, \"/robot/status\".data AS data FROM \"/robot/status\" WHERE \"/robot/status\".data ILIKE '%slip%' ORDER BY timestamp_seconds"
-      },
-      "is_error": false,
-      "result_excerpt": "{\"result\":[]}"
-    },
-    {
-      "name": "mcp__bagel__query_messages",
-      "input": {
-        "path": "evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap",
-        "topic": "/robot/status",
-        "sql_statement": "SELECT timestamp_seconds, \"/robot/status\".data AS data FROM \"/robot/status\" WHERE \"/robot/status\".data ILIKE '%slip%' ORDER BY timestamp_seconds"
-      },
-      "is_error": false,
-      "result_excerpt": "{\"result\":[]}"
+      "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the topic in the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section (under 200 words) describing the purpose of the topic and the type of data it contains.\\n2. Create a \\\"DuckDB Schema\\\" section. Display the provided DuckDB schema as a code block without modification.\\n3. Create a \\\"Topic Definition\\\" section. Display the provided topic definition as a code block without modification.\\n\\n4. Create a \\\"Guidelines for DuckDB SQL Generation\\\" section with the these points: \\n\\n   - The table name in the `FROM` clause **MUST** be `/robot/status`.\\n   - The DuckDB schema is a JSON dictionary where keys are column names and values are DuckDB types as strings.\\n   - The `/robot/status` column is a DuckDB `STRUCT` containing the actual topic messages and their nested fields.\\n   - To interpret the nested structure and field meanings, refer to the \\\"Topic Definition\\\" section. Comments may provide context such as meaning and units.\\n   - When generating a SQL query from a user prompt, identify which fields inside `/robot/status` are required to answer it.\\n   - Use the DuckDB schema to form the `SELECT` clause and any required `WHERE`, `GROUP BY`, or `ORDER BY` clauses.\\n   - Ensure the SQL query is valid and free of syntax errors. For example, the `WINDOW` and `UNNEST` are not allowed in `FROM` or `WHERE` clauses.\"},{\"speaker\":\"human\",\"content\":\"# Topic Name\\n\\n/robot/status... [470 chars cut]"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
         "topic": "/robot/status",
-        "sql_statement": "SELECT timestamp_seconds, \"/robot/status\".data AS data FROM \"/robot/status\" ORDER BY timestamp_seconds LIMIT 60"
+        "sql_statement": "SELECT timestamp_seconds, \"/robot/status\".data AS data FROM \"/robot/status\" ORDER BY timestamp_seconds"
       },
       "is_error": false,
       "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000.003,\"data\":\"tick 0\"},{\"timestamp_seconds\":1700000000.103,\"data\":\"tick 1\"},{\"timestamp_seconds\":1700000000.203,\"data\":\"tick 2\"},{\"timestamp_seconds\":1700000000.303,\"data\":\"tick 3\"},{\"timestamp_seconds\":1700000000.403,\"data\":\"tick 4\"},{\"timestamp_seconds\":1700000000.503,\"data\":\"tick 5\"},{\"timestamp_seconds\":1700000000.603,\"data\":\"tick 6\"},{\"timestamp_seconds\":1700000000.703,\"data\":\"tick 7\"},{\"timestamp_seconds\":1700000000.803,\"data\":\"tick 8\"},{\"timestamp_seconds\":1700000000.903,\"data\":\"tick 9\"},{\"timestamp_seconds\":1700000001.003,\"data\":\"tick 10\"},{\"timestamp_seconds\":1700000001.103,\"data\":\"tick 11\"},{\"timestamp_seconds\":1700000001.203,\"data\":\"tick 12\"},{\"timestamp_seconds\":1700000001.303,\"data\":\"tick 13\"},{\"timestamp_seconds\":1700000001.403,\"data\":\"tick 14\"},{\"timestamp_seconds\":1700000001.503,\"data\":\"tick 15\"},{\"timestamp_seconds\":1700000001.603,\"data\":\"tick 16\"},{\"timestamp_seconds\":1700000001.703,\"data\":\"tick 17\"},{\"timestamp_seconds\":1700000001.803,\"data\":\"tick 18\"},{\"timestamp_seconds\":1700000001.903,\"data\":\"tick 19\"},{\"timestamp_seconds\":1700000002.003,\"data\":\"tick 20\"},{\"timestamp_seconds\":1700000002.103,\"data\":\"tick 21\"},{\"timestamp_seconds\":1700000002.203,\"data\":\"tick 22\"},{\"timestamp_seconds\":1700000002.303,\"data\":\"tick 23\"},{\"timestamp_seconds\":1700000002.403,\"data\":\"tick 24\"},{\"timestamp_seconds\":1700000002.503,\"data\":\"tick 25\"},{\"timestamp_seconds\":1700000002.603,\"data\":\"tick 26\"},{\"timestamp_seconds\":1700000002.703,\"data... [1742 chars cut]"
@@ -120,83 +81,316 @@
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT timestamp_seconds, len(s.\"/xServTopic\".sensors) AS n_sensors, s.\"/xServTopic\".sensors[1].sensor_pos AS pos1, s.\"/xServTopic\".sensors[1].model AS model, len(s.\"/xServTopic\".sensors[1].taxels) AS n_taxels, len(s.\"/xServTopic\".sensors[1].forces) AS n_forces, s.\"/xServTopic\".sensors[1].forces[1] AS f1 FROM \"/xServTopic\" s ORDER BY timestamp_seconds LIMIT 12"
+        "sql_statement": "SELECT timestamp_seconds, s.sensor_pos, s.model, s.message, s.time, len(s.forces) AS n_forces, len(s.taxels) AS n_taxels FROM \"/xServTopic\", unnest(\"/xServTopic\".sensors) AS t(s) ORDER BY timestamp_seconds, s.sensor_pos LIMIT 20"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.01,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.02,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.03,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.04,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.05,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.06,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.07,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.08,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.09,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.1,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null},{\"timestamp_seconds\":1700000000.11,\"n_sensors\":2,\"pos1\":1,\"model\":\"uSPa44\",\"n_taxels\":16,\"n_forces\":0,\"f1\":null}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"sensor_pos\":1,\"model\":\"uSPa44\",\"message\":0,\"time\":1700000000,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000,\"sensor_pos\":2,\"model\":\"uSPa44\",\"message\":0,\"time\":1700000000,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000.01,\"sensor_pos\":1,\"model\":\"uSPa44\",\"message\":1,\"time\":1700000000.01,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000.01,\"sensor_pos\":2,\"model\":\"uSPa44\",\"message\":1,\"time\":1700000000.01,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000.02,\"sensor_pos\":1,\"model\":\"uSPa44\",\"message\":2,\"time\":1700000000.02,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000.02,\"sensor_pos\":2,\"model\":\"uSPa44\",\"message\":2,\"time\":1700000000.02,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000.03,\"sensor_pos\":1,\"model\":\"uSPa44\",\"message\":3,\"time\":1700000000.03,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000.03,\"sensor_pos\":2,\"model\":\"uSPa44\",\"message\":3,\"time\":1700000000.03,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000.04,\"sensor_pos\":1,\"model\":\"uSPa44\",\"message\":4,\"time\":1700000000.04,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000.04,\"sensor_pos\":2,\"model\":\"uSPa44\",\"message\":4,\"time\":1700000000.04,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000.05,\"sensor_pos\":1,\"model\":\"uSPa44\",\"message\":5,\"time\":1700000000.05,\"n_forces\":0,\"n_taxels\":16},{\"timestamp_seconds\":1700000000.05,\"sensor_pos\":2,\"model\":\"uSPa44\",\"message\":5,\"time\":1700000... [1060 chars cut]"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT count(*) AS n_msgs, sum(CASE WHEN len(s.\"/xServTopic\".sensors[1].forces) > 0 THEN 1 ELSE 0 END) AS msgs_with_forces, min(len(s.\"/xServTopic\".sensors)) AS min_sensors, max(len(s.\"/xServTopic\".sensors)) AS max_sensors, min(s.\"/xServTopic\".sensors[1].sensor_pos) AS minpos1, max(s.\"/xServTopic\".sensors[1].sensor_pos) AS maxpos1 FROM \"/xServTopic\" s"
+        "sql_statement": "SELECT s.sensor_pos AS pos, count(*) AS n, sum(CASE WHEN len(s.forces)>0 THEN 1 ELSE 0 END) AS n_with_forces, min(len(s.forces)) AS min_f, max(len(s.forces)) AS max_f, min(len(s.taxels)) AS min_t, max(len(s.taxels)) AS max_t, min(timestamp_seconds) AS t0, max(timestamp_seconds) AS t1 FROM \"/xServTopic\", unnest(\"/xServTopic\".sensors) AS t(s) GROUP BY s.sensor_pos ORDER BY pos"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"n_msgs\":600,\"msgs_with_forces\":0,\"min_sensors\":2,\"max_sensors\":2,\"minpos1\":1,\"maxpos1\":1}]}"
+      "result_excerpt": "{\"result\":[{\"pos\":1,\"n\":600,\"n_with_forces\":0,\"min_f\":0,\"max_f\":0,\"min_t\":16,\"max_t\":16,\"t0\":1700000000,\"t1\":1700000005.99},{\"pos\":2,\"n\":600,\"n_with_forces\":0,\"min_f\":0,\"max_f\":0,\"min_t\":16,\"max_t\":16,\"t0\":1700000000,\"t1\":1700000005.99}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "SELECT timestamp_seconds, s.\"/xServTopic\".sensors[1].sensor_pos AS pos, s.\"/xServTopic\".sensors[1].taxels[1] AS t1, s.\"/xServTopic\".sensors[1].taxels[2] AS t2, s.\"/xServTopic\".sensors[1].taxels[3] AS t3, s.\"/xServTopic\".sensors[1].taxels[4] AS t4 FROM \"/xServTopic\" s ORDER BY timestamp_seconds LIMIT 8"
+        "sql_statement": "SELECT timestamp_seconds, s.sensor_pos AS pos, s.model, len(s.forces) AS nf, list_transform(s.forces, f -> round(sqrt(f.x*f.x+f.y*f.y+f.z*f.z),2)) AS fmag FROM \"/xServTopic\", unnest(\"/xServTopic\".sensors) AS t(s) WHERE len(s.forces)>0 ORDER BY timestamp_seconds, pos LIMIT 30"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1700000000,\"pos\":1,\"t1\":{\"x\":31996,\"y\":31000,\"z\":19997},\"t2\":{\"x\":32002,\"y\":30997,\"z\":20001},\"t3\":{\"x\":31997,\"y\":31001,\"z\":20001},\"t4\":{\"x\":32000,\"y\":30997,\"z\":20000}},{\"timestamp_seconds\":1700000000.01,\"pos\":1,\"t1\":{\"x\":32002,\"y\":31000,\"z\":19999},\"t2\":{\"x\":32000,\"y\":31004,\"z\":20001},\"t3\":{\"x\":31998,\"y\":30998,\"z\":19999},\"t4\":{\"x\":32002,\"y\":31001,\"z\":19999}},{\"timestamp_seconds\":1700000000.02,\"pos\":1,\"t1\":{\"x\":32004,\"y\":31000,\"z\":19999},\"t2\":{\"x\":32000,\"y\":30998,\"z\":20001},\"t3\":{\"x\":32002,\"y\":31001,\"z\":20000},\"t4\":{\"x\":31999,\"y\":30999,\"z\":19997}},{\"timestamp_seconds\":1700000000.03,\"pos\":1,\"t1\":{\"x\":31999,\"y\":30998,\"z\":19997},\"t2\":{\"x\":32001,\"y\":31002,\"z\":20000},\"t3\":{\"x\":32005,\"y\":31003,\"z\":20002},\"t4\":{\"x\":32003,\"y\":31000,\"z\":19998}},{\"timestamp_seconds\":1700000000.04,\"pos\":1,\"t1\":{\"x\":32001,\"y\":30999,\"z\":20000},\"t2\":{\"x\":32001,\"y\":31002,\"z\":19999},\"t3\":{\"x\":31999,\"y\":31003,\"z\":19997},\"t4\":{\"x\":31999,\"y\":31004,\"z\":19999}},{\"timestamp_seconds\":1700000000.05,\"pos\":1,\"t1\":{\"x\":32000,\"y\":31001,\"z\":20000},\"t2\":{\"x\":32000,\"y\":31001,\"z\":19998},\"t3\":{\"x\":31999,\"y\":31003,\"z\":19999},\"t4\":{\"x\":32003,\"y\":30999,\"z\":19997}},{\"timestamp_seconds\":1700000000.06,\"pos\":1,\"t1\":{\"x\":31998,\"y\":31002,\"z\":20001},\"t2\":{\"x\":32004,\"y\":31004,\"z\":19997},\"t3\":{\"x\":32002,\"y\":31002,\"z\":20002},\"t4\":{\"x\":32002,\"y\":30999,\"z\":19999}},{\"timestamp_seconds\":1700000000.07,\"pos\":1,\"t1\":{\"x\":32000,\"y\":31000,\"z\":20001},\"t2\":{\"x\":32002,\"y\":30999,\"z\":19999},\"t3\":{\"x\":31999,\"y\":31001,\"z\":1... [45 chars cut]"
+      "result_excerpt": "{\"result\":[]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "WITH b AS (SELECT timestamp_seconds AS t, s.\"/xServTopic\".sensors AS S FROM \"/xServTopic\" s), p AS (SELECT t, S[1].sensor_pos AS pos, list_avg(list_transform(S[1].taxels, q -> CAST(q.x AS DOUBLE) - 32000)) AS dx, list_avg(list_transform(S[1].taxels, q -> CAST(q.y AS DOUBLE) - 31000)) AS dy, list_avg(list_transform(S[1].taxels, q -> CAST(q.z AS DOUBLE) - 20000)) AS dz, list_stddev_samp(list_transform(S[1].taxels, q -> CAST(q.z AS DOUBLE))) AS sz FROM b) SELECT floor(t*10)/10 AS bin, round(avg(dx),1) AS dx, round(avg(dy),1) AS dy, round(avg(dz),1) AS dz, round(avg(sz),1) AS sz_spread FROM p WHERE pos = 1 GROUP BY bin ORDER BY bin"
+        "sql_statement": "SELECT round(timestamp_seconds,1) AS t, s.sensor_pos AS pos, round(avg(tx.z),1) AS mean_z, max(tx.z) AS max_z, min(tx.z) AS min_z FROM \"/xServTopic\", unnest(\"/xServTopic\".sensors) AS t(s), unnest(s.taxels) AS u(tx) GROUP BY t, pos ORDER BY t, pos"
       },
-      "is_error": false,
-      "result_excerpt": "{\"result\":[{\"bin\":1700000000,\"dx\":0.2,\"dy\":0.1,\"dz\":-0.2,\"sz_spread\":2},{\"bin\":1700000000.1,\"dx\":-0.1,\"dy\":0,\"dz\":0,\"sz_spread\":1.9},{\"bin\":1700000000.2,\"dx\":-0.2,\"dy\":0.1,\"dz\":0.3,\"sz_spread\":2.1},{\"bin\":1700000000.3,\"dx\":-0.2,\"dy\":-0.1,\"dz\":-0.4,\"sz_spread\":2.1},{\"bin\":1700000000.4,\"dx\":-0.1,\"dy\":0.1,\"dz\":0,\"sz_spread\":2},{\"bin\":1700000000.5,\"dx\":0.1,\"dy\":0,\"dz\":0,\"sz_spread\":1.9},{\"bin\":1700000000.6,\"dx\":-0.1,\"dy\":-0.1,\"dz\":0.1,\"sz_spread\":2.1},{\"bin\":1700000000.7,\"dx\":0,\"dy\":-0.2,\"dz\":0.2,\"sz_spread\":2.2},{\"bin\":1700000000.8,\"dx\":0.2,\"dy\":0.1,\"dz\":0,\"sz_spread\":2.1},{\"bin\":1700000000.9,\"dx\":-0.2,\"dy\":0.1,\"dz\":0,\"sz_spread\":2},{\"bin\":1700000001,\"dx\":-0.1,\"dy\":0.1,\"dz\":62.6,\"sz_spread\":14.5},{\"bin\":1700000001.1,\"dx\":0.1,\"dy\":-0.1,\"dz\":202,\"sz_spread\":45.6},{\"bin\":1700000001.2,\"dx\":0.3,\"dy\":-0.2,\"dz\":341.2,\"sz_spread\":76.7},{\"bin\":1700000001.3,\"dx\":-0.1,\"dy\":-0.4,\"dz\":417.6,\"sz_spread\":94.1},{\"bin\":1700000001.4,\"dx\":-0.1,\"dy\":-0.1,\"dz\":417.8,\"sz_spread\":94.2},{\"bin\":1700000001.5,\"dx\":0.1,\"dy\":0.2,\"dz\":417.8,\"sz_spread\":94.1},{\"bin\":1700000001.6,\"dx\":0.4,\"dy\":-0.3,\"dz\":417.6,\"sz_spread\":94.4},{\"bin\":1700000001.7,\"dx\":0,\"dy\":0,\"dz\":417.8,\"sz_spread\":94.1},{\"bin\":1700000001.8,\"dx\":0.1,\"dy\":-0.2,\"dz\":417.6,\"sz_spread\":94.4},{\"bin\":1700000001.9,\"dx\":0.2,\"dy\":-0.1,\"dz\":417.6,\"sz_spread\":93.7},{\"bin\":1700000002,\"dx\":78.2,\"dy\":0.1,\"dz\":417.9,\"sz_spread\":94.2},{\"bin\":1700000002.1,\"dx\":252.2,\"dy\":-0.1,\"dz\":417.8,\"sz_spread\":94},{\"bin\":1700000002.2,\"dx\":426.7,\"dy\":0.2,\"dz\":417.9,\"sz_sp... [2405 chars cut]"
+      "is_error": true,
+      "result_excerpt": "Error executing tool query_messages: Binder Error: column \"timestamp_seconds\" must appear in the GROUP BY clause or must be part of an aggregate function.\nEither add it to the GROUP BY list, or use \"ANY_VALUE(timestamp_seconds)\" if the exact value of \"timestamp_seconds\" is not important."
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "WITH b AS (SELECT timestamp_seconds AS t, s.\"/xServTopic\".sensors AS S FROM \"/xServTopic\" s), p AS (SELECT t, list_filter(S, x -> x.sensor_pos = 1)[1] AS L, list_filter(S, x -> x.sensor_pos = 2)[1] AS R FROM b), m AS (SELECT t, list_avg(list_transform(L.taxels, q -> CAST(q.x AS DOUBLE) - 32000)) AS l_dx, list_avg(list_transform(L.taxels, q -> CAST(q.y AS DOUBLE) - 31000)) AS l_dy, list_avg(list_transform(L.taxels, q -> CAST(q.z AS DOUBLE) - 20000)) AS l_dz, list_avg(list_transform(R.taxels, q -> CAST(q.x AS DOUBLE) - 32000)) AS r_dx, list_avg(list_transform(R.taxels, q -> CAST(q.y AS DOUBLE) - 31000)) AS r_dy, list_avg(list_transform(R.taxels, q -> CAST(q.z AS DOUBLE) - 20000)) AS r_dz FROM p), f AS (SELECT t, l_dz, r_dz, sqrt(l_dx*l_dx + l_dy*l_dy) AS l_sh, sqrt(r_dx*r_dx + r_dy*r_dy) AS r_sh, (l_dz > 50 AND sqrt(l_dx*l_dx + l_dy*l_dy) > 50) AS l_slip, (r_dz > 50 AND sqrt(r_dx*r_dx + r_dy*r_dy) > 50) AS r_slip FROM m) SELECT sum(CAST(l_slip AS INT)) AS left_slip_msgs, min(CASE WHEN l_slip THEN t END) AS left_first, max(CASE WHEN l_slip THEN t END) AS left_last, sum(CAST(r_slip AS INT)) AS right_slip_msgs, min(CASE WHEN r_slip THEN t END) AS right_first, max(CASE WHEN r_slip THEN t END) AS right_last, sum(CAST(l_slip AND r_slip AS INT)) AS both_slip_msgs, min(CASE WHEN l_slip AND r_slip THEN t END) AS both_first, max(CASE WHEN l_slip AND r_slip THEN t END) AS both_last, round(max(r_dz),0) AS r_dz_max, round(max(l_dz),0) AS l_dz_max FROM f"
+        "sql_statement": "SELECT round(timestamp_seconds,1) AS t, s.sensor_pos AS pos, round(avg(tx.z),1) AS mean_z, max(tx.z) AS max_z, min(tx.z) AS min_z FROM \"/xServTopic\", unnest(\"/xServTopic\".sensors) AS t(s), unnest(s.taxels) AS u(tx) GROUP BY ALL ORDER BY t, pos"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"left_slip_msgs\":124,\"left_first\":1700000002.03,\"left_last\":1700000003.26,\"right_slip_msgs\":0,\"right_first\":null,\"right_last\":null,\"both_slip_msgs\":0,\"both_first\":null,\"both_last\":null,\"r_dz_max\":419,\"l_dz_max\":419}]}"
+      "result_excerpt": "{\"result\":[{\"t\":1700000000,\"pos\":1,\"mean_z\":20000,\"max_z\":20004,\"min_z\":19997},{\"t\":1700000000,\"pos\":2,\"mean_z\":20000,\"max_z\":20003,\"min_z\":19995},{\"t\":1700000000.1,\"pos\":1,\"mean_z\":19999.9,\"max_z\":20004,\"min_z\":19995},{\"t\":1700000000.1,\"pos\":2,\"mean_z\":19999.9,\"max_z\":20005,\"min_z\":19994},{\"t\":1700000000.2,\"pos\":1,\"mean_z\":20000.1,\"max_z\":20005,\"min_z\":19994},{\"t\":1700000000.2,\"pos\":2,\"mean_z\":20000,\"max_z\":20005,\"min_z\":19994},{\"t\":1700000000.3,\"pos\":1,\"mean_z\":20000.1,\"max_z\":20005,\"min_z\":19995},{\"t\":1700000000.3,\"pos\":2,\"mean_z\":20000,\"max_z\":20005,\"min_z\":19995},{\"t\":1700000000.4,\"pos\":1,\"mean_z\":19999.7,\"max_z\":20005,\"min_z\":19994},{\"t\":1700000000.4,\"pos\":2,\"mean_z\":20000,\"max_z\":20005,\"min_z\":19994},{\"t\":1700000000.5,\"pos\":1,\"mean_z\":20000.1,\"max_z\":20005,\"min_z\":19993},{\"t\":1700000000.5,\"pos\":2,\"mean_z\":20000,\"max_z\":20005,\"min_z\":19994},{\"t\":1700000000.6,\"pos\":1,\"mean_z\":20000,\"max_z\":20007,\"min_z\":19996},{\"t\":1700000000.6,\"pos\":2,\"mean_z\":20000.2,\"max_z\":20006,\"min_z\":19995},{\"t\":1700000000.7,\"pos\":1,\"mean_z\":20000.1,\"max_z\":20005,\"min_z\":19993},{\"t\":1700000000.7,\"pos\":2,\"mean_z\":19999.9,\"max_z\":20004,\"min_z\":19995},{\"t\":1700000000.8,\"pos\":1,\"mean_z\":20000.3,\"max_z\":20006,\"min_z\":19995},{\"t\":1700000000.8,\"pos\":2,\"mean_z\":20000.1,\"max_z\":20004,\"min_z\":19993},{\"t\":1700000000.9,\"pos\":1,\"mean_z\":19999.9,\"max_z\":20005,\"min_z\":19994},{\"t\":1700000000.9,\"pos\":2,\"mean_z\":19999.9,\"max_z\":20006,\"min_z\":19995},{\"t\":1700000001,\"pos\":1,\"mean_z\":20013.8,\"max_z\":20076,\"min_z\":1999... [7224 chars cut]"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run2_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "WITH b AS (SELECT timestamp_seconds AS t, s.\"/xServTopic\".sensors AS S FROM \"/xServTopic\" s), p AS (SELECT t, list_filter(S, x -> x.sensor_pos = 1)[1] AS L, list_filter(S, x -> x.sensor_pos = 2)[1] AS R FROM b), m AS (SELECT t, list_avg(list_transform(L.taxels, q -> CAST(q.x AS DOUBLE) - 32000)) AS l_dx, list_avg(list_transform(L.taxels, q -> CAST(q.y AS DOUBLE) - 31000)) AS l_dy, list_avg(list_transform(L.taxels, q -> CAST(q.z AS DOUBLE) - 20000)) AS l_dz, list_avg(list_transform(R.taxels, q -> CAST(q.x AS DOUBLE) - 32000)) AS r_dx, list_avg(list_transform(R.taxels, q -> CAST(q.y AS DOUBLE) - 31000)) AS r_dy, list_avg(list_transform(R.taxels, q -> CAST(q.z AS DOUBLE) - 20000)) AS r_dz FROM p), f AS (SELECT t, l_dz, r_dz, (l_dz > 50 AND sqrt(l_dx*l_dx + l_dy*l_dy) > 50) AS l_slip, (r_dz > 50 AND sqrt(r_dx*r_dx + r_dy*r_dy) > 50) AS r_slip FROM m) SELECT sum(CAST(l_slip AS INT)) AS left_slip_msgs, min(CASE WHEN l_slip THEN t END) AS left_first, max(CASE WHEN l_slip THEN t END) AS left_last, sum(CAST(r_slip AS INT)) AS right_slip_msgs, min(CASE WHEN r_slip THEN t END) AS right_first, max(CASE WHEN r_slip THEN t END) AS right_last, sum(CAST(l_slip AND r_slip AS INT)) AS both_slip_msgs, min(CASE WHEN l_slip AND r_slip THEN t END) AS both_first, max(CASE WHEN l_slip AND r_slip THEN t END) AS both_last, round(max(r_dz),0) AS r_dz_max, round(max(l_dz),0) AS l_dz_max FROM f"
+        "sql_statement": "SELECT s.sensor_pos AS pos, count(*) AS n, sum(CASE WHEN len(s.forces)>0 THEN 1 ELSE 0 END) AS n_with_forces, min(len(s.taxels)) AS min_t, max(len(s.taxels)) AS max_t FROM \"/xServTopic\", unnest(\"/xServTopic\".sensors) AS t(s) GROUP BY s.sensor_pos ORDER BY pos"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"left_slip_msgs\":0,\"left_first\":null,\"left_last\":null,\"right_slip_msgs\":172,\"right_first\":1700000002.55,\"right_last\":1700000004.26,\"both_slip_msgs\":0,\"both_first\":null,\"both_last\":null,\"r_dz_max\":419,\"l_dz_max\":419}]}"
+      "result_excerpt": "{\"result\":[{\"pos\":1,\"n\":600,\"n_with_forces\":0,\"min_t\":16,\"max_t\":16},{\"pos\":2,\"n\":600,\"n_with_forces\":0,\"min_t\":16,\"max_t\":16}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "WITH b AS (SELECT timestamp_seconds AS t, s.\"/xServTopic\".sensors AS S FROM \"/xServTopic\" s), p AS (SELECT t, list_filter(S, x -> x.sensor_pos = 1)[1] AS L, list_filter(S, x -> x.sensor_pos = 2)[1] AS R FROM b), m AS (SELECT t, list_avg(list_transform(L.taxels, q -> CAST(q.x AS DOUBLE) - 32000)) AS l_dx, list_avg(list_transform(L.taxels, q -> CAST(q.y AS DOUBLE) - 31000)) AS l_dy, list_avg(list_transform(L.taxels, q -> CAST(q.z AS DOUBLE) - 20000)) AS l_dz, list_avg(list_transform(R.taxels, q -> CAST(q.x AS DOUBLE) - 32000)) AS r_dx, list_avg(list_transform(R.taxels, q -> CAST(q.y AS DOUBLE) - 31000)) AS r_dy, list_avg(list_transform(R.taxels, q -> CAST(q.z AS DOUBLE) - 20000)) AS r_dz FROM p), f AS (SELECT t, l_dz, r_dz, (l_dz > 50 AND sqrt(l_dx*l_dx + l_dy*l_dy) > 50) AS l_slip, (r_dz > 50 AND sqrt(r_dx*r_dx + r_dy*r_dy) > 50) AS r_slip FROM m) SELECT sum(CAST(l_slip AS INT)) AS left_slip_msgs, min(CASE WHEN l_slip THEN t END) AS left_first, max(CASE WHEN l_slip THEN t END) AS left_last, sum(CAST(r_slip AS INT)) AS right_slip_msgs, min(CASE WHEN r_slip THEN t END) AS right_first, max(CASE WHEN r_slip THEN t END) AS right_last, sum(CAST(l_slip AND r_slip AS INT)) AS both_slip_msgs, min(CASE WHEN l_slip AND r_slip THEN t END) AS both_first, max(CASE WHEN l_slip AND r_slip THEN t END) AS both_last, round(max(r_dz),0) AS r_dz_max, round(max(l_dz),0) AS l_dz_max FROM f"
+        "sql_statement": "SELECT s.sensor_pos AS pos, count(*) AS n, sum(CASE WHEN len(s.forces)>0 THEN 1 ELSE 0 END) AS n_with_forces, min(len(s.taxels)) AS min_t, max(len(s.taxels)) AS max_t FROM \"/xServTopic\", unnest(\"/xServTopic\".sensors) AS t(s) GROUP BY s.sensor_pos ORDER BY pos"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"left_slip_msgs\":105,\"left_first\":1700000002.02,\"left_last\":1700000003.06,\"right_slip_msgs\":105,\"right_first\":1700000002.02,\"right_last\":1700000003.06,\"both_slip_msgs\":105,\"both_first\":1700000002.02,\"both_last\":1700000003.06,\"r_dz_max\":419,\"l_dz_max\":420}]}"
+      "result_excerpt": "{\"result\":[{\"pos\":1,\"n\":500,\"n_with_forces\":0,\"min_t\":16,\"max_t\":16},{\"pos\":2,\"n\":500,\"n_with_forces\":0,\"min_t\":16,\"max_t\":16}]}"
     },
     {
       "name": "mcp__bagel__query_messages",
       "input": {
         "path": "evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap",
         "topic": "/xServTopic",
-        "sql_statement": "WITH b AS (SELECT timestamp_seconds AS t, s.\"/xServTopic\".sensors AS S FROM \"/xServTopic\" s), p AS (SELECT t, list_filter(S, x -> x.sensor_pos = 1)[1] AS L, list_filter(S, x -> x.sensor_pos = 2)[1] AS R FROM b), m AS (SELECT t, list_avg(list_transform(L.taxels, q -> CAST(q.x AS DOUBLE) - 32000)) AS l_dx, list_avg(list_transform(L.taxels, q -> CAST(q.y AS DOUBLE) - 31000)) AS l_dy, list_avg(list_transform(L.taxels, q -> CAST(q.z AS DOUBLE) - 20000)) AS l_dz, list_avg(list_transform(R.taxels, q -> CAST(q.x AS DOUBLE) - 32000)) AS r_dx, list_avg(list_transform(R.taxels, q -> CAST(q.y AS DOUBLE) - 31000)) AS r_dy, list_avg(list_transform(R.taxels, q -> CAST(q.z AS DOUBLE) - 20000)) AS r_dz FROM p), f AS (SELECT t, l_dz, r_dz, (l_dz > 50 AND sqrt(l_dx*l_dx + l_dy*l_dy) > 50) AS l_slip, (r_dz > 50 AND sqrt(r_dx*r_dx + r_dy*r_dy) > 50) AS r_slip FROM m) SELECT sum(CAST(l_slip AS INT)) AS left_slip_msgs, min(CASE WHEN l_slip THEN t END) AS left_first, max(CASE WHEN l_slip THEN t END) AS left_last, sum(CAST(r_slip AS INT)) AS right_slip_msgs, min(CASE WHEN r_slip THEN t END) AS right_first, max(CASE WHEN r_slip THEN t END) AS right_last, sum(CAST(l_slip AND r_slip AS INT)) AS both_slip_msgs, min(CASE WHEN l_slip AND r_slip THEN t END) AS both_first, max(CASE WHEN l_slip AND r_slip THEN t END) AS both_last, round(max(r_dz),0) AS r_dz_max, round(max(l_dz),0) AS l_dz_max FROM f"
+        "sql_statement": "SELECT s.sensor_pos AS pos, count(*) AS n, sum(CASE WHEN len(s.forces)>0 THEN 1 ELSE 0 END) AS n_with_forces, min(len(s.taxels)) AS min_t, max(len(s.taxels)) AS max_t FROM \"/xServTopic\", unnest(\"/xServTopic\".sensors) AS t(s) GROUP BY s.sensor_pos ORDER BY pos"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"left_slip_msgs\":218,\"left_first\":1700000001.42,\"left_last\":1700000005.46,\"right_slip_msgs\":116,\"right_first\":1700000004.31,\"right_last\":1700000005.46,\"both_slip_msgs\":116,\"both_first\":1700000004.31,\"both_last\":1700000005.46,\"r_dz_max\":419,\"l_dz_max\":419}]}"
+      "result_excerpt": "{\"result\":[{\"pos\":1,\"n\":600,\"n_with_forces\":0,\"min_t\":16,\"max_t\":16},{\"pos\":2,\"n\":600,\"n_with_forces\":0,\"min_t\":16,\"max_t\":16}]}"
+    },
+    {
+      "name": "mcp__bagel__list_pipeline_capabilities",
+      "input": {},
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"module\":\"bagel_mcp.pipeline.gates.anomaly\",\"kind\":\"gate\",\"class\":\"Anomaly\",\"summary\":\"Detect anomalies on the robot and ask Jev to label them. BETA.\",\"parameters\":[{\"name\":\"anomalies\",\"required\":true,\"default\":null,\"type\":\"dict\"},{\"name\":\"topics\",\"required\":false,\"default\":null,\"type\":\"list[str] | None\"},{\"name\":\"signals\",\"required\":false,\"default\":null,\"type\":\"list[str] | None\"},{\"name\":\"max_signals\",\"required\":false,\"default\":64,\"type\":\"int\"},{\"name\":\"mode\",\"required\":false,\"default\":\"screen\",\"type\":\"str\"},{\"name\":\"z_threshold\",\"required\":false,\"default\":3,\"type\":\"float\"},{\"name\":\"dropout_seconds\",\"required\":false,\"default\":2,\"type\":\"float\"},{\"name\":\"baseline_window_minutes\",\"required\":false,\"default\":30,\"type\":\"float\"},{\"name\":\"warmup_minutes\",\"required\":false,\"default\":5,\"type\":\"float\"},{\"name\":\"min_probability\",\"required\":false,\"default\":0.6,\"type\":\"float\"},{\"name\":\"question\",\"required\":false,\"default\":\"Compared with this robot's baseline, does this window of sensor data show one of these anomalies, something else unusual, or normal operation?\",\"type\":\"str\"},{\"name\":\"backend\",\"required\":false,\"default\":\"jev\",\"type\":\"str\"},{\"name\":\"model\",\"required\":false,\"default\":null,\"type\":\"str | None\"},{\"name\":\"url\",\"required\":false,\"default\":null,\"type\":\"str | None\"},{\"name\":\"api_key_env\",\"required\":false,\"default\":null,\"type\":\"str | None\"},{\"name\":\"timeout_seconds\",\"required\":false,\"default\":10,\"type\":\"float\"}],\"available\":true},{\"module\":\"bagel_mcp.pipeline.gates.deci... [11720 chars cut]"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_pos": 1,
+              "name": "left"
+            },
+            {
+              "topic": "/xServTopic",
+              "sensor_pos": 2,
+              "name": "right"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: 'sensor_model'"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_pos": 1,
+              "sensor_model": "uSPa44",
+              "name": "left"
+            },
+            {
+              "topic": "/xServTopic",
+              "sensor_pos": 2,
+              "sensor_model": "uSPa44",
+              "name": "right"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: Unknown sensor_model 'uSPa44'; configured: ['digit', 'gelsight_markers', 'gelsight_mini', 'papillarray', 'xela_uskin']"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_pos": 1,
+              "sensor_model": "xela_uskin",
+              "name": "left"
+            },
+            {
+              "topic": "/xServTopic",
+              "sensor_pos": 2,
+              "sensor_model": "xela_uskin",
+              "name": "right"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: 3 validation errors for SensorMapping\nsensor_id\n  Field required [type=missing, input_value={'topic': '/xServTopic', ..._uskin', 'name': 'left'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.11/v/missing\nsensor_pos\n  Extra inputs are not permitted [type=extra_forbidden, input_value=1, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.11/v/extra_forbidden\nname\n  Extra inputs are not permitted [type=extra_forbidden, input_value='left', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.11/v/extra_forbidden"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "sensor_id": "left",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            },
+            {
+              "sensor_id": "right",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: Topic '/xServTopic' matches more than one sensor mapping"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "sensor_id": "1",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            },
+            {
+              "sensor_id": "2",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: Topic '/xServTopic' matches more than one sensor mapping"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "sensor_id": "left",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin",
+              "match": {
+                "sensor_pos": 1
+              }
+            },
+            {
+              "sensor_id": "right",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin",
+              "match": {
+                "sensor_pos": 2
+              }
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: 1 validation error for SensorMapping\nmatch\n  Extra inputs are not permitted [type=extra_forbidden, input_value={'sensor_pos': 1}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.11/v/extra_forbidden"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "sensor_id": "left",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: sensor_id 'left' is mapped to both ('/xServTopic', 1) and ('/xServTopic', 2) (topic, sensor_pos); give each unit its own id, e.g. with {sensor_pos}"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "sensor_id": "pos{sensor_pos}",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            }
+          ]
+        }
+      },
+      "is_error": false,
+      "result_excerpt": "{\"kept_seconds\":5.99,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"pos1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":600,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.2883,\"events\":{\"contact\":2,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.01,\"end_seconds\":1700000001.3},{\"type\":\"release\",\"start_seconds\":1700000001.29,\"end_seconds\":1700000001.31},{\"type\":\"contact\",\"start_seconds\":1700000003.03,\"end_seconds\":1700000005.99},{\"type\":\"slip\",\"start_seconds\":1700000003.04,\"end_seconds\":1700000003.34}],\"event_window_seconds\":4.66,\"calibration\":\"would_create\"},{\"sensor_id\":\"pos2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":600,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.62,\"events\":{\"contact\":1,\"slip\":0,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000001.03,\"end_seconds\":1700000003.3},{\"type\":\"release\",\"start_seconds\":1700000003.29,\"end_seconds\":1700000003.31}],\"event_window_seconds\":2.67,\"calibration\":\"would_create\"}],\"frames_total\":1200,\"frames_kept\":1200,\"kept_fraction\":1,\"output_format\":\"mcap\",\"drop_other_topics\":false,\"written\":[]}"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run2_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "sensor_id": "pos{sensor_pos}",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            }
+          ]
+        }
+      },
+      "is_error": false,
+      "result_excerpt": "{\"kept_seconds\":5.99,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"pos1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":600,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.3717,\"events\":{\"contact\":2,\"slip\":0,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.01,\"end_seconds\":1700000001.8},{\"type\":\"release\",\"start_seconds\":1700000001.79,\"end_seconds\":1700000001.81},{\"type\":\"contact\",\"start_seconds\":1700000004.03,\"end_seconds\":1700000005.99}],\"event_window_seconds\":4.16,\"calibration\":\"would_create\"},{\"sensor_id\":\"pos2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":600,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.5367,\"events\":{\"contact\":1,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000001.53,\"end_seconds\":1700000004.3},{\"type\":\"slip\",\"start_seconds\":1700000002.53,\"end_seconds\":1700000003.53},{\"type\":\"release\",\"start_seconds\":1700000004.29,\"end_seconds\":1700000004.31}],\"event_window_seconds\":3.17,\"calibration\":\"would_create\"}],\"frames_total\":1200,\"frames_kept\":1200,\"kept_fraction\":1,\"output_format\":\"mcap\",\"drop_other_topics\":false,\"written\":[]}"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "sensor_id": "pos{sensor_pos}",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            }
+          ]
+        }
+      },
+      "is_error": false,
+      "result_excerpt": "{\"kept_seconds\":5.99,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"pos1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":500,\"frames_kept\":500,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.306,\"events\":{\"contact\":2,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.01,\"end_seconds\":1700000001.3},{\"type\":\"release\",\"start_seconds\":1700000001.29,\"end_seconds\":1700000001.31},{\"type\":\"contact\",\"start_seconds\":1700000002.83,\"end_seconds\":1700000005.99},{\"type\":\"slip\",\"start_seconds\":1700000002.84,\"end_seconds\":1700000003.14}],\"event_window_seconds\":4.86,\"calibration\":\"would_create\"},{\"sensor_id\":\"pos2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":500,\"frames_kept\":500,\"frames_dropped\":0,\"kept_fraction\":1,\"idle_fraction\":0.584,\"events\":{\"contact\":1,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000001.03,\"end_seconds\":1700000003.1},{\"type\":\"slip\",\"start_seconds\":1700000002.02,\"end_seconds\":1700000002.44},{\"type\":\"release\",\"start_seconds\":1700000003.09,\"end_seconds\":1700000003.11}],\"event_window_seconds\":2.47,\"calibration\":\"would_create\"}],\"frames_total\":1000,\"frames_kept\":1000,\"kept_fraction\":1,\"output_format\":\"mcap\",\"drop_other_topics\":false,\"written\":[]}"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "sensor_id": "pos{sensor_pos}",
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            }
+          ]
+        }
+      },
+      "is_error": false,
+      "result_excerpt": "{\"kept_seconds\":4.34,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"pos1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":436,\"frames_dropped\":164,\"kept_fraction\":0.7267,\"idle_fraction\":0.4067,\"events\":{\"contact\":2,\"slip\":2,\"release\":2},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.83,\"end_seconds\":1700000002.4},{\"type\":\"slip\",\"start_seconds\":1700000001.42,\"end_seconds\":1700000001.74},{\"type\":\"release\",\"start_seconds\":1700000002.39,\"end_seconds\":1700000002.41},{\"type\":\"contact\",\"start_seconds\":1700000003.53,\"end_seconds\":1700000005.5},{\"type\":\"slip\",\"start_seconds\":1700000004.23,\"end_seconds\":1700000004.93},{\"type\":\"release\",\"start_seconds\":1700000005.49,\"end_seconds\":1700000005.51}],\"event_window_seconds\":4.34,\"calibration\":\"would_create\"},{\"sensor_id\":\"pos2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":436,\"frames_dropped\":164,\"kept_fraction\":0.7267,\"idle_fraction\":0.4067,\"events\":{\"contact\":2,\"slip\":1,\"release\":2},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000000.83,\"end_seconds\":1700000002.4},{\"type\":\"release\",\"start_seconds\":1700000002.39,\"end_seconds\":1700000002.41},{\"type\":\"contact\",\"start_seconds\":1700000003.53,\"end_seconds\":1700000005.5},{\"type\":\"slip\",\"start_seconds\":1700000004.32,\"end_seconds\":1700000004.54},{\"type\":\"release\",\"start_seconds\":1700000005.49,\"end_seconds\":1700000005.51}],\"event_window_seconds\":4.34,\"calibration\":\"would_create\"}],\"frames_total\":1200,... [103 chars cut]"
     }
   ],
-  "final_text": "Runs 3 and 4 are the ones where both fingers slipped at the same time.\n\nThe recordings have no slip field or label. `/robot/status` only contains \"tick N\" messages, so I defined slip myself from the XELA taxel data: a finger is slipping when its mean normal-load deviation is above 50 raw counts and its mean lateral (x/y) shift from baseline is above 50 counts. Baseline noise is about \u00b12 counts and slip-like shifts reach several hundred, so the cutoff is not close to the noise. The result depends on that definition, so treat it as my interpretation rather than a labelled ground truth.\n\n| Run | Left (sensor_pos 1) slip | Right (sensor_pos 2) slip | Both at once |\n|---|---|---|---|\n| 1 | 2.03\u20133.26 s (124 msgs) | none | no |\n| 2 | none | 2.55\u20134.26 s (172 msgs) | no |\n| 3 | 2.02\u20133.06 s (105 msgs) | 2.02\u20133.06 s (105 msgs) | yes, identical window |\n| 4 | 1.42\u20135.46 s (218 msgs) | 4.31\u20135.46 s (116 msgs) | yes, all 116 right-slip messages overlap left slip |\n\nThe per-run check was a DuckDB query over `/xServTopic`. For each message it selected the sensor with `sensor_pos = 1` (left) and `sensor_pos = 2` (right), averaged the taxel x, y and z deviations from baseline, and counted messages where both fingers met the slip condition at the same timestamp.\n\n{\"answer\": [\"synthetic_xela_campaign_run3_ros2\", \"synthetic_xela_campaign_run4_ros2\"]}",
+  "final_text": "**Answer: run 4 is the only run where both fingers slipped at the same time.**\n\nThe recordings have no slip field, and the shear force arrays are empty in all four runs, so I used Bagel's XELA tactile slip detector (`preview_pipeline` with the tactile reduction, which is a dry run and writes nothing). I mapped `sensor_pos` 1 to left and 2 to right, as you noted. Times are seconds from the first message (1700000000).\n\n| Run | Left (pos 1) slip | Right (pos 2) slip | Overlap |\n|---|---|---|---|\n| run1 | 3.04\u20133.34 | none | no |\n| run2 | none | 2.53\u20133.53 | no |\n| run3 | 2.84\u20133.14 | 2.02\u20132.44 | no |\n| run4 | 1.42\u20131.74 and 4.23\u20134.93 | 4.32\u20134.54 | yes, 4.32\u20134.54 |\n\nRun 4's right-finger slip falls inside the second left-finger slip.\n\nThe detector is a heuristic, so this rests on its judgement of slip rather than a measured shear signal. The preview also reported that a calibration would be created; I did not write one.\n\nQuery used (one per run, with the run file substituted):\n`preview_pipeline(path=<run>, tactile={\"sensors\":[{\"sensor_id\":\"pos{sensor_pos}\",\"topic\":\"/xServTopic\",\"sensor_model\":\"xela_uskin\"}]})`\n\n{\"answer\": [\"synthetic_xela_campaign_run4_ros2\"]}",
   "error": null,
-  "elapsed_s": 45.7
+  "elapsed_s": 51.3
 }

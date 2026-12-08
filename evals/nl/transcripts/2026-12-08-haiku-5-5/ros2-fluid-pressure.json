@@ -1,5 +1,6 @@
 {
   "question_id": "ros2-fluid-pressure",
+  "prompt_sha256": "2c39cbf0ce7b8339d5b2aafe6e54ed3cc937dfacd0f0083d0ee23caec2eeb9f7",
   "agent": {
     "kind": "claude-code",
     "model": "claude-haiku-5-5",
@@ -37,13 +38,13 @@
       "input": {
         "path": "data/sample/ros2/mcap",
         "topic": "/fluid_pressure",
-        "sql_statement": "SELECT timestamp_seconds, \"/fluid_pressure\".fluid_pressure AS fluid_pressure_pa, \"/fluid_pressure\".variance AS variance FROM \"/fluid_pressure\" ORDER BY timestamp_seconds"
+        "sql_statement": "SELECT timestamp_seconds, \"/fluid_pressure\".fluid_pressure AS fluid_pressure, \"/fluid_pressure\".variance AS variance FROM \"/fluid_pressure\" ORDER BY timestamp_seconds"
       },
       "is_error": false,
-      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1689969666.41214,\"fluid_pressure_pa\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969666.512098,\"fluid_pressure_pa\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969666.6120112,\"fluid_pressure_pa\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969666.7120736,\"fluid_pressure_pa\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969666.812277,\"fluid_pressure_pa\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969666.9132788,\"fluid_pressure_pa\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969667.0120063,\"fluid_pressure_pa\":101.3,\"variance\":1}]}"
+      "result_excerpt": "{\"result\":[{\"timestamp_seconds\":1689969666.41214,\"fluid_pressure\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969666.512098,\"fluid_pressure\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969666.6120112,\"fluid_pressure\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969666.7120736,\"fluid_pressure\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969666.812277,\"fluid_pressure\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969666.9132788,\"fluid_pressure\":101.3,\"variance\":1},{\"timestamp_seconds\":1689969667.0120063,\"fluid_pressure\":101.3,\"variance\":1}]}"
     }
   ],
-  "final_text": "The sensor read a constant **101.3 Pa** across all 7 messages on `/fluid_pressure` (timestamps 1689969666.41 to 1689969667.01 s, about 1.4 to 2.0 s after the first message in the recording). The topic definition gives the unit as Pascals, and the variance was 1 on every message.\n\nQuery run:\n```sql\nSELECT timestamp_seconds, \"/fluid_pressure\".fluid_pressure AS fluid_pressure_pa, \"/fluid_pressure\".variance AS variance FROM \"/fluid_pressure\" ORDER BY timestamp_seconds\n```\n\nThe value is much lower than standard atmospheric pressure (about 101,325 Pa), so the sensor may be reporting in another unit or be miscalibrated. I'm reporting the value as recorded.\n\n{\"answer\": 101.3}",
+  "final_text": "The sensor read **101.3** on every one of its 7 messages, from about 1689969666.41 s to 1689969667.01 s (relative to the first message, roughly 2.4 s to 3.0 s into the recording). Each reading had variance 1.\n\nThe query I ran over `/fluid_pressure`:\n\n```sql\nSELECT timestamp_seconds,\n       \"/fluid_pressure\".fluid_pressure AS fluid_pressure,\n       \"/fluid_pressure\".variance AS variance\nFROM \"/fluid_pressure\"\nORDER BY timestamp_seconds\n```\n\nThe topic definition gives `fluid_pressure` in Pascals, so the answer is 101.3 Pa. That is about 1 hPa less than standard atmospheric pressure (101325 Pa), so the reading is unusually low if the sensor is meant to measure air pressure. The recording doesn't say whether the value was scaled or whether the sensor was in a different medium, so I have not reinterpreted it.\n\n{\"answer\": 101.3}",
   "error": null,
-  "elapsed_s": 8.5
+  "elapsed_s": 9.1
 }
