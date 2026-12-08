@@ -1,0 +1,379 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from copy import deepcopy
+from pathlib import Path
+
+import httpx
+import pytest
+
+from bagel_mcp.sink.publish.delivery import contract, desired
+from bagel_mcp.sink.publish.delivery.desired import DesiredState
+
+MINE = {"tenant_id": "t1", "installation_id": "i1"}
+
+
+def fetched(effective: dict, generation: int = 1, **extra: object) -> dict:
+    return {
+        "schema": desired.SCHEMA,
+        "asset_id": "a1",
+        "profile_id": "pickers",
+        "effective": effective,
+        "effective_digest": contract.digest(effective),
+        "sources": [],
+        "identity": {**MINE, "asset_id": "a1", "credential_generation": generation},
+        "server_time": "2026-12-08T13:00:00.123456+00:00",
+        **extra,
+    }
+
+
+def refused(code: int, body: dict | None = None) -> httpx.HTTPStatusError:
+    return httpx.HTTPStatusError(
+        "refused",
+        request=httpx.Request("GET", "https://control/v1/desired/next"),
+        response=httpx.Response(code, json=body or {"detail": "no"}),
+    )
+
+
+class Channel:
+    def __init__(self, response: dict | None = None) -> None:
+        self.response = response or fetched({"labels": ["site-b"]})
+        self.reports: list[dict] = []
+        self.attempts: list[dict] = []
+        self.get_error: Exception | None = None
+        self.post_errors: list[Exception] = []
+        self.polls = 0
+
+    def request(self, method: str, route: str, body: dict | None = None, prefix: str = "") -> dict:
+        assert prefix == "desired"
+        if method == "GET":
+            assert route == "next"
+            self.polls += 1
+            if self.get_error:
+                raise self.get_error
+            return deepcopy(self.response)
+        assert route == "report"
+        self.attempts.append(deepcopy(body))
+        if self.post_errors:
+            raise self.post_errors.pop(0)
+        self.reports.append(deepcopy(body))
+        return {"accepted": True, "duplicate": False}
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+Make = Callable[..., DesiredState]
+
+
+@pytest.fixture
+def make(tmp_path: Path) -> Make:
+    def build(
+        channel: Channel, appliers: dict | None = None, clock: Clock | None = None
+    ) -> DesiredState:
+        return DesiredState(
+            tmp_path, channel, lambda: dict(MINE), appliers=appliers, clock=clock or Clock()
+        )
+
+    return build
+
+
+def journal(tmp_path: Path) -> dict:
+    return json.loads((tmp_path / "desired.json").read_text())
+
+
+def test_applies_known_keys_persists_and_reports(make: Make, tmp_path: Path) -> None:
+    seen = []
+    channel = Channel(fetched({"labels": ["site-b"], "recorder.level": "detailed"}))
+    state = make(channel, appliers={"labels": seen.append})
+    state.tick()
+    assert seen == [["site-b"]]
+    [report] = channel.reports
+    assert report["sequence"] == 1
+    assert report["effective_digest"] == channel.response["effective_digest"]
+    assert report["observed_digest"] == contract.digest({"labels": ["site-b"]})
+    assert report["keys"]["labels"] == {"status": "applied"}
+    assert report["keys"]["recorder.level"]["status"] == "unsupported"
+    assert set(report) == {
+        "schema",
+        "sequence",
+        "effective_digest",
+        "observed_digest",
+        "keys",
+        "gaps",
+    }
+    saved = journal(tmp_path)
+    assert saved["effective"] == channel.response["effective"]
+    assert saved["effective_digest"] == channel.response["effective_digest"]
+    state.tick()  # unchanged document: no new report
+    assert len(channel.reports) == 1
+
+
+def test_c1_reports_recorder_and_threshold_unsupported(make: Make) -> None:
+    effective = {"recorder.level": "normal", "recorder.max_bytes": 1024, "upload.threshold": 0.5}
+    channel = Channel(fetched(effective))
+    make(channel).tick()
+    [report] = channel.reports
+    assert {k: v["status"] for k, v in report["keys"].items()} == dict.fromkeys(
+        effective, "unsupported"
+    )
+    assert report["observed_digest"] is None
+
+
+def test_boot_applies_persisted_document_without_network(make: Make, tmp_path: Path) -> None:
+    seen = []
+    make(Channel(), appliers={"labels": seen.append}).tick()
+
+    offline = Channel()
+    offline.get_error = httpx.ConnectError("offline")
+    offline.post_errors = [httpx.ConnectError("offline")]
+    rebooted = make(offline, appliers={"labels": seen.append})
+    rebooted.boot()
+    assert seen == [["site-b"], ["site-b"]]
+    assert offline.polls == 0 and offline.attempts == []
+    assert rebooted.state["applied"] == {"labels": ["site-b"]}
+
+
+def test_boot_discards_document_of_another_enrollment(make: Make, tmp_path: Path) -> None:
+    make(Channel()).tick()
+    seen = []
+    other = DesiredState(
+        tmp_path,
+        Channel(),
+        lambda: {"tenant_id": "t1", "installation_id": "i2"},
+        appliers={"labels": seen.append},
+    )
+    other.boot()
+    assert seen == []
+    assert "effective" not in journal(tmp_path)
+
+
+def test_unknown_and_forbidden_keys_never_apply_and_are_reported(make: Make) -> None:
+    effective = {
+        "labels": ["site-b"],
+        "recorder.topics": ["/cmd_vel"],
+        "recorder.path": "/etc/passwd",
+        "code": "import os",
+        "credentials": {"token": "x"},
+    }
+    seen = {}
+    appliers = {key: (lambda v, k=key: seen.setdefault(k, v)) for key in effective}
+    channel = Channel(fetched(effective))
+    state = make(channel, appliers=appliers)
+    state.tick()
+    assert seen == {"labels": ["site-b"]}
+    assert state.state["applied"] == {"labels": ["site-b"]}
+    keys = channel.reports[0]["keys"]
+    for key in ("recorder.topics", "recorder.path", "code", "credentials"):
+        assert keys[key] == {"status": "unsupported", "detail": "unknown key"}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("labels", ["../../etc"]),
+        ("labels", ["/cmd_vel"]),
+        ("labels", ["Site"]),
+        ("recorder.level", "/camera/image_raw"),
+        ("recorder.max_bytes", (2 << 30) + 1),
+        ("upload.threshold", 2),
+    ],
+)
+def test_out_of_bounds_values_fail_and_never_apply(make: Make, key: str, value: object) -> None:
+    seen = []
+    channel = Channel(fetched({key: value}))
+    state = make(channel, appliers={key: seen.append})
+    state.tick()
+    assert seen == []
+    assert channel.reports[0]["keys"][key]["status"] == "failed"
+
+
+def test_foreign_keys_are_capped_and_truncated(make: Make) -> None:
+    effective = {f"x{i:03d}" + "y" * 100: 1 for i in range(40)}
+    channel = Channel(fetched(effective))
+    make(channel).tick()
+    keys = channel.reports[0]["keys"]
+    assert len(keys) == desired.MAX_KEYS_REPORTED
+    assert all(len(key) <= desired.MAX_KEY_NAME for key in keys)
+
+
+def test_apply_failure_reports_failed_and_gap(make: Make) -> None:
+    def broken(value: object) -> None:
+        raise OSError("disk full")
+
+    channel = Channel()
+    make(channel, appliers={"labels": broken}).tick()
+    report = channel.reports[0]
+    assert report["keys"]["labels"]["status"] == "failed"
+    assert report["gaps"] == [
+        {"kind": "apply_failed", "key": "labels", "detail": "OSError: disk full"}
+    ]
+
+
+def test_gap_is_reported_once_and_sequence_is_persistent(make: Make, tmp_path: Path) -> None:
+    channel = Channel()
+    state = make(channel)
+    state.tick()
+    state.gap("recorder.level", "reverted_offline", "offline 14:00-15:10")
+    state.tick()
+    assert channel.reports[1]["gaps"][0]["kind"] == "reverted_offline"
+    assert channel.reports[1]["sequence"] == 2
+    state.tick()
+    assert len(channel.reports) == 2
+    assert make(channel).state["sequence"] == 2  # survives restart
+
+
+def test_reports_are_ordered_and_identical_on_retry(make: Make) -> None:
+    channel = Channel()
+    channel.post_errors = [httpx.ConnectError("offline")]
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()
+    assert channel.reports == []
+    clock.now += desired.MAX_BACKOFF_SECONDS
+    state.tick()
+    assert channel.attempts[0] == channel.attempts[1] == channel.reports[0]
+
+
+def test_403_keeps_persisted_state_and_retries(make: Make, tmp_path: Path) -> None:
+    seen = []
+    channel = Channel()
+    clock = Clock()
+    state = make(channel, appliers={"labels": seen.append}, clock=clock)
+    state.tick()
+    before = journal(tmp_path)
+    channel.response = fetched({"labels": ["site-c"]})
+    channel.get_error = refused(403)
+    state.tick()
+    assert seen == [["site-b"]]
+    assert journal(tmp_path) == before
+    channel.get_error = None
+    clock.now += desired.MIN_BACKOFF_SECONDS
+    state.tick()  # renewed credential: the next attempt succeeds
+    assert seen == [["site-b"], ["site-c"]]
+
+
+def test_503_backs_off_then_retries(make: Make) -> None:
+    channel = Channel()
+    channel.get_error = refused(503)
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()
+    state.tick()
+    assert channel.polls == 1
+    clock.now += desired.MIN_BACKOFF_SECONDS
+    state.tick()
+    assert channel.polls == 2
+    clock.now += desired.MIN_BACKOFF_SECONDS  # the second wait doubles
+    state.tick()
+    assert channel.polls == 2
+    channel.get_error = None
+    clock.now += desired.MIN_BACKOFF_SECONDS
+    state.tick()
+    assert channel.polls == 3 and channel.reports
+
+
+def test_409_resumes_after_last_accepted_sequence_and_refetches(make: Make) -> None:
+    channel = Channel()
+    channel.post_errors = [refused(409, {"detail": "conflict", "last_accepted_sequence": 41})]
+    state = make(channel)
+    state.tick()
+    assert channel.reports == []
+    polls = channel.polls
+    state.tick()
+    assert channel.polls == polls + 1
+    assert channel.reports[0]["sequence"] == 42
+
+
+def test_409_without_last_accepted_sequence_jumps_forward(make: Make) -> None:
+    channel = Channel()
+    channel.post_errors = [refused(409)]
+    state = make(channel)
+    state.tick()
+    state.tick()
+    assert channel.reports[0]["sequence"] == 2 + desired.SEQUENCE_JUMP_AFTER_CONFLICT
+
+
+def test_poll_resumes_from_last_accepted_sequence(make: Make) -> None:
+    channel = Channel(fetched({"labels": ["site-b"]}, last_accepted_sequence=7))
+    make(channel).tick()
+    assert channel.reports[0]["sequence"] == 8
+
+
+@pytest.mark.parametrize("code", [400, 422])
+def test_rejected_report_is_never_resent_and_becomes_a_gap(
+    make: Make, tmp_path: Path, code: int
+) -> None:
+    channel = Channel()
+    channel.post_errors = [refused(code)]
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()
+    rejected = channel.attempts[0]
+    clock.now += desired.MAX_BACKOFF_SECONDS
+    state.tick()
+    [report] = channel.reports
+    assert report != rejected and report["sequence"] > rejected["sequence"]
+    assert report["gaps"] == [
+        {"kind": "report_rejected", "detail": f"HTTP {code}; 1 reports dropped in total"}
+    ]
+    assert journal(tmp_path)["dropped_reports"] == 1
+
+
+def test_413_rebuilds_once_with_shorter_details_then_drops(make: Make, tmp_path: Path) -> None:
+    channel = Channel()
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()
+    channel.post_errors = [refused(413)]
+    state.gap("recorder.level", "reverted_offline", "x" * 400)
+    state.tick()
+    assert len(channel.attempts[2]["gaps"][0]["detail"]) == desired.SHORT_DETAIL
+    assert channel.reports[-1] == channel.attempts[2]
+
+    channel.post_errors = [refused(413), refused(413)]
+    state.gap("recorder.level", "reverted_offline", "y" * 400)
+    clock.now += desired.MAX_BACKOFF_SECONDS
+    state.tick()
+    assert journal(tmp_path)["dropped_reports"] == 1
+    assert len({a["sequence"] for a in channel.attempts}) == len(channel.attempts)
+
+
+def test_refuses_digest_mismatch_and_foreign_identity(make: Make, tmp_path: Path) -> None:
+    bad = fetched({"labels": ["site-b"]})
+    bad["effective_digest"] = "0" * 64
+    channel = Channel(bad)
+    state = make(channel)
+    state.tick()
+    assert not (tmp_path / "desired.json").exists() and channel.attempts == []
+    other = fetched({"labels": ["site-b"]})
+    other["identity"]["installation_id"] = "i2"
+    channel.response = other
+    state.tick()
+    assert not (tmp_path / "desired.json").exists() and channel.attempts == []
+
+
+def test_new_credential_generation_resets_sequence_and_reverts(make: Make) -> None:
+    seen = []
+    channel = Channel()
+    state = make(channel, appliers={"labels": seen.append})
+    state.tick()
+    state.gap(None, "apply_failed", "x")
+    state.tick()
+    channel.response = fetched({}, generation=2)
+    state.tick()
+    assert seen == [["site-b"], None]
+    assert channel.reports[-1]["sequence"] == 1
+
+
+def test_obligations_are_ignored_for_now(make: Make) -> None:
+    trial = {"target_id": "trl_" + "0" * 32}
+    channel = Channel(fetched({"labels": ["site-b"]}, obligations=[trial]))
+    make(channel).tick()
+    assert channel.reports[0]["keys"] == {"labels": {"status": "applied"}}
