@@ -30,9 +30,9 @@ MAX_KEY_NAME = 64
 MAX_LABELS = 16
 MIN_BACKOFF_SECONDS = 10
 MAX_BACKOFF_SECONDS = 300
-# Fallback only: when a 409 carries no last_accepted_sequence (a cloud without
-# Matcha desired-state PR 5), the robot jumps forward by this bounded step.
-# Remove once PR 5 is on dev.
+# Fallback only: when a 409 carries no last_accepted_sequence (an older fleet
+# service), the robot jumps forward by this bounded step. Remove once every
+# fleet service returns last_accepted_sequence.
 SEQUENCE_JUMP_AFTER_CONFLICT = 1000
 GAP_KINDS = frozenset(
     {
