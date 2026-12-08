@@ -192,3 +192,16 @@ def test_nested_run_records_under_any_source_root_are_skipped(tmp_path: pathlib.
     client = _client()
     _run(UploadFilesToS3(bucket="bkt", source=str(tmp_path)), client)
     assert _uploaded_keys(client) == ["releases/rev1/artifacts/clip.mcap"]
+
+
+def test_a_user_folder_named_runs_is_skipped_and_logged(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "_runs").mkdir()
+    (tmp_path / "_runs" / "trial.csv").write_text("t")
+    (tmp_path / "keep.csv").write_text("k")
+    client = _client()
+    with caplog.at_level("INFO"):
+        _run(UploadFilesToS3(bucket="bkt", source=str(tmp_path)), client)
+    assert _uploaded_keys(client) == ["keep.csv"]
+    assert "skipped 1 file(s) under a '_runs' directory" in caplog.text

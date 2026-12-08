@@ -163,6 +163,11 @@ def is_run_records_path(path: str | pathlib.Path, root: str | pathlib.Path) -> b
     under ``realpath(ARTIFACT_DIRECTORY)/_runs``. Resolving first catches broad
     globs, symlinks and aliases; a file merely *named* like a record is not enough.
     Storage accounting must not use this: run records still count against quotas.
+
+    Note the breadth: *any* directory named ``_runs`` under the scan root is
+    excluded, including a user's own folder of that name inside an upload source
+    (``/data/experiments/_runs/...`` is never uploaded). Upload tasks log how many
+    files this skipped.
     """
     resolved = pathlib.Path(path).resolve()
     try:

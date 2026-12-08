@@ -119,10 +119,16 @@ class UploadFilesTask(base.Task):
                 if match.is_file()
             ]
 
-        # Provenance run records are local audit data and are never uploaded.
-        pairs = [
-            (file, key) for file, key in pairs if not artifacts.is_run_records_path(file, root)
-        ]
+        # Provenance run records are local audit data and are never uploaded. This
+        # skips *any* `_runs` directory under the source, including a user folder
+        # of that name, so the count is logged rather than skipped silently.
+        kept = [(file, key) for file, key in pairs if not artifacts.is_run_records_path(file, root)]
+        if len(kept) != len(pairs):
+            logging.info(
+                "Upload skipped %d file(s) under a '_runs' directory (provenance run records).",
+                len(pairs) - len(kept),
+            )
+        pairs = kept
         if self._prefix:
             pairs = [(file, f"{self._prefix}/{key}") for file, key in pairs]
         return pairs
