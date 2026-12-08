@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import urlsplit
 
+# The fleet upload v1 signed-proof and receipt encoding is the same canonical JSON,
+# re-exported as the same function object.
+from bagel_mcp.provenance.canonical import canonical
 from bagel_mcp.sink.publish.identity import _atomic_write, load_identity
 
 log = logging.getLogger(__name__)
@@ -37,13 +40,6 @@ class _RedactStorageAuthorization(logging.Filter):
 
 
 _storage_log_filter = _RedactStorageAuthorization()
-
-
-def canonical(value: object) -> str:
-    """Use the fleet upload v1 canonical JSON encoding."""
-    return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    )
 
 
 class UploadClient:
