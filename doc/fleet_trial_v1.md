@@ -2,7 +2,7 @@
 
 Status: **contract and validator only.** Nothing in Bagel executes a trial in this
 change. The tests pin the fleet service's published fixture vectors and JSON Schema
-(fleet-service PR #750 at `db036da1`), copied byte for byte into
+(fleet-service PR #750 at `7ceb3d62`), copied byte for byte into
 `test/sink/publish/trials/` and pinned by sha256. They are re-pinned against the
 merged files; any difference is a contract change.
 
@@ -64,7 +64,9 @@ SHA-256 hex of the canonical JSON of
 Per-attempt fields (`target_id`, `attempt`, `revision`, `credential_generation`,
 `cancel`, `expires_at`, `offline_grace_seconds`) and `approval_digest` itself are not
 bound, so one envelope approval covers many trials. A mismatch means re-approval is
-required. `tenant_id` comes from the robot's **own enrolled identity**, never from the
+required. The digest proves the obligation is exactly what the binding describes, not
+that a person approved it; authenticity comes from the robot's verified mTLS channel
+and the fleet service creating obligations only from stored human approvals. `tenant_id` comes from the robot's **own enrolled identity**, never from the
 obligation: the `tenant` of `identity.load_identity(FLEET_IDENTITY_DIRECTORY)`, which is
 the tenant in the client certificate's `{tenant}/{robot}` CN.
 

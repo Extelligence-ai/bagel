@@ -2,7 +2,7 @@
 
 ``obligation_trial_v1.json`` and ``obligation-trial-v1.schema.json`` are byte-for-byte
 copies of the fleet service's published fixture and JSON Schema (fleet-service PR #750
-at db036da16cae558001fd3c8eea2f3751ca4a67aa), pinned below by sha256. Re-pin them
+at 7ceb3d62dc6e479fd22649201e13ee0ddf9c65ac), pinned below by sha256. Re-pin them
 against the merged files; any difference is a contract change.
 """
 
@@ -22,9 +22,9 @@ FIXTURE = HERE / "obligation_trial_v1.json"
 JSON_SCHEMA = HERE / "obligation-trial-v1.schema.json"
 SOURCE = {
     "pull_request": "fleet-service #750",
-    "head": "db036da16cae558001fd3c8eea2f3751ca4a67aa",
+    "head": "7ceb3d62dc6e479fd22649201e13ee0ddf9c65ac",
     "fixture_sha256": "8dcf98da8676c7b81c79b49f1198f6458f648f3eed914c2505ef1bc831b68492",
-    "schema_sha256": "948590deacf0f78c9807038a53fe08ddac3bdec999400dce56f538e9d6e32686",
+    "schema_sha256": "0f00e466a841c82b988b2a6c62542e0e6a068a700733db3f0b419edd8e7c04be",
 }
 VECTORS = json.loads(FIXTURE.read_text())
 VALID = VECTORS["valid"]
@@ -137,7 +137,7 @@ def test_tenant_is_bound_and_required() -> None:
     body = VALID[0]["body"]
     with pytest.raises(ValueError, match="re-approval"):
         contract.validate_bound(body, "another-tenant")
-    for tenant in ("", None, "x" * 129):
+    for tenant in ("", None, "x" * 129, "t\u00e9", "-lead", "a b"):
         with pytest.raises(ValueError, match="tenant_id"):
             contract.validate_bound(body, tenant)
 
@@ -404,3 +404,10 @@ def test_r7_ban_does_not_catch_lookalikes() -> None:
     contract.check_local_params(
         {"splitter_gain": 1, "candidate_count_limit": 2} if False else {"splitter_gain": 1}
     )
+
+
+def test_approval_digest_ignores_its_own_placeholder() -> None:
+    body = copy.deepcopy(VALID[0]["body"])
+    expected = body["approval_digest"]
+    body["approval_digest"] = "sha256:" + "0" * 64
+    assert contract.approval_digest(body, VALID[0]["tenant_id"]) == expected

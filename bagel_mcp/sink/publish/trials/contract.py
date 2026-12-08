@@ -118,7 +118,8 @@ APPROVAL_FIELDS = (
     "param_schema_digest",
     "limits",
 )
-MAX_TENANT = 128
+# ASCII only, so it escapes identically in every language.
+TENANT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 # Robot-local policy for params, on top of the published schema. Params reach only the
 # driver, as one ASCII-escaped JSON environment variable (no shell). Linux refuses a
 # single environment string over 128 KiB (E2BIG), so the encoded form is capped well
@@ -291,8 +292,7 @@ def approval_binding(body: dict, tenant_id: str) -> dict:
     It holds the bound obligation fields, the robot's tenant, and what was approved:
     the envelope when there is one, otherwise the exact params.
     """
-    if not isinstance(tenant_id, str) or not 0 < len(tenant_id) <= MAX_TENANT:
-        raise ValueError("tenant_id is required.")
+    _match(tenant_id, TENANT_ID, "tenant_id")
     approved = (
         {"envelope": body["envelope"]}
         if body["envelope"] is not None
@@ -307,8 +307,16 @@ def approval_binding(body: dict, tenant_id: str) -> dict:
 
 
 def approval_digest(body: dict, tenant_id: str) -> str:
-    """Return "sha256:" + the SHA-256 hex of the canonical approval binding."""
-    return "sha256:" + digest(approval_binding(validate_obligation(body), tenant_id))
+    """Return "sha256:" + the SHA-256 hex of the canonical approval binding.
+
+    The body is fully validated first; its own approval_digest is not bound, so it may
+    be a placeholder. This proves the obligation is exactly what the binding describes,
+    not that a person approved it: authenticity comes from the obligation arriving over
+    the robot's verified mTLS channel, and the fleet service creates obligations only
+    from a stored human approval with that digest.
+    """
+    validate_obligation({**body, "approval_digest": "sha256:" + "0" * 64})
+    return "sha256:" + digest(approval_binding(body, tenant_id))
 
 
 def validate_bound(body: dict, tenant_id: str) -> dict:
@@ -322,7 +330,8 @@ def validate_bound(body: dict, tenant_id: str) -> dict:
     canonical_body = validate_obligation(body)
     if body["approval_digest"] != approval_digest(body, tenant_id):
         raise ValueError(
-            "approval_digest does not match the approved binding: re-approval is required."
+            "approval_digest does not match the binding of these fields: they are not what was"
+            " approved; re-approval is required."
         )
     return canonical_body
 
