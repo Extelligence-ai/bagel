@@ -1,4 +1,7 @@
 services:
+  # Fleet-enabled services (the ROS 2 services and iot, which carry FLEET_ENABLED and
+  # the ~/.bagel/identity mount): run one Bagel variant per host when fleet is enabled.
+  # Two variants at once would share one robot identity and capture state.
   ros2-kilted:
     image: ghcr.io/extelligence-ai/bagel/ros2-kilted:latest
     build:
