@@ -751,15 +751,31 @@ def _current_owner() -> dict | None:
 
 
 def _enrolled_tenant() -> str | None:
-    """Return the tenant of this robot's enrolled identity (its certificate CN tenant)."""
+    """Return the tenant of this robot's enrolled identity, cross-checked with its certificate.
+
+    The tenant in identity.yaml must match the client certificate's CN, which is
+    ``{tenant}/{robot}``; a mismatch is refused, never resolved in either's favour.
+    Returns None when the robot is not enrolled.
+    """
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+
     from bagel_mcp.settings import settings
     from bagel_mcp.sink.publish import FleetNotEnrolledError
     from bagel_mcp.sink.publish.identity import load_identity
 
     try:
-        return load_identity(Path(settings.FLEET_IDENTITY_DIRECTORY)).tenant
+        identity = load_identity(Path(settings.FLEET_IDENTITY_DIRECTORY))
+        certificate = x509.load_pem_x509_certificate(identity.cert_path.read_bytes())
     except (OSError, ValueError, FleetNotEnrolledError):
         return None
+    names = certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    if [n.value for n in names] != [identity.tenant + "/" + identity.robot_id]:
+        raise ValueError(
+            "Enrolled identity mismatch: identity.yaml tenant/robot does not match the"
+            " certificate CN; trials refused."
+        )
+    return identity.tenant
 
 
 def _stamp_outputs(paths: list[Path], owner: dict | None) -> None:

@@ -989,3 +989,59 @@ def test_late_collection_cannot_change_evidence(setup: tuple) -> None:
     base = executor.root / "executions" / EXE
     assert not (base / "artifacts").exists()
     assert not list(base.glob("artifacts.partial-*"))
+
+
+def _identity_with_cert(tmp_path: Path, cn: str, tenant: str, robot: str) -> object:
+    import datetime as dt
+    from types import SimpleNamespace
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(now)
+        .not_valid_after(now + dt.timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    path = tmp_path / "robot.crt"
+    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return SimpleNamespace(tenant=tenant, robot_id=robot, cert_path=path)
+
+
+def test_enrolled_tenant_is_cross_checked_with_the_certificate_cn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.sink.publish import identity as identity_module
+    from bagel_mcp.sink.publish.trials import executor as module
+
+    good = _identity_with_cert(tmp_path, "acme/robot1", "acme", "robot1")
+    monkeypatch.setattr(identity_module, "load_identity", lambda directory: good)
+    assert module._enrolled_tenant() == "acme"
+
+    bad = _identity_with_cert(tmp_path, "other/robot1", "acme", "robot1")
+    monkeypatch.setattr(identity_module, "load_identity", lambda directory: bad)
+    with pytest.raises(ValueError, match="does not match the certificate CN"):
+        module._enrolled_tenant()
+
+
+def test_cn_mismatch_refuses_admission(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bagel_mcp.sink.publish import identity as identity_module
+    from bagel_mcp.sink.publish.trials import executor as module
+
+    executor, engine, clock, stamped, tmp = setup
+    bad = _identity_with_cert(tmp, "other/robot1", TENANT, "robot1")
+    monkeypatch.setattr(identity_module, "load_identity", lambda directory: bad)
+    executor._tenant = module._enrolled_tenant
+    with pytest.raises(ValueError, match="does not match the certificate CN"):
+        submit(executor, engine)
+    assert EXE not in executor.state["attempts"]
