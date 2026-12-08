@@ -222,3 +222,11 @@ def test_the_worker_guards_code_identity_at_preparation() -> None:
     source = Path(worker.__file__).read_text()
     assert "code_identity.safe_current(build_provenance)" in source
     assert "code_identity.current(" not in source
+
+
+def test_a_full_sublimit_creates_no_files_per_omitted_capture(release: dict) -> None:
+    rec = recorder(release["directory"], sublimit=0)
+    for _ in range(3):
+        assert capture(release, rec)["run_record_code"] == "quota_reached"
+    names = {p.name for p in records_dir(release["directory"]).glob("*")}
+    assert names <= {"counters.state", "counters.state.lock"}  # no per-key locks

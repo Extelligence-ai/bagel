@@ -85,6 +85,9 @@ class ManagedRecorder:
 
     def _write(self, capture: Capture) -> None:
         key = keys.fleet(capture.target_id, capture.event_id)
+        # Refuse before record.write creates anything (its per-key lock file):
+        # with a full sublimit, omitted captures must not keep adding files.
+        self._check_budget(1)
         identity = record.Identity(
             code=record.Code(**self.code.identity),
             fleet=record.FleetLink(
