@@ -111,7 +111,13 @@ def current(build: dict | None = None, root: Path | None | bool = True) -> CodeI
     if root is True:
         root = package_root()
     build = build or {}
-    identity: dict = {"bagel_version": bagel_version(), "vcs_ref": build.get("vcs_ref")}
+    # An immutable build id is identity: it is the reason library versions can be
+    # left out, so two builds of one commit never share a key.
+    identity: dict = {
+        "bagel_version": bagel_version(),
+        "build_id": build.get("build_id"),
+        "vcs_ref": build.get("vcs_ref"),
+    }
     libs = output_libs()
     if root is not None:
         if identity["vcs_ref"] is None:

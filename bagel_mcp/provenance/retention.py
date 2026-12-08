@@ -14,8 +14,9 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+import filelock
+
 from bagel_mcp.provenance import record
-from bagel_mcp.provenance.fingerprint import FingerprintCache, sha256_file
 
 DEFAULT_MAX_RECORDS = 10_000
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
@@ -49,23 +50,13 @@ def orphans(
     base: Path,
     run: record.RunRecord,
     attempts: tuple[record.Attempt, ...] | list[record.Attempt],
-    cache: FingerprintCache | None = None,
 ) -> list[Orphan]:
     """Return outputs of `attempts` that still exist on disk with matching bytes."""
-    found = []
-    for attempt in attempts:
-        try:
-            _, outputs = record.read_outputs(records_dir, run, attempt)
-        except record.ProvenanceError:
-            continue  # an unverifiable manifest names nothing we can vouch for
-        for output in outputs:
-            path = base / output.path
-            if not path.is_file():
-                continue
-            sha = cache.fingerprint(path) if cache else sha256_file(path)
-            if sha == output.sha256:
-                found.append(Orphan(run.run_id, attempt.attempt, output.path, output.role, sha))
-    return found
+    return [
+        Orphan(run.run_id, attempt.attempt, output.path, output.role, output.sha256)
+        for attempt in attempts
+        for output in record.surviving_outputs(records_dir, run.run_id, attempt, base)
+    ]
 
 
 def _records(records_dir: Path) -> list[tuple[int, Path, int]]:
@@ -84,14 +75,13 @@ def _records(records_dir: Path) -> list[tuple[int, Path, int]]:
     return sorted(entries)
 
 
-def prune(  # noqa: PLR0913 -- explicit limits
+def prune(
     records_dir: Path | str,
     base: Path | str,
     *,
     fleet_directory: Path | str | None,
     max_records: int = DEFAULT_MAX_RECORDS,
     max_bytes: int = DEFAULT_MAX_BYTES,
-    cache: FingerprintCache | None = None,
 ) -> list[Orphan]:
     """Prune the oldest local records over either limit; return orphaned outputs."""
     records_dir, base = Path(records_dir), Path(base)
@@ -102,15 +92,20 @@ def prune(  # noqa: PLR0913 -- explicit limits
     for _, path, size in entries:
         if count <= max_records and total <= max_bytes:
             break
-        try:
-            raw = json.loads(path.read_text())
-            run = record.read(records_dir, raw["run_id"])
-        except (OSError, ValueError, KeyError, record.ProvenanceError):
-            run = None
-        if run is not None:
-            found.extend(orphans(records_dir, base, run, run.attempts, cache))
-            for attempt in run.attempts:
-                (records_dir / attempt.outputs.manifest.file).unlink(missing_ok=True)
-        path.unlink(missing_ok=True)
+        # Same per-record lock as record.write: never prune a record mid-write,
+        # and re-read it inside the lock so a just-committed attempt is seen.
+        with filelock.FileLock(str(path) + ".lock", timeout=30):
+            try:
+                run = record.read(records_dir, json.loads(path.read_text())["run_id"])
+            except FileNotFoundError:
+                count, total = count - 1, total - size
+                continue
+            except (OSError, ValueError, KeyError, TypeError, record.ProvenanceError):
+                run = None
+            if run is not None:
+                found.extend(orphans(records_dir, base, run, run.attempts))
+                for attempt in run.attempts:
+                    (records_dir / attempt.outputs.manifest.file).unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         count, total = count - 1, total - size
     return found

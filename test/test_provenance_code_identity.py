@@ -95,3 +95,9 @@ def test_without_a_build_or_checkout_code_is_unknown_and_libs_are_identity() -> 
     code = code_identity.current(build=None, root=None)
     assert code.identity["dirty"] is None and not code.known_clean
     assert "pyarrow" in code.identity["libs"] and "duckdb" in code.identity["libs"]
+
+
+def test_two_builds_of_one_commit_have_different_identities() -> None:
+    first = code_identity.current(build=BUILD, root=None).identity
+    second = code_identity.current(build={**BUILD, "build_id": "build-2"}, root=None).identity
+    assert first["build_id"] == "build-1" and first != second

@@ -84,6 +84,33 @@ def test_prune_keeps_limits_and_reports_orphaned_outputs(tmp_path: Path) -> None
     assert all((base / o.path).is_file() for o in found)  # outputs are never deleted
 
 
+def test_prune_waits_for_a_writer_holding_the_record_lock(tmp_path: Path) -> None:
+    import threading
+
+    import filelock
+
+    from bagel_mcp.provenance import keys
+
+    base, runs = tmp_path / "artifacts", tmp_path / "artifacts" / "_runs"
+    result = record.write(
+        runs, identity(), _write_outputs(base, outputs(1)), path_base="artifact_directory"
+    )
+    record_path = runs / keys.storage_name(result.run_id)
+    writer = filelock.FileLock(str(record_path) + ".lock")
+    writer.acquire()
+    pruner = threading.Thread(
+        target=retention.prune,
+        args=(runs, base),
+        kwargs={"fleet_directory": tmp_path / "delivery", "max_records": 0},
+    )
+    pruner.start()
+    pruner.join(timeout=0.5)
+    assert pruner.is_alive() and record_path.exists()  # blocked behind the writer
+    writer.release()
+    pruner.join(timeout=10)
+    assert not pruner.is_alive() and not record_path.exists()
+
+
 def test_prune_never_touches_a_managed_release(tmp_path: Path) -> None:
     delivery = tmp_path / "delivery"
     runs = delivery / "releases" / "r1" / "artifacts" / "_runs"

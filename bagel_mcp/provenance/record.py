@@ -84,6 +84,7 @@ class Code(_Model):
     """Code identity (see ``code_identity``)."""
 
     bagel_version: str
+    build_id: str | None = None
     vcs_ref: str | None
     dirty: bool | None
     dirty_digest: str | None = None
@@ -270,6 +271,7 @@ class WriteResult:
     status: Literal["created", "reproduced", "new_attempt"]
     mismatch: Mismatch | None
     dropped: tuple[Attempt, ...] = ()
+    orphaned: tuple[manifest.Output, ...] = ()
 
 
 def _write_bytes(path: Path, data: bytes) -> None:
@@ -312,12 +314,16 @@ def write(  # noqa: PLR0913 -- one argument per record part
     calibration_written: list[Calibration] | None = None,
     edges: list[Edge] | None = None,
     keep_attempts: int | None = LOCAL_KEEP_ATTEMPTS,
+    output_base: Path | str | None = None,
 ) -> WriteResult:
     """Record one execution idempotently.
 
     Everything is serialized and size-checked in memory before any file is
     created; the manifest is written before the JSON that pins it. Managed
     callers pass ``keep_attempts=None`` (attempts are never dropped).
+    When attempts are dropped, their outputs that still exist under
+    ``output_base`` with matching bytes are returned as ``orphaned``, read from
+    their manifests before those are deleted.
     """
     if key is None:
         key = local_key(identity)
@@ -383,11 +389,51 @@ def write(  # noqa: PLR0913 -- one argument per record part
         except BaseException:
             manifest_path.unlink(missing_ok=True)
             raise
-        for old in dropped:
-            (directory / old.outputs.manifest.file).unlink(missing_ok=True)
+        orphaned = _discard(directory, key, dropped, output_base)
     return WriteResult(
-        str(key), number, "created" if existing is None else "new_attempt", mismatch, tuple(dropped)
+        str(key),
+        number,
+        "created" if existing is None else "new_attempt",
+        mismatch,
+        tuple(dropped),
+        tuple(orphaned),
     )
+
+
+def _discard(
+    directory: Path, key: keys.RunKey, dropped: list[Attempt], output_base: Path | str | None
+) -> list[manifest.Output]:
+    """Collect dropped attempts' surviving outputs, then delete their manifests."""
+    orphaned: list[manifest.Output] = []
+    if output_base is not None:
+        for old in dropped:
+            orphaned.extend(surviving_outputs(directory, key, old, Path(output_base)))
+    for old in dropped:
+        (directory / old.outputs.manifest.file).unlink(missing_ok=True)
+    return orphaned
+
+
+def surviving_outputs(
+    directory: Path, key: keys.RunKey | str, attempt: Attempt, base: Path
+) -> list[manifest.Output]:
+    """Return outputs of `attempt` still on disk under `base` with matching SHA-256."""
+    from bagel_mcp.provenance.fingerprint import sha256_file
+
+    try:
+        _, table = manifest.read(
+            Path(directory),
+            keys.parse(str(key)),
+            attempt.attempt,
+            attempt.outputs.manifest.model_dump(),
+        )
+    except ProvenanceError:
+        return []  # an unverifiable manifest names nothing we can vouch for
+    found = []
+    for output in manifest.outputs(table):
+        path = base / output.path
+        if path.is_file() and sha256_file(path) == output.sha256:
+            found.append(output)
+    return found
 
 
 def read_outputs(

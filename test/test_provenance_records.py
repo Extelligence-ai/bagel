@@ -275,3 +275,38 @@ def test_local_keys_are_the_digest_of_the_identity_only(tmp_path: Path) -> None:
 def test_no_temporary_files_are_left_behind(tmp_path: Path) -> None:
     record.write(tmp_path, identity(), outputs(5), path_base="artifact_directory")
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_build_id_is_part_of_the_local_key() -> None:
+    base = identity()
+    rebuilt = base.model_copy(update={"code": base.code.model_copy(update={"build_id": "b2"})})
+    assert record.local_key(base) != record.local_key(rebuilt)
+
+
+def test_dropped_attempts_report_surviving_outputs_before_their_manifests_go(
+    tmp_path: Path,
+) -> None:
+    base, runs = tmp_path / "artifacts", tmp_path / "artifacts" / "_runs"
+    ident = identity()
+    first_rows = []
+    for n in range(6):
+        rows = []
+        for row in outputs(1, salt=str(n)):
+            path = base / (str(n) + "-" + row.path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(row.path.encode() + str(n).encode())
+            rows.append(
+                manifest.Output(
+                    str(n) + "-" + row.path,
+                    row.task,
+                    row.asof,
+                    row.role,
+                    hashlib.sha256(row.path.encode() + str(n).encode()).hexdigest(),
+                    1,
+                )
+            )
+        first_rows = first_rows or rows
+        result = record.write(runs, ident, rows, path_base="artifact_directory", output_base=base)
+    assert [a.attempt for a in result.dropped] == [1]
+    assert sorted(o.path for o in result.orphaned) == sorted(o.path for o in first_rows)
+    assert not (runs / result.dropped[0].outputs.manifest.file).exists()
