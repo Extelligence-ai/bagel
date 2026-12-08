@@ -2,7 +2,7 @@
 
 ``obligation_trial_v1.json`` and ``obligation-trial-v1.schema.json`` are byte-for-byte
 copies of the fleet service's published fixture and JSON Schema (fleet-service PR #750
-at da375bcf646cbf8515eb9ccdaeb9597581cffd4f), pinned below by sha256. Re-pin them
+at db036da16cae558001fd3c8eea2f3751ca4a67aa), pinned below by sha256. Re-pin them
 against the merged files; any difference is a contract change.
 """
 
@@ -22,9 +22,9 @@ FIXTURE = HERE / "obligation_trial_v1.json"
 JSON_SCHEMA = HERE / "obligation-trial-v1.schema.json"
 SOURCE = {
     "pull_request": "fleet-service #750",
-    "head": "da375bcf646cbf8515eb9ccdaeb9597581cffd4f",
-    "fixture_sha256": "86706cebf0e2f76179085f42dfabd0087e87e6f64a58b25fb2c6173b8140d211",
-    "schema_sha256": "ea44322e3f978c6faa4684ae0d24ca0837c0eb306a1178cf8731cfb2e40c2ac0",
+    "head": "db036da16cae558001fd3c8eea2f3751ca4a67aa",
+    "fixture_sha256": "8dcf98da8676c7b81c79b49f1198f6458f648f3eed914c2505ef1bc831b68492",
+    "schema_sha256": "948590deacf0f78c9807038a53fe08ddac3bdec999400dce56f538e9d6e32686",
 }
 VECTORS = json.loads(FIXTURE.read_text())
 VALID = VECTORS["valid"]
@@ -63,6 +63,14 @@ def test_reuses_fleet_canonical_encoding() -> None:
 def test_valid_vectors_byte_for_byte(vector: dict) -> None:
     body = vector["body"]
     assert contract.validate_obligation(copy.deepcopy(body)) == body
+    assert contract.validate_bound(copy.deepcopy(body), vector["tenant_id"]) == body
+    binding = contract.approval_binding(body, vector["tenant_id"])
+    assert contract.canonical(binding) == vector["approval_binding"]
+    assert body["approval_digest"] == contract.approval_digest(body, vector["tenant_id"])
+    assert (
+        body["approval_digest"]
+        == "sha256:" + hashlib.sha256(vector["approval_binding"].encode()).hexdigest()
+    )
     assert contract.canonical(body) == vector["canonical"]
     assert contract.obligation_digest(body) == vector["digest"]
     assert vector["digest"] == hashlib.sha256(vector["canonical"].encode()).hexdigest()
@@ -70,8 +78,68 @@ def test_valid_vectors_byte_for_byte(vector: dict) -> None:
 
 @pytest.mark.parametrize("vector", INVALID, ids=[v["name"] for v in INVALID])
 def test_invalid_vectors_are_refused(vector: dict) -> None:
-    with pytest.raises(ValueError):
+    if vector.get("check") == "bound":  # well-formed, but not what was approved
         contract.validate_obligation(vector["body"])
+        with pytest.raises(ValueError, match="re-approval"):
+            contract.validate_bound(vector["body"], vector["tenant_id"])
+    else:
+        with pytest.raises(ValueError):
+            contract.validate_obligation(vector["body"])
+
+
+def test_vectors_include_five_binding_checks() -> None:
+    assert sum(1 for v in INVALID if v.get("check") == "bound") == 5
+
+
+def test_per_attempt_fields_are_not_bound_but_what_runs_is() -> None:
+    body = VALID[0]["body"]
+    bound = set(contract.approval_binding(body, "t1")) - {"schema", "tenant_id", "approved"}
+    assert bound == set(contract.APPROVAL_FIELDS)
+    assert {"runtime_class", "isolation_profile_digest", "capture_compatible"} <= bound
+    assert not bound & {
+        "target_id",
+        "attempt",
+        "revision",
+        "credential_generation",
+        "cancel",
+        "expires_at",
+        "offline_grace_seconds",
+        "approval_digest",
+    }
+    tenant = VALID[0]["tenant_id"]
+    for field, value in (("attempt", 9), ("revision", 99), ("cancel", True)):
+        changed = copy.deepcopy(body)
+        changed[field] = value
+        assert contract.approval_digest(changed, tenant) == body["approval_digest"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("runtime_class", "operator"),
+        ("capture_compatible", True),
+        ("isolation_profile_digest", "sha256:" + "f" * 64),
+        ("software_image", "ghcr.io/x/other@sha256:" + "f" * 64),
+        ("limits", "wall_seconds"),
+    ],
+)
+def test_changing_a_bound_field_needs_reapproval(field: str, value: object) -> None:
+    body = copy.deepcopy(VALID[0]["body"])
+    if field == "limits":
+        body["limits"]["wall_seconds"] += 1
+    else:
+        body[field] = value
+    with pytest.raises(ValueError, match="re-approval"):
+        contract.validate_bound(body, VALID[0]["tenant_id"])
+
+
+def test_tenant_is_bound_and_required() -> None:
+    body = VALID[0]["body"]
+    with pytest.raises(ValueError, match="re-approval"):
+        contract.validate_bound(body, "another-tenant")
+    for tenant in ("", None, "x" * 129):
+        with pytest.raises(ValueError, match="tenant_id"):
+            contract.validate_bound(body, tenant)
 
 
 def test_schema_matches_the_published_json_schema() -> None:
@@ -81,6 +149,7 @@ def test_schema_matches_the_published_json_schema() -> None:
     assert set(schema["required"]) == set(schema["properties"]) == set(contract.FIELDS)
     assert set(schema["properties"]["limits"]["required"]) == set(contract.LIMITS)
     assert schema["properties"]["runtime_class"]["enum"] == list(contract.RUNTIME_CLASSES)
+    assert schema["$defs"]["image"]["pattern"] == contract.IMAGE.pattern
 
 
 def test_vectors_cover_both_runtime_classes_and_capture_values() -> None:
@@ -299,3 +368,36 @@ def test_deeply_nested_schema_is_a_value_error() -> None:
         nested = {"x": nested}
     with pytest.raises(ValueError):
         contract.load_param_schema(json.dumps(nested).encode())
+
+
+# --- robot-local policy for values that reach a container --------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a\x00b",
+        "line\nbreak",
+        "tab\there",
+        "esc\x1b[31m",
+        "del\x7f",
+        "c1\x85",
+        "bleuet \u00e9t\u00e9",
+        "x" * 257,
+    ],
+)
+def test_local_param_policy_refuses_what_must_not_reach_a_container(value: str) -> None:
+    with pytest.raises(ValueError, match="printable ASCII|at most|short string"):
+        contract.check_local_params({"label": value})
+
+
+def test_local_param_policy_accepts_printable_ascii() -> None:
+    contract.check_local_params({"label": "top side_v2 (ok) #1", "seed": 42, "flag": True})
+
+
+def test_schema_valid_but_locally_refused() -> None:
+    """The published schema admits non-ASCII text; this robot refuses it before any container."""
+    vector = next(v for v in VALID if v["name"] == "unicode_param_escaped")
+    contract.validate_bound(vector["body"], vector["tenant_id"])
+    with pytest.raises(ValueError, match="printable ASCII"):
+        contract.check_local_params(vector["body"]["params"])

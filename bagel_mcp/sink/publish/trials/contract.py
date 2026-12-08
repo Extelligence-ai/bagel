@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import datetime
 
 from bagel_mcp.sink.publish.delivery.contract import canonical, digest
 
@@ -31,12 +32,16 @@ __all__ = [
     "LIMITS",
     "MAX_PARAM_SCHEMA_BYTES",
     "RUNTIME_CLASSES",
+    "approval_binding",
+    "approval_digest",
     "canonical",
     "check_driver_schema",
+    "check_local_params",
     "digest",
     "effective_offline_grace",
     "load_param_schema",
     "obligation_digest",
+    "validate_bound",
     "validate_obligation",
     "validate_params",
 ]
@@ -50,9 +55,17 @@ MAX_SCHEMA_DEPTH = 8
 TARGET_ID = re.compile(r"trl_[0-9a-f]{32}")
 INSTALLATION_ID = re.compile(r"ins_[0-9a-f]{32}")
 SHA256_REF = re.compile(r"sha256:[0-9a-f]{64}")
-IMAGE = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,200}@sha256:[0-9a-f]{64}")
+# OCI distribution reference grammar: optional registry host[:port]/, then path components
+# joined by single "/", then a digest. Identical to the published JSON Schema pattern.
+_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_HOST = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?"
+IMAGE = re.compile(
+    rf"^(?=.{{1,255}}@)(?:{_HOST}/)?{_COMPONENT}(?:/{_COMPONENT})*@sha256:[0-9a-f]{{64}}$"
+)
 PARAM_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
-TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00")
+TIMESTAMP = re.compile(  # ASCII digits only
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}\+00:00"
+)
 # candidate -> runsc, operator -> runc (the robot-side mapping). Bound into the approval.
 RUNTIME_CLASSES = {"candidate": "runsc", "operator": "runc"}
 ORIGINS = ("sim",)  # hardware trials need their own design and approval
@@ -89,7 +102,26 @@ FIELDS = (
     "cancel",
 )
 MAX_PARAMS, MAX_ENUM, MAX_STRING = 64, 64, 256
-PRINTABLE_FROM = 32
+SAFE_INT = 2**53 - 1  # exact in IEEE-754 doubles; also the bound for revision
+APPROVAL_SCHEMA = "fleet.approval.trial.v1"
+# What a human approval covers. Per-attempt fields (target_id, attempt, revision,
+# credential_generation, cancel, expires_at, offline_grace_seconds) and approval_digest
+# itself are not bound; everything that decides what runs, where and how isolated is.
+APPROVAL_FIELDS = (
+    "installation_id",
+    "origin",
+    "runtime_class",
+    "isolation_profile_digest",
+    "capture_compatible",
+    "driver_image",
+    "software_image",
+    "param_schema_digest",
+    "limits",
+)
+MAX_TENANT = 128
+# Robot-local policy for values that reach a container (as env, argv or a file):
+# printable ASCII only, bounded length. Stricter than the published schema on purpose.
+LOCAL_PARAM_STRING = re.compile(r"[\x20-\x7e]{0,256}")
 
 
 def _keys(value: object, required: tuple[str, ...], optional: tuple[str, ...], what: str) -> dict:
@@ -107,19 +139,39 @@ def _integer(value: object, minimum: int, maximum: int, name: str) -> int:
 
 
 def _number(value: object) -> bool:
-    return type(value) is int or (type(value) is float and math.isfinite(value))
+    """Return whether every implementation writes ``value`` identically in canonical JSON.
+
+    An integer within +-(2^53 - 1), or a non-integral float whose shortest form has no
+    exponent (1e-4 <= |x| < 1e16).
+    """
+    if type(value) is int:
+        return -SAFE_INT <= value <= SAFE_INT
+    return (
+        type(value) is float
+        and math.isfinite(value)
+        and not value.is_integer()
+        and "e" not in repr(value)
+        and "E" not in repr(value)
+    )
+
+
+_REFUSED_CHARACTERS = re.compile("[\x00-\x1f\x7f-\x9f\ud800-\udfff\U00010000-\U0010ffff]")
+
+
+def _printable(text: str) -> bool:
+    """No C0/C1 controls or DEL, and Basic Multilingual Plane only (no surrogates)."""
+    return _REFUSED_CHARACTERS.search(text) is None
 
 
 def _scalar(value: object, name: str) -> None:
     if isinstance(value, bool) or _number(value):
         return
-    if (
-        isinstance(value, str)
-        and len(value) <= MAX_STRING
-        and not any(ord(c) < PRINTABLE_FROM for c in value)
-    ):
+    if isinstance(value, str) and len(value) <= MAX_STRING and _printable(value):
         return
-    raise ValueError(f"{name} must be a finite number, a boolean or a short printable string.")
+    raise ValueError(
+        f"{name} must be a canonical number, a boolean or a short string"
+        " without control characters."
+    )
 
 
 def _match(value: object, pattern: re.Pattern, name: str) -> None:
@@ -150,19 +202,15 @@ def _envelope(value: object) -> None:
         _name(key, "An envelope parameter")
         if isinstance(rule, dict) and set(rule) == {"min", "max"}:
             low, high = rule["min"], rule["max"]
-            if (
-                isinstance(low, bool)
-                or isinstance(high, bool)
-                or not (_number(low) and _number(high))
-            ):
-                raise ValueError(f"envelope.{key} needs finite numbers with min <= max.")
-            if low > high:
-                raise ValueError(f"envelope.{key} needs finite numbers with min <= max.")
+            if not (_number(low) and _number(high)) or low > high:
+                raise ValueError(f"envelope.{key} needs canonical numbers with min <= max.")
         elif isinstance(rule, dict) and set(rule) == {"enum"}:
             if not isinstance(rule["enum"], list) or not 0 < len(rule["enum"]) <= MAX_ENUM:
                 raise ValueError(f"envelope.{key}.enum must list 1 to {MAX_ENUM} values.")
             for item in rule["enum"]:
                 _scalar(item, f"envelope.{key}.enum")
+            if len({canonical(v) for v in rule["enum"]}) != len(rule["enum"]):
+                raise ValueError(f"envelope.{key}.enum has duplicates.")
         else:
             raise ValueError(f"envelope.{key} is either {{min, max}} or {{enum}}.")
 
@@ -195,7 +243,7 @@ def validate_obligation(body: dict) -> dict:  # noqa: C901 -- one closed schema
     _integer(body["attempt"], 1, 1000, "attempt")
     _match(body["installation_id"], INSTALLATION_ID, "installation_id")
     _integer(body["credential_generation"], 1, 2**31 - 1, "credential_generation")
-    _integer(body["revision"], 1, 2**63 - 1, "revision")
+    _integer(body["revision"], 1, SAFE_INT, "revision")
     if body["origin"] not in ORIGINS:
         raise ValueError("origin must be sim.")
     if not isinstance(body["runtime_class"], str) or body["runtime_class"] not in RUNTIME_CLASSES:
@@ -216,7 +264,68 @@ def validate_obligation(body: dict) -> dict:  # noqa: C901 -- one closed schema
         _integer(limits[name], low, high, f"limits.{name}")
     _integer(body["offline_grace_seconds"], 0, MAX_OFFLINE_GRACE_SECONDS, "offline_grace_seconds")
     _match(body["expires_at"], TIMESTAMP, "expires_at (UTC, six fractional digits, +00:00)")
+    try:
+        datetime.fromisoformat(body["expires_at"])
+    except ValueError:
+        raise ValueError("expires_at is not a real date and time.") from None
     return json.loads(canonical(body))
+
+
+def approval_binding(body: dict, tenant_id: str) -> dict:
+    """Return the approval record a robot recomputes.
+
+    It holds the bound obligation fields, the robot's tenant, and what was approved:
+    the envelope when there is one, otherwise the exact params.
+    """
+    if not isinstance(tenant_id, str) or not 0 < len(tenant_id) <= MAX_TENANT:
+        raise ValueError("tenant_id is required.")
+    approved = (
+        {"envelope": body["envelope"]}
+        if body["envelope"] is not None
+        else {"params": body["params"]}
+    )
+    return {
+        "schema": APPROVAL_SCHEMA,
+        "tenant_id": tenant_id,
+        "approved": approved,
+        **{name: body[name] for name in APPROVAL_FIELDS},
+    }
+
+
+def approval_digest(body: dict, tenant_id: str) -> str:
+    """Return "sha256:" + the SHA-256 hex of the canonical approval binding."""
+    return "sha256:" + digest(approval_binding(validate_obligation(body), tenant_id))
+
+
+def validate_bound(body: dict, tenant_id: str) -> dict:
+    """Validate the obligation and check its approval_digest for this robot's tenant.
+
+    ``tenant_id`` must come from the robot's own enrolled identity, never from the
+    obligation: the ``tenant`` of ``identity.load_identity(FLEET_IDENTITY_DIRECTORY)``,
+    which is the tenant in the client certificate's ``{tenant}/{robot}`` CN. A mismatch
+    means the obligation is not what was approved for this tenant: re-approval is required.
+    """
+    canonical_body = validate_obligation(body)
+    if body["approval_digest"] != approval_digest(body, tenant_id):
+        raise ValueError(
+            "approval_digest does not match the approved binding: re-approval is required."
+        )
+    return canonical_body
+
+
+def check_local_params(params: dict) -> None:
+    """Robot-local policy for parameters that reach a container: refuse, never pass through.
+
+    On top of the published schema: string values must be printable ASCII (no NUL, no
+    control characters, no non-ASCII) of at most 256 characters. Refusing an obligation
+    is safe; passing raw control characters into a sandbox is not.
+    """
+    _params(params)
+    for key, value in params.items():
+        if isinstance(value, str) and not LOCAL_PARAM_STRING.fullmatch(value):
+            raise ValueError(
+                f"params.{key} must be printable ASCII to reach a container on this robot."
+            )
 
 
 def obligation_digest(body: dict) -> str:

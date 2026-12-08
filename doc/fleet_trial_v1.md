@@ -2,7 +2,7 @@
 
 Status: **contract and validator only.** Nothing in Bagel executes a trial in this
 change. The tests pin the fleet service's published fixture vectors and JSON Schema
-(fleet-service PR #750 at `da375bcf`), copied byte for byte into
+(fleet-service PR #750 at `db036da1`), copied byte for byte into
 `test/sink/publish/trials/` and pinned by sha256. They are re-pinned against the
 merged files; any difference is a contract change.
 
@@ -42,12 +42,41 @@ are refused, including experiment, candidate, split or scenario names.
 | `limits` | Exactly `wall_seconds`, `memory_bytes`, `cpus`, `pids`, `tmpfs_bytes`, `output_files`, `output_file_bytes` and `output_total_bytes`, each a bounded integer. |
 | `offline_grace_seconds` | Integer 0–3600 (fleet default 120). The robot enforces the smaller of this and its local ceiling. |
 | `expires_at` | UTC timestamp with six fractional digits and `+00:00`. |
-| `approval_digest` | `sha256:` + 64 hex. The fleet service binds it over the approved fields and fences the claim on it; the robot checks its shape. |
+| `approval_digest` | `sha256:` + 64 hex, **recomputed by the robot** (below). The fleet service also fences the claim on it. |
 | `cancel` | Boolean. |
 
 The obligation's digest is the SHA-256 of its canonical JSON (sorted keys, compact
 separators, ASCII escapes, non-finite numbers rejected), the encoding shared with
 `bagel.capture.v1` (`bagel_mcp/sink/publish/delivery/contract.py`).
+
+### Approval digest
+
+`validate_bound(body, tenant_id)` recomputes the approval digest: `sha256:` plus the
+SHA-256 hex of the canonical JSON of
+
+```
+{"schema": "fleet.approval.trial.v1", "tenant_id": <tenant>,
+ "approved": {"envelope": envelope} if envelope is not null else {"params": params},
+ installation_id, origin, runtime_class, isolation_profile_digest, capture_compatible,
+ driver_image, software_image, param_schema_digest, limits}
+```
+
+Per-attempt fields (`target_id`, `attempt`, `revision`, `credential_generation`,
+`cancel`, `expires_at`, `offline_grace_seconds`) and `approval_digest` itself are not
+bound, so one envelope approval covers many trials. A mismatch means re-approval is
+required. `tenant_id` comes from the robot's **own enrolled identity**, never from the
+obligation: the `tenant` of `identity.load_identity(FLEET_IDENTITY_DIRECTORY)`, which is
+the tenant in the client certificate's `{tenant}/{robot}` CN.
+
+Canonical numbers are integers within ±(2^53 − 1) or non-integral decimals written
+without an exponent, so every implementation produces the same bytes.
+
+### Robot-local parameter policy
+
+Parameters reach a container (as environment). On top of the published schema, the
+robot refuses string values that are not printable ASCII of at most 256 characters:
+no NUL, no control characters, no non-ASCII. A robot refusing an obligation is safe;
+passing raw control characters into a sandbox is not (`check_local_params`).
 
 The validator is a schema mirror. Robot-side **policy** — sim only, local limit
 ceilings, approved registries, the isolation profile and capture exclusion — is
@@ -71,7 +100,8 @@ read with a hard cap of 64 KiB and accepted only as a closed JSON Schema subset:
 
 ## Module
 
-`bagel_mcp.sink.publish.trials.contract`: `validate_obligation`, `obligation_digest`,
+`bagel_mcp.sink.publish.trials.contract`: `validate_obligation`, `validate_bound`,
+`approval_binding`, `approval_digest`, `check_local_params`, `obligation_digest`,
 `load_param_schema`, `check_driver_schema`, `validate_params` and
 `effective_offline_grace`. It is pure validation, with no process, network, container
 or filesystem effects. A test enforces this through the module's imports.
