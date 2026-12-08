@@ -1,0 +1,668 @@
+"""Score Bagel's plain-English querying against the evals/nl question set.
+
+An agent answers each question by calling Bagel's MCP tools, the way a user's agent
+would, and ends its reply with ``{"answer": ...}``. This script checks that answer
+against the expected one and prints one JSON line per question, then a single line
+
+    SCORE {"nl.accuracy_dev": 0.25, ...}
+
+that a tuning loop can optimise. Agents sit behind the ``Agent`` interface:
+
+- ``ReplayAgent`` (``--replay DIR``) reads recorded transcripts. It is deterministic
+  and is what CI uses.
+- ``ClaudeCodeAgent`` (``--live``) runs ``claude -p`` with Bagel as its only MCP
+  server and no built-in tools, and records a transcript per question. It needs an
+  authenticated Claude Code CLI, costs money, and never runs in CI.
+
+An answer counts only if the transcript shows the agent reached it through Bagel:
+every tool call must be a Bagel MCP tool, and there must be at least one. Expected
+answers never enter the prompt. See evals/nl/README.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any, Protocol
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+EVAL_DIR = ROOT / "evals" / "nl"
+SPLIT_FILES = {
+    "dev": EVAL_DIR / "questions.dev.yaml",
+    "holdout": EVAL_DIR / "holdout" / "questions.yaml",
+}
+RECORDINGS_FILE = EVAL_DIR / "recordings.yaml"
+CHECK_TYPES = {"count", "number", "set", "windows", "boolean", "keyed"}
+MATCHES = {"exact", "lower", "stem"}
+BAGEL_SERVER = "bagel"
+TIME_REFERENCE = "seconds from the first message in the recording"
+
+
+# ---- Question set --------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Question:
+    """One eval question; ``check`` and ``basis`` are never shown to the agent."""
+
+    id: str
+    split: str
+    question: str
+    recordings: list[str]
+    check: dict
+    tags: dict
+    context: str | None = None
+    basis: str | None = None
+
+
+def load_recordings(path: Path = RECORDINGS_FILE) -> dict[str, dict]:
+    """Map each recording id to its entry (path, synthetic, ...)."""
+    return yaml.safe_load(path.read_text(encoding="utf-8"))["recordings"]
+
+
+def load_questions(split: str, path: Path | None = None) -> list[Question]:
+    """Load and validate one split."""
+    path = path or SPLIT_FILES[split]
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if data.get("split") != split:
+        raise ValueError(f"{path} declares split {data.get('split')!r}, expected {split!r}")
+    questions = [
+        Question(
+            id=q["id"],
+            split=split,
+            question=q["question"],
+            recordings=list(q["recordings"]),
+            check=q["check"],
+            tags=q.get("tags", {}),
+            context=q.get("context"),
+            basis=q.get("basis"),
+        )
+        for q in data["questions"]
+    ]
+    for q in questions:
+        validate_check(q.check, where=q.id)
+    ids = [q.id for q in questions]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{path}: duplicate question ids")
+    return questions
+
+
+def validate_check(check: dict, where: str = "check") -> None:
+    """Reject a malformed check before any agent runs."""
+    kind = check.get("type")
+    if kind not in CHECK_TYPES:
+        raise ValueError(f"{where}: unknown check type {kind!r}")
+    if kind != "keyed" and "expected" not in check:
+        raise ValueError(f"{where}: check has no expected answer")
+    if kind == "set" and check.get("match", "exact") not in MATCHES:
+        raise ValueError(f"{where}: unknown set match {check.get('match')!r}")
+    if kind == "number" and "abs_tol" not in check and "rel_tol" not in check:
+        raise ValueError(f"{where}: a number check needs abs_tol or rel_tol")
+    if kind == "windows" and "tolerance_s" not in check:
+        raise ValueError(f"{where}: a windows check needs tolerance_s")
+    if kind == "keyed":
+        _validate_keyed(check, where)
+
+
+def _validate_keyed(check: dict, where: str) -> None:
+    if check.get("key_match", "exact") not in MATCHES:
+        raise ValueError(f"{where}: unknown key_match {check.get('key_match')!r}")
+    if not isinstance(check.get("expected"), dict) or not check["expected"]:
+        raise ValueError(f"{where}: a keyed check needs a non-empty expected mapping")
+    sub = check.get("of")
+    if not isinstance(sub, dict) or sub.get("type") == "keyed":
+        raise ValueError(f"{where}: a keyed check needs a non-keyed `of` check")
+    for key, value in check["expected"].items():
+        validate_check({**sub, "expected": value}, where=f"{where}[{key}]")
+
+
+# ---- Checkers ------------------------------------------------------------------
+
+
+def _normalize(item: object, match: str) -> str:
+    text = str(item).strip()
+    if match == "lower":
+        return text.lower()
+    if match == "stem":
+        name = PurePosixPath(text.replace("\\", "/")).name
+        return name.split(".", 1)[0] if name else text
+    return text
+
+
+def _is_number(value: object) -> bool:
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _check_count(check: dict, answer: object) -> tuple[bool, str]:
+    if isinstance(answer, bool) or not isinstance(answer, int | float) or answer != int(answer):
+        return False, f"expected an integer, got {answer!r}"
+    ok = int(answer) == check["expected"]
+    return ok, "" if ok else f"got {int(answer)}, expected {check['expected']}"
+
+
+def _check_number(check: dict, answer: object) -> tuple[bool, str]:
+    if not _is_number(answer):
+        return False, f"expected a number, got {answer!r}"
+    expected = float(check["expected"])
+    tol = max(check.get("abs_tol", 0.0), abs(expected) * check.get("rel_tol", 0.0))
+    ok = abs(float(answer) - expected) <= tol
+    return ok, "" if ok else f"got {answer}, expected {expected} +/- {tol:g}"
+
+
+def _check_set(check: dict, answer: object) -> tuple[bool, str]:
+    if not isinstance(answer, list):
+        return False, f"expected a list, got {answer!r}"
+    match = check.get("match", "exact")
+    got = {_normalize(item, match) for item in answer}
+    expected = {_normalize(item, match) for item in check["expected"]}
+    if got == expected:
+        return True, ""
+    return False, f"missing {sorted(expected - got)}, unexpected {sorted(got - expected)}"
+
+
+def _as_window(item: object) -> tuple[float, float] | None:
+    if isinstance(item, dict):
+        item = [item.get("start", item.get("start_s")), item.get("end", item.get("end_s"))]
+    if isinstance(item, list | tuple) and len(item) == 2 and all(_is_number(v) for v in item):  # noqa: PLR2004
+        start, end = float(item[0]), float(item[1])
+        return (start, end) if start <= end else None
+    return None
+
+
+def _check_windows(check: dict, answer: object) -> tuple[bool, str]:
+    if not isinstance(answer, list):
+        return False, f"expected a list of [start, end] windows, got {answer!r}"
+    windows = [_as_window(item) for item in answer]
+    if any(w is None for w in windows):
+        return False, f"malformed window in {answer!r}"
+    got = sorted(windows)  # type: ignore[type-var]
+    expected = sorted((float(s), float(e)) for s, e in check["expected"])
+    if len(got) != len(expected):
+        return False, f"got {len(got)} windows, expected {len(expected)}"
+    tol = check["tolerance_s"]
+    for (gs, ge), (es, ee) in zip(got, expected, strict=True):
+        if abs(gs - es) > tol or abs(ge - ee) > tol:
+            return False, f"window [{gs:g}, {ge:g}] vs expected [{es:g}, {ee:g}] +/- {tol:g} s"
+    return True, ""
+
+
+def _check_boolean(check: dict, answer: object) -> tuple[bool, str]:
+    if not isinstance(answer, bool):
+        return False, f"expected true or false, got {answer!r}"
+    ok = answer is check["expected"]
+    return ok, "" if ok else f"got {answer}, expected {check['expected']}"
+
+
+def _is_empty(value: object) -> bool:
+    return value is None or value in ([], {})
+
+
+def _check_keyed(check: dict, answer: object) -> tuple[bool, str]:
+    if not isinstance(answer, dict):
+        return False, f"expected an object, got {answer!r}"
+    match = check.get("key_match", "exact")
+    got: dict[str, object] = {}
+    for key, value in answer.items():
+        norm = _normalize(key, match)
+        if norm in got:
+            return False, f"two answer keys normalise to {norm!r}"
+        got[norm] = value
+    expected = {_normalize(k, match): v for k, v in check["expected"].items()}
+    for key, value in expected.items():
+        if key not in got:
+            return False, f"missing key {key!r}"
+        ok, why = check_answer({**check["of"], "expected": value}, got[key])
+        if not ok:
+            return False, f"{key}: {why}"
+    extra = [k for k, v in got.items() if k not in expected and not _is_empty(v)]
+    if extra:
+        return False, f"unexpected non-empty keys {sorted(extra)}"
+    return True, ""
+
+
+_CHECKERS = {
+    "count": _check_count,
+    "number": _check_number,
+    "set": _check_set,
+    "windows": _check_windows,
+    "boolean": _check_boolean,
+    "keyed": _check_keyed,
+}
+
+
+def check_answer(check: dict, answer: object) -> tuple[bool, str]:
+    """Compare one parsed answer with a check; returns (passed, reason if not)."""
+    if answer is None:
+        return False, "no answer"
+    return _CHECKERS[check["type"]](check, answer)
+
+
+# ---- Prompt and answer extraction -------------------------------------------------
+
+
+def answer_format(check: dict) -> str:
+    """Describe the answer's shape, never its value."""
+    kind = check["type"]
+    if kind == "count":
+        return "an integer"
+    if kind == "number":
+        return f"a number, in {check.get('unit', 'the recorded unit')}"
+    if kind == "set":
+        return f"a JSON list of {check.get('items', 'strings')}"
+    if kind == "windows":
+        return f"a JSON list of [start, end] pairs, in {TIME_REFERENCE}; [] if there are none"
+    if kind == "boolean":
+        return "true or false"
+    return (
+        f"a JSON object whose keys are {check.get('keys', 'names')} and whose values "
+        f"are each {answer_format(check['of'])}"
+    )
+
+
+def make_prompt(question: Question, recordings: dict[str, dict]) -> str:
+    """Build the agent's whole input: question, paths, context and answer shape only."""
+    paths = "\n".join(f"- {recordings[r]['path']}" for r in question.recordings)
+    context = f"\nNotes from the user: {question.context}\n" if question.context else ""
+    return (
+        "Answer this question about robot recordings. Use the Bagel tools to read the "
+        "data; do not guess.\n\n"
+        f"Question: {question.question}\n\n"
+        "Recordings (paths relative to the Bagel server's working directory):\n"
+        f"{paths}\n{context}\n"
+        f"Times are {TIME_REFERENCE}.\n"
+        "End your reply with one line holding only a JSON object "
+        f'{{"answer": ...}}, where the answer is {answer_format(question.check)}. '
+        'If you cannot answer, end with {"answer": null}.'
+    )
+
+
+_ANSWER_START = re.compile(r'\{\s*"answer"\s*:')
+
+
+def extract_answer(text: str) -> tuple[bool, object]:
+    """Find the last ``{"answer": ...}`` object in the reply, fenced or bare."""
+    decoder = json.JSONDecoder()
+    found: tuple[bool, object] = (False, None)
+    for match in _ANSWER_START.finditer(text):
+        try:
+            obj, _ = decoder.raw_decode(text, match.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and set(obj) == {"answer"}:
+            found = (True, obj["answer"])
+    return found
+
+
+# ---- Transcripts and agents ----------------------------------------------------
+
+
+@dataclass
+class Transcript:
+    """What an agent did for one question; this is what gets committed."""
+
+    question_id: str
+    tool_calls: list[dict]  # {"server": "bagel" | None, "tool": str, "input": {...}}
+    final_text: str
+    agent: dict = field(default_factory=dict)
+    error: str | None = None
+    elapsed_s: float | None = None
+
+    def to_json(self) -> dict:
+        """Serialise for a transcript file."""
+        return {
+            "question_id": self.question_id,
+            "agent": self.agent,
+            "tool_calls": self.tool_calls,
+            "final_text": self.final_text,
+            "error": self.error,
+            "elapsed_s": self.elapsed_s,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict) -> Transcript:
+        """Load a transcript file."""
+        return cls(
+            question_id=data["question_id"],
+            tool_calls=list(data.get("tool_calls", [])),
+            final_text=data.get("final_text", ""),
+            agent=data.get("agent", {}),
+            error=data.get("error"),
+            elapsed_s=data.get("elapsed_s"),
+        )
+
+
+class Agent(Protocol):
+    """Anything that answers one question and returns its transcript."""
+
+    def run(self, question: Question, prompt: str) -> Transcript:
+        """Answer ``prompt`` (built from ``question``) through Bagel's MCP tools."""
+        ...
+
+
+class ReplayAgent:
+    """Replays committed transcripts: ``<dir>/<question_id>.json``."""
+
+    def __init__(self, directory: Path) -> None:
+        """Read transcripts from ``directory``."""
+        self.directory = directory
+
+    def run(self, question: Question, prompt: str) -> Transcript:
+        """Return the recorded transcript, or an error transcript if there is none."""
+        path = self.directory / f"{question.id}.json"
+        if not path.exists():
+            return Transcript(question.id, [], "", error=f"no transcript at {path.name}")
+        return Transcript.from_json(json.loads(path.read_text(encoding="utf-8")))
+
+
+def split_tool_name(name: str) -> tuple[str | None, str]:
+    """``mcp__bagel__query_messages`` -> ("bagel", "query_messages"); built-ins -> None."""
+    if name.startswith("mcp__"):
+        server, _, tool = name[len("mcp__") :].partition("__")
+        return server, tool
+    return None, name
+
+
+RESULT_EXCERPT_CHARS = 1500
+
+
+def _result_text(content: object) -> str:
+    if isinstance(content, list):
+        content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict))
+    text = str(content or "")
+    if len(text) > RESULT_EXCERPT_CHARS:
+        text = text[:RESULT_EXCERPT_CHARS] + f"... [{len(text) - RESULT_EXCERPT_CHARS} chars cut]"
+    return text
+
+
+def _add_tool_uses(content: list, calls: list[dict], by_id: dict[str, dict]) -> None:
+    for block in content:
+        if block.get("type") == "tool_use":
+            server, tool = split_tool_name(block.get("name", ""))
+            call = {"server": server, "tool": tool, "input": block.get("input")}
+            calls.append(call)
+            by_id[block.get("id", "")] = call
+
+
+def _add_tool_results(content: list, by_id: dict[str, dict]) -> None:
+    for block in content:
+        call = by_id.get(block.get("tool_use_id", "")) if isinstance(block, dict) else None
+        if call is not None and block.get("type") == "tool_result":
+            call["is_error"] = bool(block.get("is_error"))
+            call["result_excerpt"] = _result_text(block.get("content"))
+
+
+def parse_stream_json(lines: list[str]) -> tuple[list[dict], str, dict]:
+    """Parse Claude Code ``--output-format stream-json`` into (tool calls, text, meta).
+
+    Each call keeps an excerpt of its result, so a failed question can be read back
+    without re-running it.
+    """
+    calls: list[dict] = []
+    by_id: dict[str, dict] = {}
+    final_text = ""
+    meta: dict = {}
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get("type")
+        content = event.get("message", {}).get("content", [])
+        if kind == "system" and event.get("subtype") == "init":
+            meta["model"] = event.get("model")
+            meta["claude_code_version"] = event.get("claude_code_version")
+            meta["mcp_servers"] = event.get("mcp_servers")
+        elif kind == "assistant":
+            _add_tool_uses(content, calls, by_id)
+        elif kind == "user" and isinstance(content, list):
+            _add_tool_results(content, by_id)
+        elif kind == "result":
+            final_text = event.get("result") or ""
+            meta["num_turns"] = event.get("num_turns")
+            meta["is_error"] = event.get("is_error")
+    return calls, final_text, meta
+
+
+def scrub_paths(text: str, replacements: dict[str, str]) -> str:
+    """Replace local absolute paths so committed transcripts name no machine."""
+    for old in sorted(replacements, key=len, reverse=True):
+        text = text.replace(old, replacements[old])
+        text = text.replace(json.dumps(old)[1:-1], replacements[old])  # JSON-escaped form
+    return text
+
+
+class ClaudeCodeAgent:
+    """Live: ``claude -p`` with Bagel as its only MCP server and no built-in tools.
+
+    The Bagel server runs over stdio from ``bagel_dir`` (``uv run bagel-mcp``), so
+    recording paths resolve against that checkout. Claude Code runs in an empty
+    temporary directory with no user or project settings, so nothing but the prompt
+    and Bagel's tool descriptions reaches the model.
+    """
+
+    def __init__(
+        self,
+        bagel_dir: Path,
+        model: str | None = None,
+        timeout_s: float = 600,
+        claude: str = "claude",
+    ) -> None:
+        """Configure the CLI call; nothing runs until ``run``."""
+        self.bagel_dir = bagel_dir.resolve()
+        self.model = model
+        self.timeout_s = timeout_s
+        self.claude = claude
+
+    def command(self, prompt: str, mcp_config: Path) -> list[str]:
+        """Return the exact CLI invocation (exposed for tests and the README)."""
+        cmd = [
+            self.claude,
+            "-p",
+            prompt,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            str(mcp_config),
+            "--allowedTools",
+            f"mcp__{BAGEL_SERVER}",
+            "--setting-sources",
+            "",
+            "--no-session-persistence",
+        ]
+        if self.model:
+            cmd += ["--model", self.model]
+        return cmd
+
+    def run(self, question: Question, prompt: str) -> Transcript:
+        """Run one question live and record what happened."""
+        config = {
+            "mcpServers": {
+                BAGEL_SERVER: {
+                    "command": "uv",
+                    "args": [
+                        "run",
+                        "--directory",
+                        str(self.bagel_dir),
+                        "bagel-mcp",
+                        "--transport",
+                        "stdio",
+                    ],
+                }
+            }
+        }
+        start = time.monotonic()
+        with tempfile.TemporaryDirectory() as tmp:
+            mcp_config = Path(tmp) / "mcp.json"
+            mcp_config.write_text(json.dumps(config), encoding="utf-8")
+            try:
+                proc = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+                    self.command(prompt, mcp_config),
+                    cwd=tmp,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_s,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return Transcript(
+                    question.id, [], "", error=f"timed out after {self.timeout_s:g} s"
+                )
+        stdout = scrub_paths(proc.stdout, {str(self.bagel_dir): "<bagel>", str(Path.home()): "~"})
+        calls, final_text, meta = parse_stream_json(stdout.splitlines())
+        error = None if proc.returncode == 0 else f"exit {proc.returncode}: {proc.stderr[-500:]}"
+        return Transcript(
+            question.id,
+            calls,
+            final_text,
+            agent={"kind": "claude-code", **meta},
+            error=error,
+            elapsed_s=round(time.monotonic() - start, 1),
+        )
+
+
+# ---- Scoring -------------------------------------------------------------------
+
+
+def score_question(question: Question, transcript: Transcript) -> dict:
+    """Score one transcript; the reason says why a question failed."""
+    result: dict[str, Any] = {
+        "id": question.id,
+        "split": question.split,
+        "tags": question.tags,
+        "bagel_calls": sum(1 for c in transcript.tool_calls if c.get("server") == BAGEL_SERVER),
+    }
+    found, answer = extract_answer(transcript.final_text)
+    result["answer"] = answer
+    other = sorted(
+        {c.get("tool", "?") for c in transcript.tool_calls if c.get("server") != BAGEL_SERVER}
+    )
+    if transcript.error and not found:
+        passed, reason = False, f"agent error: {transcript.error}"
+    elif other:
+        passed, reason = False, f"used tools outside Bagel: {other}"
+    elif result["bagel_calls"] == 0:
+        passed, reason = False, "answered without calling Bagel"
+    elif not found:
+        passed, reason = False, 'no {"answer": ...} object in the reply'
+    else:
+        passed, reason = check_answer(question.check, answer)
+    result["passed"] = passed
+    result["reason"] = reason
+    if question.split == "dev":
+        result["expected"] = question.check.get("expected")
+    return result
+
+
+def summarize(results: list[dict], split: str) -> dict:
+    """Build the SCORE payload; errors and missing answers count as wrong."""
+    total = len(results)
+    passed = sum(r["passed"] for r in results)
+    summary = {
+        f"nl.accuracy_{split}": round(passed / total, 4) if total else 0.0,
+        f"nl.correct_{split}": passed,
+        f"nl.questions_{split}": total,
+    }
+    linkedin = [r for r in results if r["tags"].get("linkedin")]
+    if linkedin:
+        summary[f"nl.linkedin_correct_{split}"] = sum(r["passed"] for r in linkedin)
+    return summary
+
+
+def evaluate(
+    questions: list[Question],
+    agent: Agent,
+    recordings: dict[str, dict],
+    save_dir: Path | None = None,
+) -> list[dict]:
+    """Run every question through ``agent``; optionally save transcripts."""
+    results = []
+    for question in questions:
+        transcript = agent.run(question, make_prompt(question, recordings))
+        if save_dir is not None:
+            save_dir.mkdir(parents=True, exist_ok=True)
+            (save_dir / f"{question.id}.json").write_text(
+                json.dumps(transcript.to_json(), indent=2) + "\n", encoding="utf-8"
+            )
+        results.append(score_question(question, transcript))
+    return results
+
+
+def bagel_provenance(bagel_dir: Path) -> dict:
+    """Record which Bagel answered: its commit and version."""
+
+    def git(*args: str) -> str:
+        proc = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+            ["git", "-C", str(bagel_dir), *args],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.stdout.strip()
+
+    pyproject = (bagel_dir / "pyproject.toml").read_text(encoding="utf-8")
+    version = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.MULTILINE)
+    return {
+        "commit": git("rev-parse", "HEAD"),
+        "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "version": version.group(1) if version else None,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI: per-question JSON lines, then one SCORE line."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--split", choices=sorted(SPLIT_FILES), default="dev")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--replay", type=Path, help="directory of recorded transcripts")
+    mode.add_argument("--live", action="store_true", help="run claude -p against Bagel")
+    parser.add_argument("--bagel-dir", type=Path, default=ROOT, help="live: Bagel checkout")
+    parser.add_argument("--model", help="live: Claude model (default: the CLI's)")
+    parser.add_argument("--save", type=Path, help="live: directory to write transcripts to")
+    parser.add_argument("--only", nargs="*", help="question ids to run (default: all)")
+    args = parser.parse_args(argv)
+
+    questions = load_questions(args.split)
+    if args.only:
+        questions = [q for q in questions if q.id in set(args.only)]
+    agent: Agent = (
+        ReplayAgent(args.replay) if args.replay else ClaudeCodeAgent(args.bagel_dir, args.model)
+    )
+    results = evaluate(questions, agent, load_recordings(), args.save if args.live else None)
+    for result in results:
+        print(json.dumps(result, sort_keys=True))  # noqa: T201 -- the CLI's output
+    summary = summarize(results, args.split)
+    print("SCORE " + json.dumps(summary, sort_keys=True))  # noqa: T201
+    if args.live and args.save:
+        meta = {
+            "scored_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "split": args.split,
+            "score": summary,
+            "bagel": bagel_provenance(args.bagel_dir),
+            "questions_sha256": hashlib.sha256(SPLIT_FILES[args.split].read_bytes()).hexdigest(),
+        }
+        (args.save / "_run.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,104 @@
+# Plain-English eval set, HOLDOUT split.
+#
+# NEVER show this file, its transcripts or its per-question results to a tuning
+# loop: not in a prompt, not in a retrieved context, not as a score breakdown. The
+# loop optimises nl.accuracy_dev only; this split exists to catch overfitting to the
+# dev questions, and it stops doing that the moment the loop can see it. Run it by
+# hand (`--split holdout`) when judging a tuned candidate, and report only the
+# aggregate nl.accuracy_holdout back.
+#
+# Same format as ../questions.dev.yaml.
+version: 1
+split: holdout
+questions:
+  - id: h-papillarray-ros1-slip
+    question: When was the PapillArray slipping?
+    recordings: [papillarray_ros1]
+    check: {type: windows, tolerance_s: 0.3, expected: [[2.8, 3.4]]}
+    basis: Generator slide phase; slip_state == 3 from 2.800 to 3.396 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic, encoding: ros1}
+  - id: h-xela-contact-per-sensor
+    question: When was each XELA sensor in contact?
+    recordings: [xela]
+    check:
+      type: keyed
+      key_match: exact
+      keys: the sensor_pos, as a string
+      of: {type: windows, tolerance_s: 0.3}
+      expected:
+        '1': [[1.5, 3.7]]
+        '2': [[3.9, 5.5]]
+    basis: Generator press..lifted; z above rest + 100 counts 1.56-3.64 s and 3.96-5.44 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: h-never-contact-mixed
+    question: Which of these runs never touched anything?
+    recordings: [tactile_vision, papillarray_b, papillarray_ros1]
+    check:
+      type: set
+      match: stem
+      items: recording file names without extension
+      expected: [synthetic_papillarray_b_ros2]
+    basis: The _b PapillArray run is generated idle; the others are pressed.
+    tags: {modality: tactile, difficulty: hard, multi_run: true, finger_id: false,
+           provenance: synthetic}
+  - id: h-digit-slip
+    question: Show every slip the DIGIT saw.
+    recordings: [tactile_vision]
+    check: {type: windows, tolerance_s: 0.3, expected: [[2.6, 3.4]]}
+    basis: Generator DIGIT_PHASE slide 2.6-3.4 s.
+    tags: {modality: tactile/vision, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: h-left-finger-first
+    question: Which finger made contact first?
+    recordings: [xela]
+    context: >-
+      Gripper wiring: XELA sensor_pos 1 is on the left finger, sensor_pos 2 on the
+      right finger.
+    check: {type: set, match: lower, items: '"left" or "right"', expected: [left]}
+    basis: Generator press times, sensor_pos 1 (left) at 1.5 s, 2 (right) at 3.9 s.
+    tags: {modality: tactile/taxel, difficulty: medium, multi_run: false, finger_id: true,
+           provenance: synthetic}
+  - id: h-digit-frame-rate
+    question: What frame rate does the DIGIT camera run at?
+    recordings: [tactile_vision]
+    check: {type: number, unit: frames per second, expected: 30, abs_tol: 1}
+    basis: 210 /digit/image_raw frames at 1/30 s spacing.
+    tags: {modality: tactile/vision, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: h-xela-taxels-per-sensor
+    question: How many taxels does each XELA sensor have?
+    recordings: [xela]
+    check: {type: count, expected: 16}
+    basis: Generator 4x4 sensors; 16 taxels per SensorFull.
+    tags: {modality: tactile/taxel, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: h-ros1-duration
+    question: How long is this bag?
+    recordings: [ros1_turtle]
+    check: {type: number, unit: seconds, expected: 9.077, abs_tol: 0.1}
+    basis: rosbags reader end_time - start_time = 9.0772 s.
+    tags: {modality: ros1, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: recorded}
+  - id: h-px4-text-messages
+    question: How many text log messages did the flight controller record?
+    recordings: [px4_flight]
+    check: {type: count, expected: 5}
+    basis: pyulog logged_messages has 5 entries.
+    tags: {modality: flight/px4, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: recorded}
+  - id: h-ardupilot-modes
+    question: Which flight modes does this log show?
+    recordings: [ardupilot_flight]
+    check: {type: set, match: lower, items: ArduPlane mode names, expected: [auto]}
+    basis: One MODE message, Mode 10 (ArduPlane AUTO) (pymavlink).
+    tags: {modality: flight/ardupilot, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: recorded}
+  - id: h-csv-brake-windows
+    question: When did the hard braking happen? Hard braking is accel_x below -10.
+    recordings: [csv_braking]
+    check: {type: windows, tolerance_s: 0.5, expected: [[20.0, 22.0], [45.0, 46.5]]}
+    basis: accel_x < -10 at t 20.0-22.0 and 45.0-46.5 (awk).
+    tags: {modality: tabular, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: synthetic}

@@ -1,0 +1,214 @@
+# Plain-English eval set, DEV split. A tuning loop may read this file, its
+# transcripts and its scores. The holdout split lives in holdout/questions.yaml and
+# must never be shown to a tuning loop (see README.md).
+#
+# Each question names recordings from recordings.yaml, a `check` (the expected
+# answer and how it is compared) and tags. `check` and `basis` never reach the agent:
+# the prompt carries the question, the recording paths, `context` and the answer
+# format only. Times are seconds from the first message in the recording.
+# `basis` says where the expected answer comes from; every one was derived without
+# Bagel (generator ground truth or an independent reader: mcap, rosbags, pyulog,
+# pymavlink, awk).
+version: 1
+split: dev
+questions:
+  # ---- The three LinkedIn questions (expected to fail today) -------------------
+  - id: li-slip-every-grasp
+    question: Show every slip during a grasp.
+    recordings: [xela, papillarray_ros2]
+    check:
+      type: keyed
+      key_match: stem
+      keys: the recording's file name without extension
+      of: {type: windows, tolerance_s: 0.3}
+      expected:
+        synthetic_xela_ros2: [[2.4, 3.0], [4.6, 5.0]]
+        synthetic_papillarray_ros2: [[2.8, 3.4]]
+    basis: >-
+      Generator slide phases: XELA sensor_pos 1 slides 2.4-3.0 s, sensor_pos 2
+      4.6-5.0 s; PapillArray slip_state == 3 from 2.800 to 3.396 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: false,
+           provenance: synthetic, linkedin: true}
+  - id: li-never-contact
+    question: Which runs never made contact?
+    recordings: [xela, xela_b, papillarray_ros2, papillarray_b]
+    check:
+      type: set
+      match: stem
+      items: recording file names without extension
+      expected: [synthetic_xela_b_ros2, synthetic_papillarray_b_ros2]
+    basis: >-
+      The _b runs are generated idle (scripts/build_nl_eval_fixtures.py): XELA z stays
+      within 9 counts of rest, PapillArray is_contact is never true.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: false,
+           provenance: synthetic, linkedin: true}
+  - id: li-compare-fingers
+    question: Compare slip on the left and right finger.
+    recordings: [xela]
+    context: >-
+      Gripper wiring: XELA sensor_pos 1 is on the left finger, sensor_pos 2 on the
+      right finger.
+    check:
+      type: keyed
+      key_match: lower
+      keys: '"left" and "right"'
+      of: {type: windows, tolerance_s: 0.3}
+      expected:
+        left: [[2.4, 3.0]]
+        right: [[4.6, 5.0]]
+    basis: Generator slide phases for sensor_pos 1 (left) and 2 (right).
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: true,
+           provenance: synthetic, linkedin: true}
+
+  # ---- Tactile, synthetic --------------------------------------------------------
+  - id: tactile-topics
+    question: Which topics in this recording carry tactile sensor data?
+    recordings: [tactile_vision]
+    check:
+      type: set
+      match: exact
+      items: topic names
+      expected: [/digit/image_raw, /gelsight/image/compressed]
+    basis: MCAP summary; /robot/status is the only other topic.
+    tags: {modality: tactile/vision, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: xela-message-count
+    question: How many messages are on the XELA stream?
+    recordings: [xela]
+    check: {type: count, expected: 600}
+    basis: MCAP summary, /xServTopic channel count.
+    tags: {modality: tactile/taxel, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: papillarray-rate
+    question: At what rate does the PapillArray publish, in Hz?
+    recordings: [papillarray_ros2]
+    check: {type: number, unit: Hz, expected: 250, abs_tol: 2}
+    basis: Generator PAPILLARRAY_HZ = 250; 1500 messages over 5.996 s.
+    tags: {modality: tactile/taxel, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: papillarray-first-contact
+    question: When does the PapillArray first report contact?
+    recordings: [papillarray_ros2]
+    check: {type: number, unit: seconds from the first message, expected: 2.052, abs_tol: 0.1}
+    basis: First message with is_contact true is at 2.052 s (mcap_ros2 reader).
+    tags: {modality: tactile/taxel, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: papillarray-contact-duration
+    question: How long was the PapillArray in contact?
+    recordings: [papillarray_ros2]
+    check: {type: number, unit: seconds, expected: 1.896, abs_tol: 0.15}
+    basis: is_contact true from 2.052 s to 3.948 s.
+    tags: {modality: tactile/taxel, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: papillarray-peak-grip
+    question: What was the peak total normal grip force on the PapillArray?
+    recordings: [papillarray_ros2]
+    check: {type: number, unit: newtons, expected: 12.75, abs_tol: 0.25}
+    basis: max(gfz) = 12.749 N (mcap_ros2 reader).
+    tags: {modality: tactile/taxel, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: papillarray-ros1-count
+    question: How many sensor messages does this PapillArray recording hold?
+    recordings: [papillarray_ros1]
+    check: {type: count, expected: 1500}
+    basis: MCAP summary, /hub_0/sensor_0 (ROS 1 encoding) channel count.
+    tags: {modality: tactile/taxel, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: synthetic, encoding: ros1}
+  - id: xela-first-pressed
+    question: Which XELA sensor was pressed first?
+    recordings: [xela]
+    check:
+      type: set
+      match: exact
+      items: the sensor_pos of the sensor, as a string
+      expected: ['1']
+    basis: Generator press times, sensor_pos 1 at 1.5 s and 2 at 3.9 s.
+    tags: {modality: tactile/taxel, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: vision-digit-first
+    question: Did the DIGIT touch something before the GelSight did?
+    recordings: [tactile_vision]
+    check: {type: boolean, expected: true}
+    basis: Generator presses, DIGIT 1.5 s and GelSight 4.0 s.
+    tags: {modality: tactile/vision, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: vision-gelsight-slip
+    question: When did the GelSight slip?
+    recordings: [tactile_vision]
+    check: {type: windows, tolerance_s: 0.3, expected: [[4.9, 5.7]]}
+    basis: Generator GELSIGHT_PHASE slide 4.9-5.7 s.
+    tags: {modality: tactile/vision, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: runs-with-papillarray
+    question: Which of these runs have a PapillArray sensor?
+    recordings: [tactile_vision, xela, papillarray_ros1, papillarray_ros2]
+    check:
+      type: set
+      match: stem
+      items: recording file names without extension
+      expected: [synthetic_papillarray_ros1, synthetic_papillarray_ros2]
+    basis: MCAP schemas; only these two carry SensorState on /hub_0/sensor_0.
+    tags: {modality: tactile, difficulty: easy, multi_run: true, finger_id: false,
+           provenance: synthetic}
+
+  # ---- Non-tactile, bundled samples ---------------------------------------------
+  - id: ros2-topics-with-data
+    question: Which topics in this bag have at least one message?
+    recordings: [ros2_mcap]
+    check:
+      type: set
+      match: exact
+      items: topic names
+      expected: [/rosout, /parameter_events, /fluid_pressure]
+    basis: rosbag2 metadata; /events/write_split has 0 messages.
+    tags: {modality: ros2, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: recorded}
+  - id: ros2-fluid-pressure
+    question: What fluid pressure did the sensor read?
+    recordings: [ros2_mcap]
+    check: {type: number, unit: the unit as recorded, expected: 101.3, abs_tol: 0.05}
+    basis: All seven /fluid_pressure messages read 101.3 (rosbags reader).
+    tags: {modality: ros2, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: recorded}
+  - id: ros1-turn-commands
+    question: How many velocity commands turned the turtle?
+    recordings: [ros1_turtle]
+    check: {type: count, expected: 16}
+    basis: 16 of 33 /turtle1/cmd_vel messages have angular.z != 0 (rosbags reader).
+    tags: {modality: ros1, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: recorded}
+  - id: px4-max-altitude
+    question: What was the highest the drone got, in metres up in its local frame?
+    recordings: [px4_flight]
+    check: {type: number, unit: metres, expected: 1.085, abs_tol: 0.15}
+    basis: max(-vehicle_local_position.z) = 1.0847 m (pyulog).
+    tags: {modality: flight/px4, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: recorded}
+  - id: px4-min-battery
+    question: What was the lowest battery voltage?
+    recordings: [px4_flight]
+    check: {type: number, unit: volts, expected: 21.07, abs_tol: 0.05}
+    basis: min(battery_status.voltage_v) = 21.0708 V (pyulog).
+    tags: {modality: flight/px4, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: recorded}
+  - id: ardupilot-top-gps-speed
+    question: What was the top GPS ground speed?
+    recordings: [ardupilot_flight]
+    check: {type: number, unit: m/s, expected: 20.24, abs_tol: 0.1}
+    basis: max(GPS.Spd) = 20.241 m/s (pymavlink).
+    tags: {modality: flight/ardupilot, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: recorded}
+  - id: csv-hard-brakes
+    question: How many hard-braking events are in this log? Hard braking is accel_x below -10.
+    recordings: [csv_braking]
+    check: {type: count, expected: 2}
+    basis: accel_x < -10 at t 20.0-22.0 and 45.0-46.5 (awk).
+    tags: {modality: tabular, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: synthetic}
+  - id: ros-log-errors
+    question: How many error-level messages are in these ROS logs?
+    recordings: [ros_text_logs]
+    check: {type: count, expected: 3}
+    basis: One ERROR line each in launch.log, rosout.log and talker.log.
+    tags: {modality: logs, difficulty: easy, multi_run: true, finger_id: false,
+           provenance: synthetic}

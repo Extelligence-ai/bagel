@@ -1,0 +1,93 @@
+# Recordings the plain-English eval set runs over (evals/nl). Committed files only.
+#
+# `synthetic: true` marks data generated from a model (no sensor was involved); the
+# generator named in `source` holds the ground truth. No number measured on a
+# synthetic recording is a claim about real sensors. The bundled samples under
+# data/sample are recordings shipped with Bagel; `synthetic` says which are not.
+#
+# Notes are for people and stay out of agent prompts; ground truth lives in the
+# generators, not here.
+#
+# The tactile fixtures under test/tactile come from main's tactile modality; on the
+# fleet integration branch they arrive with the main -> fleet reconcile (PR #350).
+version: 1
+recordings:
+  tactile_vision:
+    path: test/tactile/fixtures/synthetic_tactile.mcap
+    synthetic: true
+    modality: tactile/vision
+    source: test/tactile/synthetic.py
+    note: >-
+      DIGIT-like /digit/image_raw (30 fps) and GelSight-Mini-like
+      /gelsight/image/compressed (25 fps), 7 s, plus /robot/status; each
+      sensor is pressed, slides and is released once.
+  xela:
+    path: test/tactile/fixtures/synthetic_xela_ros2.mcap
+    synthetic: true
+    modality: tactile/taxel
+    source: test/tactile/synthetic_taxels.py
+    note: >-
+      /xServTopic (xela_server_ros2/msg/SensStream) at 100 Hz, two 4x4 sensors
+      (sensor_pos 1 and 2), 6 s; each sensor is pressed, slides and is released once.
+  xela_b:
+    path: evals/nl/fixtures/synthetic_xela_b_ros2.mcap
+    synthetic: true
+    modality: tactile/taxel
+    source: scripts/build_nl_eval_fixtures.py
+    note: The XELA stream with both sensors idle for the whole run (never pressed).
+  papillarray_ros1:
+    path: test/tactile/fixtures/synthetic_papillarray_ros1.mcap
+    synthetic: true
+    modality: tactile/taxel
+    source: test/tactile/synthetic_taxels.py
+    note: >-
+      /hub_0/sensor_0 (papillarray_ros_v2/SensorState, ROS 1 encoding) at 250 Hz,
+      nine pillars, 6 s; pressed, slides and is released once.
+  papillarray_ros2:
+    path: test/tactile/fixtures/synthetic_papillarray_ros2.mcap
+    synthetic: true
+    modality: tactile/taxel
+    source: test/tactile/synthetic_taxels.py
+    note: The same stream as papillarray_ros1, in the ROS 2 port's message layout.
+  papillarray_b:
+    path: evals/nl/fixtures/synthetic_papillarray_b_ros2.mcap
+    synthetic: true
+    modality: tactile/taxel
+    source: scripts/build_nl_eval_fixtures.py
+    note: The PapillArray ROS 2 stream with the sensor idle for the whole run.
+  ros2_mcap:
+    path: data/sample/ros2/mcap
+    synthetic: false
+    modality: ros2/barometer
+    source: bundled sample recording
+    note: rosbag2 MCAP, 3 s, /fluid_pressure, /rosout, /parameter_events.
+  ros1_turtle:
+    path: data/sample/ros1/sample.bag
+    synthetic: false
+    modality: ros1/teleop
+    source: bundled sample recording
+    note: turtlesim teleop, /turtle1/cmd_vel and /rosout, 9 s.
+  px4_flight:
+    path: data/sample/px4/sample.ulg
+    synthetic: false
+    modality: flight/px4
+    source: bundled sample recording
+    note: PX4 ULog, 41 s hover.
+  ardupilot_flight:
+    path: data/sample/ardupilot/sample.bin
+    synthetic: false
+    modality: flight/ardupilot
+    source: bundled sample recording
+    note: ArduPlane 4.6 DataFlash log, AUTO mission.
+  csv_braking:
+    path: data/sample/pyarrow/csv/flight.csv
+    synthetic: true
+    modality: tabular/csv
+    source: hand-authored sample (commit 81f263a)
+    note: 60 s of t, accel_x, vel at 2 Hz with two hard-braking events.
+  ros_text_logs:
+    path: data/sample/ros/log
+    synthetic: true
+    modality: logs/ros-text
+    source: hand-authored sample (commit 22de68c)
+    note: launch.log, rosout.log and talker.log.
