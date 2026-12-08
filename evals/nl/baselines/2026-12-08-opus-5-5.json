@@ -1,0 +1,19 @@
+{
+  "run": "2026-12-08-opus-5-5",
+  "agent": "Claude Code 2.1.332, claude -p --model claude-opus-5-5, Bagel MCP tools only",
+  "scored_at": "2026-12-08T12:49:58+00:00",
+  "split": "dev",
+  "score": {
+    "nl.accuracy_dev": 1.0,
+    "nl.correct_dev": 22,
+    "nl.questions_dev": 22,
+    "nl.linkedin_correct_dev": 3
+  },
+  "bagel": {
+    "commit": "51e89101f1d7540a3dabf04d7629d57127ccf835",
+    "dirty": false,
+    "version": "2.5.13"
+  },
+  "questions_sha256": "b26ff09e4c69092279373948d052dd6b41ee907b64751f5fc522afdf985b83e4",
+  "note": "Bagel ran from the main -> fleet reconcile head (PR #350), the code feat/fleet-delivery-dec9 gets when #350 merges; extras ros, px4, ardupilot, betaflight, tactile."
+}

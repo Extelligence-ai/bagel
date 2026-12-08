@@ -102,3 +102,16 @@ modality. On the fleet integration branch they arrive with the main reconcile
 (PR #350); until then `test_every_recording_is_committed` fails there.
 Regenerate the idle runs with `uv run python scripts/build_nl_eval_fixtures.py`
 (byte-identical output).
+
+## Baselines
+
+| Run | Agent | Bagel | Dev score |
+| --- | --- | --- | --- |
+| `2026-12-08-opus-5-5` | Claude Code, `claude-opus-5-5`, Bagel tools only | 2.5.13 @ `51e8910` (main reconcile head, PR #350) | 22 / 22 (1.0), LinkedIn 3 / 3 |
+
+The LinkedIn questions were expected to fail; with the tactile modality from main
+they pass. Answers came from `preview_pipeline` with the tactile detector (slip,
+contact, finger mapping) and from `query_messages` SQL. The dev split is saturated
+for this agent, so it cannot yet show a tuning loop any headroom: the next step is
+harder questions (real-sensor recordings, multi-grasp runs, ambiguous phrasing,
+weaker agents), added as a new `version`.
