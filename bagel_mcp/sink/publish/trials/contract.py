@@ -119,9 +119,23 @@ APPROVAL_FIELDS = (
     "limits",
 )
 MAX_TENANT = 128
-# Robot-local policy for values that reach a container (as env, argv or a file):
-# printable ASCII only, bounded length. Stricter than the published schema on purpose.
-LOCAL_PARAM_STRING = re.compile(r"[\x20-\x7e]{0,256}")
+# Robot-local policy for params, on top of the published schema. Params reach only the
+# driver, as one ASCII-escaped JSON environment variable (no shell). Linux refuses a
+# single environment string over 128 KiB (E2BIG), so the encoded form is capped well
+# below that; and R7 identity names are refused again here as defence in depth.
+MAX_ENCODED_PARAMS = 64 * 1024
+R7_NAME_PARTS = frozenset(
+    {
+        "experiment",
+        "experiments",
+        "candidate",
+        "candidates",
+        "split",
+        "splits",
+        "scenario",
+        "scenarios",
+    }
+)
 
 
 def _keys(value: object, required: tuple[str, ...], optional: tuple[str, ...], what: str) -> dict:
@@ -313,19 +327,30 @@ def validate_bound(body: dict, tenant_id: str) -> dict:
     return canonical_body
 
 
-def check_local_params(params: dict) -> None:
-    """Robot-local policy for parameters that reach a container: refuse, never pass through.
+def encoded_params(params: dict) -> str:
+    """Return the exact environment value the driver receives (canonical, ASCII-escaped)."""
+    return canonical(params)
 
-    On top of the published schema: string values must be printable ASCII (no NUL, no
-    control characters, no non-ASCII) of at most 256 characters. Refusing an obligation
-    is safe; passing raw control characters into a sandbox is not.
+
+def check_local_params(params: dict) -> None:
+    """Robot-local policy for params, refused with a clear error before any container.
+
+    - ``params_too_large``: the encoded value must fit ``MAX_ENCODED_PARAMS`` bytes.
+    - R7: parameter names must not carry experiment, candidate, split or scenario
+      identity (they would reach driver outputs and uploads).
     """
     _params(params)
-    for key, value in params.items():
-        if isinstance(value, str) and not LOCAL_PARAM_STRING.fullmatch(value):
+    for key in params:
+        if set(key.split("_")) & R7_NAME_PARTS:
             raise ValueError(
-                f"params.{key} must be printable ASCII to reach a container on this robot."
+                f"params.{key}: names must not carry experiment, candidate, split or scenario"
+                " identity."
             )
+    size = len(encoded_params(params).encode())
+    if size > MAX_ENCODED_PARAMS:
+        raise ValueError(
+            f"params_too_large: encoded params are {size} bytes; at most {MAX_ENCODED_PARAMS}."
+        )
 
 
 def obligation_digest(body: dict) -> str:

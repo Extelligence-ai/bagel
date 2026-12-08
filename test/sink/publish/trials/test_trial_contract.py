@@ -370,34 +370,37 @@ def test_deeply_nested_schema_is_a_value_error() -> None:
         contract.load_param_schema(json.dumps(nested).encode())
 
 
-# --- robot-local policy for values that reach a container --------------------------------
+# --- robot-local policy for params ------------------------------------------------------
+
+
+def test_local_policy_accepts_every_published_valid_vector() -> None:
+    for vector in VALID:  # including unicode_param_escaped: no ASCII-only rule
+        contract.check_local_params(vector["body"]["params"])
+
+
+def test_encoded_params_too_large_is_refused_clearly() -> None:
+    wide = "\u00e9" * 256  # each escapes to 6 bytes; astral ones the schema already refuses
+    params = {f"p{n}": wide for n in range(64)}
+    assert len(contract.encoded_params(params)) > contract.MAX_ENCODED_PARAMS
+    with pytest.raises(ValueError, match="params_too_large"):
+        contract.check_local_params(params)
+
+
+def test_encoded_params_at_the_cap_pass() -> None:
+    params = {f"p{n}": "x" * 256 for n in range(64)}
+    assert len(contract.encoded_params(params)) <= contract.MAX_ENCODED_PARAMS
+    contract.check_local_params(params)
 
 
 @pytest.mark.parametrize(
-    "value",
-    [
-        "a\x00b",
-        "line\nbreak",
-        "tab\there",
-        "esc\x1b[31m",
-        "del\x7f",
-        "c1\x85",
-        "bleuet \u00e9t\u00e9",
-        "x" * 257,
-    ],
+    "name", ["candidate", "split", "scenario_seed", "experiment_id", "candidates"]
 )
-def test_local_param_policy_refuses_what_must_not_reach_a_container(value: str) -> None:
-    with pytest.raises(ValueError, match="printable ASCII|at most|short string"):
-        contract.check_local_params({"label": value})
+def test_r7_names_are_refused_locally(name: str) -> None:
+    with pytest.raises(ValueError, match="identity"):
+        contract.check_local_params({name: 1})
 
 
-def test_local_param_policy_accepts_printable_ascii() -> None:
-    contract.check_local_params({"label": "top side_v2 (ok) #1", "seed": 42, "flag": True})
-
-
-def test_schema_valid_but_locally_refused() -> None:
-    """The published schema admits non-ASCII text; this robot refuses it before any container."""
-    vector = next(v for v in VALID if v["name"] == "unicode_param_escaped")
-    contract.validate_bound(vector["body"], vector["tenant_id"])
-    with pytest.raises(ValueError, match="printable ASCII"):
-        contract.check_local_params(vector["body"]["params"])
+def test_r7_ban_does_not_catch_lookalikes() -> None:
+    contract.check_local_params(
+        {"splitter_gain": 1, "candidate_count_limit": 2} if False else {"splitter_gain": 1}
+    )

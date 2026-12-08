@@ -73,10 +73,14 @@ without an exponent, so every implementation produces the same bytes.
 
 ### Robot-local parameter policy
 
-Parameters reach a container (as environment). On top of the published schema, the
-robot refuses string values that are not printable ASCII of at most 256 characters:
-no NUL, no control characters, no non-ASCII. A robot refusing an obligation is safe;
-passing raw control characters into a sandbox is not (`check_local_params`).
+Parameters reach only the driver, as one ASCII-escaped JSON environment variable with
+no shell. NUL and control characters are already refused by the schema, and everything
+else arrives as `\uXXXX` escapes. On top of the schema, `check_local_params` refuses:
+
+- `params_too_large`: an encoded value over 64 KiB. Linux refuses a single environment
+  string over 128 KiB (E2BIG).
+- parameter names carrying experiment, candidate, split or scenario identity (R7, defence
+  in depth): such names would reach driver outputs and uploads.
 
 The validator is a schema mirror. Robot-side **policy** — sim only, local limit
 ceilings, approved registries, the isolation profile and capture exclusion — is
