@@ -83,6 +83,10 @@ Two paths. The data decides:
   registry keeps serving the old one. (This is exactly what nearly sank the
   arm64 rollout: 2.4.0 was already published amd64-only, so the multi-arch
   manifest would have been skipped until 2.4.1.)
+  Integration branches that publish no images (for example
+  feat/fleet-delivery-dec9; publish.yaml runs only on main) do not bump per
+  PR. The PR that merges the branch into main bumps once, above main's
+  current version, and syncs image tags and server.json.
 - `ros2-kilted` publishes as a multi-arch (amd64 + arm64) manifest via the
   dedicated `kilted-amd64` / `publish-arm64` / `merge-manifests` jobs; the
   other services are amd64-only from the `docker` matrix. Those three jobs are
