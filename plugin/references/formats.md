@@ -1,19 +1,14 @@
 # Format → how to run Bagel → arguments
 
-Two ways to run the server; the data decides.
+Two ways to run the server; the data decides. How to connect either one to a
+client is in the setup guide (https://github.com/Extelligence-ai/bagel#-agent-plugins-claude-code-codex-and-grok-build).
 
-**No Docker (`uvx`)** for every recorded format: the MCP client launches the
-server over stdio (`{"command": "uvx", "args": ["bagel-mcp", "--transport",
-"stdio"]}`; Claude Code: `claude mcp add bagel -- uvx bagel-mcp --transport
-stdio`; Codex: `codex mcp add bagel -- uvx bagel-mcp --transport stdio`). Add the
-format's extra with `uvx --from "bagel-mcp[<extra>]" bagel-mcp --transport
-stdio`; `ros` covers `.bag` and `.db3` bags in pure Python. Live rosbridge needs
-Docker; the server names the image if asked for one.
+**No Docker (pip or `uvx`)** for every recorded format, with the format's pip
+extra from the table; `ros` covers `.bag` and `.db3` bags in pure Python. Live
+rosbridge needs Docker; the server names the image if asked for one.
 
-**Docker** for everything: start the container matching the data format, then
-connect (default `http://localhost:8000/mcp`). Codex: `codex mcp add bagel --url
-http://localhost:8000/mcp` once. Claude Code: `claude mcp add --transport http bagel
-http://localhost:8000/mcp`. Cursor: add the same URL to `~/.cursor/mcp.json`.
+**Docker** for everything: the container matching the data format, served at
+`http://localhost:8000/mcp` by default.
 
 | Data | Typical files | pip extra (`uvx`) | Compose service (Docker) | Extra args needed |
 |---|---|---|---|---|
@@ -33,6 +28,6 @@ http://localhost:8000/mcp`. Cursor: add the same URL to `~/.cursor/mcp.json`.
 
 Symptoms of a wrong setup: connection refused → container not running or wrong
 port; "needs ROS bag support" → a `.db3`/`.bag` on a `uvx` install without the
-`ros` extra (`uvx --from "bagel-mcp[ros]" ...`); a typed error naming the format → wrong image or corrupt file;
+`ros` extra; a typed error naming the format → wrong image or corrupt file;
 "Missing required constructor arguments: dbc" → CAN without its DBC;
 "No module named 'asammdf'" or "'can'" → an image older than 2.4.2, so pull `:latest`.

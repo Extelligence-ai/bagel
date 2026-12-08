@@ -130,3 +130,26 @@ def test_all_manifests_share_one_version() -> None:
         )
     }
     assert len(versions) == 1
+
+
+def test_plugin_text_has_no_server_setup_steps() -> None:
+    # The Claude plugin directory refuses plugin text that tells Claude or the
+    # user to add an MCP server the plugin does not declare. Setup commands
+    # live in the repo docs outside plugin/; the skills link to them.
+    for path in pathlib.Path("plugin").rglob("*"):
+        if path.suffix not in {".md", ".json"}:
+            continue
+        text = path.read_text()
+        assert "mcp add" not in text, path
+        assert "--transport stdio" not in text, path
+
+
+def test_plugin_text_does_not_claim_data_never_leaves() -> None:
+    # Bagel has outbound features (bucket uploads, notifications, hosted
+    # decision backends), so the listing must not claim local-only.
+    for path in pathlib.Path("plugin").rglob("*"):
+        if path.suffix not in {".md", ".json"}:
+            continue
+        text = path.read_text().lower()
+        for claim in ("never leaves", "nothing leaves", "entirely local", "fully local"):
+            assert claim not in text, (path, claim)
