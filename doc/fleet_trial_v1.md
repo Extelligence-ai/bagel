@@ -1,9 +1,9 @@
 # Trial obligations (`fleet.obligation.trial.v1`): contract
 
-Status: **contract and validator only.** Nothing in Bagel executes a trial in this
-change. The tests pin the fleet service's published fixture vectors and JSON Schema as
-merged on its main branch (PR #750, commit `f3b9dcda`; files
-`fleet/tests/fixtures/obligation_trial_v1.json` and
+Status: **contract, validator and isolated executor.** No trial is admitted from the
+fleet service yet (the claim path is a separate change). The tests pin the fleet
+service's published fixture vectors and JSON Schema as merged on its main branch (PR
+#750, commit `f3b9dcda`; files `fleet/tests/fixtures/obligation_trial_v1.json` and
 `docs/fleet/obligation-trial-v1.schema.json`), copied byte for byte into
 `test/sink/publish/trials/` and pinned by sha256. Any difference is a contract change.
 
@@ -112,3 +112,106 @@ read with a hard cap of 64 KiB and accepted only as a closed JSON Schema subset:
 `load_param_schema`, `check_driver_schema`, `validate_params` and
 `effective_offline_grace`. It is pure validation, with no process, network, container
 or filesystem effects. A test enforces this through the module's imports.
+
+## Isolated execution (application worker, opt-in)
+
+The executor lives in the application worker and starts only when the worker's
+read-only configuration has `"trials": {"enabled": true, ...}`. Its profile is the
+operator's ceiling: approved driver and software registries, one pinned runtime per
+role, a scratch filesystem, the capture state directory and limit ceilings. No
+obligation can widen any of these. In this release the executor is driven by its
+caller. Admission through the fleet claim is a later change, and no cloud call is
+made here.
+
+Each attempt runs the software under test (SUT) and the driver as two containers on
+their own network. Trials run **detached**: each worker loop pass advances an attempt
+by one bounded step. Image pulls, container removal and output collection run in the
+background with deadlines.
+
+**Application delivery always wins.** Before an application install or rollback takes
+effect, the worker preempts any in-flight trial: its containers are force-removed at
+once and its outputs are still collected. Nothing about trials holds application jobs.
+A recovery problem, such as a container that cannot be removed, blocks only new
+trials.
+
+| Property | How it is enforced |
+|---|---|
+| Pinned runtime per role | `runtime_class: candidate` runs the SUT under gVisor `runsc`. `operator` runs it under `runc`, and only if the profile opts in (`runtimes.operator_sut`). The driver runs under the profile's pinned runtime. Each runtime must be installed in the engine, its configured path must name that binary, and runsc may carry only platform/debug arguments. There is no list and no fallback. |
+| Isolation profile digest | The robot digests its runtimes, their sized overheads and the fixed container and network profile. It must equal the obligation's `isolation_profile_digest`. |
+| Separate, non-root users | The driver and the SUT run as two different fixed uids, neither of them Bagel's or the worker's. `--read-only`, all capabilities dropped, SecurityOpt exactly `no-new-privileges`, masked and read-only system paths, private cgroup and IPC namespaces, no extra groups, the default cgroup parent. |
+| Bounded resources | Guest PIDs held by `RLIMIT_NPROC`, plus cgroup PID and memory limits that add the runtime's own overhead (below). CPU, a size-limited `/tmp`, a fixed `/dev/shm`. `--log-driver none`. |
+| No egress | A per-attempt `--internal` network with IPv6 off and `inhibit_ipv4`, so the host bridge has no gateway address. DNS points at an address nothing listens on. The driver reaches the SUT through a fixed `sut` hosts entry, on the port the driver schema declares. After start the network must hold exactly the attempt's running containers. |
+| Nothing from the worker | No identity, state, Docker socket, configuration or environment. The driver's only mount is its scratch directory at `/out`. The SUT has no host mounts. Images that declare `VOLUME` are refused. |
+| Scratch | A dedicated, loop-mounted, fixed-size ext4 image at `scratch_host_path`. A containerized worker proves this mapping by inspecting itself. Scratch must not share a filesystem with worker state or identity. |
+| Capture exclusion (fails closed) | A trial starts only if the capture supervisor's state directory (`capture_state_directory`, mounted read-only) is readable and shows no active capture. The check runs at admission and again just before start. It is skipped only when both the obligation and the local profile set `capture_compatible`. |
+
+Before every start, the worker checks the engine's own `inspect` output for both
+containers against this profile, field by field, together with the network's options
+and members. Any difference refuses the attempt. An engine older than Docker 27.1, one
+without seccomp, or one without the pinned runtime is refused outright.
+
+### PID and memory ceiling
+
+An obligation's `pids` and `memory_bytes` are the **guest** budget. The guest is held
+to `pids` by `RLIMIT_NPROC`, so a fork storm gets `EAGAIN` inside the sandbox. The
+container's cgroup limits add the runtime's own needs:
+
+| Runtime | PID overhead | Memory overhead | Why |
+|---|---|---|---|
+| `runsc` | 64 + 4 × engine CPUs (default) | 128 MiB | gVisor's sentry, gofer and systrap stubs run as host tasks charged to the container's cgroup. Without headroom, a guest storm starves the sentry and the whole sandbox exits with a bare exit code. |
+| `runc` | 0 | 0 | Guest processes are the only processes in the cgroup. |
+
+Operators may override the overhead (`runtime_pid_overhead`,
+`runtime_memory_overhead`). The overhead is part of the isolation profile digest. CI
+proves, under runsc on amd64 and arm64, that 32 concurrent processes fit a 64-process
+budget and that a 2000-process storm is refused inside the sandbox.
+
+### Exit classes
+
+The executor reads **both** containers and the cgroup `pids.events` and
+`memory.events` counters, which it watches while the containers run.
+
+| Class | Meaning |
+|---|---|
+| `ok` | The driver exited 0. |
+| `driver_error` | The driver exited non-zero. |
+| `sut_exited` | The software under test exited first. |
+| `pids_exceeded` | A container hit its PID limit (guest `EAGAIN` or cgroup `pids.events`). |
+| `oom` | A container was OOM-killed (cgroup `memory.events` or the engine's flag). |
+| `sandbox_failed` | The runtime reported an error for a container. |
+| `timeout` | The wall-clock limit was reached. |
+| `cancelled`, `preempted` | Stopped on request, or for an application install or rollback. |
+| `isolation_violation` | The network changed under the trial. |
+| `pids_unmonitored` | The container's cgroup could not be watched, so the trial was stopped. |
+
+Watching cgroups needs the host's cgroup tree readable at `host_cgroup_root`. A
+containerized worker mounts the host `/sys/fs/cgroup` read-only.
+
+### Collection and recovery
+
+Collection begins only after every container of the attempt has been removed. It
+opens files with `O_NOFOLLOW` relative to a directory descriptor, accepts only
+regular, single-link files with plain names, copies and hashes each one, and counts the
+bytes actually copied against the limits. It collects into a fresh directory that is
+renamed into place, so a retry or a restart never trips over a half-collected attempt.
+After three failed collections the attempt ends `interrupted` with its scratch
+retained. Only the copies are stamped, in `CAPTURE_OWNERSHIP_DIRECTORY` on the worker's
+state volume.
+
+On restart, recovery runs before any request. It removes every labelled trial container
+and network, collects partial output as evidence, and marks the attempt interrupted.
+
+## Hard gate: real robot compute before any hardware lane
+
+The CI evidence comes from GitHub's hosted `ubuntu-24.04` (amd64) and
+`ubuntu-24.04-arm` (arm64, no KVM) runners, with runsc on the systrap platform. That
+evidence covers the **simulator-only** slice and nothing more.
+
+**Before any hardware lane, and before any trial runs on a physical robot,** the same
+real-engine suite must pass on the actual robot compute, for example an arm64
+Jetson-class board. That suite is `test/sink/publish/trials/test_trial_isolation_engine.py`:
+the hostile SUT and driver, no-egress, `inhibit_ipv4`, and memory, tmpfs, scratch and
+PID limits. The record must include the board's kernel version, cgroup version,
+container engine version and runsc version. If runsc does not run there, trials stay
+refused on that hardware. Kata is not assumed, because it needs hardware virtualization
+that most robot SoCs lack.

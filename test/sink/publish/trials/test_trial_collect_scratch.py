@@ -1,0 +1,304 @@
+"""Owned-output collection, scratch verification and opt-in worker wiring."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from bagel_mcp.sink.publish.applications import main as worker
+from bagel_mcp.sink.publish.trials import scratch
+from bagel_mcp.sink.publish.trials.collect import collect
+from bagel_mcp.sink.publish.trials.isolation import IsolationError
+
+LIMITS = {"output_files": 10, "output_file_bytes": 1000, "output_total_bytes": 2500}
+
+
+def test_collect_copies_regular_files_and_hashes_copied_bytes(tmp_path: Path) -> None:
+    out, dest = tmp_path / "out", tmp_path / "dest"
+    (out / "sub").mkdir(parents=True)
+    (out / "a.txt").write_bytes(b"alpha")
+    (out / "sub" / "b.bin").write_bytes(b"\x00" * 10)
+    result = collect(out, dest, LIMITS)
+    assert sorted(f["path"] for f in result.files) == ["a.txt", "sub/b.bin"]
+    first = next(f for f in result.files if f["path"] == "a.txt")
+    assert first["sha256"] == hashlib.sha256(b"alpha").hexdigest()
+    assert result.copied_bytes == 15
+    assert stat.S_IMODE((dest / "a.txt").stat().st_mode) == 0o400
+    assert not result.truncated and result.rejected_entries == 0
+
+
+def test_collect_refuses_links_specials_and_bad_names(tmp_path: Path) -> None:
+    out, dest = tmp_path / "out", tmp_path / "dest"
+    out.mkdir()
+    secret = tmp_path / "robot.key"
+    secret.write_text("SECRET")
+    (out / "link").symlink_to(secret)
+    (out / "dirlink").symlink_to(tmp_path)
+    (out / "hard").write_text("x")
+    os.link(out / "hard", out / "hard2")  # both names now have st_nlink == 2
+    os.mkfifo(out / "fifo")
+    (out / "bad name").write_text("x")
+    result = collect(out, dest, LIMITS)
+    assert result.files == []
+    assert result.rejected_entries == 6
+    assert not any("SECRET" in p.read_text() for p in dest.rglob("*") if p.is_file())
+
+
+def test_collect_counts_bytes_actually_copied(tmp_path: Path) -> None:
+    out, dest = tmp_path / "out", tmp_path / "dest"
+    out.mkdir()
+    sparse = out / "sparse"
+    with sparse.open("wb") as handle:  # st_size says 1 MB; only bytes read count
+        handle.truncate(10**6)
+    (out / "ok").write_bytes(b"y" * 900)
+    result = collect(out, dest, LIMITS)
+    assert [f["path"] for f in result.files] == ["ok"]
+    assert result.truncated
+    assert not (dest / "sparse").exists()
+
+
+def test_collect_total_and_count_limits(tmp_path: Path) -> None:
+    out, dest = tmp_path / "out", tmp_path / "dest"
+    out.mkdir()
+    for n in range(4):
+        (out / f"f{n}").write_bytes(b"z" * 900)
+    result = collect(out, dest, LIMITS)
+    assert result.copied_bytes <= LIMITS["output_total_bytes"]
+    assert len(result.files) == 2 and result.truncated
+    many = tmp_path / "many"
+    many.mkdir()
+    for n in range(12):
+        (many / f"m{n}").write_bytes(b"1")
+    result = collect(many, tmp_path / "dest2", LIMITS)
+    assert len(result.files) == LIMITS["output_files"] and result.truncated
+
+
+def test_collect_depth_limit(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    deep = out / "a" / "b" / "c" / "d"
+    deep.mkdir(parents=True)
+    (deep / "x").write_text("x")
+    (out / "a" / "y").write_text("y")
+    result = collect(out, tmp_path / "dest", LIMITS)
+    assert [f["path"] for f in result.files] == ["a/y"]
+    assert result.rejected_entries == 1
+
+
+def test_collect_missing_or_symlinked_source(tmp_path: Path) -> None:
+    assert collect(tmp_path / "absent", tmp_path / "d1", LIMITS).files == []
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "f").write_text("f")
+    (tmp_path / "alias").symlink_to(tmp_path / "real")
+    assert collect(tmp_path / "alias", tmp_path / "d2", LIMITS).files == []
+
+
+# --- scratch verification ------------------------------------------------------------------
+
+LOOP = "36 25 7:3 / {mp} rw,relatime shared:1 - ext4 /dev/loop3 rw\n"
+DOCKER_RESOLV = (
+    "40 25 0:30 /var/lib/docker/containers/"
+    + "c" * 64
+    + "/resolv.conf /etc/resolv.conf rw - ext4 /dev/sda1 rw\n"
+)
+
+
+class SelfEngine:
+    def __init__(self, source: str) -> None:
+        self.source = source
+
+    def inspect(self, kind: str, name: str) -> dict:
+        assert (kind, name) == ("container", "c" * 64)
+        return {
+            "Mounts": [{"Type": "bind", "Source": self.source, "Destination": "/trial-scratch"}]
+        }
+
+
+@pytest.fixture
+def separate_devices(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    real_stat = os.stat
+
+    def fake_stat(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        if str(path) == "/trial-scratch":
+            return os.stat_result((stat.S_IFDIR | 0o755, 0, 999, 2, 0, 0, 0, 0, 0, 0))
+        return real_stat(path, *args, **kwargs)
+
+    class Vfs:
+        f_blocks, f_frsize = 1024, 4096
+
+    monkeypatch.setattr(scratch.os, "stat", fake_stat)
+    monkeypatch.setattr(scratch.os, "statvfs", lambda path: Vfs())
+    return tmp_path / "state"
+
+
+def test_scratch_self_inspect_passes(separate_devices: Path) -> None:
+    scratch.verify(
+        SelfEngine("/var/lib/bagel/trial-scratch"),
+        "/var/lib/bagel/trial-scratch",
+        "/trial-scratch",
+        2**30,
+        (separate_devices,),
+        "/var/lib/docker",
+        in_container=True,
+        mountinfo=DOCKER_RESOLV + LOOP.format(mp="/trial-scratch"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "mountinfo", "root", "maximum", "message"),
+    [
+        (
+            "/elsewhere",
+            DOCKER_RESOLV + LOOP.format(mp="/trial-scratch"),
+            "/var/lib/docker",
+            2**30,
+            "scratch_host_path",
+        ),
+        (
+            "/var/lib/bagel/trial-scratch",
+            LOOP.format(mp="/trial-scratch"),
+            "/var/lib/docker",
+            2**30,
+            "own container",
+        ),
+        ("/var/lib/bagel/trial-scratch", DOCKER_RESOLV, "/var/lib/docker", 2**30, "separate mount"),
+        (
+            "/var/lib/bagel/trial-scratch",
+            DOCKER_RESOLV + LOOP.format(mp="/trial-scratch").replace("ext4", "xfs"),
+            "/var/lib/docker",
+            2**30,
+            "loop-mounted ext4",
+        ),
+        (
+            "/var/lib/bagel/trial-scratch",
+            DOCKER_RESOLV + LOOP.format(mp="/trial-scratch").replace("/dev/loop3", "/dev/sda1"),
+            "/var/lib/docker",
+            2**30,
+            "loop-mounted ext4",
+        ),
+        (
+            "/var/lib/bagel/trial-scratch",
+            DOCKER_RESOLV + LOOP.format(mp="/trial-scratch"),
+            "/var/lib/docker",
+            2**20,
+            "larger",
+        ),
+        (
+            "/var/lib/bagel/trial-scratch",
+            DOCKER_RESOLV + LOOP.format(mp="/trial-scratch"),
+            "/var/lib/bagel",
+            2**30,
+            "engine data root",
+        ),
+        (
+            "/var/lib/docker/x",
+            DOCKER_RESOLV + LOOP.format(mp="/trial-scratch"),
+            "/var/lib/docker",
+            2**30,
+            "engine data root",
+        ),
+    ],
+)
+def test_scratch_refusals(  # noqa: PLR0913
+    separate_devices: Path, source: str, mountinfo: str, root: str, maximum: int, message: str
+) -> None:
+    host_path = source if "docker/x" in source else "/var/lib/bagel/trial-scratch"
+    with pytest.raises(IsolationError, match=message):
+        scratch.verify(
+            SelfEngine(source),
+            host_path,
+            "/trial-scratch",
+            maximum,
+            (separate_devices,),
+            root,
+            in_container=True,
+            mountinfo=mountinfo,
+        )
+
+
+def test_scratch_shared_with_state_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Vfs:
+        f_blocks, f_frsize = 1, 1
+
+    monkeypatch.setattr(scratch.os, "statvfs", lambda path: Vfs())
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "identity").mkdir()
+    with pytest.raises(IsolationError, match="share a filesystem"):
+        scratch.verify(
+            None,
+            str(tmp_path / "scratch"),
+            str(tmp_path / "scratch"),
+            2**30,
+            (tmp_path / "state", tmp_path / "identity"),
+            "/var/lib/docker",
+            in_container=False,
+            mountinfo=LOOP.format(mp=tmp_path / "scratch"),
+        )
+
+
+def test_scratch_host_mode_requires_identical_paths(tmp_path: Path) -> None:
+    with pytest.raises(IsolationError, match="must equal"):
+        scratch.verify(
+            None, "/a", "/b", 2**30, tmp_path, "/var/lib/docker", in_container=False, mountinfo=""
+        )
+
+
+def test_parse_mountinfo_unescapes() -> None:
+    entries = scratch.parse_mountinfo("1 2 3:4 / /with\\040space rw - ext4 /dev/loop0 rw\nbad\n")
+    assert entries[0].mount_point == "/with space"
+
+
+# --- worker wiring ----------------------------------------------------------------------------
+
+
+def test_worker_without_trials_constructs_nothing(tmp_path: Path) -> None:
+    assert worker.start_trials(tmp_path, None) is None
+
+
+def test_worker_recovers_trials_before_any_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = []
+
+    class Recording:
+        def __init__(self, root: Path, profile: object, protected: tuple = ()) -> None:
+            order.append("init")
+
+        def recover(self) -> None:
+            order.append("recover")
+
+    monkeypatch.setattr("bagel_mcp.sink.publish.trials.executor.Executor", Recording)
+    from bagel_mcp.settings import settings
+
+    monkeypatch.setattr(settings, "CAPTURE_OWNERSHIP_DIRECTORY", None)
+    worker.start_trials(tmp_path, object(), tmp_path / "identity" / "identity.yaml")
+    assert order == ["init", "recover"]
+    assert settings.CAPTURE_OWNERSHIP_DIRECTORY == str(tmp_path / "capture-ownership")
+
+
+def test_capture_ownership_directory_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish import capture_metadata
+
+    monkeypatch.setattr(settings, "CAPTURE_OWNERSHIP_DIRECTORY", str(tmp_path / "owners"))
+    assert capture_metadata.directory() == tmp_path / "owners"
+    monkeypatch.setattr(settings, "CAPTURE_OWNERSHIP_DIRECTORY", None)
+    assert capture_metadata.directory().name == "capture-ownership"
+
+
+def test_application_activation_preempts_the_trial_first(tmp_path: Path) -> None:
+    """An install or rollback never waits for a trial: the trial is stopped, then it proceeds."""
+    from test.sink.publish.applications.test_application_agent import provision
+
+    agent, channel, engine = provision(tmp_path)
+    agent.before_activation = lambda: engine.commands.append(["PREEMPT"])
+    agent.tick()
+    order = [c[0] for c in engine.commands]
+    assert "PREEMPT" in order
+    assert order.index("PREEMPT") < order.index("create")
+    assert [r["status"] for r in channel.reports][-1] == "healthy"

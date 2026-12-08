@@ -49,6 +49,23 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
                 "test_stream_e2e.py::test_stop_publishes_stopped_heartbeat_before_disconnect",
             )
         ),
+        # Need root, runsc, a loop-mounted scratch and a registry; the
+        # `trial-isolation` job in test.yaml runs these on amd64 and arm64.
+        *(
+            f"test/sink/publish/trials/test_trial_isolation_engine.py::{test}"
+            for test in (
+                "test_inhibit_ipv4_and_no_ipv6_on_the_host_bridge",
+                "test_hostile_driver_and_sut_cannot_escape",
+                "test_driver_memory_limit",
+                "test_driver_scratch_is_bounded",
+                "test_driver_tmpfs_is_bounded",
+                "test_driver_fork_storm",
+                "test_ordinary_workload_fits_the_pid_ceiling",
+                "test_hostile_sut_resource_limits[forks-pids_exceeded]",
+                "test_hostile_sut_resource_limits[oom-oom]",
+                "test_hostile_sut_resource_limits[tmpfs-ok]",
+            )
+        ),
     }
     unexpected = [
         report.nodeid

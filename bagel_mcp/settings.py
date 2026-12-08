@@ -108,6 +108,10 @@ class Settings(BaseSettings):
     FLEET_DELIVERY_SOURCES: str | None = None
     FLEET_DELIVERY_DIRECTORY: str = str(pathlib.Path.home() / ".bagel" / "delivery")
     FLEET_CONTROL_URL: str | None = None
+    # Where capture-ownership stamps live. Unset keeps the historical location
+    # beside FLEET_DELIVERY_DIRECTORY; a worker whose delivery directory is not a
+    # persistent volume (the application worker) must point this at its state volume.
+    CAPTURE_OWNERSHIP_DIRECTORY: str | None = None
 
     # Disk budget for the fleet spool's channels lane (store-and-forward
     # outbox under CACHE_DIRECTORY/publish/). Oldest segments are dropped
