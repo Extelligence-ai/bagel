@@ -370,6 +370,7 @@ def test_local_backend_runs_the_same_isolated_trial(images: dict, tmp_path: Path
 
     capture = tmp_path / "capture"
     capture.mkdir()
+    (capture / "journal.json").write_text('{"sequence": 0}')
     backend = LocalBackend(tmp_path / "local", profile(images, capture))
     params = {"mode": "probe", "host_targets": HOST_TARGETS, "host6_targets": HOST6_TARGETS}
     result = backend.run(

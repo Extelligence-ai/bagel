@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import io
 import logging
 import os
@@ -44,6 +45,9 @@ from bagel_mcp.sink.publish.trials.profile import TrialProfile
 log = logging.getLogger("fleet-trials")
 
 EXECUTION_ID = re.compile(r"exe_[0-9a-f]{32}")
+# The fixed approval_digest of developer-local obligations (LocalBackend): the sha256 of
+# "bagel-local-dev". A fleet executor refuses it; a local executor accepts only it.
+LOCAL_APPROVAL_SENTINEL = "sha256:" + hashlib.sha256(b"bagel-local-dev").hexdigest()
 TERMINAL = ("executed", "cancelled", "rejected", "interrupted")
 STARTED = ("running", "stopping", "removing", "stopped", "collecting")
 SCHEMA_PATH = "/bagel/trial-params.schema.json"
@@ -90,6 +94,7 @@ class Executor:
         verify_scratch: Callable[..., None] = scratch.verify,
         protected: tuple[Path, ...] = (),
         identity_directory: Path | None = None,
+        local_dev: bool = False,
     ) -> None:
         """Load the journal; call ``recover()`` before the first tick."""
         self.root = Path(root)
@@ -107,6 +112,7 @@ class Executor:
         self._clock = clock
         self._verify_scratch = verify_scratch
         self._protected = (self.root, *protected)
+        self._local_dev = local_dev
         self._pulls: dict[str, tuple[list, float]] = {}
         self._removals: dict[str, tuple[list, float]] = {}
         self._collections: dict[str, tuple[threading.Thread, dict, float]] = {}
@@ -189,10 +195,18 @@ class Executor:
             raise ValueError("Another trial is in flight or recovery is blocked.")
         if execution_id in self.state["attempts"]:
             raise ValueError("This execution was already accepted; a retry is a new execution.")
-        tenant = self._tenant()  # from this robot's enrolled identity, never the obligation
-        if not tenant:
-            raise ValueError("This robot has no enrolled tenant; trials need an identity.")
-        obligation = contract.validate_bound(obligation, tenant)
+        if self._local_dev:
+            # Developer-local runs carry the fixed sentinel instead of a fleet approval.
+            obligation = contract.validate_obligation(obligation)
+            if obligation["approval_digest"] != LOCAL_APPROVAL_SENTINEL:
+                raise ValueError("A local executor runs only local-dev obligations.")
+        else:
+            if obligation.get("approval_digest") == LOCAL_APPROVAL_SENTINEL:
+                raise ValueError("A local-dev obligation is never admitted from the fleet.")
+            tenant = self._tenant()  # from this robot's enrolled identity, never the obligation
+            if not tenant:
+                raise ValueError("This robot has no enrolled tenant; trials need an identity.")
+            obligation = contract.validate_bound(obligation, tenant)
         contract.check_local_params(obligation["params"])
         if obligation["cancel"]:
             raise ValueError("The obligation is cancelled.")

@@ -14,7 +14,13 @@ not by the absence of an enrollment file:
 - outputs are not ownership-stamped, so fleet upload quarantines them;
 - the synthetic obligation is ``origin: sim`` and marked local in its approval
   digest; provenance uses a ``local:`` run id and ``origin: local-dev``;
-- scores are produced only for the developer and are never a score of record.
+- scores are produced only for the developer and are never a score of record;
+- the synthetic obligation carries the fixed ``LOCAL_APPROVAL_SENTINEL`` approval
+  digest, which a fleet executor refuses outright.
+
+A ``Scorer`` runs in-process over outputs derived from the candidate (copies, mode
+0400, regular files only). It must treat them as **untrusted input**. It runs only on
+a clean run: executed, exit class ``ok``, images verified, nothing truncated.
 
 Trial, attempt and candidate ids live only in the typed
 ``bagel.trial.provenance.v1`` record, never in a free-form context object.
@@ -35,7 +41,7 @@ from typing import Protocol
 
 from bagel_mcp.sink.publish.trials import contract, isolation
 from bagel_mcp.sink.publish.trials.engine import Engine
-from bagel_mcp.sink.publish.trials.executor import TERMINAL, Executor
+from bagel_mcp.sink.publish.trials.executor import LOCAL_APPROVAL_SENTINEL, TERMINAL, Executor
 from bagel_mcp.sink.publish.trials.journal import atomic
 from bagel_mcp.sink.publish.trials.profile import TrialProfile
 
@@ -186,7 +192,9 @@ class LocalBackend:
             profile,
             self.engine,
             owner=lambda: None,  # no enrollment is consulted, and none is claimed
+            tenant=lambda: None,  # local-dev obligations are not tenant-bound
             stamp=lambda paths, owner: None,  # unstamped outputs can never be uploaded
+            local_dev=True,
             **executor_options,
         )
         self.executor.recover()
@@ -214,7 +222,7 @@ class LocalBackend:
             "limits": trial.limits,
             "offline_grace_seconds": trial.offline_grace_seconds,
             "expires_at": (now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S.000000+00:00"),
-            "approval_digest": "sha256:" + contract.digest({"local-dev": trial.trial_id}),
+            "approval_digest": LOCAL_APPROVAL_SENTINEL,
             "cancel": False,
         }
         return contract.validate_obligation(body)
@@ -242,7 +250,7 @@ class LocalBackend:
         artifacts = self.executor.root / "executions" / execution_id / "artifacts"
         provenance = provenance_record(trial, execution_id, attempt)
         scores = None
-        if self.scorer is not None and result.get("status") == "executed":
+        if self.scorer is not None and _clean(result):
             values = self.scorer.score(artifacts, result)
             for name, value in values.items():
                 if not SCORE_NAME.fullmatch(name) or not contract._number(value):
@@ -260,6 +268,17 @@ class LocalBackend:
             scores=scores,
             detail=str(result.get("detail") or ""),
         )
+
+
+def _clean(result: dict) -> bool:
+    """Score only a complete, verified, untruncated run that ended normally."""
+    return (
+        result.get("status") == "executed"
+        and result.get("exit_class") == "ok"
+        and result.get("image_verified") is True
+        and result.get("truncated") is False
+        and result.get("partial") is False
+    )
 
 
 def main() -> None:

@@ -59,6 +59,7 @@ def trial(**changes: object) -> LocalTrial:
 def backend(tmp_path: Path, engine: FakeEngine, **kwargs: object) -> LocalBackend:
     (tmp_path / "scratch").mkdir(exist_ok=True)
     (tmp_path / "capture").mkdir(exist_ok=True)
+    (tmp_path / "capture" / "journal.json").write_text('{"sequence": 0}')
     engine.cgroup_root = tmp_path / "cgroup"
     return LocalBackend(
         tmp_path / "local",
@@ -144,12 +145,37 @@ def test_refuses_without_inhibit_ipv4(tmp_path: Path, no_network: None) -> None:
     assert result.status == "rejected"
 
 
-def test_failed_trial_score_is_never_of_record(tmp_path: Path, no_network: None) -> None:
+def test_failed_trial_is_not_scored(tmp_path: Path, no_network: None) -> None:
     engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch", exit_code=3)
     result = backend(tmp_path, engine, scorer=SuccessScorer()).run(trial())
     assert result.exit_class == "driver_error"
-    assert result.scores is not None  # executed, scored for the developer, never of record
-    assert result.scores["score_of_record"] is False
+    assert result.scores is None
+
+
+def test_local_obligation_carries_the_sentinel_and_the_fleet_refuses_it(
+    tmp_path: Path, no_network: None
+) -> None:
+    import hashlib
+
+    from bagel_mcp.sink.publish.trials.executor import LOCAL_APPROVAL_SENTINEL, Executor
+
+    assert LOCAL_APPROVAL_SENTINEL == "sha256:" + hashlib.sha256(b"bagel-local-dev").hexdigest()
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    local_backend = backend(tmp_path, engine)
+    value = local_backend.obligation(trial())
+    assert value["approval_digest"] == LOCAL_APPROVAL_SENTINEL
+    fleet = Executor(
+        tmp_path / "fleet",
+        local_backend.executor.profile,
+        engine,
+        tenant=lambda: "tenant",
+        verify_scratch=lambda *a, **k: None,
+    )
+    with pytest.raises(ValueError, match="never admitted from the fleet"):
+        fleet.submit(value, "exe_" + "1" * 32)
+    other = {**value, "approval_digest": "sha256:" + "0" * 64}
+    with pytest.raises(ValueError, match="only local-dev"):
+        local_backend.executor.submit(other, "exe_" + "2" * 32)
 
 
 @pytest.mark.parametrize(
@@ -175,29 +201,61 @@ def test_provenance_is_closed(tmp_path: Path, no_network: None) -> None:
         validate_provenance({**record, "score_of_record": True})
 
 
-def test_trial_path_imports_no_fleet_transport_identity_or_upload_code() -> None:
-    forbidden = (
-        "httpx",
-        "bagel_mcp.sink.publish.delivery.main",
-        "bagel_mcp.sink.publish.uploads",
-        "bagel_mcp.sink.publish.identity",
-        "bagel_mcp.sink.publish.applications",
-        "bagel_mcp.sink.publish.pairing",
-        "bagel_mcp.sink.publish.mqtt",
+TRIAL_MODULES = sorted(p.name for p in PACKAGE.glob("*.py"))
+FORBIDDEN = (
+    "httpx",
+    "bagel_mcp.sink.publish.delivery.main",
+    "bagel_mcp.sink.publish.uploads",
+    "bagel_mcp.sink.publish.applications",
+    "bagel_mcp.sink.publish.pairing",
+    "bagel_mcp.sink.publish.pairing_ui",
+    "bagel_mcp.sink.publish.mqtt",
+    "bagel_mcp.sink.publish.control",
+    "bagel_mcp.sink.publish.service",
+    "bagel_mcp.sink.publish.connect",
+    "bagel_mcp.pipeline.tasks.upload",
+)
+IDENTITY = ("bagel_mcp.sink.publish.identity", "bagel_mcp.sink.publish.capture_metadata")
+# The fleet executor's default owner/tenant/stamp hooks read the enrolled identity
+# lazily; LocalBackend replaces all three. Nothing else may touch identity code.
+IDENTITY_HOOKS = {"_current_owner", "_enrolled_tenant", "_stamp_outputs"}
+
+
+def _imports(tree: ast.AST) -> list[tuple[str, str | None]]:
+    """Return (fully qualified import, enclosing function) for every import."""
+    found = []
+
+    def visit(node: ast.AST, function: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            scope = child.name if isinstance(child, ast.FunctionDef) else function
+            if isinstance(child, ast.Import):
+                found.extend((alias.name, scope) for alias in child.names)
+            elif isinstance(child, ast.ImportFrom) and child.module:
+                found.extend((f"{child.module}.{alias.name}", scope) for alias in child.names)
+            visit(child, scope)
+
+    visit(tree, None)
+    return found
+
+
+@pytest.mark.parametrize("name", TRIAL_MODULES)
+def test_trial_modules_import_no_fleet_transport_or_upload_code(name: str) -> None:
+    tree = ast.parse((PACKAGE / name).read_text())
+    for module, function in _imports(tree):
+        assert not module.startswith(FORBIDDEN), (name, module)
+        if module.startswith(IDENTITY):
+            assert name == "executor.py" and function in IDENTITY_HOOKS, (name, module, function)
+
+
+def test_every_trial_module_is_covered() -> None:
+    assert {"local.py", "executor.py", "contract.py", "pids.py", "profile.py", "scratch.py"} <= set(
+        TRIAL_MODULES
     )
-    for name in (
-        "local.py",
-        "executor.py",
-        "isolation.py",
-        "collect.py",
-        "engine.py",
-        "journal.py",
-    ):
-        tree = ast.parse((PACKAGE / name).read_text())
-        modules = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                modules.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                modules.add(node.module)
-        assert not [m for m in modules if m.startswith(forbidden)], (name, modules)
+
+
+def test_local_backend_replaces_every_identity_hook(tmp_path: Path) -> None:
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    executor = backend(tmp_path, engine).executor
+    assert executor._owner() is None
+    assert executor._tenant() is None
+    assert executor._stamp([], None) is None

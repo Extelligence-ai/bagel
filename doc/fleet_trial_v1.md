@@ -347,15 +347,20 @@ scratch, capture exclusion and owned-output collection. It refuses whenever isol
 cannot be verified.
 
 It has no fleet or hardware authority, by construction: it never claims, reports,
-uploads or contacts a service, and the trial modules import no fleet transport,
-identity or upload code (a test enforces this). Its outputs are not ownership-stamped,
+uploads or contacts a service. The trial modules import no fleet transport or upload
+code; identity code is reached only through the fleet executor's default owner, tenant
+and stamp hooks, all of which LocalBackend replaces (tests enforce both). Its
+obligations carry a fixed sentinel approval digest (the sha256 of `bagel-local-dev`),
+which a fleet executor refuses. Its outputs are not ownership-stamped,
 so fleet upload would quarantine them. The synthetic obligation is `origin: sim` with a
 local approval marker. Results carry a typed `bagel.trial.provenance.v1` record with a
 `local:` run id and `origin: local-dev`. Trial, attempt and candidate ids live only in
 that record's typed fields, never in a free-form context.
 
-An optional `Scorer` scores the collected outputs for the developer. Such a score is
-never a score of record.
+An optional `Scorer` scores the collected outputs for the developer, only for a clean
+run (executed, `ok`, images verified, nothing truncated). Such a score is never a score
+of record. The outputs are derived from candidate code: a `Scorer` runs in-process and
+must treat them as **untrusted input**.
 
 ```sh
 python -m bagel_mcp.sink.publish.trials.local --config trials.json --trial trial.json --state ./local-trials
