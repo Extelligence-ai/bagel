@@ -358,6 +358,7 @@ def write(  # noqa: PLR0913 -- one argument per record part
         if existing is not None:
             latest = select(existing, "latest")
             if latest.result_digest == digest_:
+                _ensure_manifest(directory, key, latest, path_base, outputs)
                 execution_ = {
                     **latest.execution,
                     "reproduced": latest.execution.get("reproduced", 0) + 1,
@@ -415,6 +416,31 @@ def write(  # noqa: PLR0913 -- one argument per record part
         tuple(dropped),
         tuple(orphaned),
     )
+
+
+def _ensure_manifest(
+    directory: Path,
+    key: keys.RunKey,
+    attempt: Attempt,
+    path_base: str,
+    outputs: list[manifest.Output],
+) -> None:
+    """Before counting a reproduction, make sure the attempt's manifest still verifies.
+
+    A missing or corrupted manifest is restored from the supplied outputs when the
+    rebuilt bytes match the pin exactly; otherwise the write is refused, never
+    reported as reproduced over an unreadable run.
+    """
+    pin = attempt.outputs.manifest.model_dump()
+    try:
+        manifest.read(directory, key, attempt.attempt, pin)
+    except manifest.ManifestInvalidError:
+        data = manifest.build(key, attempt.attempt, path_base, outputs)
+        if manifest.reference(key, attempt.attempt, data, len(outputs)) != pin:
+            raise RecordError(
+                "the pinned manifest is unreadable and cannot be restored byte-identically"
+            ) from None
+        _write_bytes(directory / keys.manifest_name(key, attempt.attempt), data)
 
 
 def _discard(

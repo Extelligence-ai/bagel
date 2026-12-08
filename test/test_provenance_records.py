@@ -310,3 +310,30 @@ def test_dropped_attempts_report_surviving_outputs_before_their_manifests_go(
     assert [a.attempt for a in result.dropped] == [1]
     assert sorted(o.path for o in result.orphaned) == sorted(o.path for o in first_rows)
     assert not (runs / result.dropped[0].outputs.manifest.file).exists()
+
+
+def test_a_reproduction_restores_a_missing_or_corrupt_manifest(tmp_path: Path) -> None:
+    rows = outputs(3)
+    first = record.write(tmp_path, identity(), rows, path_base="artifact_directory")
+    run = record.read(tmp_path, first.run_id)
+    path = tmp_path / keys.manifest_name(first.run_id, 1)
+    for damage in (lambda: path.unlink(), lambda: path.write_bytes(b"garbage")):
+        damage()
+        again = record.write(tmp_path, identity(), rows, path_base="artifact_directory")
+        assert again.status == "reproduced"
+        _, read_back = record.read_outputs(tmp_path, run, run.attempts[0])
+        assert len(read_back) == len(rows)
+
+
+def test_a_manifest_that_cannot_be_restored_refuses_the_reproduction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = outputs(3)
+    first = record.write(tmp_path, identity(), rows, path_base="artifact_directory")
+    (tmp_path / keys.manifest_name(first.run_id, 1)).unlink()
+    real_build = manifest.build
+    monkeypatch.setattr(manifest, "build", lambda *a: real_build(*a) + b"different writer bytes")
+    with pytest.raises(record.RecordError, match="restored"):
+        record.write(tmp_path, identity(), rows, path_base="artifact_directory")
+    run = record.read(tmp_path, first.run_id)
+    assert run.attempts[0].execution.get("reproduced", 0) == 0
