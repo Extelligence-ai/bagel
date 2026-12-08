@@ -77,8 +77,8 @@ def _labels(value: object) -> object:
     if (
         not isinstance(value, list)
         or len(value) > MAX_LABELS
-        or len(set(value)) != len(value)
         or not all(isinstance(item, str) and LABEL.fullmatch(item) for item in value)
+        or len(set(value)) != len(value)
     ):
         raise ValueError("labels must be up to 16 distinct lowercase identifiers")
     return value
@@ -130,8 +130,10 @@ class DesiredState:
         self.channel, self.local_identity = channel, local_identity
         self.appliers = APPLIERS if appliers is None else appliers
         self.clock = clock
-        self.backoff = 0.0
-        self.retry_at = 0.0
+        # Polling and reporting back off independently, so a successful poll
+        # never resets the wait of a report endpoint that keeps failing.
+        self.backoff = {"poll": 0.0, "report": 0.0}
+        self.retry_at = {"poll": 0.0, "report": 0.0}
         self.state = json.loads(self.path.read_text()) if self.path.exists() else self._empty()
 
     @staticmethod
@@ -168,7 +170,7 @@ class DesiredState:
 
     def tick(self) -> None:
         """One poll: fetch, apply a changed document, then send due reports."""
-        if self.clock() < self.retry_at:
+        if self.clock() < self.retry_at["poll"]:
             return
         try:
             response = self.channel.request("GET", "next", prefix="desired")
@@ -177,12 +179,13 @@ class DesiredState:
             return
         except httpx.RequestError as exc:
             log.warning("Desired state unavailable: %s", type(exc).__name__)
-            self._back_off()
+            self._back_off("poll")
             return
         if not self._accept(response):
             return
-        self._back_off(reset=True)
-        self.flush()
+        self._back_off("poll", reset=True)
+        if self.clock() >= self.retry_at["report"]:
+            self.flush()
 
     def _accept(self, response: object) -> bool:
         """Validate a response and apply its document if it changed."""
@@ -320,8 +323,9 @@ class DesiredState:
             return
         except httpx.RequestError as exc:
             log.warning("Desired report unavailable: %s", type(exc).__name__)
-            self._back_off()
+            self._back_off("report")
             return  # resent unchanged later; the cloud treats it as a duplicate
+        self._back_off("report", reset=True)
         self._sent()
 
     def _sent(self) -> None:
@@ -352,7 +356,6 @@ class DesiredState:
                 log.warning("Desired report conflict without last_accepted_sequence")
                 self.state["sequence"] += SEQUENCE_JUMP_AFTER_CONFLICT
             self._discard(report_due=True)
-            self.retry_at = 0.0
             return
         if code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE and not self.state.get("shortened"):
             log.warning("Desired report too large; rebuilt once with shorter details")
@@ -371,7 +374,7 @@ class DesiredState:
             # The rejected body's gaps go with it, so a bad gap cannot loop.
             self.state["gaps"] = self.state["gaps"][self.state.get("report_gaps", 0) :]
             self._discard(report_due=False)
-            self._back_off()
+            self._back_off("report")
             self.gap(None, "report_rejected", f"HTTP {code}; {dropped} reports dropped in total")
             return
         self._refused(code, "report")
@@ -389,11 +392,11 @@ class DesiredState:
         # response; certificates are reloaded on every request, so the next
         # attempt uses a renewed credential. 503 and anything else: back off.
         log.warning("Desired %s refused: HTTP %s", what, code)
-        self._back_off()
+        self._back_off(what)
 
-    def _back_off(self, reset: bool = False) -> None:
+    def _back_off(self, lane: str, reset: bool = False) -> None:
         if reset:
-            self.backoff, self.retry_at = 0.0, 0.0
+            self.backoff[lane], self.retry_at[lane] = 0.0, 0.0
             return
-        self.backoff = min(MAX_BACKOFF_SECONDS, max(MIN_BACKOFF_SECONDS, self.backoff * 2))
-        self.retry_at = self.clock() + self.backoff
+        wait = min(MAX_BACKOFF_SECONDS, max(MIN_BACKOFF_SECONDS, self.backoff[lane] * 2))
+        self.backoff[lane], self.retry_at[lane] = wait, self.clock() + wait

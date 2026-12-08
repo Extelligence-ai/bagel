@@ -180,6 +180,8 @@ def test_unknown_and_forbidden_keys_never_apply_and_are_reported(make: Make) -> 
         ("labels", ["../../etc"]),
         ("labels", ["/cmd_vel"]),
         ("labels", ["Site"]),
+        ("labels", [{}]),
+        ("labels", [["nested"]]),
         ("recorder.level", "/camera/image_raw"),
         ("recorder.max_bytes", (2 << 30) + 1),
         ("upload.threshold", 2),
@@ -377,3 +379,18 @@ def test_obligations_are_ignored_for_now(make: Make) -> None:
     channel = Channel(fetched({"labels": ["site-b"]}, obligations=[trial]))
     make(channel).tick()
     assert channel.reports[0]["keys"] == {"labels": {"status": "applied"}}
+
+
+def test_report_backoff_survives_successful_polls(make: Make) -> None:
+    channel = Channel()
+    channel.post_errors = [refused(503), refused(503), refused(503)]
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()  # poll ok, report 503: wait 10 s
+    clock.now += desired.MIN_BACKOFF_SECONDS
+    state.tick()  # poll ok, report 503 again: wait doubles to 20 s
+    assert len(channel.attempts) == 2
+    clock.now += desired.MIN_BACKOFF_SECONDS
+    state.tick()  # polls still succeed, but the report keeps waiting
+    assert len(channel.attempts) == 2
+    assert channel.polls == 3
