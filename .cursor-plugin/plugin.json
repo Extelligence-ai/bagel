@@ -1,7 +1,7 @@
 {
   "name": "bagel",
-  "description": "Skills for Bagel: query rosbags, MCAP, CAN, MDF4, PX4/ArduPilot/Betaflight logs and live robot data in plain language; author event-windowed data-reduction pipelines; export to Rerun, Lichtblick, PlotJuggler, and LeRobot. The Bagel server runs on your machine (`uvx bagel-mcp`, or Docker for live robots); setup: https://github.com/Extelligence-ai/bagel",
-  "version": "0.3.1",
+  "description": "Skills for Bagel: query rosbags, MCAP, CAN, MDF4, PX4/ArduPilot/Betaflight logs and live robot data in plain language; author event-windowed data-reduction pipelines; export to Rerun, Lichtblick, PlotJuggler, and LeRobot. The Bagel server runs on your machine and sends no telemetry. Data leaves it only through features you set up: pipeline uploads to your S3, GCS or Azure buckets, Slack and email notifications, connections to your robots, brokers and databases, and the beta decision backends, which send the question and state to TypeSafe's hosted Jev API or to an endpoint you name. Setup: https://github.com/Extelligence-ai/bagel",
+  "version": "0.3.2",
   "author": {
     "name": "Extelligence"
   },

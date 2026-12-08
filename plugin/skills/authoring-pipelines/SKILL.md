@@ -43,12 +43,7 @@ previewed.
    as YAML. Don't shell out to the host CLI (`bagel-run`); that is for users
    working in a terminal, not plugin sessions.
 
-If the bagel tools are missing, Bagel is not connected yet. The user either
-registers the pip server (`claude mcp add bagel -- uvx --from "bagel-mcp[ros]"
-bagel-mcp --transport stdio`; `codex mcp add bagel -- uvx --from
-"bagel-mcp[ros]" bagel-mcp --transport stdio`) for recorded data (bags with the
-`ros` extra, flight logs, MCAP, CAN/MDF, CSV), or starts the Docker container
-for their data format (live ROS robots, fleet/edge) and, in Codex, connects it
-once with `codex mcp add bagel --url http://localhost:8000/mcp`. See
-references/formats.md for the format → extra / image → extra-args table.
-Every plugin install carries the skills only; connect the server once as above.
+If the bagel tools are missing, Bagel is not connected in this client. Say so,
+and point the user to the setup guide (https://github.com/Extelligence-ai/bagel#-agent-plugins-claude-code-codex-and-grok-build)
+rather than installing or registering the server yourself. references/formats.md
+says which pip extra or Docker image fits their data.
