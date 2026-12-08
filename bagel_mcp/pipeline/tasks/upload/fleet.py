@@ -10,7 +10,7 @@ from bagel_mcp.di import module
 from bagel_mcp.pipeline.tasks.upload import base
 from bagel_mcp.settings import settings
 from bagel_mcp.sink.publish.delivery.main import atomic
-from bagel_mcp.sink.publish.uploads import UploadClient, manifest_for
+from bagel_mcp.sink.publish.uploads import RequestTooLargeError, UploadClient, manifest_for
 
 
 class UploadFilesToFleet(base.UploadFilesTask):
@@ -39,7 +39,7 @@ class UploadFilesToFleet(base.UploadFilesTask):
 
         require_fleet()
 
-        quarantined, uploaded = 0, 0
+        quarantined, uploaded, refused = 0, 0, 0
         current = capture_metadata.current_owner()
         for path, key in self._source_files():
             if any(
@@ -75,16 +75,24 @@ class UploadFilesToFleet(base.UploadFilesTask):
                             raise ValueError("Upload run receipt ownership mismatch.")
                     else:
                         atomic(receipt, expected)
-                UploadClient(self._identity_directory, owner).upload(
-                    path, manifest_for(path, key, self._provenance, source), source=source
-                )
+                try:
+                    UploadClient(self._identity_directory, owner).upload(
+                        path, manifest_for(path, key, self._provenance, source), source=source
+                    )
+                except RequestTooLargeError as error:
+                    # Refused locally before any network I/O; the file stays local.
+                    refused += 1
+                    logging.warning("Fleet upload refused (%s): %s", error.code, error)
+                    continue
             uploaded += 1
         self.quarantined = quarantined
+        self.refused = refused
         logging.info(
             "Fleet uploads: %d uploaded, %d quarantined locally "
-            "(unstamped or different installation)",
+            "(unstamped or different installation), %d refused as request_oversize",
             uploaded,
             quarantined,
+            refused,
         )
 
     def _destination(self) -> str:

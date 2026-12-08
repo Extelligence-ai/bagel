@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 from typing import BinaryIO
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit
 # The fleet upload v1 signed-proof and receipt encoding is the same canonical JSON,
 # re-exported as the same function object.
 from bagel_mcp.provenance.canonical import canonical
+from bagel_mcp.provenance.codes import REQUEST_OVERSIZE, ProvenanceError
 from bagel_mcp.sink.publish.identity import _atomic_write, load_identity
 
 log = logging.getLogger(__name__)
@@ -42,13 +44,63 @@ class _RedactStorageAuthorization(logging.Filter):
 _storage_log_filter = _RedactStorageAuthorization()
 
 
+# The whole request body to the fleet service (proof envelope + payload) must stay
+# under 8 KB: the gateway's WAF blocks larger bodies with an opaque 403. Refuse
+# locally, strictly under both 8,000 and 8,192 bytes, before any network I/O.
+MAX_REQUEST_BODY_BYTES = 8000
+
+
+class RequestTooLargeError(ProvenanceError):
+    """A fleet request body would reach the size limit; refused locally."""
+
+    code = REQUEST_OVERSIZE
+
+
+def request_body_bytes(url: str, body: dict) -> int:
+    """Return the exact body size httpx sends for ``json=body`` (its own encoder)."""
+    import httpx
+
+    return len(httpx.Request("POST", url, json=body).content)
+
+
+# An ECDSA P-256 DER signature is at most 72 bytes: 96 base64 characters.
+MAX_SIGNATURE_B64 = 96
+
+
+def measure_request(manifest: dict, certificate: str) -> dict:
+    """Return the worst-case presign body size and canonical manifest size, offline.
+
+    Used to measure real receipts without signing or sending anything: the
+    timestamp is 10 digits and the signature is padded to its maximum length.
+    """
+    body = {
+        "certificate": certificate,
+        "timestamp": 9_999_999_999,
+        "payload": manifest,
+        "signature": "A" * MAX_SIGNATURE_B64,
+    }
+    return {
+        "body_bytes": request_body_bytes("https://fleet.invalid/fleet/uploads/presigned", body),
+        "manifest_canonical_bytes": len(canonical(manifest).encode()),
+    }
+
+
 class UploadClient:
     """Sign narrowly scoped requests with the existing enrolled device key."""
 
-    def __init__(self, directory: Path, owner: dict | None = None) -> None:
-        """Use the current identity pointers, including renewed certificates."""
+    def __init__(
+        self,
+        directory: Path,
+        owner: dict | None = None,
+        observe: Callable[[int, bool], None] | None = None,
+    ) -> None:
+        """Use the current identity pointers, including renewed certificates.
+
+        ``observe(nbytes, refused)`` is told every request body size, for counters.
+        """
         self.directory = Path(directory)
         self.owner = owner
+        self.observe = observe
         # HTTPX logs full request URLs at INFO. The PUT query grants temporary
         # storage access and must never appear in ordinary robot logs.
         logging.getLogger("httpx").addFilter(_storage_log_filter)
@@ -101,8 +153,21 @@ class UploadClient:
             "payload": payload,
             "signature": base64.b64encode(key.sign(message, ec.ECDSA(hashes.SHA256()))).decode(),
         }
+        endpoint = "https://" + url.netloc + route
+        size = request_body_bytes(endpoint, body)
+        refused = size >= MAX_REQUEST_BODY_BYTES
+        if self.observe is not None:
+            try:
+                self.observe(size, refused)
+            except Exception:
+                log.warning("Fleet request size could not be counted.")
+        if refused:
+            raise RequestTooLargeError(
+                f"Fleet {operation} request body is {size} bytes; the limit is "
+                f"{MAX_REQUEST_BODY_BYTES}. Refused locally."
+            )
         with httpx.Client(trust_env=False, timeout=30) as client:
-            response = client.post("https://" + url.netloc + route, json=body)
+            response = client.post(endpoint, json=body)
             # Do not include signed URLs or request bodies in operator logs.
             if response.is_error:
                 raise RuntimeError(f"Fleet upload {operation} refused: HTTP {response.status_code}")
@@ -199,10 +264,10 @@ def _rotate_receipt(receipt: Path) -> None:
         pass
 
 
-def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
+def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:  # noqa: C901 -- one branch per receipt outcome
     """Retry durable capture receipts across worker stops and agent restarts."""
     identity = load_identity(directory)
-    uploaded, quarantined = 0, 0
+    uploaded, quarantined, refused = 0, 0, 0
     for receipt in _pending_receipts(root)[:limit]:
         try:
             record = json.loads(receipt.read_text())
@@ -215,6 +280,7 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
                 quarantined += 1
                 raise ValueError("Capture belongs to another enrollment; retained locally.")
             release = receipt.parent.parent.resolve()
+            observe = _request_observer(release)
             path = (release / record["path"]).resolve()
             if not path.is_relative_to(release):
                 raise ValueError("Upload artifact escaped its managed release.")
@@ -225,7 +291,7 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
             except FileNotFoundError:
                 # The immutable remote object may exist after a lost PUT/confirm
                 # response. Confirm verifies its checksum, size and ownership.
-                client = UploadClient(directory, record["owner"])
+                client = UploadClient(directory, record["owner"], observe)
                 grant = client.request("presigned", record["manifest"])
                 if grant.get("confirmed") is not True:
                     client.request("confirm", {"upload_id": grant["upload_id"]})
@@ -239,12 +305,19 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
                 if fingerprint(path, source) != record["manifest"]["sha256"]:
                     quarantined += 1
                     raise ValueError("Capture bytes changed; retained locally.")
-                UploadClient(directory, record["owner"]).upload(
+                UploadClient(directory, record["owner"], observe).upload(
                     path, record["manifest"], source=source
                 )
             # Retain the receipt for local audit, but never resend confirmed work.
             receipt.rename(receipt.with_suffix(".confirmed"))
             uploaded += 1
+        except RequestTooLargeError:
+            # Deterministic: the same receipt would be refused forever. Keep it for
+            # local audit as `.oversize`, never retry it, and count it (counters).
+            refused += 1
+            with contextlib.suppress(FileNotFoundError):
+                receipt.rename(receipt.with_suffix(".oversize"))
+            log.warning("Capture upload refused locally (%s); receipt retained", REQUEST_OVERSIZE)
         except Exception as exc:
             # Rotate failed receipts behind work not yet attempted. A poisoned
             # capture or a previous enrollment must not starve later files.
@@ -255,4 +328,12 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:
         log.warning(
             "Capture upload scan: %d quarantined locally; no ownership inferred", quarantined
         )
-    return {"uploaded": uploaded, "quarantined": quarantined}
+    return {"uploaded": uploaded, "quarantined": quarantined, "refused": refused}
+
+
+def _request_observer(release: Path) -> Callable[[int, bool], None]:
+    """Count request sizes and refusals in the release's provenance counters."""
+    from bagel_mcp.provenance.counters import Counters
+
+    counters = Counters(release)
+    return lambda nbytes, refused: counters.request(nbytes, refused=refused)

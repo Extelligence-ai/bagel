@@ -568,7 +568,11 @@ def test_receipt_disappearing_before_stat_is_skipped(
     receipt = tmp_path / "release" / "uploads" / "missing.json"
     monkeypatch.setattr(uploads, "load_identity", lambda _: SimpleNamespace(installation_id="i"))
     monkeypatch.setattr(Path, "glob", lambda *args: iter([receipt]))
-    assert uploads.flush_pending(tmp_path, tmp_path) == {"uploaded": 0, "quarantined": 0}
+    assert uploads.flush_pending(tmp_path, tmp_path) == {
+        "uploaded": 0,
+        "quarantined": 0,
+        "refused": 0,
+    }
 
 
 @pytest.mark.parametrize(
