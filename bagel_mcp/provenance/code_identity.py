@@ -1,0 +1,131 @@
+"""Code identity of a run: Bagel version, commit, dirty state and output-shaping libs.
+
+Git is read per run (a long-lived server's checkout can change), only when a
+``.git`` exists at the package source root, with a short timeout and
+``GIT_OPTIONAL_LOCKS=0`` so it never takes the index lock. A timeout, failure or
+missing ``git`` means *unknown*, never clean.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+from dataclasses import dataclass, field
+from importlib import metadata
+from pathlib import Path
+
+GIT_TIMEOUT_SECONDS = 2.0
+# Libraries whose versions shape output bytes; recorded in the identity when no
+# immutable build id pins them.
+OUTPUT_LIBS = ("duckdb", "pyarrow", "opencv-python-headless")
+
+
+@dataclass(frozen=True)
+class CodeIdentity:
+    """Identity-bearing code fields, plus detail kept outside the identity."""
+
+    identity: dict
+    detail: dict = field(default_factory=dict)
+
+    @property
+    def known_clean(self) -> bool:
+        """True only for a known commit with a clean tree (or an immutable build)."""
+        return bool(self.identity.get("vcs_ref")) and self.identity.get("dirty") is False
+
+
+def package_root() -> Path | None:
+    """Return the source checkout root when it is a git work tree, else None."""
+    import bagel_mcp
+
+    root = Path(bagel_mcp.__file__).resolve().parent.parent
+    return root if (root / ".git").exists() else None
+
+
+def bagel_version() -> str:
+    """Return the installed distribution version."""
+    try:
+        return metadata.version("bagel-mcp")
+    except metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def output_libs() -> dict[str, str]:
+    """Return installed versions of the output-shaping libraries."""
+    found = {}
+    for name in OUTPUT_LIBS:
+        try:
+            found[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            continue
+    return found
+
+
+def git(root: Path, *args: str) -> bytes | None:
+    """Run one read-only git command; None on any failure or timeout."""
+    try:
+        result = subprocess.run(  # noqa: S603 -- fixed executable, no shell, our arguments
+            ["git", "-C", str(root), *args],  # noqa: S607 -- git resolved from PATH by design
+            capture_output=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def dirty_state(root: Path) -> tuple[bool | None, str | None]:
+    """Return (dirty, dirty_digest) for a checkout; (None, None) when unknown.
+
+    The digest covers ``git diff HEAD --binary`` and every untracked, non-ignored
+    file (path and content), which ``git diff HEAD`` misses.
+    """
+    status = git(root, "status", "--porcelain", "--untracked-files=no")
+    untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    if status is None or untracked is None:
+        return None, None
+    paths = sorted(p for p in untracked.split(b"\0") if p)
+    if not status.strip() and not paths:
+        return False, None
+    diff = git(root, "diff", "HEAD", "--binary")
+    if diff is None:
+        return True, None
+    digest = hashlib.sha256(b"diff\0" + diff)
+    for relative in paths:
+        digest.update(b"untracked\0" + relative + b"\0")
+        try:
+            digest.update(hashlib.sha256((root / os.fsdecode(relative)).read_bytes()).digest())
+        except OSError:
+            digest.update(b"unreadable")
+    return True, digest.hexdigest()
+
+
+def current(build: dict | None = None, root: Path | None | bool = True) -> CodeIdentity:
+    """Return the code identity of this process.
+
+    ``build`` is ``build_provenance()`` (``{"build_id", "vcs_ref"?}`` or None).
+    ``root`` defaults to the package checkout (pass None for "no .git").
+    """
+    if root is True:
+        root = package_root()
+    build = build or {}
+    identity: dict = {"bagel_version": bagel_version(), "vcs_ref": build.get("vcs_ref")}
+    libs = output_libs()
+    if root is not None:
+        if identity["vcs_ref"] is None:
+            head = git(root, "rev-parse", "HEAD")
+            identity["vcs_ref"] = head.decode().strip() if head else None
+        dirty, dirty_digest = dirty_state(root)
+        identity["dirty"] = dirty
+        identity["dirty_digest"] = dirty_digest if dirty else None
+        if dirty and dirty_digest is None:
+            identity["dirty"] = None  # dirty but unhashable: unknown, never clean
+    else:
+        # No checkout: an image or wheel. An immutable build is clean by definition;
+        # anything else is unknown.
+        identity["dirty"] = False if build.get("build_id") else None
+        identity["dirty_digest"] = None
+    identity["libs"] = None if build.get("build_id") else libs
+    return CodeIdentity(identity=identity, detail={"libs": libs})

@@ -1,0 +1,92 @@
+"""Fingerprint cache and local record retention."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+import pytest
+
+from bagel_mcp.provenance import fingerprint, manifest, record, retention
+from test.test_provenance_records import identity, outputs
+
+
+def test_lookup_never_hashes_or_writes(tmp_path: Path) -> None:
+    source = tmp_path / "log.mcap"
+    source.write_bytes(b"x" * 10)
+    cache = fingerprint.FingerprintCache(tmp_path / "cache")
+    assert cache.lookup(source) is None
+    assert fingerprint.cached_source(str(source), cache) is None
+    assert not (tmp_path / "cache").exists()
+
+
+def test_a_cache_hit_skips_reading_and_a_change_rehashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "log.mcap"
+    source.write_bytes(b"x" * 10)
+    cache = fingerprint.FingerprintCache(tmp_path / "cache")
+    assert cache.fingerprint(source) == hashlib.sha256(b"x" * 10).hexdigest()
+    monkeypatch.setattr(fingerprint, "sha256_file", lambda *_: pytest.fail("rehashed"))
+    assert cache.lookup(source) == hashlib.sha256(b"x" * 10).hexdigest()
+    cache.fingerprint(source)
+    monkeypatch.undo()
+    source.write_bytes(b"y" * 10)
+    assert cache.lookup(source) is None
+    assert cache.fingerprint(source) == hashlib.sha256(b"y" * 10).hexdigest()
+
+
+def test_tree_and_unhashable_sources(tmp_path: Path) -> None:
+    bag = tmp_path / "bag"
+    (bag / "sub").mkdir(parents=True)
+    (bag / "a.mcap").write_bytes(b"a")
+    (bag / "sub" / "b.mcap").write_bytes(b"b")
+    cache = fingerprint.FingerprintCache(tmp_path / "cache")
+    tree = fingerprint.source(str(bag), cache)
+    assert tree["hash_kind"] == "tree" and tree["size_bytes"] == 2
+    assert fingerprint.cached_source(str(bag), cache) == tree
+    url = fingerprint.source("postgres://db.example.invalid/x", cache)
+    assert url == {"sha256": None, "hash_kind": "none", "size_bytes": None}
+
+
+def test_cache_is_bounded(tmp_path: Path) -> None:
+    cache = fingerprint.FingerprintCache(tmp_path / "cache", max_entries=3)
+    for n in range(6):
+        file = tmp_path / f"f{n}"
+        file.write_bytes(bytes([n]))
+        cache.fingerprint(file)
+    assert len(list((tmp_path / "cache").glob("*.json"))) == 3
+
+
+def _write_outputs(base: Path, rows: list[manifest.Output]) -> list[manifest.Output]:
+    """Create the output files and return rows with their real hashes."""
+    real = []
+    for row in rows:
+        path = base / row.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(row.path.encode())
+        sha = hashlib.sha256(row.path.encode()).hexdigest()
+        real.append(manifest.Output(row.path, row.task, row.asof, row.role, sha, 1))
+    return real
+
+
+def test_prune_keeps_limits_and_reports_orphaned_outputs(tmp_path: Path) -> None:
+    base, runs = tmp_path / "artifacts", tmp_path / "artifacts" / "_runs"
+    run_ids = []
+    for n in range(4):
+        rows = _write_outputs(base, outputs(1, salt=str(n)))
+        ident = identity(vcs_ref=str(n) * 40)
+        run_ids.append(record.write(runs, ident, rows, path_base="artifact_directory").run_id)
+    found = retention.prune(runs, base, fleet_directory=tmp_path / "delivery", max_records=2)
+    assert len(list(runs.glob("*.json"))) == 2
+    assert {o.run_id for o in found} == set(run_ids[:2])  # the two oldest
+    assert all(o.attempt == 1 for o in found) and len(found) == 2 * len(outputs(1))
+    assert all((base / o.path).is_file() for o in found)  # outputs are never deleted
+
+
+def test_prune_never_touches_a_managed_release(tmp_path: Path) -> None:
+    delivery = tmp_path / "delivery"
+    runs = delivery / "releases" / "r1" / "artifacts" / "_runs"
+    runs.mkdir(parents=True)
+    with pytest.raises(retention.ManagedRootError):
+        retention.prune(runs, runs.parent, fleet_directory=delivery, max_records=0)

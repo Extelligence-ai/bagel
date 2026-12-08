@@ -1,0 +1,277 @@
+"""Run records and output manifests: bounded, verified, idempotent writes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from bagel_mcp.provenance import keys, manifest, record
+
+HEX = "0123456789abcdef0123456789abcdef"
+ROLES = ("tactile_events", "tactile_frames", "tactile_calibration", "reduced", "reference")
+
+
+def identity(**code: object) -> record.Identity:
+    return record.Identity(
+        code=record.Code(
+            bagel_version="2.5.2",
+            vcs_ref=code.get("vcs_ref", "a" * 40),
+            dirty=code.get("dirty", False),
+        ),
+        source=record.Source(kind="mcap", sha256="b" * 64, hash_kind="full", size_bytes=10),
+        pipeline=record.PipelineIdentity(
+            name="tactile_reduce",
+            config_digest="c" * 64,
+            tasks=[record.Step(name="reduce", module="m", config_digest="d" * 64)],
+        ),
+    )
+
+
+def outputs(fires: int, salt: str = "") -> list[manifest.Output]:
+    rows = []
+    for i in range(fires):
+        asof = 1_700_000_000.0 + i * 0.05
+        for role in ROLES:
+            path = (
+                "pipeline=tactile_reduce/task=reduce/datestr=2026-12-08/site=lab/asset=gripper/"
+                f"log_id=3f9a2b1c-1234-5678-9abc-def012345678/{asof}.{role}.parquet"
+            )
+            sha = hashlib.sha256((path + salt).encode()).hexdigest()
+            rows.append(manifest.Output(path, "reduce", asof, role, sha, 1000 + i))
+    return rows
+
+
+# -- output manifests -----------------------------------------------------------------------
+
+
+def test_ten_thousand_fires_fit_the_manifest_cap_with_margin(tmp_path: Path) -> None:
+    rows = outputs(10_000)  # 50k output rows
+    result = record.write(tmp_path, identity(), rows, path_base="artifact_directory")
+    run = record.read(tmp_path, result.run_id)
+    pin = run.attempts[0].outputs.manifest
+    assert pin.rows == 50_000
+    assert pin.size_bytes * 3 <= manifest.MAX_BYTES  # at least 3x headroom
+    json_bytes = (tmp_path / keys.storage_name(result.run_id)).stat().st_size
+    assert json_bytes < 64 * 1024  # the JSON stays small no matter the fire count
+    base, read_back = record.read_outputs(tmp_path, run, run.attempts[0])
+    assert base == "artifact_directory" and len(read_back) == 50_000
+    assert sorted(read_back, key=lambda o: o.path) == sorted(rows, key=lambda o: o.path)
+
+
+def test_an_over_cap_manifest_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manifest, "MAX_BYTES", 4096)
+    with pytest.raises(manifest.ManifestTooLargeError) as error:
+        record.write(tmp_path, identity(), outputs(200), path_base="artifact_directory")
+    assert error.value.code == "manifest_oversize"
+    assert [p.name for p in tmp_path.iterdir() if not p.name.endswith(".lock")] == []
+
+
+@pytest.fixture
+def written(tmp_path: Path) -> tuple[Path, record.RunRecord]:
+    result = record.write(tmp_path, identity(), outputs(20), path_base="artifact_directory")
+    return tmp_path, record.read(tmp_path, result.run_id)
+
+
+def _manifest_path(directory: Path, run: record.RunRecord) -> Path:
+    return directory / run.attempts[0].outputs.manifest.file
+
+
+def test_tampered_manifest_bytes_are_rejected(written: tuple) -> None:
+    directory, run = written
+    path = _manifest_path(directory, run)
+    data = bytearray(path.read_bytes())
+    data[100] ^= 0xFF
+    path.write_bytes(bytes(data))
+    with pytest.raises(manifest.ManifestInvalidError):
+        record.read_outputs(directory, run, run.attempts[0])
+
+
+def test_a_renamed_manifest_is_rejected(written: tuple) -> None:
+    directory, run = written
+    _manifest_path(directory, run).rename(directory / ("0" * 64 + ".outputs.parquet"))
+    with pytest.raises(manifest.ManifestInvalidError):
+        record.read_outputs(directory, run, run.attempts[0])
+    pin = run.attempts[0].outputs.manifest.model_copy(
+        update={"file": "0" * 64 + ".outputs.parquet"}
+    )
+    with pytest.raises(manifest.ManifestInvalidError):
+        manifest.read(directory, keys.parse(run.run_id), 1, pin.model_dump())
+
+
+def test_row_count_and_size_mismatches_are_rejected(written: tuple) -> None:
+    directory, run = written
+    pin = run.attempts[0].outputs.manifest.model_dump()
+    key = keys.parse(run.run_id)
+    with pytest.raises(manifest.ManifestInvalidError):
+        manifest.read(directory, key, 1, {**pin, "rows": pin["rows"] + 1})
+    with pytest.raises(manifest.ManifestInvalidError):
+        manifest.read(directory, key, 1, {**pin, "size_bytes": pin["size_bytes"] + 1})
+
+
+def test_an_oversize_manifest_file_is_rejected_before_parsing(
+    written: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory, run = written
+    monkeypatch.setattr(manifest, "MAX_BYTES", 64)
+    with pytest.raises(manifest.ManifestInvalidError, match="cap"):
+        record.read_outputs(directory, run, run.attempts[0])
+
+
+def test_a_manifest_carrying_another_run_id_is_rejected(tmp_path: Path) -> None:
+    other = keys.parse("local:" + HEX)
+    data = manifest.build(other, 1, "artifact_directory", outputs(2))
+    victim = keys.parse("local:" + "f" * 32)
+    path = tmp_path / keys.manifest_name(victim, 1)
+    path.write_bytes(data)
+    pin = manifest.reference(victim, 1, data, 10)
+    with pytest.raises(manifest.ManifestInvalidError, match="metadata"):
+        manifest.read(tmp_path, victim, 1, pin)
+
+
+@pytest.mark.parametrize("bad", ["/etc/passwd", "../x.parquet", "a/../b", "a//b", "a\\b", ""])
+def test_manifest_paths_must_be_plain_relative_paths(bad: str) -> None:
+    rows = [manifest.Output(bad, "t", 0.0, "r", "0" * 64, 1)]
+    with pytest.raises(manifest.ManifestInvalidError):
+        manifest.build(keys.parse("local:" + HEX), 1, "artifact_directory", rows)
+
+
+def test_manifest_bytes_are_deterministic() -> None:
+    key = keys.parse("local:" + HEX)
+    rows = outputs(50)
+    assert manifest.build(key, 1, "release", rows) == manifest.build(key, 1, "release", rows[::-1])
+
+
+# -- records ---------------------------------------------------------------------------------
+
+
+def test_same_identity_and_result_is_idempotent(tmp_path: Path) -> None:
+    first = record.write(tmp_path, identity(), outputs(3), path_base="artifact_directory")
+    second = record.write(tmp_path, identity(), outputs(3), path_base="artifact_directory")
+    assert (first.status, second.status) == ("created", "reproduced")
+    assert first.run_id == second.run_id and second.attempt == 1
+    run = record.read(tmp_path, first.run_id)
+    assert len(run.attempts) == 1 and run.attempts[0].execution["reproduced"] == 1
+    assert run.reproducible
+
+
+def test_a_different_result_is_a_classified_attempt_and_reads_need_a_selection(
+    tmp_path: Path,
+) -> None:
+    ident = identity()
+    record.write(tmp_path, ident, outputs(3), path_base="artifact_directory")
+    result = record.write(tmp_path, ident, outputs(3, salt="x"), path_base="artifact_directory")
+    assert result.status == "new_attempt" and result.mismatch == "unexplained_same_code"
+    run = record.read(tmp_path, result.run_id)
+    with pytest.raises(record.AmbiguousAttemptError, match="2 attempts"):
+        record.select(run)
+    assert record.select(run, "latest").attempt == 2
+    assert record.select(run, 1).attempt == 1
+    with pytest.raises(record.RecordError):
+        record.select(run, 3)
+
+
+def test_mismatch_classes(tmp_path: Path) -> None:
+    dirty = identity(dirty=True)
+    record.write(tmp_path, dirty, outputs(2), path_base="artifact_directory")
+    unknown = record.write(tmp_path, dirty, outputs(2, salt="1"), path_base="artifact_directory")
+    assert unknown.mismatch == "unknown_code"
+    changed = record.write(
+        tmp_path,
+        dirty,
+        outputs(2, salt="2"),
+        path_base="artifact_directory",
+        code_detail={"libs": {"pyarrow": "99"}},
+    )
+    assert changed.mismatch == "code_changed"
+    assert not record.read(tmp_path, changed.run_id).reproducible
+
+
+def test_local_records_keep_the_latest_five_attempts(tmp_path: Path) -> None:
+    ident = identity()
+    dropped = []
+    for n in range(7):
+        result = record.write(
+            tmp_path, ident, outputs(1, salt=str(n)), path_base="artifact_directory"
+        )
+        dropped.extend(result.dropped)
+    run = record.read(tmp_path, result.run_id)
+    assert [a.attempt for a in run.attempts] == [3, 4, 5, 6, 7]
+    assert [a.attempt for a in dropped] == [1, 2]
+    manifests = {p.name for p in tmp_path.glob("*.outputs.parquet")}
+    assert manifests == {a.outputs.manifest.file for a in run.attempts}
+
+
+def test_managed_records_never_drop_attempts(tmp_path: Path) -> None:
+    ident = record.Identity(
+        code=record.Code(bagel_version="2.5.2", vcs_ref="a" * 40, dirty=False),
+        fleet=record.FleetLink(
+            target_id="tgt_" + HEX, bagel_event_id=HEX, pipeline_revision="e" * 64
+        ),
+    )
+    key = keys.fleet("tgt_" + HEX, HEX)
+    for n in range(7):
+        record.write(
+            tmp_path, ident, outputs(1, str(n)), path_base="release", key=key, keep_attempts=None
+        )
+    assert len(record.read(tmp_path, key).attempts) == 7
+
+
+def test_a_different_identity_under_the_same_file_fails_closed(tmp_path: Path) -> None:
+    result = record.write(tmp_path, identity(), outputs(1), path_base="artifact_directory")
+    path = tmp_path / keys.storage_name(result.run_id)
+    raw = json.loads(path.read_text())
+    raw["identity"]["code"]["bagel_version"] = "9.9.9"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(record.RecordConflictError):
+        record.write(tmp_path, identity(), outputs(1), path_base="artifact_directory")
+
+
+def test_a_record_stored_under_another_keys_file_is_rejected(tmp_path: Path) -> None:
+    result = record.write(tmp_path, identity(), outputs(1), path_base="artifact_directory")
+    other = keys.parse("local:" + HEX)
+    (tmp_path / keys.storage_name(result.run_id)).rename(tmp_path / keys.storage_name(other))
+    with pytest.raises(record.RecordConflictError):
+        record.read(tmp_path, other)
+
+
+def test_oversize_and_unknown_schema_records_are_rejected_before_use(tmp_path: Path) -> None:
+    key = keys.parse("local:" + HEX)
+    path = tmp_path / keys.storage_name(key)
+    path.write_bytes(b" " * (record.MAX_RECORD_BYTES + 1))
+    with pytest.raises(record.RecordError, match="cap"):
+        record.read(tmp_path, key)
+    path.write_text(json.dumps({"schema": "bagel.run.v2", "run_id": str(key)}))
+    with pytest.raises(record.RecordError, match="unknown schema"):
+        record.read(tmp_path, key)
+    path.write_text(json.dumps({"schema": "bagel.run.v1", "run_id": str(key), "extra": 1}))
+    with pytest.raises(record.RecordError, match="validation"):
+        record.read(tmp_path, key)
+
+
+def test_local_keys_are_the_digest_of_the_identity_only(tmp_path: Path) -> None:
+    a = record.write(
+        tmp_path,
+        identity(),
+        outputs(1),
+        path_base="artifact_directory",
+        context={"locator": "/data/one.mcap"},
+    )
+    b = record.write(
+        tmp_path / "other",
+        identity(),
+        outputs(1),
+        path_base="artifact_directory",
+        context={"locator": "/moved/one.mcap", "parents": [{"run_id": a.run_id}]},
+    )
+    assert a.run_id == b.run_id  # locator and parent edges are not identity
+    assert a.run_id != str(record.local_key(identity(vcs_ref="f" * 40)))
+
+
+def test_no_temporary_files_are_left_behind(tmp_path: Path) -> None:
+    record.write(tmp_path, identity(), outputs(5), path_base="artifact_directory")
+    assert not list(tmp_path.glob("*.tmp"))
