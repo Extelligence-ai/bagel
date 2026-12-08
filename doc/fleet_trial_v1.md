@@ -1,10 +1,11 @@
 # Trial obligations (`fleet.obligation.trial.v1`): contract
 
 Status: **contract and validator only.** Nothing in Bagel executes a trial in this
-change. The tests pin the fleet service's published fixture vectors and JSON Schema
-(fleet-service PR #750 at `7ceb3d62`), copied byte for byte into
-`test/sink/publish/trials/` and pinned by sha256. They are re-pinned against the
-merged files; any difference is a contract change.
+change. The tests pin the fleet service's published fixture vectors and JSON Schema as
+merged on its main branch (PR #750, commit `f3b9dcda`; files
+`fleet/tests/fixtures/obligation_trial_v1.json` and
+`docs/fleet/obligation-trial-v1.schema.json`), copied byte for byte into
+`test/sink/publish/trials/` and pinned by sha256. Any difference is a contract change.
 
 ## What an obligation is
 

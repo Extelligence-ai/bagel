@@ -1,9 +1,9 @@
 """Trial-obligation contract (`fleet.obligation.trial.v1`): the fleet service's published vectors.
 
 ``obligation_trial_v1.json`` and ``obligation-trial-v1.schema.json`` are byte-for-byte
-copies of the fleet service's published fixture and JSON Schema (fleet-service PR #750
-at 7ceb3d62dc6e479fd22649201e13ee0ddf9c65ac), pinned below by sha256. Re-pin them
-against the merged files; any difference is a contract change.
+copies of the fleet service's published fixture and JSON Schema, as merged on the fleet
+service's main branch (PR #750, squash commit f3b9dcda of reviewed head 7ceb3d62), pinned
+below by sha256. Any difference is a contract change.
 """
 
 import ast
@@ -21,8 +21,11 @@ HERE = Path(__file__).parent
 FIXTURE = HERE / "obligation_trial_v1.json"
 JSON_SCHEMA = HERE / "obligation-trial-v1.schema.json"
 SOURCE = {
-    "pull_request": "fleet-service #750",
-    "head": "7ceb3d62dc6e479fd22649201e13ee0ddf9c65ac",
+    "pull_request": "fleet-service #750 (merged)",
+    "commit": "f3b9dcda on the fleet service's main branch",
+    "reviewed_head": "7ceb3d62dc6e479fd22649201e13ee0ddf9c65ac",
+    "fixture_path": "fleet/tests/fixtures/obligation_trial_v1.json",
+    "schema_path": "docs/fleet/obligation-trial-v1.schema.json",
     "fixture_sha256": "8dcf98da8676c7b81c79b49f1198f6458f648f3eed914c2505ef1bc831b68492",
     "schema_sha256": "0f00e466a841c82b988b2a6c62542e0e6a068a700733db3f0b419edd8e7c04be",
 }
