@@ -338,6 +338,32 @@ obligation's `output_total_bytes`, the trial is refused before anything is pulle
 ending `rejected` with reason `scratch_full` and the retained list. The configured size
 stays a hard limit.
 
+## LocalBackend (developer simulator adapter)
+
+`bagel_mcp.sink.publish.trials.local.LocalBackend` runs one simulator trial on a
+developer's machine through **the same executor and isolation** as a robot: the
+candidate under runsc, the field-by-field inspect check, no egress, loop-mounted
+scratch, capture exclusion and owned-output collection. It refuses whenever isolation
+cannot be verified.
+
+It has no fleet or hardware authority, by construction: it never claims, reports,
+uploads or contacts a service, and the trial modules import no fleet transport,
+identity or upload code (a test enforces this). Its outputs are not ownership-stamped,
+so fleet upload would quarantine them. The synthetic obligation is `origin: sim` with a
+local approval marker. Results carry a typed `bagel.trial.provenance.v1` record with a
+`local:` run id and `origin: local-dev`. Trial, attempt and candidate ids live only in
+that record's typed fields, never in a free-form context.
+
+An optional `Scorer` scores the collected outputs for the developer. Such a score is
+never a score of record.
+
+```sh
+python -m bagel_mcp.sink.publish.trials.local --config trials.json --trial trial.json --state ./local-trials
+```
+
+The driver and software images must be pinned by digest in a registry the profile
+approves. A local `registry:2` is enough.
+
 ## Hard gate: real robot compute before any hardware lane
 
 The CI evidence comes from GitHub's hosted `ubuntu-24.04` (amd64) and

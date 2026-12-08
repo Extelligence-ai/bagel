@@ -461,19 +461,7 @@ class Executor:
             return
         self._check_capture(attempt)
         facts = isolation.preflight(self.engine)
-        sut_runtime = self.profile.sut_runtime_for(obligation["runtime_class"])
-        runtimes = {
-            "sut": isolation.verify_runtime(sut_runtime, facts, "SUT"),
-            "driver": isolation.verify_runtime(self.profile.driver_runtime, facts, "driver"),
-        }
-        for role in ("sut", "driver"):
-            pid, memory = isolation.overheads(
-                runtimes[role]["name"],
-                facts,
-                self.profile.pid_overhead,
-                self.profile.memory_overhead,
-            )
-            runtimes[role].update(pid_overhead=pid, memory_overhead=memory)
+        runtimes = self._runtimes(facts, obligation["runtime_class"])
         profile_digest = isolation.profile_digest(runtimes["sut"], runtimes["driver"])
         if profile_digest != obligation["isolation_profile_digest"]:
             raise IsolationError("The obligation names a different isolation profile.")
@@ -496,6 +484,27 @@ class Executor:
         self._pulls[execution_id] = (pulls, self._clock() + PULL_TIMEOUT_SECONDS)
         for key in ("driver_image", "software_image"):
             pulls.append(self.engine.pull(obligation[key], facts.platform))  # killed on failure
+
+    def _runtimes(self, facts: isolation.EngineFacts, runtime_class: str) -> dict:
+        sut_runtime = self.profile.sut_runtime_for(runtime_class)
+        runtimes = {
+            "sut": isolation.verify_runtime(sut_runtime, facts, "SUT"),
+            "driver": isolation.verify_runtime(self.profile.driver_runtime, facts, "driver"),
+        }
+        for role in ("sut", "driver"):
+            pid, memory = isolation.overheads(
+                runtimes[role]["name"],
+                facts,
+                self.profile.pid_overhead,
+                self.profile.memory_overhead,
+            )
+            runtimes[role].update(pid_overhead=pid, memory_overhead=memory)
+        return runtimes
+
+    def isolation_profile_digest(self, runtime_class: str) -> str:
+        """Return this robot's isolation profile digest for a runtime class (verified now)."""
+        runtimes = self._runtimes(isolation.preflight(self.engine), runtime_class)
+        return isolation.profile_digest(runtimes["sut"], runtimes["driver"])
 
     def _step_pulling(self, execution_id: str, attempt: dict) -> None:
         pulls, deadline = self._pulls.get(execution_id, ([], 0.0))

@@ -279,6 +279,9 @@ class FakeEngine:
                 "Labels": {label[0]: label[2]},
                 "Containers": {},
             }
+        elif args[0] == "pull":
+            if args[-1] not in self.images:
+                raise EngineError("Docker operation failed: pull")
         elif args[:2] == ["network", "rm"]:
             if not self.sticky:
                 self.networks.pop(args[2], None)
