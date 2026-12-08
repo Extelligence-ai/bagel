@@ -358,21 +358,15 @@ to drive the server (log triage, pipeline authoring, live sinks, visualization
 export). The same `plugin/` directory serves Claude Code, OpenAI Codex, Cursor
 and xAI Grok Build.
 
-Claude Code: install the plugin, then connect the server once. The plugin
-carries the skills only (the Claude plugin directory accepts servers that run
-on your machine only from Verified organizations).
+In Claude Code, install the four Bagel skills from the marketplace:
 
 ```
 /plugin marketplace add Extelligence-ai/bagel
 /plugin install bagel@bagel
-claude mcp add bagel -- uvx bagel-mcp --transport stdio
 ```
 
-`uvx` needs [uv](https://docs.astral.sh/uv/); the first start downloads Bagel
-(about 15 s). Add a format's extra with
-`uvx --from "bagel-mcp[ros,px4]" bagel-mcp --transport stdio`. For live robots,
-start the Docker container for your data format (see Quickstart) and connect it
-by URL instead: `claude mcp add --transport http bagel http://localhost:8000/mcp`.
+The skills use Bagel tools already available in the session. See the
+[plugin README](./plugin/README.md) for the tools each workflow uses.
 
 Codex and ChatGPT users: install bagel from the
 [OpenAI Plugins Directory](https://chatgpt.com/plugins/plugins_6a8623a0fe288191833ee0ca3fa883e7)
