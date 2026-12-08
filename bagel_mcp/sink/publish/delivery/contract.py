@@ -11,6 +11,9 @@ import json
 import math
 import re
 
+# Re-exported as the same function objects; the bytes are a fleet wire contract.
+from bagel_mcp.provenance.canonical import canonical, digest  # noqa: F401 -- re-export
+
 SCHEMA = "bagel.capture.v1"
 RUNTIME = "bagel-standing-v1"
 NAME = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*$")
@@ -19,18 +22,6 @@ MAX_TOPICS = 8
 MAX_FIELD_DEPTH = 8
 MAX_THRESHOLD = 1e308
 TOPIC = re.compile(r"^[A-Za-z0-9_/.:-]{1,200}$")
-
-
-def canonical(value: object) -> str:
-    """Serialize the finite JSON contract deterministically."""
-    return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    )
-
-
-def digest(value: object) -> str:
-    """Return the SHA-256 content identity of a JSON value."""
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
 def _keys(value: object, keys: tuple[str, ...]) -> None:
