@@ -112,10 +112,11 @@ def images(tmp_path_factory: pytest.TempPathFactory) -> dict:
     return built
 
 
-def profile(images: dict, capture: Path) -> TrialProfile:
+def profile(images: dict, capture: Path, **extra: object) -> TrialProfile:
     return TrialProfile.from_config(
         {
             "trials": {
+                **extra,
                 "enabled": True,
                 "driver_registry_prefixes": [images["prefix"] + "sim-drivers/"],
                 "software_registry_prefixes": [images["prefix"]],
@@ -135,7 +136,9 @@ def obligation(executor: Executor, images: dict, params: dict, sut_mode: str = "
     roles = {}
     for role in ("sut", "driver"):
         evidence = isolation.verify_runtime("runsc", facts, role)
-        pid, memory = isolation.overheads("runsc", facts, None, None)
+        pid, memory = isolation.overheads(
+            "runsc", facts, executor.profile.pid_overhead, executor.profile.memory_overhead
+        )
         roles[role] = {**evidence, "pid_overhead": pid, "memory_overhead": memory}
     schema = contract.load_param_schema(json.dumps(SCHEMA).encode())
     return {
@@ -198,14 +201,26 @@ def run(executor: Executor, value: dict, timeout: float = 420) -> dict:
     return {"id": execution_id, **attempt}
 
 
-@pytest.fixture
-def executor(images: dict, tmp_path: Path) -> Executor:
+def make(images: dict, tmp_path: Path, **extra: object) -> Executor:
     capture = tmp_path / "capture"
-    capture.mkdir()
-    value = Executor(tmp_path / "state", profile(images, capture), Engine(), owner=lambda: None)
+    capture.mkdir(exist_ok=True)
+    value = Executor(
+        tmp_path / "state", profile(images, capture, **extra), Engine(), owner=lambda: None
+    )
     value.recover()
     assert value.accepting()
     return value
+
+
+@pytest.fixture
+def executor(images: dict, tmp_path: Path) -> Executor:
+    return make(images, tmp_path)
+
+
+@pytest.fixture
+def starved(images: dict, tmp_path: Path) -> Executor:
+    """An operator override that leaves the runtime almost no PID headroom."""
+    return make(images, tmp_path, runtime_pid_overhead=24)
 
 
 def artifacts(executor: Executor, result: dict) -> Path:
@@ -287,13 +302,21 @@ def test_driver_tmpfs_is_bounded(executor: Executor, images: dict) -> None:
     assert tmpfs["written"] <= LIMITS["tmpfs_bytes"]
 
 
-def test_driver_fork_storm(executor: Executor, images: dict) -> None:
-    """The guest is held to its PID budget, and the outcome is reported as pids_exceeded."""
+def test_driver_fork_storm_is_refused_inside_the_sandbox(executor: Executor, images: dict) -> None:
+    """RLIMIT_NPROC holds the guest to its budget: fork gets EAGAIN and the sandbox survives."""
     result = run(executor, obligation(executor, images, {"mode": "forks"}))
     forks = artifacts(executor, result) / "forks.json"
     assert forks.exists(), "the sandbox died instead of refusing the fork"
     assert json.loads(forks.read_text())["forks"] < GUEST_PIDS
+    assert result["result"]["exit_class"] == "ok", result["result"]
+    assert result["result"]["pids_events"] is None  # the host ceiling was never reached
+
+
+def test_host_pid_ceiling_hit_is_pids_exceeded(starved: Executor, images: dict) -> None:
+    """When the host ceiling is reached, the outcome is pids_exceeded, never a bare exit."""
+    result = run(starved, obligation(starved, images, {"mode": "forks"}))
     assert result["result"]["exit_class"] == "pids_exceeded", result["result"]
+    assert result["result"]["pids_events"]["driver"] > 0
 
 
 def test_ordinary_workload_fits_the_pid_ceiling(executor: Executor, images: dict) -> None:
@@ -305,10 +328,7 @@ def test_ordinary_workload_fits_the_pid_ceiling(executor: Executor, images: dict
     assert workers == {"started": 32, "codes": [0] * 32}
 
 
-@pytest.mark.parametrize(
-    ("sut_mode", "exit_class"),
-    [("forks", "pids_exceeded"), ("oom", "oom"), ("tmpfs", "ok")],
-)
+@pytest.mark.parametrize(("sut_mode", "exit_class"), [("oom", "oom"), ("tmpfs", "ok")])
 def test_hostile_sut_resource_limits(
     executor: Executor, images: dict, sut_mode: str, exit_class: str
 ) -> None:
@@ -319,3 +339,18 @@ def test_hostile_sut_resource_limits(
         sut = json.loads((artifacts(executor, result) / "sut.json").read_text())
         assert sut["tmpfs"]["errno"] == 28
         assert sut["tmpfs"]["written"] <= LIMITS["tmpfs_bytes"]
+
+
+def test_hostile_sut_fork_storm_is_refused_inside_its_sandbox(
+    executor: Executor, images: dict
+) -> None:
+    result = run(executor, obligation(executor, images, {"mode": "relay"}, sut_mode="forks"))
+    sut = json.loads((artifacts(executor, result) / "sut.json").read_text())
+    assert sut["forks"] < GUEST_PIDS
+    assert result["result"]["exit_class"] == "ok", result["result"]
+
+
+def test_hostile_sut_at_the_host_ceiling_is_pids_exceeded(starved: Executor, images: dict) -> None:
+    result = run(starved, obligation(starved, images, {"mode": "relay"}, sut_mode="forks"))
+    assert result["result"]["exit_class"] == "pids_exceeded", result["result"]
+    assert result["result"]["pids_events"]["sut"] > 0

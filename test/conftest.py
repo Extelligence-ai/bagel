@@ -59,9 +59,11 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
                 "test_driver_memory_limit",
                 "test_driver_scratch_is_bounded",
                 "test_driver_tmpfs_is_bounded",
-                "test_driver_fork_storm",
+                "test_driver_fork_storm_is_refused_inside_the_sandbox",
+                "test_host_pid_ceiling_hit_is_pids_exceeded",
                 "test_ordinary_workload_fits_the_pid_ceiling",
-                "test_hostile_sut_resource_limits[forks-pids_exceeded]",
+                "test_hostile_sut_fork_storm_is_refused_inside_its_sandbox",
+                "test_hostile_sut_at_the_host_ceiling_is_pids_exceeded",
                 "test_hostile_sut_resource_limits[oom-oom]",
                 "test_hostile_sut_resource_limits[tmpfs-ok]",
             )

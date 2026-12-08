@@ -164,7 +164,9 @@ container's cgroup limits add the runtime's own needs:
 Operators may override the overhead (`runtime_pid_overhead`,
 `runtime_memory_overhead`). The overhead is part of the isolation profile digest. CI
 proves, under runsc on amd64 and arm64, that 32 concurrent processes fit a 64-process
-budget and that a 2000-process storm is refused inside the sandbox.
+budget, that a 2000-process storm in either container is refused inside its sandbox
+(gVisor enforces `RLIMIT_NPROC`; the guest gets `EAGAIN` and the sandbox survives), and
+that a container that does reach its host ceiling is reported as `pids_exceeded`.
 
 ### Exit classes
 
@@ -176,7 +178,7 @@ The executor reads **both** containers and the cgroup `pids.events` and
 | `ok` | The driver exited 0. |
 | `driver_error` | The driver exited non-zero. |
 | `sut_exited` | The software under test exited first. |
-| `pids_exceeded` | A container hit its PID limit (guest `EAGAIN` or cgroup `pids.events`). |
+| `pids_exceeded` | A container hit its host PID ceiling (cgroup `pids.events`). A fork refused inside the guest budget is the program's own business: it sees `EAGAIN` and carries on. |
 | `oom` | A container was OOM-killed (cgroup `memory.events` or the engine's flag). |
 | `sandbox_failed` | The runtime reported an error for a container. |
 | `timeout` | The wall-clock limit was reached. |
