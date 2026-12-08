@@ -152,6 +152,29 @@ def git_clone_directory() -> pathlib.Path:
 ######################
 
 
+RUN_RECORDS_DIRNAME = "_runs"
+
+
+def is_run_records_path(path: str | pathlib.Path, root: str | pathlib.Path) -> bool:
+    """Return True if `path` is a provenance run record, which scans and uploads skip.
+
+    Excluded when any component of ``realpath(path)`` relative to ``realpath(root)``
+    (the caller's scan or glob root) is ``_runs``, or when ``realpath(path)`` lies
+    under ``realpath(ARTIFACT_DIRECTORY)/_runs``. Resolving first catches broad
+    globs, symlinks and aliases; a file merely *named* like a record is not enough.
+    Storage accounting must not use this: run records still count against quotas.
+    """
+    resolved = pathlib.Path(path).resolve()
+    try:
+        relative = resolved.relative_to(pathlib.Path(root).resolve())
+    except ValueError:
+        relative = None
+    if relative is not None and RUN_RECORDS_DIRNAME in relative.parts[:-1]:
+        return True
+    records = pathlib.Path(settings.ARTIFACT_DIRECTORY).resolve() / RUN_RECORDS_DIRNAME
+    return resolved.is_relative_to(records)
+
+
 def generate_log_uuid(site: str, asset: str, path: str) -> str:
     """Return a UUID based on site, asset, and path."""
     seeds = [site, asset, path]

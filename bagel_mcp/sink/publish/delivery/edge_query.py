@@ -216,12 +216,18 @@ def evaluate(  # noqa: PLR0911, PLR0913 -- explicit pinned owner and honest answ
                 errors=["where must name its columns directly; COLUMNS() is not supported"],
             )
         since, until = _parse(window.get("since")), _parse(window.get("until"))
+        from bagel_mcp.artifacts import is_run_records_path
+
         root = Path(root).resolve()
         owned, unattributed = owned_by_current_enrolment(
             sorted(
                 p
                 for p in root.glob(entry["files"])
-                if p.is_file() and p.resolve().is_relative_to(root)
+                if p.is_file()
+                and p.resolve().is_relative_to(root)
+                # Run records are never recordings; skip them before the ownership
+                # check so unstamped records cannot mark answers incomplete.
+                and not is_run_records_path(p, root)
             ),
             cancel,
             identity,

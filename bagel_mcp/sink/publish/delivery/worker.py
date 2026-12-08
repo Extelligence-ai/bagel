@@ -78,6 +78,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
         raise ValueError("Artifact digest or runtime contract mismatch.")
     # Pin the runtime contract at installation time. An older Bagel image must
     # fail preparation rather than silently treat an unsupported task as active.
+    from bagel_mcp.artifacts import is_run_records_path
     from bagel_mcp.di import module
     from bagel_mcp.pipeline import capabilities
     from bagel_mcp.pipeline.base import Pipeline
@@ -145,6 +146,10 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                         path = Path(produced).resolve()
                         if not path.is_relative_to(directory):
                             raise RuntimeError("Runtime output escaped its managed directory.")
+                        if is_run_records_path(path, directory):
+                            # Defence in depth: run records are never capture artifacts.
+                            print("Skipping a provenance run record.", file=sys.stderr)  # noqa: T201
+                            continue
                         sha = hashlib.sha256()
                         with path.open("rb") as f:
                             for block in iter(lambda: f.read(1024 * 1024), b""):

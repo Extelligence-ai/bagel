@@ -11,6 +11,7 @@ import glob
 import logging
 import pathlib
 
+from bagel_mcp import artifacts
 from bagel_mcp.pipeline import base
 
 _GLOB_CHARS = "*?["
@@ -99,8 +100,10 @@ class UploadFilesTask(base.Task):
         source = pathlib.Path(self._source)
 
         if source.is_file():
+            root = source.parent
             pairs = [(source, source.name)]
         elif source.is_dir():
+            root = source
             pairs = [
                 (file, file.relative_to(source).as_posix())
                 for file in sorted(source.rglob("*"))
@@ -116,6 +119,10 @@ class UploadFilesTask(base.Task):
                 if match.is_file()
             ]
 
+        # Provenance run records are local audit data and are never uploaded.
+        pairs = [
+            (file, key) for file, key in pairs if not artifacts.is_run_records_path(file, root)
+        ]
         if self._prefix:
             pairs = [(file, f"{self._prefix}/{key}") for file, key in pairs]
         return pairs

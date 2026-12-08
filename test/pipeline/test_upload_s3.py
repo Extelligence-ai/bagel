@@ -151,3 +151,44 @@ def test_registry_discovers_upload_task() -> None:
     assert upload["kind"] == "task"
     param_names = {p["name"] for p in upload["parameters"]}
     assert {"bucket", "source", "prefix", "endpoint_url", "filter_modified_at"} <= param_names
+
+
+def test_run_records_are_never_uploaded(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Directory, broad-glob and symlinked sources all skip provenance `_runs` records."""
+    from bagel_mcp.settings import settings
+
+    artifacts = tmp_path / "artifacts"
+    monkeypatch.setattr(settings, "ARTIFACT_DIRECTORY", str(artifacts))
+    (artifacts / "_runs").mkdir(parents=True)
+    (artifacts / "_runs" / "abc.json").write_text("{}")
+    (artifacts / "pipeline=p").mkdir()
+    (artifacts / "pipeline=p" / "out.parquet").write_text("p")
+
+    client = _client()
+    _run(UploadFilesToS3(bucket="bkt", source=str(artifacts)), client)
+    assert _uploaded_keys(client) == ["pipeline=p/out.parquet"]
+
+    client = _client()
+    _run(UploadFilesToS3(bucket="bkt", source=f"{artifacts}/**/*"), client)
+    assert _uploaded_keys(client) == ["pipeline=p/out.parquet"]
+
+    # A source outside ARTIFACT_DIRECTORY that reaches the records through a symlink.
+    outside = tmp_path / "outbox"
+    outside.mkdir()
+    (outside / "keep.csv").write_text("k")
+    (outside / "alias.json").symlink_to(artifacts / "_runs" / "abc.json")
+    client = _client()
+    _run(UploadFilesToS3(bucket="bkt", source=str(outside)), client)
+    assert _uploaded_keys(client) == ["keep.csv"]
+
+
+def test_nested_run_records_under_any_source_root_are_skipped(tmp_path: pathlib.Path) -> None:
+    release = tmp_path / "releases" / "rev1" / "artifacts"
+    (release / "_runs").mkdir(parents=True)
+    (release / "_runs" / "r.outputs.parquet").write_text("m")
+    (release / "clip.mcap").write_text("c")
+    client = _client()
+    _run(UploadFilesToS3(bucket="bkt", source=str(tmp_path)), client)
+    assert _uploaded_keys(client) == ["releases/rev1/artifacts/clip.mcap"]
