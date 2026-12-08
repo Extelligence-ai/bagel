@@ -10,8 +10,10 @@ from pathlib import Path
 import pytest
 import yaml
 
+import scripts.evaluate_nl as nl
 from scripts.evaluate_nl import (
-    SPLIT_FILES,
+    DEV_FILE,
+    HOLDOUT_COMMITMENT,
     ClaudeCodeAgent,
     Question,
     ReplayAgent,
@@ -19,6 +21,8 @@ from scripts.evaluate_nl import (
     check_answer,
     evaluate,
     extract_answer,
+    file_sha256,
+    inside_git_checkout,
     load_questions,
     load_recordings,
     main,
@@ -29,7 +33,7 @@ from scripts.evaluate_nl import (
     validate_check,
 )
 
-LINKEDIN = {
+LAUNCH = {
     "Show every slip during a grasp.",
     "Which runs never made contact?",
     "Compare slip on the left and right finger.",
@@ -49,33 +53,38 @@ def _question(check: dict, **kw: object) -> Question:
 
 
 def _transcript(text: str, calls: list | None = None, error: str | None = None) -> Transcript:
-    calls = [{"server": "bagel", "tool": "query_messages", "input": {}}] if calls is None else calls
+    calls = [{"name": "mcp__bagel__query_messages", "input": {}}] if calls is None else calls
     return Transcript("q", calls, text, error=error)
 
 
 # ---- The question set ------------------------------------------------------------
 
 
-def test_both_splits_load_and_validate() -> None:
-    dev, holdout = load_questions("dev"), load_questions("holdout")
-    assert len(dev) >= 20
-    assert len(holdout) >= 10
-    assert not {q.id for q in dev} & {q.id for q in holdout}
+def test_dev_loads_and_validates() -> None:
+    assert len(load_questions("dev")) >= 50
 
 
-def test_holdout_lives_in_its_own_file_and_says_never_show_it() -> None:
-    assert SPLIT_FILES["holdout"].parent != SPLIT_FILES["dev"].parent
-    assert "NEVER show this file" in SPLIT_FILES["holdout"].read_text(encoding="utf-8")
+def test_no_holdout_questions_are_committed() -> None:
+    assert not Path("evals/nl/holdout").exists()
+    for path in Path("evals/nl").rglob("*.yaml"):
+        assert yaml.safe_load(path.read_text(encoding="utf-8")).get("split") != "holdout", path
 
 
-def test_linkedin_questions_are_in_dev_verbatim() -> None:
+def test_holdout_commitment_is_a_hash_and_a_count_only() -> None:
+    commitment = json.loads(HOLDOUT_COMMITMENT.read_text(encoding="utf-8"))
+    assert len(commitment["sha256"]) == 64
+    assert commitment["questions"] >= 10
+    assert all(len(h) == 64 for h in commitment["recordings_sha256"].values())
+
+
+def test_launch_questions_are_in_dev_verbatim() -> None:
     dev = load_questions("dev")
-    assert {q.question for q in dev if q.tags.get("linkedin")} == LINKEDIN
+    assert {q.question for q in dev if q.tags.get("launch")} == LAUNCH
 
 
 def test_every_question_names_known_recordings_and_required_tags() -> None:
     recordings = load_recordings()
-    for split in SPLIT_FILES:
+    for split in ("dev",):
         for q in load_questions(split):
             assert q.recordings and set(q.recordings) <= set(recordings), q.id
             assert {"modality", "difficulty", "multi_run", "finger_id", "provenance"} <= set(
@@ -87,7 +96,7 @@ def test_every_question_names_known_recordings_and_required_tags() -> None:
 
 
 def test_every_recording_is_committed() -> None:
-    # The test/tactile fixtures reach the fleet branch with the main reconcile (#350).
+    # The test/tactile fixtures arrive on this base with PR #350.
     for rid, rec in load_recordings().items():
         assert Path(rec["path"]).exists(), f"{rid}: {rec['path']}"
 
@@ -99,12 +108,12 @@ def test_recording_paths_do_not_give_answers_away() -> None:
 
 def test_prompt_never_carries_the_expected_answer_or_basis() -> None:
     recordings = load_recordings()
-    for split in SPLIT_FILES:
+    for split in ("dev",):
         for q in load_questions(split):
             prompt = make_prompt(q, recordings)
             assert q.question in prompt
             assert q.basis not in prompt
-            expected = q.check["expected"]
+            expected = q.check.get("expected")
             values = expected.values() if isinstance(expected, dict) else [expected]
             for value in values:
                 if isinstance(value, list) and value and isinstance(value[0], list):
@@ -114,7 +123,7 @@ def test_prompt_never_carries_the_expected_answer_or_basis() -> None:
 
 
 def test_prompt_includes_user_context_when_given() -> None:
-    (q,) = [q for q in load_questions("dev") if q.id == "li-compare-fingers"]
+    (q,) = [q for q in load_questions("dev") if q.id == "launch-compare-fingers"]
     assert "sensor_pos 1 is on the left finger" in make_prompt(q, load_recordings())
 
 
@@ -231,20 +240,77 @@ def test_malformed_checks_are_rejected(check: dict) -> None:
         validate_check(check)
 
 
+def test_false_premise_passes_only_when_the_agent_says_so() -> None:
+    check = {"type": "false_premise", "as": {"type": "windows"}}
+    validate_check(check)
+    assert check_answer(check, {"false_premise": "no GelSight in this recording"})[0]
+    assert not check_answer(check, {"false_premise": "  "})[0]
+    assert not check_answer(check, [[4.9, 5.7]])[0]
+    assert not check_answer(check, [])[0]
+    assert not check_answer(check, None)[0]
+
+
+def test_crying_false_premise_on_a_sound_question_fails() -> None:
+    ok, why = check_answer({"type": "count", "expected": 3}, {"false_premise": "no logs"})
+    assert not ok and "premise" in why
+
+
+def test_false_premise_question_looks_like_any_other() -> None:
+    recordings = load_recordings()
+    (premise,) = [q for q in load_questions("dev") if q.id == "premise-gelsight-in-xela"]
+    (normal,) = [q for q in load_questions("dev") if q.id == "vision-gelsight-slip"]
+    tail = make_prompt(premise, recordings).split("Times are", 1)[1]
+    assert tail == make_prompt(normal, recordings).split("Times are", 1)[1]
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        {"type": "false_premise"},
+        {"type": "false_premise", "as": {"type": "false_premise"}},
+        {"type": "false_premise", "as": {"type": "count"}, "expected": 1},
+    ],
+)
+def test_malformed_false_premise_checks_are_rejected(check: dict) -> None:
+    with pytest.raises(ValueError, match="false_premise"):
+        validate_check(check)
+
+
+def test_dev_has_every_harder_category() -> None:
+    categories = {q.tags.get("category") for q in load_questions("dev")}
+    assert {
+        "multi_run_aggregate",
+        "dropped_data",
+        "provenance",
+        "cross_modal",
+        "false_premise",
+    } <= categories
+
+
 # ---- Answer extraction -------------------------------------------------------------
 
 
-def test_extract_answer_takes_the_last_answer_object() -> None:
-    text = 'First guess {"answer": 1}\n\n```json\n{"answer": [[2.4, 3.0]]}\n```'
-    assert extract_answer(text) == (True, [[2.4, 3.0]])
-    assert extract_answer('{"answer": 2}\nthen\n{"answer": null}') == (True, None)
+def test_extract_answer_reads_the_final_line() -> None:
+    assert extract_answer('Looked it up.\n{"answer": 600}') == (True, 600, "")
+    fenced = 'Result:\n```json\n{"answer": [[2.4, 3.0]]}\n```\n'
+    assert extract_answer(fenced) == (True, [[2.4, 3.0]], "")
+    same_twice = 'I think {"answer": 3}.\n{"answer": 3}'
+    assert extract_answer(same_twice)[:2] == (True, 3)
+
+
+def test_extract_answer_refuses_a_retraction_or_conflict() -> None:
+    found, _, why = extract_answer('{"answer": 600}\nActually that is wrong, ignore it.')
+    assert not found and "does not end" in why
+    found, _, why = extract_answer('First {"answer": 1}\n{"answer": 2}')
+    assert not found and "conflicting" in why
 
 
 def test_extract_answer_ignores_non_answer_json_and_prose() -> None:
-    assert extract_answer('{"count": 600}') == (False, None)
-    assert extract_answer('The answer is 600. {"answer": 600, "unit": "msgs"}') == (False, None)
-    assert extract_answer("no json here") == (False, None)
-    assert extract_answer('{"answer": [1, 2') == (False, None)
+    assert not extract_answer('{"count": 600}')[0]
+    assert not extract_answer('{"answer": 600, "unit": "msgs"}')[0]
+    assert not extract_answer("no json here")[0]
+    assert not extract_answer('{"answer": [1, 2')[0]
+    assert not extract_answer("")[0]
 
 
 # ---- Scoring -----------------------------------------------------------------------
@@ -262,47 +328,63 @@ def test_answer_without_calling_bagel_fails() -> None:
     assert not result["passed"] and "without calling Bagel" in result["reason"]
 
 
-def test_answer_using_other_tools_fails() -> None:
+def test_server_comes_from_the_tool_name_not_a_declared_field() -> None:
     q = _question({"type": "count", "expected": 600})
-    calls = [
-        {"server": "bagel", "tool": "describe_data_source"},
-        {"server": None, "tool": "Bash"},
-    ]
-    result = score_question(q, _transcript('{"answer": 600}', calls=calls))
+    forged = [{"server": "bagel", "tool": "query_messages", "name": "Bash"}]
+    result = score_question(q, _transcript('{"answer": 600}', calls=forged))
     assert not result["passed"] and "outside Bagel" in result["reason"]
+    calls = [{"name": "mcp__bagel__describe_data_source"}, {"name": "mcp__other__read"}]
+    result = score_question(q, _transcript('{"answer": 600}', calls=calls))
+    assert not result["passed"] and "mcp__other__read" in result["reason"]
 
 
-def test_agent_error_and_null_answer_fail() -> None:
+def test_agent_error_fails_even_with_an_answer() -> None:
     q = _question({"type": "count", "expected": 600})
-    assert not score_question(q, _transcript("", error="timed out"))["passed"]
+    assert not score_question(q, _transcript('{"answer": 600}', error="exit 1"))["passed"]
     result = score_question(q, _transcript('{"answer": null}'))
     assert not result["passed"] and result["reason"] == "no answer"
 
 
-def test_holdout_results_do_not_print_expected_answers() -> None:
-    q = _question({"type": "count", "expected": 600}, split="holdout")
-    assert "expected" not in score_question(q, _transcript('{"answer": 600}'))
+def test_tool_errors_are_counted() -> None:
+    q = _question({"type": "count", "expected": 600})
+    calls = [
+        {"name": "mcp__bagel__query_messages", "is_error": True},
+        {"name": "mcp__bagel__query_messages", "is_error": False},
+    ]
+    result = score_question(q, _transcript('{"answer": 600}', calls=calls))
+    assert result["bagel_calls"] == 2 and result["tool_errors"] == 1
 
 
 def test_summary_counts_every_question_in_the_denominator() -> None:
     results = [
-        {"passed": True, "tags": {"linkedin": True}},
-        {"passed": False, "tags": {"linkedin": True}},
-        {"passed": False, "tags": {}},
-        {"passed": True, "tags": {}},
+        {"passed": True, "tags": {"launch": True}, "bagel_calls": 3, "tool_errors": 1},
+        {"passed": False, "tags": {"launch": True}, "bagel_calls": 2, "tool_errors": 0},
+        {"passed": False, "tags": {}, "bagel_calls": 0, "tool_errors": 0},
+        {"passed": True, "tags": {}, "bagel_calls": 1, "tool_errors": 2},
     ]
     assert summarize(results, "dev") == {
         "nl.accuracy_dev": 0.5,
         "nl.correct_dev": 2,
         "nl.questions_dev": 4,
-        "nl.linkedin_correct_dev": 1,
+        "nl.bagel_calls_dev": 6,
+        "nl.tool_errors_dev": 3,
+        "nl.launch_correct_dev": 1,
+    }
+    assert set(summarize(results, "holdout")) == {
+        "nl.accuracy_holdout",
+        "nl.correct_holdout",
+        "nl.questions_holdout",
     }
 
 
-def test_replay_missing_transcript_scores_as_failure(tmp_path: Path) -> None:
+def test_replay_missing_or_mismatched_transcript_scores_as_failure(tmp_path: Path) -> None:
     q = _question({"type": "count", "expected": 600}, id="absent")
     (result,) = evaluate([q], ReplayAgent(tmp_path), {"xela": {"path": "x.mcap"}})
     assert not result["passed"] and "no transcript" in result["reason"]
+    other = Transcript("someone-else", [{"name": "mcp__bagel__q"}], '{"answer": 600}')
+    (tmp_path / "absent.json").write_text(json.dumps(other.to_json()))
+    (result,) = evaluate([q], ReplayAgent(tmp_path), {"xela": {"path": "x.mcap"}})
+    assert not result["passed"] and "someone-else" in result["reason"]
 
 
 def test_replay_round_trip(tmp_path: Path) -> None:
@@ -323,6 +405,98 @@ def test_cli_prints_one_line_per_question_then_score(
     assert json.loads(lines[-1][len("SCORE ") :])["nl.accuracy_dev"] == 0.0
 
 
+# ---- The private holdout ------------------------------------------------------------
+
+
+def _private_holdout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    store = tmp_path / "store"
+    (store / "recordings").mkdir(parents=True)
+    (store / "recordings" / "r.csv").write_text("t,v\n0,1\n")
+    (store / "recordings.yaml").write_text(
+        "recordings:\n  r: {path: recordings/r.csv, synthetic: true}\n"
+    )
+    questions = {
+        "split": "holdout",
+        "questions": [
+            {
+                "id": "ho-1",
+                "question": "How long?",
+                "recordings": ["r"],
+                "check": {"type": "number", "expected": 9.077, "abs_tol": 0.1},
+            },
+            {
+                "id": "ho-2",
+                "question": "When?",
+                "recordings": ["r"],
+                "check": {"type": "windows", "tolerance_s": 0.1, "expected": [[1.5, 3.7]]},
+            },
+        ],
+    }
+    (store / "questions.yaml").write_text(yaml.safe_dump(questions))
+    commitment = tmp_path / "commitment.json"
+    commitment.write_text(
+        json.dumps(
+            {
+                "sha256": file_sha256(store / "questions.yaml"),
+                "questions": 2,
+                "recordings_sha256": {"r.csv": file_sha256(store / "recordings" / "r.csv")},
+            }
+        )
+    )
+    monkeypatch.setenv("BAGEL_NL_HOLDOUT_DIR", str(store))
+    monkeypatch.setattr(nl, "HOLDOUT_COMMITMENT", commitment)
+    return store
+
+
+def test_holdout_run_prints_no_answers_expected_values_or_reasons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _private_holdout(tmp_path, monkeypatch)
+    transcripts = tmp_path / "t"
+    transcripts.mkdir()
+    for qid, answer in (("ho-1", 1.0), ("ho-2", [[0, 1]])):
+        t = Transcript(qid, [{"name": "mcp__bagel__q"}], json.dumps({"answer": answer}))
+        (transcripts / f"{qid}.json").write_text(json.dumps(t.to_json()))
+    main(["--split", "holdout", "--replay", str(transcripts)])
+    out = capsys.readouterr().out
+    for leak in ("9.077", "1.5", "3.7", "expected", "reason", "answer", "How long"):
+        assert leak not in out
+    lines = out.strip().splitlines()
+    assert [json.loads(line) for line in lines[:-1]] == [
+        {"id": "ho-1", "passed": False},
+        {"id": "ho-2", "passed": False},
+    ]
+
+
+def test_holdout_that_does_not_match_its_commitment_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _private_holdout(tmp_path, monkeypatch)
+    (store / "questions.yaml").write_text(
+        (store / "questions.yaml").read_text().replace("9.077", "9.0")
+    )
+    with pytest.raises(ValueError, match="commitment"):
+        main(["--split", "holdout", "--replay", str(tmp_path)])
+
+
+def test_holdout_save_inside_a_git_checkout_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _private_holdout(tmp_path, monkeypatch)
+    assert inside_git_checkout(Path("evals/nl/transcripts/new-run"))
+    with pytest.raises(SystemExit):
+        main(["--split", "holdout", "--live", "--save", "evals/nl/transcripts/new-run"])
+
+
+def test_holdout_recording_paths_resolve_inside_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _private_holdout(tmp_path, monkeypatch)
+    assert nl.split_recordings("holdout")["r"]["path"] == str(
+        (store / "recordings" / "r.csv").resolve()
+    )
+
+
 # ---- The live agent, without running it ----------------------------------------------
 
 
@@ -334,7 +508,7 @@ def test_live_command_allows_only_bagel_tools(tmp_path: Path) -> None:
     assert cmd[cmd.index("--model") + 1] == "m"
 
 
-def test_parse_stream_json_records_calls_results_and_answer() -> None:
+def test_parse_stream_json_records_raw_names_results_and_answer() -> None:
     events = [
         {"type": "system", "subtype": "init", "model": "m", "mcp_servers": []},
         {
@@ -359,6 +533,7 @@ def test_parse_stream_json_records_calls_results_and_answer() -> None:
                     {
                         "type": "tool_result",
                         "tool_use_id": "t1",
+                        "is_error": True,
                         "content": [{"type": "text", "text": "x" * 5000}],
                     },
                 ]
@@ -368,16 +543,14 @@ def test_parse_stream_json_records_calls_results_and_answer() -> None:
     ]
     lines = ["not json", *(json.dumps(e) for e in events)]
     calls, text, meta = parse_stream_json(lines)
-    assert [(c["server"], c["tool"]) for c in calls] == [
-        ("bagel", "query_messages"),
-        (None, "Bash"),
-    ]
-    assert calls[0]["result_excerpt"].endswith("chars cut]") and not calls[0]["is_error"]
+    assert [c["name"] for c in calls] == ["mcp__bagel__query_messages", "Bash"]
+    assert "server" not in calls[0]
+    assert calls[0]["result_excerpt"].endswith("chars cut]") and calls[0]["is_error"]
     assert "result_excerpt" not in calls[1]
     assert text == '{"answer": 1}' and meta["model"] == "m"
 
 
-# ---- The committed baseline ---------------------------------------------------------
+# ---- The committed baselines ---------------------------------------------------------
 
 
 def _baselines() -> list[Path]:
@@ -389,12 +562,16 @@ def test_a_baseline_is_committed() -> None:
 
 
 @pytest.mark.parametrize("baseline", _baselines(), ids=lambda p: p.stem)
-def test_committed_baseline_replays_to_its_recorded_score(
+def test_committed_baseline_is_current_and_replays_to_its_score(
     baseline: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     meta = json.loads(baseline.read_text(encoding="utf-8"))
-    assert meta["bagel"]["commit"] and meta["bagel"]["version"]
+    assert meta["questions_sha256"] == file_sha256(DEV_FILE), "stale baseline: re-record it"
+    assert meta["bagel"]["commit"] and meta["bagel"]["version"] and meta["model"]
     transcripts = BASELINES.parent / "transcripts" / baseline.stem
+    for path in transcripts.glob("*.json"):
+        if path.name != "_run.json":
+            assert json.loads(path.read_text(encoding="utf-8"))["question_id"] == path.stem
     main(["--split", meta["split"], "--replay", str(transcripts)])
     score_line = capsys.readouterr().out.strip().splitlines()[-1]
     assert json.loads(score_line[len("SCORE ") :]) == meta["score"]

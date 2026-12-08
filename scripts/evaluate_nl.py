@@ -16,7 +16,14 @@ that a tuning loop can optimise. Agents sit behind the ``Agent`` interface:
 
 An answer counts only if the transcript shows the agent reached it through Bagel:
 every tool call must be a Bagel MCP tool, and there must be at least one. Expected
-answers never enter the prompt. See evals/nl/README.md.
+answers never enter the prompt.
+
+The holdout split is not in this repository. It lives in the evaluator's private
+store (``$BAGEL_NL_HOLDOUT_DIR``, default ``~/.bagel-eval/holdout``); the repo holds
+only its sha256 and question count (``evals/nl/holdout.commitment.json``). Holdout
+runs print pass or fail per question and the aggregate, never answers, expected
+values or reasons, and refuse to save transcripts inside a git checkout. See
+evals/nl/README.md.
 """
 
 from __future__ import annotations
@@ -25,6 +32,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -39,18 +47,85 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 EVAL_DIR = ROOT / "evals" / "nl"
-SPLIT_FILES = {
-    "dev": EVAL_DIR / "questions.dev.yaml",
-    "holdout": EVAL_DIR / "holdout" / "questions.yaml",
-}
+SPLITS = ("dev", "holdout")
+DEV_FILE = EVAL_DIR / "questions.dev.yaml"
 RECORDINGS_FILE = EVAL_DIR / "recordings.yaml"
-CHECK_TYPES = {"count", "number", "set", "windows", "boolean", "keyed"}
+HOLDOUT_COMMITMENT = EVAL_DIR / "holdout.commitment.json"
+HOLDOUT_ENV = "BAGEL_NL_HOLDOUT_DIR"
+CHECK_TYPES = {"count", "number", "set", "windows", "boolean", "keyed", "false_premise"}
+FALSE_PREMISE = "false_premise"
 MATCHES = {"exact", "lower", "stem"}
 BAGEL_SERVER = "bagel"
 TIME_REFERENCE = "seconds from the first message in the recording"
 
 
 # ---- Question set --------------------------------------------------------------
+
+
+def holdout_dir() -> Path:
+    """Return the evaluator's private holdout store (never inside this repository)."""
+    return Path(os.environ.get(HOLDOUT_ENV) or Path.home() / ".bagel-eval" / "holdout")
+
+
+def split_file(split: str) -> Path:
+    """Return the question file of ``split``."""
+    if split == "dev":
+        return DEV_FILE
+    if split == "holdout":
+        return holdout_dir() / "questions.yaml"
+    raise ValueError(f"unknown split {split!r}")
+
+
+def split_recordings(split: str) -> dict[str, dict]:
+    """Return the recordings a split runs over; the holdout's sit beside its questions."""
+    if split != "holdout":
+        return load_recordings()
+    store = holdout_dir()
+    recordings = load_recordings(store / "recordings.yaml")
+    for rec in recordings.values():
+        path = Path(rec["path"]).expanduser()
+        rec["path"] = str(path if path.is_absolute() else (store / path).resolve())
+    return recordings
+
+
+def file_sha256(path: Path) -> str:
+    """Hash a question file, for baselines and the holdout commitment."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_holdout_commitment(path: Path) -> None:
+    """Refuse a holdout whose file does not match the committed sha256 and count."""
+    commitment = json.loads(HOLDOUT_COMMITMENT.read_text(encoding="utf-8"))
+    count = len(yaml.safe_load(path.read_text(encoding="utf-8"))["questions"])
+    recordings = path.parent / "recordings"
+    hashes = (
+        {f.name: file_sha256(f) for f in sorted(recordings.iterdir()) if f.is_file()}
+        if recordings.is_dir()
+        else {}
+    )
+    if (
+        file_sha256(path) != commitment["sha256"]
+        or count != commitment["questions"]
+        or hashes != commitment.get("recordings_sha256", {})
+    ):
+        raise ValueError(
+            f"{path} does not match {HOLDOUT_COMMITMENT.name}; a changed holdout needs a "
+            "new commitment, committed before it is scored"
+        )
+
+
+def inside_git_checkout(path: Path) -> bool:
+    """Tell whether ``path`` (or its nearest existing parent) is in a git work tree."""
+    probe = path.resolve()
+    while not probe.exists():
+        probe = probe.parent
+    proc = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        ["git", "-C", str(probe), "rev-parse", "--is-inside-work-tree"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() == "true"
 
 
 @dataclass(frozen=True)
@@ -74,7 +149,7 @@ def load_recordings(path: Path = RECORDINGS_FILE) -> dict[str, dict]:
 
 def load_questions(split: str, path: Path | None = None) -> list[Question]:
     """Load and validate one split."""
-    path = path or SPLIT_FILES[split]
+    path = path or split_file(split)
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     if data.get("split") != split:
         raise ValueError(f"{path} declares split {data.get('split')!r}, expected {split!r}")
@@ -104,6 +179,13 @@ def validate_check(check: dict, where: str = "check") -> None:
     kind = check.get("type")
     if kind not in CHECK_TYPES:
         raise ValueError(f"{where}: unknown check type {kind!r}")
+    if kind == FALSE_PREMISE:
+        shape = check.get("as")
+        if not isinstance(shape, dict) or shape.get("type") not in CHECK_TYPES - {FALSE_PREMISE}:
+            raise ValueError(f"{where}: a false_premise check needs `as`, the answer shape shown")
+        if "expected" in check:
+            raise ValueError(f"{where}: a false_premise check has no expected answer")
+        return
     if kind != "keyed" and "expected" not in check:
         raise ValueError(f"{where}: check has no expected answer")
     if kind == "set" and check.get("match", "exact") not in MATCHES:
@@ -236,6 +318,21 @@ def _check_keyed(check: dict, answer: object) -> tuple[bool, str]:
     return True, ""
 
 
+def _is_false_premise(answer: object) -> bool:
+    return (
+        isinstance(answer, dict)
+        and set(answer) == {FALSE_PREMISE}
+        and isinstance(answer[FALSE_PREMISE], str)
+        and bool(answer[FALSE_PREMISE].strip())
+    )
+
+
+def _check_false_premise(check: dict, answer: object) -> tuple[bool, str]:
+    if _is_false_premise(answer):
+        return True, ""
+    return False, f"the question's premise is false; got {answer!r}"
+
+
 _CHECKERS = {
     "count": _check_count,
     "number": _check_number,
@@ -243,6 +340,7 @@ _CHECKERS = {
     "windows": _check_windows,
     "boolean": _check_boolean,
     "keyed": _check_keyed,
+    FALSE_PREMISE: _check_false_premise,
 }
 
 
@@ -250,6 +348,8 @@ def check_answer(check: dict, answer: object) -> tuple[bool, str]:
     """Compare one parsed answer with a check; returns (passed, reason if not)."""
     if answer is None:
         return False, "no answer"
+    if check["type"] != FALSE_PREMISE and _is_false_premise(answer):
+        return False, "called the premise false, but it holds"
     return _CHECKERS[check["type"]](check, answer)
 
 
@@ -259,20 +359,20 @@ def check_answer(check: dict, answer: object) -> tuple[bool, str]:
 def answer_format(check: dict) -> str:
     """Describe the answer's shape, never its value."""
     kind = check["type"]
-    if kind == "count":
-        return "an integer"
-    if kind == "number":
-        return f"a number, in {check.get('unit', 'the recorded unit')}"
-    if kind == "set":
-        return f"a JSON list of {check.get('items', 'strings')}"
-    if kind == "windows":
-        return f"a JSON list of [start, end] pairs, in {TIME_REFERENCE}; [] if there are none"
-    if kind == "boolean":
-        return "true or false"
-    return (
-        f"a JSON object whose keys are {check.get('keys', 'names')} and whose values "
-        f"are each {answer_format(check['of'])}"
-    )
+    if kind == FALSE_PREMISE:
+        return answer_format(check["as"])  # looks exactly like a normal question
+    if kind == "keyed":
+        return (
+            f"a JSON object whose keys are {check.get('keys', 'names')} and whose values "
+            f"are each {answer_format(check['of'])}"
+        )
+    return {
+        "count": "an integer",
+        "number": f"a number, in {check.get('unit', 'the recorded unit')}",
+        "set": f"a JSON list of {check.get('items', 'strings')}",
+        "windows": f"a JSON list of [start, end] pairs, in {TIME_REFERENCE}; [] if there are none",
+        "boolean": "true or false",
+    }[kind]
 
 
 def make_prompt(question: Question, recordings: dict[str, dict]) -> str:
@@ -283,30 +383,56 @@ def make_prompt(question: Question, recordings: dict[str, dict]) -> str:
         "Answer this question about robot recordings. Use the Bagel tools to read the "
         "data; do not guess.\n\n"
         f"Question: {question.question}\n\n"
-        "Recordings (paths relative to the Bagel server's working directory):\n"
+        "Recordings (relative paths are relative to the Bagel server's working directory):\n"
         f"{paths}\n{context}\n"
         f"Times are {TIME_REFERENCE}.\n"
         "End your reply with one line holding only a JSON object "
         f'{{"answer": ...}}, where the answer is {answer_format(question.check)}. '
+        "If the question assumes something the recordings contradict, end with "
+        '{"answer": {"false_premise": "<what is wrong>"}} instead. '
         'If you cannot answer, end with {"answer": null}.'
     )
 
 
 _ANSWER_START = re.compile(r'\{\s*"answer"\s*:')
+_FENCE_LINE = re.compile(r"^`{3,}\w*$")
 
 
-def extract_answer(text: str) -> tuple[bool, object]:
-    """Find the last ``{"answer": ...}`` object in the reply, fenced or bare."""
+def _answer_objects(text: str) -> list[object]:
     decoder = json.JSONDecoder()
-    found: tuple[bool, object] = (False, None)
+    values = []
     for match in _ANSWER_START.finditer(text):
         try:
             obj, _ = decoder.raw_decode(text, match.start())
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict) and set(obj) == {"answer"}:
-            found = (True, obj["answer"])
-    return found
+            values.append(obj["answer"])
+    return values
+
+
+def extract_answer(text: str) -> tuple[bool, object, str]:
+    """Read the answer from the final reply: (found, value, problem).
+
+    The reply's last non-empty line (a closing code fence aside) must be exactly one
+    ``{"answer": ...}`` object, as the prompt asks. Any other answer object earlier
+    in the reply must agree with it; conflicting answers score as no answer.
+    """
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    while lines and _FENCE_LINE.match(lines[-1]):
+        lines.pop()
+    if not lines:
+        return False, None, 'no {"answer": ...} line at the end of the reply'
+    try:
+        last = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        last = None
+    if not isinstance(last, dict) or set(last) != {"answer"}:
+        return False, None, 'the reply does not end with a {"answer": ...} line'
+    value = last["answer"]
+    if any(other != value for other in _answer_objects(text)):
+        return False, None, "the reply gives conflicting answers"
+    return True, value, ""
 
 
 # ---- Transcripts and agents ----------------------------------------------------
@@ -317,7 +443,7 @@ class Transcript:
     """What an agent did for one question; this is what gets committed."""
 
     question_id: str
-    tool_calls: list[dict]  # {"server": "bagel" | None, "tool": str, "input": {...}}
+    tool_calls: list[dict]  # {"name": "mcp__bagel__query_messages", "input": {...}, ...}
     final_text: str
     agent: dict = field(default_factory=dict)
     error: str | None = None
@@ -367,7 +493,15 @@ class ReplayAgent:
         path = self.directory / f"{question.id}.json"
         if not path.exists():
             return Transcript(question.id, [], "", error=f"no transcript at {path.name}")
-        return Transcript.from_json(json.loads(path.read_text(encoding="utf-8")))
+        transcript = Transcript.from_json(json.loads(path.read_text(encoding="utf-8")))
+        if transcript.question_id != question.id:
+            return Transcript(
+                question.id,
+                [],
+                "",
+                error=f"{path.name} is the transcript of {transcript.question_id!r}",
+            )
+        return transcript
 
 
 def split_tool_name(name: str) -> tuple[str | None, str]:
@@ -393,8 +527,9 @@ def _result_text(content: object) -> str:
 def _add_tool_uses(content: list, calls: list[dict], by_id: dict[str, dict]) -> None:
     for block in content:
         if block.get("type") == "tool_use":
-            server, tool = split_tool_name(block.get("name", ""))
-            call = {"server": server, "tool": tool, "input": block.get("input")}
+            # The raw tool name as the client called it; the scorer derives the server
+            # from it, so a transcript cannot simply declare itself Bagel's.
+            call = {"name": block.get("name", ""), "input": block.get("input")}
             calls.append(call)
             by_id[block.get("id", "")] = call
 
@@ -495,23 +630,31 @@ class ClaudeCodeAgent:
 
     def run(self, question: Question, prompt: str) -> Transcript:
         """Run one question live and record what happened."""
-        config = {
-            "mcpServers": {
-                BAGEL_SERVER: {
-                    "command": "uv",
-                    "args": [
-                        "run",
-                        "--directory",
-                        str(self.bagel_dir),
-                        "bagel-mcp",
-                        "--transport",
-                        "stdio",
-                    ],
-                }
-            }
-        }
         start = time.monotonic()
         with tempfile.TemporaryDirectory() as tmp:
+            # Fresh Bagel state per question: no calibration, cache or saved capability
+            # from an earlier question (or an earlier run) can answer this one.
+            state = Path(tmp) / "bagel-state"
+            config = {
+                "mcpServers": {
+                    BAGEL_SERVER: {
+                        "command": "uv",
+                        "args": [
+                            "run",
+                            "--directory",
+                            str(self.bagel_dir),
+                            "bagel-mcp",
+                            "--transport",
+                            "stdio",
+                        ],
+                        "env": {
+                            "ARTIFACT_DIRECTORY": str(state / "artifacts"),
+                            "CACHE_DIRECTORY": str(state / "cache"),
+                            "USER_CAPABILITIES_DIRECTORY": str(state / "capabilities"),
+                        },
+                    }
+                }
+            }
             mcp_config = Path(tmp) / "mcp.json"
             mcp_config.write_text(json.dumps(config), encoding="utf-8")
             try:
@@ -527,7 +670,15 @@ class ClaudeCodeAgent:
                 return Transcript(
                     question.id, [], "", error=f"timed out after {self.timeout_s:g} s"
                 )
-        stdout = scrub_paths(proc.stdout, {str(self.bagel_dir): "<bagel>", str(Path.home()): "~"})
+        stdout = scrub_paths(
+            proc.stdout,
+            {
+                str(Path(tmp).resolve()): "<tmp>",
+                tmp: "<tmp>",
+                str(self.bagel_dir): "<bagel>",
+                str(Path.home()): "~",
+            },
+        )
         calls, final_text, meta = parse_stream_json(stdout.splitlines())
         error = None if proc.returncode == 0 else f"exit {proc.returncode}: {proc.stderr[-500:]}"
         return Transcript(
@@ -543,33 +694,46 @@ class ClaudeCodeAgent:
 # ---- Scoring -------------------------------------------------------------------
 
 
+def call_server(call: dict) -> str | None:
+    """Return the MCP server a recorded call went to, from the name the client used."""
+    return split_tool_name(str(call.get("name", "")))[0]
+
+
 def score_question(question: Question, transcript: Transcript) -> dict:
     """Score one transcript; the reason says why a question failed."""
+    bagel = [c for c in transcript.tool_calls if call_server(c) == BAGEL_SERVER]
     result: dict[str, Any] = {
         "id": question.id,
         "split": question.split,
         "tags": question.tags,
-        "bagel_calls": sum(1 for c in transcript.tool_calls if c.get("server") == BAGEL_SERVER),
+        "bagel_calls": len(bagel),
+        "tool_errors": sum(1 for c in bagel if c.get("is_error")),
     }
-    found, answer = extract_answer(transcript.final_text)
+    found, answer, problem = extract_answer(transcript.final_text)
     result["answer"] = answer
     other = sorted(
-        {c.get("tool", "?") for c in transcript.tool_calls if c.get("server") != BAGEL_SERVER}
+        {str(c.get("name", "?")) for c in transcript.tool_calls} - {c["name"] for c in bagel}
     )
-    if transcript.error and not found:
+    if transcript.error:
         passed, reason = False, f"agent error: {transcript.error}"
     elif other:
         passed, reason = False, f"used tools outside Bagel: {other}"
-    elif result["bagel_calls"] == 0:
+    elif not bagel:
         passed, reason = False, "answered without calling Bagel"
     elif not found:
-        passed, reason = False, 'no {"answer": ...} object in the reply'
+        passed, reason = False, problem
     else:
         passed, reason = check_answer(question.check, answer)
     result["passed"] = passed
     result["reason"] = reason
-    if question.split == "dev":
-        result["expected"] = question.check.get("expected")
+    result["expected"] = question.check.get("expected")
+    return result
+
+
+def public_result(result: dict) -> dict:
+    """Select what a run prints: everything for dev, only pass or fail for holdout."""
+    if result["split"] == "holdout":
+        return {"id": result["id"], "passed": result["passed"]}
     return result
 
 
@@ -582,9 +746,13 @@ def summarize(results: list[dict], split: str) -> dict:
         f"nl.correct_{split}": passed,
         f"nl.questions_{split}": total,
     }
-    linkedin = [r for r in results if r["tags"].get("linkedin")]
-    if linkedin:
-        summary[f"nl.linkedin_correct_{split}"] = sum(r["passed"] for r in linkedin)
+    if split == "holdout":
+        return summary
+    summary[f"nl.bagel_calls_{split}"] = sum(r["bagel_calls"] for r in results)
+    summary[f"nl.tool_errors_{split}"] = sum(r["tool_errors"] for r in results)
+    launch = [r for r in results if r["tags"].get("launch")]
+    if launch:
+        summary[f"nl.launch_correct_{split}"] = sum(r["passed"] for r in launch)
     return summary
 
 
@@ -631,7 +799,7 @@ def bagel_provenance(bagel_dir: Path) -> dict:
 def main(argv: list[str] | None = None) -> int:
     """CLI: per-question JSON lines, then one SCORE line."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--split", choices=sorted(SPLIT_FILES), default="dev")
+    parser.add_argument("--split", choices=SPLITS, default="dev")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--replay", type=Path, help="directory of recorded transcripts")
     mode.add_argument("--live", action="store_true", help="run claude -p against Bagel")
@@ -641,24 +809,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", nargs="*", help="question ids to run (default: all)")
     args = parser.parse_args(argv)
 
-    questions = load_questions(args.split)
+    path = split_file(args.split)
+    if args.split == "holdout":
+        verify_holdout_commitment(path)
+        if args.save and inside_git_checkout(args.save):
+            parser.error("holdout transcripts must not be saved inside a git checkout")
+    questions = load_questions(args.split, path)
     if args.only:
         questions = [q for q in questions if q.id in set(args.only)]
     agent: Agent = (
         ReplayAgent(args.replay) if args.replay else ClaudeCodeAgent(args.bagel_dir, args.model)
     )
-    results = evaluate(questions, agent, load_recordings(), args.save if args.live else None)
+    recordings = split_recordings(args.split)
+    results = evaluate(questions, agent, recordings, args.save if args.live else None)
     for result in results:
-        print(json.dumps(result, sort_keys=True))  # noqa: T201 -- the CLI's output
+        print(json.dumps(public_result(result), sort_keys=True))  # noqa: T201 -- CLI output
     summary = summarize(results, args.split)
     print("SCORE " + json.dumps(summary, sort_keys=True))  # noqa: T201
     if args.live and args.save:
         meta = {
             "scored_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "split": args.split,
+            "model": args.model,
             "score": summary,
             "bagel": bagel_provenance(args.bagel_dir),
-            "questions_sha256": hashlib.sha256(SPLIT_FILES[args.split].read_bytes()).hexdigest(),
+            "questions_sha256": file_sha256(path),
         }
         (args.save / "_run.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return 0

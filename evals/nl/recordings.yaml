@@ -8,8 +8,7 @@
 # Notes are for people and stay out of agent prompts; ground truth lives in the
 # generators, not here.
 #
-# The tactile fixtures under test/tactile come from main's tactile modality; on the
-# fleet integration branch they arrive with the main -> fleet reconcile (PR #350).
+# The tactile fixtures under test/tactile come with Bagel's tactile modality.
 version: 1
 recordings:
   tactile_vision:
@@ -55,6 +54,36 @@ recordings:
     modality: tactile/taxel
     source: scripts/build_nl_eval_fixtures.py
     note: The PapillArray ROS 2 stream with the sensor idle for the whole run.
+  campaign_run1:
+    path: evals/nl/fixtures/synthetic_xela_campaign_run1_ros2.mcap
+    synthetic: true
+    modality: tactile/taxel
+    source: scripts/build_nl_eval_fixtures.py
+    note: Grasp campaign run 1 of 4, XELA two-finger gripper, 6 s.
+  campaign_run2:
+    path: evals/nl/fixtures/synthetic_xela_campaign_run2_ros2.mcap
+    synthetic: true
+    modality: tactile/taxel
+    source: scripts/build_nl_eval_fixtures.py
+    note: Grasp campaign run 2 of 4, XELA two-finger gripper, 6 s.
+  campaign_run3:
+    path: evals/nl/fixtures/synthetic_xela_campaign_run3_ros2.mcap
+    synthetic: true
+    modality: tactile/taxel
+    source: scripts/build_nl_eval_fixtures.py
+    note: Grasp campaign run 3 of 4, XELA two-finger gripper, 6 s.
+  campaign_run4:
+    path: evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap
+    synthetic: true
+    modality: tactile/taxel
+    source: scripts/build_nl_eval_fixtures.py
+    note: Grasp campaign run 4 of 4, XELA two-finger gripper, 6 s.
+  campaign_reduced:
+    path: evals/nl/fixtures/synthetic_xela_campaign_reduced_ros2.mcap
+    synthetic: true
+    modality: tactile/taxel
+    source: Bagel's tactile taxel reduce over one campaign run (recipe in README.md)
+    note: A reduced copy of one campaign run.
   ros2_mcap:
     path: data/sample/ros2/mcap
     synthetic: false

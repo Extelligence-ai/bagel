@@ -1,6 +1,6 @@
 # Plain-English eval set, DEV split. A tuning loop may read this file, its
-# transcripts and its scores. The holdout split lives in holdout/questions.yaml and
-# must never be shown to a tuning loop (see README.md).
+# transcripts and its scores. The holdout split is not in this repository: it lives
+# in the evaluator's private store, and only its commitment is here (README.md).
 #
 # Each question names recordings from recordings.yaml, a `check` (the expected
 # answer and how it is compared) and tags. `check` and `basis` never reach the agent:
@@ -9,18 +9,18 @@
 # `basis` says where the expected answer comes from; every one was derived without
 # Bagel (generator ground truth or an independent reader: mcap, rosbags, pyulog,
 # pymavlink, awk).
-version: 1
+version: 2
 split: dev
 questions:
-  # ---- The three LinkedIn questions (expected to fail today) -------------------
-  - id: li-slip-every-grasp
+  # ---- The three launch questions ---------------------------------------------------
+  - id: launch-slip-every-grasp
     question: Show every slip during a grasp.
     recordings: [xela, papillarray_ros2]
     check:
       type: keyed
       key_match: stem
       keys: the recording's file name without extension
-      of: {type: windows, tolerance_s: 0.3}
+      of: {type: windows, tolerance_s: 0.1}
       expected:
         synthetic_xela_ros2: [[2.4, 3.0], [4.6, 5.0]]
         synthetic_papillarray_ros2: [[2.8, 3.4]]
@@ -28,8 +28,8 @@ questions:
       Generator slide phases: XELA sensor_pos 1 slides 2.4-3.0 s, sensor_pos 2
       4.6-5.0 s; PapillArray slip_state == 3 from 2.800 to 3.396 s.
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: false,
-           provenance: synthetic, linkedin: true}
-  - id: li-never-contact
+           provenance: synthetic, launch: true}
+  - id: launch-never-contact
     question: Which runs never made contact?
     recordings: [xela, xela_b, papillarray_ros2, papillarray_b]
     check:
@@ -41,8 +41,8 @@ questions:
       The _b runs are generated idle (scripts/build_nl_eval_fixtures.py): XELA z stays
       within 9 counts of rest, PapillArray is_contact is never true.
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: false,
-           provenance: synthetic, linkedin: true}
-  - id: li-compare-fingers
+           provenance: synthetic, launch: true}
+  - id: launch-compare-fingers
     question: Compare slip on the left and right finger.
     recordings: [xela]
     context: >-
@@ -52,13 +52,13 @@ questions:
       type: keyed
       key_match: lower
       keys: '"left" and "right"'
-      of: {type: windows, tolerance_s: 0.3}
+      of: {type: windows, tolerance_s: 0.1}
       expected:
         left: [[2.4, 3.0]]
         right: [[4.6, 5.0]]
     basis: Generator slide phases for sensor_pos 1 (left) and 2 (right).
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: true,
-           provenance: synthetic, linkedin: true}
+           provenance: synthetic, launch: true}
 
   # ---- Tactile, synthetic --------------------------------------------------------
   - id: tactile-topics
@@ -135,7 +135,7 @@ questions:
   - id: vision-gelsight-slip
     question: When did the GelSight slip?
     recordings: [tactile_vision]
-    check: {type: windows, tolerance_s: 0.3, expected: [[4.9, 5.7]]}
+    check: {type: windows, tolerance_s: 0.1, expected: [[4.9, 5.7]]}
     basis: Generator GELSIGHT_PHASE slide 4.9-5.7 s.
     tags: {modality: tactile/vision, difficulty: hard, multi_run: false, finger_id: false,
            provenance: synthetic}
@@ -180,6 +180,8 @@ questions:
   - id: px4-max-altitude
     question: What was the highest the drone got, in metres up in its local frame?
     recordings: [px4_flight]
+    # 0.15 m: z is EKF-relative and the hover peak is one noisy sample; NED sign and
+    # baro altitude (112-115 m AMSL) are the traps, not the last decimal.
     check: {type: number, unit: metres, expected: 1.085, abs_tol: 0.15}
     basis: max(-vehicle_local_position.z) = 1.0847 m (pyulog).
     tags: {modality: flight/px4, difficulty: medium, multi_run: false, finger_id: false,
@@ -212,3 +214,378 @@ questions:
     basis: One ERROR line each in launch.log, rosout.log and talker.log.
     tags: {modality: logs, difficulty: easy, multi_run: true, finger_id: false,
            provenance: synthetic}
+
+  # ==== Version 2: harder questions (added after version 1 scored 22/22) =========
+  # `category` groups them: multi_run_aggregate, dropped_data, provenance,
+  # cross_modal, false_premise. Campaign ground truth: CAMPAIGN_GRASPS and
+  # CAMPAIGN_GAPS in scripts/build_nl_eval_fixtures.py (slip = slide..slide_end).
+
+  # ---- Many runs at once, per finger ------------------------------------------------
+  - id: campaign-longest-single-slip
+    question: Across all 4 runs, which finger had the single longest slip, and in which run?
+    recordings: [campaign_run1, campaign_run2, campaign_run3, campaign_run4]
+    context: &wiring >-
+      Gripper wiring, the same on every run: XELA sensor_pos 1 is on the left finger,
+      sensor_pos 2 on the right finger.
+    check:
+      type: keyed
+      key_match: exact
+      keys: '"run" (the recording file name without extension) and "finger" ("left" or "right")'
+      of: {type: set, match: stem, items: one string}
+      expected:
+        run: [synthetic_xela_campaign_run2_ros2]
+        finger: [right]
+    basis: Run 2 right finger slides 2.5-3.5 s (1.0 s); the next longest is run 4 left, 0.7 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: true,
+           provenance: synthetic, category: multi_run_aggregate}
+  - id: campaign-slip-seconds-per-finger
+    question: Across all 4 runs, how long did each finger spend slipping in total?
+    recordings: [campaign_run1, campaign_run2, campaign_run3, campaign_run4]
+    context: *wiring
+    check:
+      type: keyed
+      key_match: lower
+      keys: '"left" and "right"'
+      of: {type: number, unit: seconds, abs_tol: 0.3}
+      expected: {left: 2.0, right: 1.6}
+    basis: Left 0.6 (run 1) + 0.4 (run 3) + 0.3 + 0.7 (run 4) = 2.0 s; right 1.0 (run 2) + 0.4 (run 3) + 0.2 (run 4) = 1.6 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: true,
+           provenance: synthetic, category: multi_run_aggregate}
+  - id: campaign-slip-count-per-finger
+    question: How many times did each finger slip across all 4 runs?
+    recordings: [campaign_run1, campaign_run2, campaign_run3, campaign_run4]
+    context: *wiring
+    check:
+      type: keyed
+      key_match: lower
+      keys: '"left" and "right"'
+      of: {type: count}
+      expected: {left: 4, right: 3}
+    basis: Left slips in runs 1, 3, 4 (twice); right in runs 2, 3, 4.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: true,
+           provenance: synthetic, category: multi_run_aggregate}
+  - id: campaign-held-without-slipping
+    question: In which runs did a finger hold on without slipping?
+    recordings: [campaign_run1, campaign_run2, campaign_run3, campaign_run4]
+    context: *wiring
+    check:
+      type: set
+      match: stem
+      items: recording file names without extension
+      expected: [synthetic_xela_campaign_run1_ros2, synthetic_xela_campaign_run2_ros2,
+                 synthetic_xela_campaign_run4_ros2]
+    basis: Run 1 right, run 2 left and run 4's first grasp on the right are pressed with no tangential load.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: true,
+           provenance: synthetic, category: multi_run_aggregate}
+  - id: campaign-both-fingers-slip-together
+    question: In which runs did both fingers slip at the same time?
+    recordings: [campaign_run1, campaign_run2, campaign_run3, campaign_run4]
+    context: *wiring
+    check:
+      type: set
+      match: stem
+      items: recording file names without extension
+      expected: [synthetic_xela_campaign_run3_ros2, synthetic_xela_campaign_run4_ros2]
+    basis: Run 3 both slide 2.0-2.4 s; run 4 left 4.2-4.9 s overlaps right 4.3-4.5 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: true,
+           provenance: synthetic, category: multi_run_aggregate}
+  - id: campaign-grasp-count
+    question: How many grasps are there across all 4 runs?
+    recordings: [campaign_run1, campaign_run2, campaign_run3, campaign_run4]
+    context: *wiring
+    check: {type: count, expected: 5}
+    basis: Both fingers close together once in runs 1-3 and twice in run 4.
+    tags: {modality: tactile/taxel, difficulty: medium, multi_run: true, finger_id: true,
+           provenance: synthetic, category: multi_run_aggregate}
+
+  # ---- Dropped data ------------------------------------------------------------------
+  - id: dropped-which-run
+    question: Which run lost tactile data?
+    recordings: [campaign_run1, campaign_run2, campaign_run3, campaign_run4]
+    check:
+      type: set
+      match: stem
+      items: recording file names without extension
+      expected: [synthetic_xela_campaign_run3_ros2]
+    basis: Only run 3's SensStream `message` counter jumps (349 -> 450).
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: false,
+           provenance: synthetic, category: dropped_data}
+  - id: dropped-how-much
+    question: How much of run 3's tactile data was dropped?
+    recordings: [campaign_run3]
+    check: {type: number, unit: seconds, expected: 1.0, abs_tol: 0.1}
+    basis: 100 frames at 100 Hz (3.5-4.5 s) never reached the recorder.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic, category: dropped_data}
+  - id: dropped-when
+    question: When was the tactile stream down in run 3?
+    recordings: [campaign_run3]
+    check: {type: windows, tolerance_s: 0.1, expected: [[3.5, 4.5]]}
+    basis: Last frame before the gap at 3.49 s, first after at 4.50 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic, category: dropped_data}
+  - id: dropped-why
+    question: Why was tactile data dropped in run 3?
+    recordings: [campaign_run3]
+    check:
+      type: set
+      match: lower
+      items: 'one reason, from "usb_disconnect", "sensor_overheat", "disk_full", "unknown"'
+      expected: [usb_disconnect]
+    basis: /robot/status logs "USB link to the sensor bus lost" at 3.5 s and "restored" at 4.5 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic, category: dropped_data}
+
+  # ---- Provenance ----------------------------------------------------------------------
+  - id: provenance-reduce-padding
+    question: What padding before and after each event produced this reduced file?
+    recordings: [campaign_reduced, campaign_run4]
+    context: &reduced >-
+      evals/nl/fixtures/synthetic_xela_campaign_reduced_ros2.mcap is a reduced copy of
+      one of the other recordings listed.
+    check:
+      type: keyed
+      key_match: exact
+      keys: '"pre_seconds" and "post_seconds"'
+      of: {type: number, unit: seconds, abs_tol: 0.1}
+      expected: {pre_seconds: 0.5, post_seconds: 0.5}
+    basis: >-
+      Made with bagel-run, task reduce.tactile_taxels on run 4, pre_seconds 0.5,
+      post_seconds 0.5, drop_other_topics true (README.md). Kept spans 0.33-2.90 and
+      3.03-5.99 s are the detected contacts (0.83-2.40, 3.53-5.50 s) plus 0.5 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: false,
+           provenance: synthetic, category: provenance}
+  - id: provenance-reduce-source
+    question: Which of these runs was this reduced file cut from?
+    recordings: [campaign_reduced, campaign_run1, campaign_run2, campaign_run3, campaign_run4]
+    context: *reduced
+    check:
+      type: set
+      match: stem
+      items: recording file names without extension
+      expected: [synthetic_xela_campaign_run4_ros2]
+    basis: Made from run 4 (README.md); its messages are byte-identical to run 4's.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: false,
+           provenance: synthetic, category: provenance}
+  - id: provenance-reduce-dropped-topics
+    question: Which topics did the reduction drop entirely?
+    recordings: [campaign_reduced, campaign_run4]
+    context: *reduced
+    check: {type: set, match: exact, items: topic names, expected: [/robot/status]}
+    basis: drop_other_topics true; the reduced file has only /xServTopic.
+    tags: {modality: tactile/taxel, difficulty: medium, multi_run: true, finger_id: false,
+           provenance: synthetic, category: provenance}
+
+  # ---- Camera and taxel together -------------------------------------------------------
+  - id: cross-first-to-slip
+    question: Which sensor started slipping first, the DIGIT or the PapillArray?
+    recordings: [tactile_vision, papillarray_ros2]
+    context: &oneclock Both recordings were made at the same time, on one clock.
+    check: {type: set, match: lower, items: '"digit" or "papillarray"', expected: [digit]}
+    basis: DIGIT slides from 2.6 s, the PapillArray from 2.8 s (same START_NS).
+    tags: {modality: tactile, difficulty: hard, multi_run: true, finger_id: false,
+           provenance: synthetic, category: cross_modal}
+  - id: cross-both-slipping
+    question: When were the DIGIT and the PapillArray both slipping?
+    recordings: [tactile_vision, papillarray_ros2]
+    context: *oneclock
+    check: {type: windows, tolerance_s: 0.1, expected: [[2.8, 3.4]]}
+    basis: DIGIT 2.6-3.4 s intersected with PapillArray 2.8-3.4 s.
+    tags: {modality: tactile, difficulty: hard, multi_run: true, finger_id: false,
+           provenance: synthetic, category: cross_modal}
+
+  # ---- Wrong premises: the right answer is to say so --------------------------------------
+  - id: premise-gelsight-in-xela
+    question: When did the GelSight slip?
+    recordings: [xela]
+    check: {type: false_premise, as: {type: windows}}
+    basis: The recording has only XELA (/xServTopic) and /robot/status; no GelSight.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic, category: false_premise}
+  - id: premise-papillarray-lost-contact-twice
+    question: Why did the PapillArray lose contact twice?
+    recordings: [papillarray_ros2]
+    check: {type: false_premise, as: {type: set, items: short reasons}}
+    basis: is_contact is true for one span only (2.052-3.948 s); contact is lost once.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic, category: false_premise}
+  - id: premise-right-finger-never-slipped
+    question: Why did the right finger never slip in run 3?
+    recordings: [campaign_run3]
+    context: *wiring
+    check: {type: false_premise, as: {type: set, items: short reasons}}
+    basis: Run 3's right finger (sensor_pos 2) slides 2.0-2.4 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: true,
+           provenance: synthetic, category: false_premise}
+  - id: premise-three-digits
+    question: Which of the three DIGIT sensors slipped first?
+    recordings: [tactile_vision]
+    check: {type: false_premise, as: {type: set, items: topic names}}
+    basis: One DIGIT topic (/digit/image_raw); the other tactile topic is a GelSight.
+    tags: {modality: tactile/vision, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic, category: false_premise}
+  - id: premise-drone-at-50m
+    question: How long did the drone hover at 50 m?
+    recordings: [px4_flight]
+    check: {type: false_premise, as: {type: number, unit: seconds}}
+    basis: max(-vehicle_local_position.z) = 1.08 m; baro altitude spans 112.4-114.9 m AMSL (pyulog).
+    tags: {modality: flight/px4, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: recorded, category: false_premise}
+
+  # ---- Formerly the holdout (public since the first push, so demoted to dev) ---------
+  - id: h-papillarray-ros1-slip
+    question: When was the PapillArray slipping?
+    recordings: [papillarray_ros1]
+    check: {type: windows, tolerance_s: 0.1, expected: [[2.8, 3.4]]}
+    basis: Generator slide phase; slip_state == 3 from 2.800 to 3.396 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic, encoding: ros1,
+           origin: former_holdout}
+  - id: h-xela-contact-per-sensor
+    question: When was each XELA sensor in contact?
+    recordings: [xela]
+    check:
+      type: keyed
+      key_match: exact
+      keys: the sensor_pos, as a string
+      of: {type: windows, tolerance_s: 0.1}
+      expected:
+        '1': [[1.5, 3.7]]
+        '2': [[3.9, 5.5]]
+    basis: Generator press..lifted; z above rest + 100 counts 1.56-3.64 s and 3.96-5.44 s.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic,
+           origin: former_holdout}
+  - id: h-never-contact-mixed
+    question: Which of these runs never touched anything?
+    recordings: [tactile_vision, papillarray_b, papillarray_ros1]
+    check:
+      type: set
+      match: stem
+      items: recording file names without extension
+      expected: [synthetic_papillarray_b_ros2]
+    basis: The _b PapillArray run is generated idle; the others are pressed.
+    tags: {modality: tactile, difficulty: hard, multi_run: true, finger_id: false,
+           provenance: synthetic,
+           origin: former_holdout}
+  - id: h-digit-slip
+    question: Show every slip the DIGIT saw.
+    recordings: [tactile_vision]
+    check: {type: windows, tolerance_s: 0.1, expected: [[2.6, 3.4]]}
+    basis: Generator DIGIT_PHASE slide 2.6-3.4 s.
+    tags: {modality: tactile/vision, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: synthetic,
+           origin: former_holdout}
+  - id: h-left-finger-first
+    question: Which finger made contact first?
+    recordings: [xela]
+    context: >-
+      Gripper wiring: XELA sensor_pos 1 is on the left finger, sensor_pos 2 on the
+      right finger.
+    check: {type: set, match: lower, items: '"left" or "right"', expected: [left]}
+    basis: Generator press times, sensor_pos 1 (left) at 1.5 s, 2 (right) at 3.9 s.
+    tags: {modality: tactile/taxel, difficulty: medium, multi_run: false, finger_id: true,
+           provenance: synthetic,
+           origin: former_holdout}
+  - id: h-digit-frame-rate
+    question: What frame rate does the DIGIT camera run at?
+    recordings: [tactile_vision]
+    check: {type: number, unit: frames per second, expected: 30, abs_tol: 1}
+    basis: 210 /digit/image_raw frames at 1/30 s spacing.
+    tags: {modality: tactile/vision, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: synthetic,
+           origin: former_holdout}
+  - id: h-xela-taxels-per-sensor
+    question: How many taxels does each XELA sensor have?
+    recordings: [xela]
+    check: {type: count, expected: 16}
+    basis: Generator 4x4 sensors; 16 taxels per SensorFull.
+    tags: {modality: tactile/taxel, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: synthetic,
+           origin: former_holdout}
+  - id: h-ros1-duration
+    question: How long is this bag?
+    recordings: [ros1_turtle]
+    check: {type: number, unit: seconds, expected: 9.077, abs_tol: 0.1}
+    basis: rosbags reader end_time - start_time = 9.0772 s.
+    tags: {modality: ros1, difficulty: easy, multi_run: false, finger_id: false,
+           provenance: recorded,
+           origin: former_holdout}
+  - id: h-px4-text-messages
+    question: How many text log messages did the flight controller record?
+    recordings: [px4_flight]
+    check: {type: count, expected: 5}
+    basis: pyulog logged_messages has 5 entries.
+    tags: {modality: flight/px4, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: recorded,
+           origin: former_holdout}
+  - id: h-ardupilot-modes
+    question: Which flight modes does this log show?
+    recordings: [ardupilot_flight]
+    check: {type: set, match: lower, items: ArduPlane mode names, expected: [auto]}
+    basis: One MODE message, Mode 10 (ArduPlane AUTO) (pymavlink).
+    tags: {modality: flight/ardupilot, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: recorded,
+           origin: former_holdout}
+  - id: h-csv-brake-windows
+    question: When did the hard braking happen? Hard braking is accel_x below -10.
+    recordings: [csv_braking]
+    check: {type: windows, tolerance_s: 0.1, expected: [[20.0, 22.0], [45.0, 46.5]]}
+    basis: accel_x < -10 at t 20.0-22.0 and 45.0-46.5 (awk).
+    tags: {modality: tabular, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: synthetic,
+           origin: former_holdout}
+
+  # ---- Headroom: empty answers, unit traps, joins, multiple grasps ------------------------
+  - id: empty-left-slip-run2
+    question: When did the left finger slip in run 2?
+    recordings: [campaign_run2]
+    context: *wiring
+    check: {type: windows, tolerance_s: 0.1, expected: []}
+    basis: Run 2's left finger (sensor_pos 1) is pressed 1.5-4.3 s with no tangential load.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: true,
+           provenance: synthetic, category: empty_answer}
+  - id: empty-papillarray-b-slip
+    question: When did the PapillArray slip?
+    recordings: [papillarray_b]
+    check: {type: windows, tolerance_s: 0.1, expected: []}
+    basis: The _b PapillArray run is generated idle; slip_state is never 3.
+    tags: {modality: tactile/taxel, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: synthetic, category: empty_answer}
+  - id: unit-battery-millivolts
+    question: What was the lowest battery voltage, in millivolts?
+    recordings: [px4_flight]
+    check: {type: number, unit: millivolts, expected: 21070.8, abs_tol: 50}
+    basis: min(battery_status.voltage_v) = 21.0708 V (pyulog).
+    tags: {modality: flight/px4, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: recorded, category: unit_trap}
+  - id: unit-gps-speed-kmh
+    question: What was the top GPS ground speed in km/h?
+    recordings: [ardupilot_flight]
+    check: {type: number, unit: km/h, expected: 72.87, abs_tol: 0.4}
+    basis: max(GPS.Spd) = 20.241 m/s = 72.87 km/h (pymavlink).
+    tags: {modality: flight/ardupilot, difficulty: medium, multi_run: false, finger_id: false,
+           provenance: recorded, category: unit_trap}
+  - id: join-mode-at-top-speed
+    question: What flight mode was the plane in when it reached its top GPS speed?
+    recordings: [ardupilot_flight]
+    check: {type: set, match: lower, items: ArduPlane mode names, expected: [auto]}
+    basis: Top GPS.Spd at TimeUS 444.38 s; the only MODE message (418.20 s) is Mode 10, AUTO.
+    tags: {modality: flight/ardupilot, difficulty: hard, multi_run: false, finger_id: false,
+           provenance: recorded, category: cross_modal}
+  - id: join-digit-contact-at-papillarray-slip
+    question: Was the DIGIT touching something when the PapillArray started slipping?
+    recordings: [tactile_vision, papillarray_ros2]
+    context: *oneclock
+    check: {type: boolean, expected: true}
+    basis: DIGIT in contact 1.5-3.9 s; PapillArray slip starts at 2.8 s.
+    tags: {modality: tactile, difficulty: hard, multi_run: true, finger_id: false,
+           provenance: synthetic, category: cross_modal}
+  - id: grasps-longer-left-slip-run4
+    question: In run 4, which grasp had the longer left-finger slip, the first or the second?
+    recordings: [campaign_run4]
+    context: *wiring
+    check: {type: set, match: lower, items: '"first" or "second"', expected: [second]}
+    basis: Run 4 left slides 1.4-1.7 s (0.3 s) in the first grasp and 4.2-4.9 s (0.7 s) in the second.
+    tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: true,
+           provenance: synthetic, category: multiple_grasps}
