@@ -205,3 +205,15 @@ def test_fleet_state_is_explicitly_opt_in() -> None:
             assert all(
                 m["type"] == "bind" and m["bind"]["create_host_path"] is False for m in opted_in
             )
+
+
+def test_delivery_overlay_matches_fleet_overlay_and_never_creates_host_paths() -> None:
+    """compose.fleet-delivery.yaml layers on compose.fleet.yaml (#361 review)."""
+    fleet = yaml.safe_load(pathlib.Path("compose.fleet.yaml").read_text())["services"]
+    delivery = yaml.safe_load(pathlib.Path("compose.fleet-delivery.yaml").read_text())["services"]
+    assert set(delivery) == set(fleet)
+    for service in delivery.values():
+        assert all(
+            isinstance(m, dict) and m["type"] == "bind" and m["bind"]["create_host_path"] is False
+            for m in service["volumes"]
+        )

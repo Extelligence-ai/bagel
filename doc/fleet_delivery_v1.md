@@ -28,10 +28,15 @@ Example operator-owned source config (credentials stay on the robot):
 ```
 
 Mount source configuration read-only and identity/state on persistent volumes.
-The optional `compose.fleet-delivery.yaml` override provides these mounts for
-every ROS 2 variant and `iot`; run one variant per host, because they share the
-host delivery directory. The opt-in application worker keeps its delivery
-metadata under its `/state` volume (`FLEET_DELIVERY_DIRECTORY=/state/delivery`).
+The optional `compose.fleet-delivery.yaml` override adds the source
+configuration and delivery state mounts for every ROS 2 variant and `iot`.
+Layer it on `compose.fleet.yaml`, which provides the capture-ownership and
+other fleet state mounts; on its own, capture ownership is lost when the
+container is recreated. Its binds never create missing host directories, so
+create `~/.bagel/delivery` and `~/.bagel/delivery-config` first. Run one
+variant per host, because they share the host delivery directory. The opt-in
+application worker keeps its delivery metadata under its `/state` volume
+(`FLEET_DELIVERY_DIRECTORY=/state/delivery`).
 The container user must be able to write state and read
 identity; use a restart policy and allow at least 25 seconds for shutdown.
 
