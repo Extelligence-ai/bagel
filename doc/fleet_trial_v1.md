@@ -158,7 +158,7 @@ container's cgroup limits add the runtime's own needs:
 
 | Runtime | PID overhead | Memory overhead | Why |
 |---|---|---|---|
-| `runsc` | 64 + 4 × engine CPUs (default) | 128 MiB | gVisor's sentry, gofer and systrap stubs run as host tasks charged to the container's cgroup. Without headroom, a guest storm starves the sentry and the whole sandbox exits with a bare exit code. |
+| `runsc` | 64 + 4 × engine CPUs + 2 × guest `pids` (default) | 128 MiB | gVisor's sentry, gofer and systrap stubs run as host tasks charged to the container's cgroup. Without headroom, a guest storm starves the sentry and the whole sandbox exits with a bare exit code. |
 | `runc` | 0 | 0 | Guest processes are the only processes in the cgroup. |
 
 Operators may override the overhead (`runtime_pid_overhead`,

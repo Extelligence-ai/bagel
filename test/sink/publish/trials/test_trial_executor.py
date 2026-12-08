@@ -229,7 +229,11 @@ def test_create_args_pin_runtime_limits_and_profile(setup: tuple) -> None:
     assert sut[sut.index("--runtime") + 1] == "runsc"
     assert sut[sut.index("--user") + 1] != driver[driver.index("--user") + 1]
     limits = VECTORS["valid"][0]["body"]["limits"]
-    overhead = isolation.RUNSC_PID_BASE + isolation.RUNSC_PIDS_PER_CPU * engine.ncpu
+    overhead = (
+        isolation.RUNSC_PID_BASE
+        + isolation.RUNSC_PIDS_PER_CPU * engine.ncpu
+        + isolation.RUNSC_HOST_TASKS_PER_GUEST_PID * limits["pids"]
+    )
     for args in (sut, driver):
         assert args[args.index("--log-driver") + 1] == "none"
         assert args[args.index("--pids-limit") + 1] == str(limits["pids"] + overhead)
@@ -826,11 +830,15 @@ def test_network_plan_addresses() -> None:
     assert isolation.plan_network(EXE, "10.213.0.0/16", 1).subnet != plan.subnet
 
 
-def test_overheads_scale_with_cpus_and_honour_overrides() -> None:
+def test_overheads_scale_with_cpus_and_guest_budget() -> None:
     facts = isolation.EngineFacts((28, 5), {}, "linux/arm64", "/var/lib/docker", 8)
-    assert isolation.overheads("runsc", facts, None, None) == (64 + 4 * 8, 128 * 2**20)
-    assert isolation.overheads("runsc", facts, 300, 0) == (300, 0)
-    assert isolation.overheads("runc", facts, None, None) == (0, 0)
+    policy, memory = isolation.overheads("runsc", facts, None, None)
+    assert policy == {"base": 64 + 4 * 8, "per_guest_pid": 2}
+    assert memory == 128 * 2**20
+    assert isolation.pid_headroom(policy, 64) == 64 + 32 + 128
+    fixed, memory = isolation.overheads("runsc", facts, 300, 0)
+    assert isolation.pid_headroom(fixed, 64) == 300 and memory == 0
+    assert isolation.overheads("runc", facts, None, None) == ({"fixed": 0}, 0)
 
 
 def test_find_cgroup_v1_and_v2(tmp_path: Path) -> None:

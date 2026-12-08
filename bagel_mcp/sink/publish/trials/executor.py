@@ -348,7 +348,9 @@ class Executor:
                     else {}
                 ),
                 mounts=(("bind", out, isolation.OUT, False),) if role == "driver" else (),
-                pid_overhead=runtime["pid_overhead"],
+                pid_overhead=isolation.pid_headroom(
+                    runtime["pid_overhead"], obligation["limits"]["pids"]
+                ),
                 memory_overhead=runtime["memory_overhead"],
             )
         return plans

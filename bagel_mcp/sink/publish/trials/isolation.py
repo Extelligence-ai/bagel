@@ -43,6 +43,9 @@ ENV_SUT = "BAGEL_TRIAL_SUT"
 # thread per CPU); an operator can override them in the profile.
 RUNSC_PID_BASE = 64
 RUNSC_PIDS_PER_CPU = 4
+# Under systrap every guest task is backed by host tasks (a stub per address space
+# plus its threads), so the headroom grows with the guest budget, not only with CPUs.
+RUNSC_HOST_TASKS_PER_GUEST_PID = 2
 RUNSC_MEMORY_OVERHEAD = 128 * 2**20
 SAFE_RUNSC_ARG = re.compile(r"--(platform=(systrap|ptrace|kvm)|debug-log=\S+|debug|strace)")
 SHM_BYTES = 64 * 2**20
@@ -129,15 +132,29 @@ def verify_runtime(name: str, facts: EngineFacts, role: str) -> dict:
 
 def overheads(
     runtime: str, facts: EngineFacts, pid_override: int | None, memory_override: int | None
-) -> tuple[int, int]:
-    """Return the (pid, memory) headroom the runtime needs above the guest budget."""
+) -> tuple[dict, int]:
+    """Return the runtime's (PID headroom policy, memory headroom) above the guest budget.
+
+    The PID policy is digested into the isolation profile as a formula, so one
+    profile digest covers obligations of any guest budget.
+    """
     if runtime != "runsc":
-        return 0, 0
-    pid = RUNSC_PID_BASE + RUNSC_PIDS_PER_CPU * facts.ncpu
-    return (
-        pid if pid_override is None else pid_override,
-        RUNSC_MEMORY_OVERHEAD if memory_override is None else memory_override,
-    )
+        return {"fixed": 0}, 0
+    if pid_override is not None:
+        policy = {"fixed": pid_override}
+    else:
+        policy = {
+            "base": RUNSC_PID_BASE + RUNSC_PIDS_PER_CPU * facts.ncpu,
+            "per_guest_pid": RUNSC_HOST_TASKS_PER_GUEST_PID,
+        }
+    return policy, RUNSC_MEMORY_OVERHEAD if memory_override is None else memory_override
+
+
+def pid_headroom(policy: dict, guest_pids: int) -> int:
+    """Apply a PID headroom policy to a guest budget."""
+    if "fixed" in policy:
+        return policy["fixed"]
+    return policy["base"] + policy["per_guest_pid"] * guest_pids
 
 
 def profile_digest(sut: dict, driver: dict) -> str:
