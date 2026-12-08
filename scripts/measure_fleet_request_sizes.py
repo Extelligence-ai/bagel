@@ -27,7 +27,10 @@ def main(argv: list[str]) -> int:
     for receipt in sorted(releases.glob("*/uploads/*")):
         if receipt.suffix not in (".json", ".confirmed", ".oversize"):
             continue
-        manifest = json.loads(receipt.read_text())["manifest"]
+        content = json.loads(receipt.read_text())
+        if receipt.suffix == ".oversize":  # parked: the original receipt is nested
+            content = content["receipt"]
+        manifest = content["manifest"]
         sizes.append({"receipt": receipt.name, **measure_request(manifest, certificate)})
     bodies = sorted(s["body_bytes"] for s in sizes)
 

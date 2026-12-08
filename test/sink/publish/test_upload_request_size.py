@@ -242,6 +242,9 @@ def test_measurement_script_reports_and_escalates(tmp_path: Path, certificates: 
     big = {**managed_manifest(), "anomaly_labels": ["x" * 5000]}
     (uploads_dir / "b.confirmed").write_text(json.dumps({"manifest": big}))
     assert measure.main([str(tmp_path / "releases"), str(cert)]) == 2
+    parked = {"receipt": {"manifest": managed_manifest()}, "refused": {"limit": 8000}}
+    (uploads_dir / "c.oversize").write_text(json.dumps(parked))
+    assert measure.main([str(tmp_path / "releases"), str(cert)]) == 2  # parsed, not KeyError
 
 
 def _parked_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, bytes]:
