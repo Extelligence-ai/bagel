@@ -10,6 +10,8 @@ services:
     restart: unless-stopped
     environment:
       FLEET_ENABLED: 'true'
+      # Keep delivery metadata (capture ownership) on the persistent volume.
+      FLEET_DELIVERY_DIRECTORY: /state/delivery
     volumes:
       - ${BAGEL_IDENTITY_DIRECTORY:?Set existing enrolled identity directory}:/identity:ro
       - ${BAGEL_APPLICATION_CONFIG:?Set local application configuration}:/config/applications.json:ro
