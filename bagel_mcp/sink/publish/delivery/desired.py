@@ -117,6 +117,12 @@ def _journal_shape(state: object) -> bool:
         and all(isinstance(g, dict) for g in state["gaps"])
         and isinstance(state.get("effective", {}), dict)
         and isinstance(state.get("effective_digest", ""), str)
+        and isinstance(state.get("identity", {}), dict)
+        and isinstance(state.get("pending_report", {}), dict)
+        and isinstance(state.get("report_gap_ids", []), list)
+        and all(type(i) is int and i > 0 for i in state.get("report_gap_ids", []))
+        and type(state.get("next_gap", 0)) is int
+        and state.get("next_gap", 0) >= 0
     )
 
 

@@ -459,7 +459,22 @@ def test_unreadable_identity_keeps_document_and_applies_later(make: Make, tmp_pa
     assert seen == [["site-b"]]
 
 
-@pytest.mark.parametrize("content", ["{trunc", "[]", "{}", '{"sequence": -1}', "\xff"])
+NON_DICT_IDENTITY = json.dumps(
+    {
+        "sequence": 3,
+        "applied": {},
+        "keys": {},
+        "gaps": [],
+        "effective": {"labels": ["site-b"]},
+        "effective_digest": contract.digest({"labels": ["site-b"]}),
+        "identity": "i1",
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "content", ["{trunc", "[]", "{}", '{"sequence": -1}', "\xff", NON_DICT_IDENTITY]
+)
 def test_corrupt_journal_is_set_aside_and_client_starts_fresh(
     make: Make, tmp_path: Path, content: str
 ) -> None:
@@ -471,6 +486,43 @@ def test_corrupt_journal_is_set_aside_and_client_starts_fresh(
     assert (tmp_path / "desired.json.corrupt").exists()
     assert channel.reports[0]["sequence"] == 1
     assert journal(tmp_path)["quarantined_journals"] == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("identity", None),
+        ("identity", []),
+        ("pending_report", "bad"),
+        ("pending_report", []),
+        ("pending_report", None),
+        ("report_gap_ids", "bad"),
+        ("report_gap_ids", None),
+        ("report_gap_ids", [{}]),
+        ("report_gap_ids", [True]),
+        ("report_gap_ids", [0]),
+        ("next_gap", "1"),
+        ("next_gap", None),
+        ("next_gap", True),
+        ("next_gap", -1),
+    ],
+)
+def test_wrong_shape_report_journal_recovers_and_reports_new_gap(
+    make: Make, tmp_path: Path, field: str, value: object
+) -> None:
+    original = DesiredState._empty()
+    original[field] = value
+    content = json.dumps(original)
+    (tmp_path / "desired.json").write_text(content)
+    channel = Channel()
+    state = make(channel)
+    state.tick()
+    state.gap("labels", "apply_failed", "after recovery")
+    state.tick()
+    assert (tmp_path / "desired.json.corrupt").read_text() == content
+    assert journal(tmp_path)["quarantined_journals"] == 1
+    assert channel.reports[-1]["gaps"][0]["detail"] == "after recovery"
+    assert channel.reports[-1]["sequence"] > channel.reports[0]["sequence"]
 
 
 def test_gaps_arriving_while_a_full_report_is_pending_are_not_lost(
