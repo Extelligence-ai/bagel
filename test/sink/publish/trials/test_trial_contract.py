@@ -194,8 +194,8 @@ def test_param_schema_negative(data: bytes) -> None:
     "params",
     [
         {"approach": "top", "seed": 1},  # grip_force required
-        {"grip_force": 4, "approach": "top", "seed": 1},
-        {"grip_force": 61, "approach": "top", "seed": 1},
+        {"grip_force": 0.4, "approach": "top", "seed": 1},
+        {"grip_force": 60.5, "approach": "top", "seed": 1},
         {"grip_force": True, "approach": "top", "seed": 1},
         {"grip_force": 10, "approach": "under", "seed": 1},
         {"grip_force": 10, "approach": "top", "seed": 1.5},
@@ -226,3 +226,79 @@ def test_contract_module_has_no_runtime_imports() -> None:
         "datetime",
         "bagel_mcp.sink.publish.delivery.contract",
     }
+
+
+# --- binding fields (runtime_class, isolation_profile_digest, capture_compatible) ---------
+
+
+def _body() -> dict:
+    return copy.deepcopy(VALID[0]["obligation"]["body"])
+
+
+def test_absent_capture_compatible_is_refused() -> None:
+    body = _body()
+    del body["capture_compatible"]
+    with pytest.raises(ValueError, match="Unsupported or missing"):
+        contract.validate_body(body)
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false", "true"])
+def test_capture_compatible_must_be_a_real_boolean(value: object) -> None:
+    body = _body()
+    body["capture_compatible"] = value
+    with pytest.raises(ValueError, match="no default"):
+        contract.validate_body(body)
+
+
+@pytest.mark.parametrize(
+    "value", ["d" * 64, "sha256:" + "D" * 64, "sha256:" + "d" * 63, "sha512:" + "d" * 64, 7]
+)
+def test_bad_isolation_profile_digest_is_refused(value: object) -> None:
+    body = _body()
+    body["isolation_profile_digest"] = value
+    with pytest.raises(ValueError, match="isolation_profile_digest"):
+        contract.validate_body(body)
+
+
+@pytest.mark.parametrize("value", ["kata", "runsc", "Candidate", None, ""])
+def test_unknown_runtime_class_is_refused(value: object) -> None:
+    body = _body()
+    body["runtime_class"] = value
+    with pytest.raises(ValueError, match="runtime_class"):
+        contract.validate_body(body)
+
+
+def test_runtime_class_maps_to_runtimes() -> None:
+    assert contract.RUNTIME_CLASSES == {"candidate": "runsc", "operator": "runc"}
+
+
+@pytest.mark.parametrize("where", ["body", "obligation", "limits"])
+def test_unknown_fields_are_refused(where: str) -> None:
+    obligation = copy.deepcopy(VALID[0]["obligation"])
+    target = {
+        "body": obligation["body"],
+        "obligation": obligation,
+        "limits": obligation["body"]["limits"],
+    }
+    target[where]["unexpected"] = True
+    obligation["digest"] = contract.digest(obligation["body"])
+    with pytest.raises(ValueError, match="Unsupported or missing"):
+        contract.validate_obligation(obligation)
+
+
+def test_deeply_nested_schema_is_a_value_error() -> None:
+    with pytest.raises(ValueError, match="nested too deeply"):
+        contract.load_param_schema(b"[" * 60000)
+    nested: dict = {"type": "object"}
+    for _ in range(12):
+        nested = {"x": nested}
+    with pytest.raises(ValueError):
+        contract.load_param_schema(json.dumps(nested).encode())
+
+
+@pytest.mark.parametrize("text", ["top\u202e", "top\u0085", "caf\u00e9"])
+def test_param_strings_are_printable_ascii(text: str) -> None:
+    body = _body()
+    body["params"]["approach"] = text
+    with pytest.raises(ValueError, match="printable"):
+        contract.validate_body(body)

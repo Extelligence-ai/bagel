@@ -92,8 +92,15 @@ BODY_KEYS = (
     "params",
     "limits",
     "offline_grace_seconds",
+    "runtime_class",
+    "isolation_profile_digest",
+    "capture_compatible",
 )
 BODY_OPTIONAL = ("envelope",)
+# candidate -> runsc, operator -> runc. Bound into the approval digest.
+RUNTIME_CLASSES = {"candidate": "runsc", "operator": "runc"}
+ISOLATION_PROFILE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+MAX_SCHEMA_DEPTH = 8
 
 # name -> (minimum, maximum); every limit is a required integer.
 LIMITS = {
@@ -148,7 +155,7 @@ def _scalar(value: object, name: str) -> None:
         return
     if isinstance(value, str):
         if len(value) > MAX_STRING or any(
-            ord(c) < PRINTABLE.start or ord(c) == PRINTABLE.stop for c in value
+            not PRINTABLE.start <= ord(c) < PRINTABLE.stop for c in value
         ):
             raise ValueError(f"Parameter {name} must be a short printable string.")
         return
@@ -209,7 +216,7 @@ def _inside(value: object, bound: dict) -> bool:
     )
 
 
-def validate_body(body: dict) -> dict:
+def validate_body(body: dict) -> dict:  # noqa: C901 -- one closed schema
     """Validate a closed `fleet.obligation.trial.v1` body and return its canonical copy."""
     _keys(body, BODY_KEYS, BODY_OPTIONAL, "trial obligation body")
     if body["schema"] != BODY_SCHEMA:
@@ -228,6 +235,14 @@ def validate_body(body: dict) -> dict:
     if limits["output_file_bytes"] > limits["output_total_bytes"]:
         raise ValueError("output_file_bytes must not exceed output_total_bytes.")
     _integer(body["offline_grace_seconds"], 1, MAX_OFFLINE_GRACE_SECONDS, "offline_grace_seconds")
+    if not isinstance(body["runtime_class"], str) or body["runtime_class"] not in RUNTIME_CLASSES:
+        raise ValueError("runtime_class must be candidate or operator.")
+    if not isinstance(
+        body["isolation_profile_digest"], str
+    ) or not ISOLATION_PROFILE_DIGEST.fullmatch(body["isolation_profile_digest"]):
+        raise ValueError("isolation_profile_digest must be sha256: followed by 64 lowercase hex.")
+    if type(body["capture_compatible"]) is not bool:
+        raise ValueError("capture_compatible must be a boolean; there is no default.")
     if "envelope" in body:
         envelope = _envelope(body["envelope"], params)
         for key, value in params.items():
@@ -239,8 +254,10 @@ def validate_body(body: dict) -> dict:
 def validate_obligation(obligation: dict) -> dict:
     """Validate one delivered obligation, including its body digest, and return a canonical copy.
 
-    The approval digest is checked for shape only: the approval binding itself is
-    held by the fleet service, which fences the claim on it.
+    The approval digest is checked for shape here. Its binding formula (which body
+    fields and server-side approval fields it covers) is published by the fleet
+    service with its fixture vectors; robot-side recomputation lands with them.
+    Until then the fleet service fences the claim on it.
     """
     _keys(obligation, OBLIGATION_KEYS, OBLIGATION_OPTIONAL, "trial obligation")
     if not isinstance(obligation["target_id"], str) or not TARGET_ID.fullmatch(
@@ -327,6 +344,14 @@ def _property(name: str, spec: object) -> None:
             raise ValueError(f"Property {name} enum must list 1-{MAX_ENUM} short strings.")
 
 
+def _depth(value: object, level: int = 0) -> int:
+    """Return nesting depth, stopping early once it exceeds the bound."""
+    if level > MAX_SCHEMA_DEPTH or not isinstance(value, dict | list):
+        return level
+    children = value.values() if isinstance(value, dict) else value
+    return max((_depth(child, level + 1) for child in children), default=level + 1)
+
+
 def load_param_schema(data: bytes) -> dict:
     """Parse and validate a driver's parameter schema from at most 64 KiB of bytes.
 
@@ -348,6 +373,10 @@ def load_param_schema(data: bytes) -> dict:
         raise ValueError("Parameter schema must be UTF-8 JSON.") from None
     except json.JSONDecodeError:
         raise ValueError("Parameter schema must be valid JSON.") from None
+    except RecursionError:
+        raise ValueError("Parameter schema is nested too deeply.") from None
+    if _depth(schema) > MAX_SCHEMA_DEPTH:
+        raise ValueError("Parameter schema is nested too deeply.")
     _keys(schema, SCHEMA_ROOT_KEYS, (), "parameter schema")
     if schema["type"] != "object" or schema["additionalProperties"] is not False:
         raise ValueError("Parameter schema must be a closed object (additionalProperties: false).")
