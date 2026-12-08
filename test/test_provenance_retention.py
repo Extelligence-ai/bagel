@@ -222,3 +222,50 @@ def test_a_tree_that_settles_is_fingerprinted_from_one_snapshot(
     tree = fingerprint.source(str(bag), cache)
     expected = fingerprint.source(str(bag), fingerprint.FingerprintCache(tmp_path / "fresh"))
     assert tree == expected
+
+
+def test_a_record_carrying_another_runs_key_never_touches_that_run(tmp_path: Path) -> None:
+    """Reviewer repro: record A edited to carry B's run_id, made oldest, then pruned."""
+    import json
+    import os
+
+    from bagel_mcp.provenance import keys
+
+    base, runs = tmp_path / "artifacts", tmp_path / "artifacts" / "_runs"
+    a = record.write(
+        runs,
+        identity(vcs_ref="a" * 40),
+        _write_outputs(base, outputs(1, "a")),
+        path_base="artifact_directory",
+    )
+    b = record.write(
+        runs,
+        identity(vcs_ref="b" * 40),
+        _write_outputs(base, outputs(1, "b")),
+        path_base="artifact_directory",
+    )
+    a_path = runs / keys.storage_name(a.run_id)
+    raw = json.loads(a_path.read_text())
+    raw["run_id"] = b.run_id
+    a_path.write_text(json.dumps(raw))
+    os.utime(a_path, ns=(1, 1))  # oldest
+    with pytest.raises(record.RecordConflictError):
+        record.read_path(a_path)
+    retention.prune(runs, base, fleet_directory=tmp_path / "delivery", max_records=1)
+    b_run = record.read(runs, b.run_id)
+    assert b_run is not None
+    assert record.read_outputs(runs, b_run, b_run.attempts[0])  # B's manifest survives
+    assert not a_path.exists()
+
+
+def test_orphan_marking_never_follows_a_symlink_out_of_the_base(tmp_path: Path) -> None:
+    base, runs = tmp_path / "artifacts", tmp_path / "artifacts" / "_runs"
+    rows = _write_outputs(base, outputs(1))
+    secret = tmp_path / "outside.bin"
+    secret.write_bytes((base / rows[0].path).read_bytes())
+    (base / rows[0].path).unlink()
+    (base / rows[0].path).symlink_to(secret)
+    result = record.write(runs, identity(), rows, path_base="artifact_directory")
+    run = record.read(runs, result.run_id)
+    found = {o.path for o in record.surviving_outputs(runs, run.run_id, run.attempts[0], base)}
+    assert rows[0].path not in found

@@ -10,7 +10,6 @@ Managed (fleet) release roots are never pruned here: refused outright.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,18 +59,30 @@ def orphans(
 
 
 def _records(records_dir: Path) -> list[tuple[int, Path, int]]:
-    """(mtime_ns, path, bytes incl. manifests) for each record, oldest first."""
+    """(mtime_ns, path, bytes incl. manifests) for each record file, oldest first.
+
+    Manifest names come from the verified key (``read_path``), never from a key
+    stored in an unverified file; an invalid record is sized from its own file.
+    """
     entries = []
     for path in records_dir.glob("*.json"):
         try:
-            raw = json.loads(path.read_text())
-            pins = [keys.manifest_name(raw["run_id"], a["attempt"]) for a in raw["attempts"]]
-            size = path.stat().st_size + sum(
-                (records_dir / p).stat().st_size for p in pins if (records_dir / p).is_file()
-            )
-            entries.append((path.stat().st_mtime_ns, path, size))
-        except (OSError, ValueError, KeyError, TypeError):
-            entries.append((path.stat().st_mtime_ns, path, path.stat().st_size))
+            info = path.stat()
+        except FileNotFoundError:
+            continue  # pruned or replaced concurrently
+        size = info.st_size
+        try:
+            run = record.read_path(path)
+        except (OSError, record.ProvenanceError):
+            run = None
+        if run is not None:
+            for attempt in run.attempts:
+                manifest = records_dir / keys.manifest_name(run.run_id, attempt.attempt)
+                try:
+                    size += manifest.stat().st_size
+                except FileNotFoundError:
+                    continue
+        entries.append((info.st_mtime_ns, path, size))
     return sorted(entries)
 
 
@@ -95,13 +106,15 @@ def prune(
         # Same per-record lock as record.write: never prune a record mid-write,
         # and re-read it inside the lock so a just-committed attempt is seen.
         with filelock.FileLock(str(path) + ".lock", timeout=30):
-            try:
-                run = record.read(records_dir, json.loads(path.read_text())["run_id"])
-            except FileNotFoundError:
+            if not path.exists():
                 count, total = count - 1, total - size
                 continue
-            except (OSError, ValueError, KeyError, TypeError, record.ProvenanceError):
-                run = None
+            try:
+                # The key must hash to this file's name: a tampered record can
+                # never point prune at another run's manifests.
+                run = record.read_path(path)
+            except (OSError, record.ProvenanceError):
+                run = None  # invalid: only this file is deleted
             if run is not None:
                 found.extend(orphans(records_dir, base, run, run.attempts))
                 for attempt in run.attempts:

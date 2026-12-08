@@ -215,10 +215,8 @@ def classify(previous: Attempt, detail: dict, identity: Identity) -> Mismatch:
     return "unexplained_same_code"
 
 
-def read(directory: Path | str, key: keys.RunKey | str) -> RunRecord | None:
-    """Read a record: bounded, schema-checked and key-verified. None if absent."""
-    key = keys.parse(str(key))
-    path = Path(directory) / keys.storage_name(key)
+def _load(path: Path) -> RunRecord | None:
+    """Read one record file: bounded and schema-checked. None if absent."""
     try:
         size = path.stat().st_size
     except FileNotFoundError:
@@ -236,11 +234,30 @@ def read(directory: Path | str, key: keys.RunKey | str) -> RunRecord | None:
     if not isinstance(raw, dict) or raw.get("schema") != SCHEMA:
         raise RecordError("run record has an unknown schema")
     try:
-        record = RunRecord.model_validate(raw)
+        return RunRecord.model_validate(raw)
     except ValueError as error:
         raise RecordError(f"run record failed validation: {error}") from error
-    if record.run_id != str(key):
+
+
+def read(directory: Path | str, key: keys.RunKey | str) -> RunRecord | None:
+    """Read a record by key: bounded, schema-checked and key-verified. None if absent."""
+    key = keys.parse(str(key))
+    record = _load(Path(directory) / keys.storage_name(key))
+    if record is not None and record.run_id != str(key):
         raise RecordConflictError("run record key does not match its file name")
+    return record
+
+
+def read_path(path: Path | str) -> RunRecord | None:
+    """Read a record file found by listing; its stored key must hash to its name.
+
+    Callers that discover records by globbing must use this, never the
+    ``run_id`` inside the file: a tampered record could name another run.
+    """
+    path = Path(path)
+    record = _load(path)
+    if record is not None and keys.storage_name(record.run_id) != path.name:
+        raise RecordConflictError("run record key does not hash to its file name")
     return record
 
 
@@ -430,8 +447,11 @@ def surviving_outputs(
     except ProvenanceError:
         return []  # an unverifiable manifest names nothing we can vouch for
     found = []
+    root = base.resolve()
     for output in manifest.outputs(table):
         path = base / output.path
+        if not path.resolve().is_relative_to(root):
+            continue  # a symlink out of the base is never read
         if path.is_file() and sha256_file(path) == output.sha256:
             found.append(output)
     return found

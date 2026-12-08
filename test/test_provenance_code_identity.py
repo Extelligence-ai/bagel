@@ -17,8 +17,9 @@ def _repo(tmp_path: Path) -> Path:
     root.mkdir()
     env = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
     subprocess.run(["git", "init", "-q", str(root)], check=True)  # noqa: S603, S607
-    (root / "a.py").write_text("x = 1\n")
-    subprocess.run(["git", "-C", str(root), "add", "a.py"], check=True)  # noqa: S603, S607
+    (root / "bagel_mcp").mkdir()
+    (root / "bagel_mcp" / "a.py").write_text("x = 1\n")
+    subprocess.run(["git", "-C", str(root), "add", "bagel_mcp/a.py"], check=True)  # noqa: S603, S607
     subprocess.run(["git", "-C", str(root), *env, "commit", "-qm", "init"], check=True)  # noqa: S603, S607
     return root
 
@@ -31,13 +32,13 @@ def test_clean_checkout_is_known_clean(tmp_path: Path) -> None:
 
 def test_dirty_digest_covers_tracked_edits_and_untracked_files(tmp_path: Path) -> None:
     root = _repo(tmp_path)
-    (root / "new.py").write_text("y = 2\n")  # untracked only: git diff HEAD misses it
+    (root / "bagel_mcp" / "new.py").write_text("y = 2\n")  # untracked only: git diff HEAD misses it
     first = code_identity.current(build=None, root=root).identity
     assert first["dirty"] is True and first["dirty_digest"]
-    (root / "new.py").write_text("y = 3\n")
+    (root / "bagel_mcp" / "new.py").write_text("y = 3\n")
     second = code_identity.current(build=None, root=root).identity
     assert second["dirty_digest"] != first["dirty_digest"]
-    (root / "a.py").write_text("x = 2\n")
+    (root / "bagel_mcp" / "a.py").write_text("x = 2\n")
     third = code_identity.current(build=None, root=root).identity
     assert third["dirty_digest"] not in (first["dirty_digest"], second["dirty_digest"])
     assert not code_identity.CodeIdentity(third).known_clean
@@ -108,3 +109,41 @@ def test_a_checkout_head_wins_over_build_metadata(tmp_path: Path) -> None:
     head = code_identity.git(root, "rev-parse", "HEAD").decode().strip()
     code = code_identity.current(build={"build_id": "b", "vcs_ref": "f" * 40}, root=root)
     assert code.identity["vcs_ref"] == head != "f" * 40
+
+
+def test_files_outside_the_package_do_not_make_it_dirty(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    (root / "notes.md").write_text("scratch")
+    (root / "big.mcap").write_bytes(b"x" * 10)
+    assert code_identity.current(build=None, root=root).identity["dirty"] is False
+
+
+def test_untracked_files_are_streamed_and_capped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    (root / "bagel_mcp" / "huge.mcap").write_bytes(b"x" * 2048)
+    monkeypatch.setattr(code_identity, "UNTRACKED_FILE_CAP", 1024)
+    monkeypatch.setattr(Path, "read_bytes", lambda *_: pytest.fail("read wholly into memory"))
+    identity = code_identity.current(build=None, root=root).identity
+    assert identity["dirty"] is True and identity["dirty_digest"] == "untracked_too_large"
+    assert not code_identity.CodeIdentity(identity).known_clean
+
+
+def test_the_untracked_total_is_capped_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _repo(tmp_path)
+    for n in range(3):
+        (root / "bagel_mcp" / f"f{n}.bin").write_bytes(b"x" * 600)
+    monkeypatch.setattr(code_identity, "UNTRACKED_TOTAL_CAP", 1000)
+    identity = code_identity.current(build=None, root=root).identity
+    assert identity["dirty_digest"] == "untracked_too_large"
+
+
+def test_an_unreadable_head_keeps_the_build_ref_but_is_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    monkeypatch.setattr(code_identity, "git", lambda *_args: None)  # dubious ownership
+    identity = code_identity.current(build=BUILD, root=root).identity
+    assert identity["vcs_ref"] == BUILD["vcs_ref"] and identity["dirty"] is None
+    assert not code_identity.CodeIdentity(identity).known_clean

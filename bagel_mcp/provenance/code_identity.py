@@ -16,6 +16,10 @@ from importlib import metadata
 from pathlib import Path
 
 GIT_TIMEOUT_SECONDS = 2.0
+PACKAGE = "bagel_mcp"
+UNTRACKED_FILE_CAP = 16 * 1024 * 1024
+UNTRACKED_TOTAL_CAP = 64 * 1024 * 1024
+UNTRACKED_TOO_LARGE = "untracked_too_large"
 # Libraries whose versions shape output bytes; recorded in the identity when no
 # immutable build id pins them.
 OUTPUT_LIBS = ("duckdb", "pyarrow", "opencv-python-headless")
@@ -77,26 +81,38 @@ def git(root: Path, *args: str) -> bytes | None:
 
 
 def dirty_state(root: Path) -> tuple[bool | None, str | None]:
-    """Return (dirty, dirty_digest) for a checkout; (None, None) when unknown.
+    """Return (dirty, dirty_digest) for the package in a checkout; (None, None) if unknown.
 
-    The digest covers ``git diff HEAD --binary`` and every untracked, non-ignored
-    file (path and content), which ``git diff HEAD`` misses.
+    Scoped to the package directory. The digest covers ``git diff HEAD --binary``
+    and every untracked, non-ignored file (path and streamed content), which
+    ``git diff HEAD`` misses. Untracked files are never read wholly into memory:
+    past the per-file or total cap the digest is the ``untracked_too_large``
+    marker instead of reading further (still dirty, never reproducible).
     """
-    status = git(root, "status", "--porcelain", "--untracked-files=no")
-    untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    scope = PACKAGE
+    status = git(root, "status", "--porcelain", "--untracked-files=no", "--", scope)
+    untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", scope)
     if status is None or untracked is None:
         return None, None
     paths = sorted(p for p in untracked.split(b"\0") if p)
     if not status.strip() and not paths:
         return False, None
-    diff = git(root, "diff", "HEAD", "--binary")
+    diff = git(root, "diff", "HEAD", "--binary", "--", scope)
     if diff is None:
         return True, None
+    from bagel_mcp.provenance.fingerprint import sha256_file
+
     digest = hashlib.sha256(b"diff\0" + diff)
+    total = 0
     for relative in paths:
+        path = root / os.fsdecode(relative)
         digest.update(b"untracked\0" + relative + b"\0")
         try:
-            digest.update(hashlib.sha256((root / os.fsdecode(relative)).read_bytes()).digest())
+            size = path.stat().st_size
+            total += size
+            if size > UNTRACKED_FILE_CAP or total > UNTRACKED_TOTAL_CAP:
+                return True, UNTRACKED_TOO_LARGE
+            digest.update(bytes.fromhex(sha256_file(path)))
         except OSError:
             digest.update(b"unreadable")
     return True, digest.hexdigest()
@@ -123,12 +139,17 @@ def current(build: dict | None = None, root: Path | None | bool = True) -> CodeI
         # A checkout's HEAD is authoritative even when build metadata exists:
         # the checkout can move to another commit under a long-lived process.
         head = git(root, "rev-parse", "HEAD")
-        identity["vcs_ref"] = head.decode().strip() if head else None
         dirty, dirty_digest = dirty_state(root)
         identity["dirty"] = dirty
         identity["dirty_digest"] = dirty_digest if dirty else None
         if dirty and dirty_digest is None:
             identity["dirty"] = None  # dirty but unhashable: unknown, never clean
+        if head:
+            identity["vcs_ref"] = head.decode().strip()
+        else:
+            # HEAD unreadable (git missing, dubious ownership): keep the build's
+            # ref as the best-known commit, but the identity is incomplete.
+            identity["dirty"], identity["dirty_digest"] = None, None
     else:
         # No checkout: an image or wheel. An immutable build is clean by definition;
         # anything else is unknown.
