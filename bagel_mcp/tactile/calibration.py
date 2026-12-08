@@ -98,7 +98,9 @@ def lowest_variance_window(frames: np.ndarray, n: int, tolerance: float = 0.0) -
     s2 = np.cumsum(np.vstack([np.zeros((1, flat.shape[1])), flat * flat]), axis=0)
     total = s1[n:] - s1[:-n]
     total_sq = s2[n:] - s2[:-n]
-    scores = np.mean(total_sq / n - (total / n) ** 2, axis=1)
+    # Running sums can leave a constant element's variance a hair below zero; clamped,
+    # so a relative tolerance on the least score never falls below every score.
+    scores = np.maximum(np.mean(total_sq / n - (total / n) ** 2, axis=1), 0.0)
     limit = float(scores.min()) * (1.0 + tolerance) + 1e-9
     return int(np.flatnonzero(scores <= limit)[0])
 
@@ -282,8 +284,8 @@ def calibrate(  # noqa: PLR0913
     """Build a calibration from the frames of the search window.
 
     ``median_first_n`` uses the first N frames (the caller asserts the stream starts
-    idle); ``lowest_variance_window`` picks the stillest N consecutive frames (the
-    earliest within ``window_tolerance`` of the stillest).
+    idle); ``lowest_variance_window`` picks the earliest N consecutive frames whose
+    variance is within ``window_tolerance`` of the least (0: the least).
     """
     if method == "median_first_n":
         start = 0

@@ -91,6 +91,7 @@ class _Unit:
     buffer: list[TaxelFrame] = field(default_factory=list)
     rows: list[dict] = field(default_factory=list)
     calibration: Calibration | None = None
+    recalibrate: bool = False  # its stored calibration predates the window rule
 
 
 @dataclass
@@ -168,7 +169,20 @@ def _settings(config: TaxelModelConfig, n_taxels: int) -> dict:
         "format": config.source.format,
         "signal": config.source.signal,
         "n_taxels": n_taxels,
+        # Which still window the baseline came from. Calibrations stored before the
+        # key existed (2.5.12 and earlier picked the least-variance window, which can
+        # be a held press) count as a mismatch and are recomputed.
+        "window_rule": WINDOW_RULE if cal.method == "lowest_variance_window" else None,
     }
+
+
+def _outdated_window_rule(unit: _Unit, calibration: Calibration) -> bool:
+    """Say whether a stored calibration differs from today's settings only in window rule."""
+    n_taxels = int(calibration.reference.shape[0])
+    expected = {"sensor_model": unit.sensor_model, **_settings(unit.config, n_taxels)}
+    stored = {"sensor_model": calibration.sensor_model, **calibration.settings}
+    changed = {k for k in expected if stored.get(k) != expected[k]}
+    return changed == {"window_rule"}
 
 
 # A taxel at rest and a taxel under a steady press are equally still: only noise
@@ -179,6 +193,7 @@ def _settings(config: TaxelModelConfig, n_taxels: int) -> dict:
 # the stillest counts as still, and the earliest wins. A window that straddles a
 # press or a slide scores far above it.
 STILL_WINDOW_TOLERANCE = 0.5
+WINDOW_RULE = f"earliest_within_{STILL_WINDOW_TOLERANCE:g}"
 
 
 def _calibration_ready(unit: _Unit) -> bool:
@@ -368,9 +383,16 @@ def _detect(
             unit = _Unit(sensor_id, model, finger_id, unit_config(*key))
             units[key] = unit
             stored = None if recalibrate else store.load(sensor_id)  # the one lookup
+            if stored is not None and _outdated_window_rule(unit, stored):
+                logging.warning(
+                    "Stored tactile calibration for %s was made before 2.5.13 by a window "
+                    "rule that can baseline on a held press; recalibrating it",
+                    sensor_id,
+                )
+                unit.recalibrate, stored = True, None
             if stored is not None:
                 _start_detector(unit, store, recalibrate=False, stored=stored)
-        _feed(unit, frame, store, recalibrate)
+        _feed(unit, frame, store, recalibrate or unit.recalibrate)
     for unit in units.values():  # streams shorter than the search window
         if unit.detector is None and unit.buffer:
             logging.warning(
@@ -378,7 +400,7 @@ def _detect(
                 unit.sensor_id,
                 len(unit.buffer),
             )
-            _start_detector(unit, store, recalibrate)
+            _start_detector(unit, store, recalibrate or unit.recalibrate)
             for buffered in unit.buffer:
                 _measure(unit, buffered)
             unit.buffer.clear()

@@ -211,5 +211,14 @@ def test_lowest_variance_window_tolerance_prefers_the_earliest_still_window() ->
     ramp = np.linspace(100.0, 700.0, 30)[:, None] + rng.normal(0.0, 2.0, (30, 48))
     hold = 700.0 + rng.normal(0.0, 1.9, (100, 48))  # a hair stiller than the idle start
     frames = np.vstack([idle, ramp, hold])
+    # Seed 0 makes the hold's least-variance window a hair stiller than any idle one.
     assert lowest_variance_window(frames, 50) >= 130  # without one: the hold
     assert lowest_variance_window(frames, 50, tolerance=0.5) <= 50  # the idle start
+
+
+def test_lowest_variance_window_constant_float_frames() -> None:
+    """Running sums can leave variance a hair below 0; the tolerance must still match."""
+    from bagel_mcp.tactile.calibration import lowest_variance_window
+
+    frames = np.full((500, 16, 3), 1000.1, dtype=np.float32)
+    assert lowest_variance_window(frames, 50, tolerance=0.5) == 0
