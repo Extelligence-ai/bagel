@@ -121,6 +121,80 @@ def test_xela_two_sensors_on_one_topic() -> None:
     assert _at(1.0) not in times and _at(2.7) in times
 
 
+# A grasp whose idle start (0-1.0 s) and pressed hold (1.3-2.0 s) are equally still:
+# with this seed the stillest window by a hair is the hold. A hold baseline inverted
+# contact on sensor 1, so the slide was missed and the release unloading read as slip.
+# Sensor 2 never slides (its tangential load would start after lift-off).
+GRASP_SLIDE = synth.Phase(press=1.0, hold=1.3, slide=2.0, slide_end=2.6, release=3.0, lifted=3.3)
+GRASP_NO_SLIDE = synth.Phase(press=1.0, hold=1.3, slide=3.3, slide_end=4.3, release=3.0, lifted=3.3)
+
+
+def test_baseline_is_the_idle_start_not_an_equally_still_hold(tmp_path: pathlib.Path) -> None:
+    fixture = synth.build_xela(
+        tmp_path / "grasp.mcap", {1: GRASP_SLIDE, 2: GRASP_NO_SLIDE}, seed=20261209
+    )
+    out = _run(fixture, XELA_SENSORS)
+    events = pq.read_table(out["tactile_events"], partitioning=None).to_pylist()
+    # A real slide during sustained contact is slip, and its release is not.
+    _check_events(events, "XELA-L-1", GRASP_SLIDE)
+    # A clean release with no slide: one contact, one release, no slip.
+    other = [e["event_type"] for e in events if e["sensor_id"] == "XELA-L-2"]
+    assert other == ["contact", "release"]
+
+
+def test_a_calibration_stored_before_the_window_rule_is_recomputed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 2.5.12 calibration (no ``window_rule`` setting) may be a hold: recompute it."""
+    import json
+
+    from bagel_mcp.settings import settings
+
+    first = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
+    created = pq.read_table(first["tactile_calibration"], partitioning=None).to_pylist()[0]
+    root = pathlib.Path(settings.ARTIFACT_DIRECTORY) / "tactile_calibration"
+    (meta_path,) = root.glob("PTS-0042-*/calibration.json")
+    meta = json.loads(meta_path.read_text())
+    assert meta["settings"]["window_rule"] == "earliest_within_0.5"
+    del meta["settings"]["window_rule"]  # as 2.5.12 stored it
+    meta_path.write_text(json.dumps(meta))
+
+    with caplog.at_level("WARNING"):
+        second = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
+    assert "recalibrating it" in caplog.text
+    redone = pq.read_table(second["tactile_calibration"], partitioning=None).to_pylist()[0]
+    assert redone["created_at_ns"] > created["created_at_ns"]
+    assert json.loads(meta_path.read_text())["settings"]["window_rule"] == "earliest_within_0.5"
+    # Recomputed once: the next run reuses it.
+    third = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
+    reused = pq.read_table(third["tactile_calibration"], partitioning=None).to_pylist()[0]
+    assert reused["created_at_ns"] == redone["created_at_ns"]
+
+
+def test_a_median_first_n_calibration_stored_by_2_5_12_is_reused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``median_first_n`` has no window rule: its 2.5.12 settings still match."""
+    import json
+
+    from bagel_mcp.settings import settings
+
+    first_n = {"papillarray": {"calibration": {"method": "median_first_n"}}}
+    first = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS, model_overrides=first_n)
+    created = pq.read_table(first["tactile_calibration"], partitioning=None).to_pylist()[0]
+    root = pathlib.Path(settings.ARTIFACT_DIRECTORY) / "tactile_calibration"
+    (meta_path,) = root.glob("PTS-0042-*/calibration.json")
+    meta = json.loads(meta_path.read_text())
+    meta["settings"].pop("window_rule", None)  # as 2.5.12 stored it
+    meta_path.write_text(json.dumps(meta))
+
+    with caplog.at_level("WARNING"):
+        second = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS, model_overrides=first_n)
+    assert "recalibrating" not in caplog.text
+    reused = pq.read_table(second["tactile_calibration"], partitioning=None).to_pylist()[0]
+    assert reused["created_at_ns"] == created["created_at_ns"]
+
+
 def test_papillarray_with_vendor_flags_beside_ours() -> None:
     out = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
     frames = pq.read_table(out["tactile_taxel_frames"], partitioning=None).to_pylist()

@@ -43,6 +43,23 @@ from bagel_mcp.tactile.logs import open_log
 TASK = "bagel_mcp.pipeline.tasks.reduce.tactile"
 
 
+def _rate_hz(frames: list) -> float | None:
+    """Median frame rate from header stamps, else from log times; None when unknown.
+
+    Header stamps that repeat (a driver that stamps a batch once, or never updates the
+    stamp) give a median gap of zero; the log times then say how often frames arrived.
+    """
+    stamp_gaps = [b.timestamp_ns - a.timestamp_ns for a, b in itertools.pairwise(frames)]
+    if stamp_gaps and statistics.median(stamp_gaps) > 0:
+        return round(1e9 / statistics.median(stamp_gaps), 2)
+    log_gaps = [
+        b.log_time_ns - a.log_time_ns
+        for a, b in itertools.pairwise(frames)
+        if b.log_time_ns > a.log_time_ns
+    ]
+    return round(1e9 / statistics.median(log_gaps), 2) if log_gaps else None
+
+
 def topics(path: str) -> list[dict]:
     """Describe every image topic from its first frames."""
     log = open_log(SourceContext.build(path, {}).factory.build())
@@ -64,7 +81,6 @@ def topics(path: str) -> list[dict]:
                 }
             )
             continue
-        gaps = [b.timestamp_ns - a.timestamp_ns for a, b in itertools.pairwise(first)]
         rows.append(
             {
                 "topic": topic,
@@ -73,7 +89,7 @@ def topics(path: str) -> list[dict]:
                 "width": first[0].width if first else None,
                 "height": first[0].height if first else None,
                 "encoding": first[0].encoding if first else None,
-                "rate_hz": round(1e9 / statistics.median(gaps), 2) if gaps else None,
+                "rate_hz": _rate_hz(first),
                 "supported": True,
             }
         )

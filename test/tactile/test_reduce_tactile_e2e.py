@@ -242,6 +242,74 @@ def test_mcap_directory_with_colliding_channel_ids(tmp_path: pathlib.Path) -> No
     assert any(m[0] == "/digit/image_raw" for m in reduced)
 
 
+def _tables(produced: list[pathlib.Path]) -> dict[str, list[dict]]:
+    return {
+        p.name.split(".")[-2]: pq.read_table(p, partitioning=None).to_pylist()
+        for p in produced
+        if p.suffix == ".parquet"
+    }
+
+
+def test_split_files_are_read_in_time_order_not_name_order(tmp_path: pathlib.Path) -> None:
+    """``recording_10.mcap`` sorts before ``recording_2.mcap`` as a string."""
+    from bagel_mcp.pipeline import mcap_raw
+    from bagel_mcp.tactile.logs import McapLog
+
+    directory = tmp_path / "split_log"
+    directory.mkdir()
+    records = list(mcap_raw.iter_raw_messages([FIXTURE]))
+    cut = _phase_ns(3.0)  # inside the DIGIT contact, so an event spans the split
+    early, late = directory / "recording_2.mcap", directory / "recording_10.mcap"
+    mcap_raw.write_raw_messages(early, (r for r in records if r[2].log_time < cut))
+    mcap_raw.write_raw_messages(late, (r for r in records if r[2].log_time >= cut))
+    assert McapLog([late, early]).mcap_files == [early, late]
+
+    whole = _run()
+    split = _run_split(directory)
+    whole_tables, split_tables = _tables(whole), _tables(split)
+    keys = ("sensor_id", "event_type", "t_start_ns", "t_end_ns", "n_frames")
+    assert [{k: e[k] for k in keys} for e in split_tables["tactile_events"]] == [
+        {k: e[k] for k in keys} for e in whole_tables["tactile_events"]
+    ]
+    assert len(split_tables["tactile_frames"]) == len(whole_tables["tactile_frames"])
+    reduced = _messages(next(p for p in split if p.suffix == ".mcap"))
+    assert reduced == _messages(next(p for p in whole if p.suffix == ".mcap"))
+
+
+def test_split_order_falls_back_to_natural_name_order(tmp_path: pathlib.Path) -> None:
+    """Files that start at the same time (or hold no messages) keep natural name order."""
+    from bagel_mcp.pipeline import mcap_raw
+    from bagel_mcp.tactile.logs import chronological
+
+    records = list(mcap_raw.iter_raw_messages([FIXTURE]))[:1]
+    names = ["part_10.mcap", "part_2.mcap", "part_1.mcap"]
+    for name in names:
+        mcap_raw.write_raw_messages(tmp_path / name, iter(records))
+    mcap_raw.write_raw_messages(tmp_path / "empty_0.mcap", iter([]))
+    ordered = chronological([tmp_path / n for n in [*names, "empty_0.mcap"]])
+    assert [p.name for p in ordered] == [
+        "part_1.mcap",
+        "part_2.mcap",
+        "part_10.mcap",
+        "empty_0.mcap",
+    ]
+
+
+def _run_split(directory: pathlib.Path) -> list[pathlib.Path]:
+    config = {
+        "name": "tactile_reduce",
+        "site": "lab",
+        "asset": "gripper",
+        "path": str(directory),
+        "allow_failure": False,
+        "cadence": {"topic": "/robot/status", "when": "once_at_end"},
+        "tasks": [
+            {"module": "bagel_mcp.pipeline.tasks.reduce.tactile", "args": {"sensors": SENSORS}}
+        ],
+    }
+    return base.Pipeline.build(config).run_all()
+
+
 def test_reusing_a_calibration_with_changed_preprocessing_is_refused() -> None:
     _run()
     with pytest.raises(ValueError, match="recalibrate"):
