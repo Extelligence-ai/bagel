@@ -139,3 +139,41 @@ def test_a_tampered_manifest_name_never_deletes_files_outside_the_records(
     retention.prune(runs, base, fleet_directory=tmp_path / "delivery", max_records=0)
     assert victim.exists()  # deletion names come from the key and attempt only
     assert not record_path.exists()
+
+
+def test_a_source_that_keeps_changing_while_hashed_gets_no_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "log.mcap"
+    source.write_bytes(b"x" * 10)
+    real = fingerprint.sha256_file
+
+    def rewriting(path: Path, progress: object = None) -> str:
+        digest = real(path, progress)
+        path.write_bytes(path.read_bytes() + b"y")  # rewritten mid-read
+        return digest
+
+    monkeypatch.setattr(fingerprint, "sha256_file", rewriting)
+    cache = fingerprint.FingerprintCache(tmp_path / "cache")
+    with pytest.raises(fingerprint.SourceChangedError):
+        cache.fingerprint(source)
+    assert cache.lookup(source) is None
+
+
+def test_a_change_during_one_read_is_retried_against_a_stable_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "log.mcap"
+    source.write_bytes(b"x" * 10)
+    real, calls = fingerprint.sha256_file, []
+
+    def once(path: Path, progress: object = None) -> str:
+        digest = real(path, progress)
+        calls.append(digest)
+        if len(calls) == 1:
+            path.write_bytes(b"z" * 10)
+        return digest
+
+    monkeypatch.setattr(fingerprint, "sha256_file", once)
+    sha = fingerprint.FingerprintCache(tmp_path / "cache").fingerprint(source)
+    assert sha == hashlib.sha256(b"z" * 10).hexdigest() and len(calls) == 2

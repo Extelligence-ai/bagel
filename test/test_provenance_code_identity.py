@@ -101,3 +101,10 @@ def test_two_builds_of_one_commit_have_different_identities() -> None:
     first = code_identity.current(build=BUILD, root=None).identity
     second = code_identity.current(build={**BUILD, "build_id": "build-2"}, root=None).identity
     assert first["build_id"] == "build-1" and first != second
+
+
+def test_a_checkout_head_wins_over_build_metadata(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    head = code_identity.git(root, "rev-parse", "HEAD").decode().strip()
+    code = code_identity.current(build={"build_id": "b", "vcs_ref": "f" * 40}, root=root)
+    assert code.identity["vcs_ref"] == head != "f" * 40

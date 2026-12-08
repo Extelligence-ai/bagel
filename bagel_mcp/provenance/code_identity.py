@@ -120,9 +120,10 @@ def current(build: dict | None = None, root: Path | None | bool = True) -> CodeI
     }
     libs = output_libs()
     if root is not None:
-        if identity["vcs_ref"] is None:
-            head = git(root, "rev-parse", "HEAD")
-            identity["vcs_ref"] = head.decode().strip() if head else None
+        # A checkout's HEAD is authoritative even when build metadata exists:
+        # the checkout can move to another commit under a long-lived process.
+        head = git(root, "rev-parse", "HEAD")
+        identity["vcs_ref"] = head.decode().strip() if head else None
         dirty, dirty_digest = dirty_state(root)
         identity["dirty"] = dirty
         identity["dirty_digest"] = dirty_digest if dirty else None

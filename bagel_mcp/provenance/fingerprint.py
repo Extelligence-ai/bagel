@@ -15,9 +15,15 @@ from collections.abc import Callable
 from pathlib import Path
 
 from bagel_mcp.provenance.canonical import digest
+from bagel_mcp.provenance.codes import ProvenanceError
 
 CHUNK = 1024 * 1024
 DEFAULT_MAX_ENTRIES = 10_000
+STABLE_ATTEMPTS = 3
+
+
+class SourceChangedError(ProvenanceError):
+    """The source kept changing while it was hashed; no fingerprint is claimed."""
 
 
 def file_version(path: Path) -> list[int]:
@@ -65,11 +71,15 @@ class FingerprintCache:
         cached = self.lookup(path)
         if cached is not None:
             return cached
-        version = file_version(path)
-        sha = sha256_file(path, progress)
-        if file_version(path) == version:  # never cache bytes that changed mid-read
-            self._store(path, {"sha256": sha, "file_version": version})
-        return sha
+        # A digest is only valid for one stable file version: bytes rewritten
+        # mid-read could hash to content that never existed as a whole file.
+        for _ in range(STABLE_ATTEMPTS):
+            version = file_version(path)
+            sha = sha256_file(path, progress)
+            if file_version(path) == version:
+                self._store(path, {"sha256": sha, "file_version": version})
+                return sha
+        raise SourceChangedError(f"{path.name} kept changing while it was hashed")
 
     def _store(self, path: Path, entry: dict) -> None:
         from bagel_mcp.provenance.atomic import atomic_write
