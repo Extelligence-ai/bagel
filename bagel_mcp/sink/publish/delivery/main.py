@@ -8,7 +8,6 @@ import fcntl
 import hashlib
 import json
 import logging
-import os
 import re
 import signal
 import ssl
@@ -22,6 +21,7 @@ from urllib.parse import urlparse
 import httpx
 import yaml
 
+from bagel_mcp.provenance.atomic import atomic_write as atomic
 from bagel_mcp.sink.publish.delivery import contract
 from bagel_mcp.sink.publish.delivery.runtime import BagelRuntime, RuntimeFailureError
 
@@ -32,23 +32,6 @@ log = logging.getLogger("fleet-agent")
 
 class SupersededError(Exception):
     """The server refused the report; reconciliation must precede any effect."""
-
-
-def atomic(path: Path | str, value: object) -> None:
-    """Persist a journal by atomic replacement, flushing file and directory."""
-    path = Path(path)
-    temporary = path.with_suffix(".tmp")
-    with temporary.open("w") as f:
-        json.dump(value, f, sort_keys=True, allow_nan=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
-    directory = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
 
 
 def timestamp(value: str) -> datetime:
