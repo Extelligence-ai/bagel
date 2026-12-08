@@ -36,6 +36,26 @@ def refused(code: int, body: dict | None = None) -> httpx.HTTPStatusError:
     )
 
 
+CLOUD_GAP_KINDS = {
+    "expired_before_delivery",
+    "reverted_offline",
+    "truncated_at_max_bytes",
+    "apply_failed",
+}
+
+
+def cloud_accepts(report: dict) -> bool:
+    """Mirror the fleet service's report validator for the parts the robot controls."""
+    keys, gaps = report["keys"], report["gaps"]
+    return (
+        len(keys) <= desired.MAX_KEYS_REPORTED
+        and all(k in desired.KEYS or desired.UNKNOWN_KEY.fullmatch(k) for k in keys)
+        and all(v["status"] in ("applied", "unsupported", "failed") for v in keys.values())
+        and len(gaps) <= desired.MAX_GAPS
+        and all(g["kind"] in CLOUD_GAP_KINDS and g.get("key") in desired.KEYS for g in gaps)
+    )
+
+
 class Channel:
     def __init__(self, response: dict | None = None) -> None:
         self.response = response or fetched({"labels": ["site-b"]})
@@ -57,6 +77,8 @@ class Channel:
         self.attempts.append(deepcopy(body))
         if self.post_errors:
             raise self.post_errors.pop(0)
+        if not cloud_accepts(body):
+            raise refused(400)
         self.reports.append(deepcopy(body))
         return {"accepted": True, "duplicate": False}
 
@@ -180,6 +202,8 @@ def test_unknown_and_forbidden_keys_never_apply_and_are_reported(make: Make) -> 
         ("labels", ["../../etc"]),
         ("labels", ["/cmd_vel"]),
         ("labels", ["Site"]),
+        ("labels", ["-lead"]),
+        ("labels", ["a" * 65]),
         ("labels", [{}]),
         ("labels", [["nested"]]),
         ("recorder.level", "/camera/image_raw"),
@@ -196,13 +220,19 @@ def test_out_of_bounds_values_fail_and_never_apply(make: Make, key: str, value: 
     assert channel.reports[0]["keys"][key]["status"] == "failed"
 
 
-def test_foreign_keys_are_capped_and_truncated(make: Make) -> None:
-    effective = {f"x{i:03d}" + "y" * 100: 1 for i in range(40)}
+def test_reported_keys_are_capped_in_total_and_refused_names_counted(
+    make: Make, tmp_path: Path
+) -> None:
+    effective = {f"x{i:03d}": 1 for i in range(40)}
+    effective |= {"labels": ["site-b"], "recorder.level": "normal"}
+    effective |= {"Upper": 1, "/topic": 1, "x" * 65: 1}
     channel = Channel(fetched(effective))
     make(channel).tick()
     keys = channel.reports[0]["keys"]
     assert len(keys) == desired.MAX_KEYS_REPORTED
-    assert all(len(key) <= desired.MAX_KEY_NAME for key in keys)
+    assert {"labels", "recorder.level"} <= set(keys)  # known keys come first
+    assert not {"Upper", "/topic", "x" * 65} & set(keys)
+    assert journal(tmp_path)["unreportable_keys"] == 3
 
 
 def test_apply_failure_reports_failed_and_gap(make: Make) -> None:
@@ -309,7 +339,7 @@ def test_poll_resumes_from_last_accepted_sequence(make: Make) -> None:
 
 
 @pytest.mark.parametrize("code", [400, 422])
-def test_rejected_report_is_never_resent_and_becomes_a_gap(
+def test_rejected_report_is_dropped_and_counted_locally(
     make: Make, tmp_path: Path, code: int
 ) -> None:
     channel = Channel()
@@ -317,15 +347,29 @@ def test_rejected_report_is_never_resent_and_becomes_a_gap(
     clock = Clock()
     state = make(channel, clock=clock)
     state.tick()
-    rejected = channel.attempts[0]
     clock.now += desired.MAX_BACKOFF_SECONDS
     state.tick()
-    [report] = channel.reports
-    assert report != rejected and report["sequence"] > rejected["sequence"]
-    assert report["gaps"] == [
-        {"kind": "report_rejected", "detail": f"HTTP {code}; 1 reports dropped in total"}
-    ]
+    assert channel.reports == [] and len(channel.attempts) == 1  # never resent
     assert journal(tmp_path)["dropped_reports"] == 1
+
+
+@pytest.mark.parametrize("code", [400, 413, 422])
+def test_rejection_never_makes_later_reports_rejected(make: Make, code: int) -> None:
+    channel = Channel()
+    channel.post_errors = [refused(code)] * (2 if code == 413 else 1)
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()
+    for labels in (["site-c"], ["site-d"]):
+        channel.response = fetched({"labels": labels})
+        clock.now += desired.MAX_BACKOFF_SECONDS
+        state.tick()
+        state.gap("labels", "apply_failed", "later gap")
+        clock.now += desired.MAX_BACKOFF_SECONDS
+        state.tick()
+    assert len(channel.reports) == 4
+    assert all(cloud_accepts(report) for report in channel.reports)
+    assert all(g["kind"] != "report_rejected" for r in channel.reports for g in r["gaps"])
 
 
 def test_413_rebuilds_once_with_shorter_details_then_drops(make: Make, tmp_path: Path) -> None:
@@ -366,7 +410,7 @@ def test_new_credential_generation_resets_sequence_and_reverts(make: Make) -> No
     channel = Channel()
     state = make(channel, appliers={"labels": seen.append})
     state.tick()
-    state.gap(None, "apply_failed", "x")
+    state.gap("labels", "apply_failed", "x")
     state.tick()
     channel.response = fetched({}, generation=2)
     state.tick()
@@ -394,3 +438,18 @@ def test_report_backoff_survives_successful_polls(make: Make) -> None:
     state.tick()  # polls still succeed, but the report keeps waiting
     assert len(channel.attempts) == 2
     assert channel.polls == 3
+
+
+def test_unreadable_identity_keeps_document_and_applies_later(make: Make, tmp_path: Path) -> None:
+    make(Channel()).tick()
+    seen, identity = [], [None]
+    offline = Channel()
+    offline.get_error = httpx.ConnectError("offline")
+    state = DesiredState(tmp_path, offline, lambda: identity[0], appliers={"labels": seen.append})
+    state.boot()
+    assert seen == [] and journal(tmp_path)["effective"] == {"labels": ["site-b"]}
+    state.tick()
+    assert seen == [] and "effective" in journal(tmp_path)
+    identity[0] = dict(MINE)
+    state.tick()  # identity readable again: applied without network
+    assert seen == [["site-b"]]

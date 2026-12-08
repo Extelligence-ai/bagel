@@ -26,7 +26,6 @@ MAX_GAPS = 32
 MAX_KEYS_REPORTED = 32
 MAX_DETAIL = 500
 SHORT_DETAIL = 80  # used when a report is rebuilt after HTTP 413
-MAX_KEY_NAME = 64
 MAX_LABELS = 16
 MIN_BACKOFF_SECONDS = 10
 MAX_BACKOFF_SECONDS = 300
@@ -40,10 +39,12 @@ GAP_KINDS = frozenset(
         "reverted_offline",
         "truncated_at_max_bytes",
         "apply_failed",
-        "report_rejected",
     }
 )
-LABEL = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
+# Same patterns as the fleet service's validator, so a report never carries a
+# value it refuses.
+LABEL = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
+UNKNOWN_KEY = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 NEVER_RESEND = frozenset(
     {
         HTTPStatus.BAD_REQUEST,
@@ -133,6 +134,7 @@ class DesiredState:
         # Polling and reporting back off independently, so a successful poll
         # never resets the wait of a report endpoint that keeps failing.
         self.backoff = {"poll": 0.0, "report": 0.0}
+        self.booted = False
         self.retry_at = {"poll": 0.0, "report": 0.0}
         self.state = json.loads(self.path.read_text()) if self.path.exists() else self._empty()
 
@@ -149,11 +151,19 @@ class DesiredState:
     # Boot ---------------------------------------------------------------
 
     def boot(self) -> None:
-        """Apply the last persisted document without network."""
+        """Apply the last persisted document without network.
+
+        An unreadable local identity defers this to the next tick; only a
+        positive mismatch (or a corrupt document) discards the document.
+        """
         effective = self.state.get("effective")
         if effective is None:
+            self.booted = True
             return
-        mine = self.local_identity() or {}
+        mine = self.local_identity()
+        if mine is None:
+            log.warning("Local identity unavailable; persisted desired state kept for later")
+            return
         held = self.state.get("identity", {})
         if (
             held.get("installation_id") != mine.get("installation_id")
@@ -163,13 +173,16 @@ class DesiredState:
             log.warning("Persisted desired state belongs to another enrollment; discarded")
             self.state = self._empty()
             self.save()
-            return
-        self._apply(effective, report=True)  # reported once the robot is online
+        else:
+            self._apply(effective, report=True)  # reported once the robot is online
+        self.booted = True
 
     # Polling ------------------------------------------------------------
 
     def tick(self) -> None:
         """One poll: fetch, apply a changed document, then send due reports."""
+        if not self.booted:
+            self.boot()
         if self.clock() < self.retry_at["poll"]:
             return
         try:
@@ -230,7 +243,7 @@ class DesiredState:
     # Applying -----------------------------------------------------------
 
     def _apply(self, effective: dict, report: bool) -> None:
-        applied, keys, foreign = {}, {}, 0
+        applied, keys, foreign, unreportable = {}, {}, {}, 0
         for key in sorted(set(effective) | set(self.state["applied"])):
             if key not in effective:
                 self._run(key, None)  # the key left the document: revert it
@@ -240,11 +253,17 @@ class DesiredState:
                 applied[key] = effective[key]
             if key in KEYS:
                 keys[key] = status or {"status": "applied"}
-            elif foreign < MAX_KEYS_REPORTED:
-                foreign += 1  # never silently omitted: the cloud must see the drift
-                keys[_printable(key, MAX_KEY_NAME)] = status
+            elif UNKNOWN_KEY.fullmatch(key):
+                foreign[key] = status  # never silently omitted: the cloud must see the drift
+            else:
+                unreportable += 1  # the cloud refuses such names; counted locally
+        # At most 32 keys in total: known keys first, then foreign ones.
+        for key in sorted(foreign)[: max(0, MAX_KEYS_REPORTED - len(keys))]:
+            keys[key] = foreign[key]
+        if unreportable:
+            log.warning("Desired document has %d key names that cannot be reported", unreportable)
         changed = keys != self.state["keys"] or applied != self.state["applied"]
-        self.state.update(applied=applied, keys=keys)
+        self.state.update(applied=applied, keys=keys, unreportable_keys=unreportable)
         if changed and report:
             self.state["report_due"] = True
         self.save()
@@ -279,13 +298,11 @@ class DesiredState:
 
     # Reporting ----------------------------------------------------------
 
-    def gap(self, key: str | None, kind: str, detail: str = "") -> None:
-        """Journal a gap; it rides the next report."""
-        if kind not in GAP_KINDS:
-            raise ValueError("unknown gap kind")
-        entry = {"kind": kind, "detail": _printable(detail, MAX_DETAIL)}
-        if key:
-            entry["key"] = key
+    def gap(self, key: str, kind: str, detail: str = "") -> None:
+        """Journal a gap about a known key; it rides the next report."""
+        if kind not in GAP_KINDS or key not in KEYS:
+            raise ValueError("unknown gap kind or key")
+        entry = {"key": key, "kind": kind, "detail": _printable(detail, MAX_DETAIL)}
         self.state["gaps"] = (self.state["gaps"] + [entry])[-MAX_GAPS:]
         self.state["report_due"] = True
         self.save()
@@ -369,13 +386,14 @@ class DesiredState:
             return
         if code in NEVER_RESEND:
             log.warning("Desired report rejected: HTTP %s; not resent", code)
-            dropped = self.state.get("dropped_reports", 0) + 1
-            self.state["dropped_reports"] = dropped
-            # The rejected body's gaps go with it, so a bad gap cannot loop.
+            # Counted and logged locally only: the fleet service has no gap kind
+            # for this yet, and an unknown kind would get every later report
+            # rejected too. The rejected body's gaps go with it, so a bad gap
+            # cannot loop.
+            self.state["dropped_reports"] = self.state.get("dropped_reports", 0) + 1
             self.state["gaps"] = self.state["gaps"][self.state.get("report_gaps", 0) :]
             self._discard(report_due=False)
             self._back_off("report")
-            self.gap(None, "report_rejected", f"HTTP {code}; {dropped} reports dropped in total")
             return
         self._refused(code, "report")
 

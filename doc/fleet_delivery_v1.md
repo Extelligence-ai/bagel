@@ -85,17 +85,20 @@ only `labels` is applied. `recorder.*` arrives with recorder levels, and
 
 - The last effective document and its digest live in `desired.json` in the
   delivery state directory. They are applied at boot without network, after
-  checking the digest and that the enrollment is the same. A new installation
+  checking the digest and that the enrollment is the same. If the local identity
+  cannot be read yet, the document is kept and applied on a later tick. A new installation
   or credential generation discards them and restarts the report sequence.
 - `POST /v1/desired/report` is sent after every new document, every change in
-  per-key status and every gap (`apply_failed`, `report_rejected`, and later
+  per-key status and every gap (`apply_failed`, and later
   recorder gaps). The sequence is persisted before sending, and it resumes
   after the cloud's `last_accepted_sequence` when the cloud returns one.
 - HTTP 403 keeps the persisted state and retries on the reloaded certificate.
   503 and network errors back off, up to 5 minutes. A 409 resumes the sequence
-  and refetches. 400 and 422 are never resent: the report is dropped, counted,
-  and a `report_rejected` gap rides the next report. A 413 is rebuilt once with
-  shorter details, then dropped the same way.
+  and refetches. 400 and 422 are never resent: the report is dropped and
+  counted locally (`dropped_reports` in `desired.json`, plus a log line). A 413
+  is rebuilt once with shorter details, then dropped the same way. Reports carry
+  at most 32 keys; key names the fleet service would refuse are counted locally
+  (`unreportable_keys`) instead of reported.
 - Desired-state failures never deny or stop the managed capture.
 
 The state directory must be on a persistent volume (see the
