@@ -44,6 +44,28 @@ services:
         target: /home/ubuntu/.bagel/capture-ownership
         bind:
           create_host_path: false
+  ros2-jazzy-tactile:
+    volumes:
+      - type: bind
+        source: ${HOME}/.bagel/fleet-spool
+        target: /home/ubuntu/.cache/bagel/publish
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/fleet-artifacts
+        target: /home/ubuntu/.cache/bagel/publish-artifacts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/delivery
+        target: /home/ubuntu/.bagel/delivery
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOME}/.bagel/capture-ownership
+        target: /home/ubuntu/.bagel/capture-ownership
+        bind:
+          create_host_path: false
   ros2-jazzy-jev:
     volumes:
       - type: bind
