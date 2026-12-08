@@ -314,10 +314,12 @@ def test_503_backs_off_then_retries(make: Make) -> None:
 def test_409_resumes_after_last_accepted_sequence_and_refetches(make: Make) -> None:
     channel = Channel()
     channel.post_errors = [refused(409, {"detail": "conflict", "last_accepted_sequence": 41})]
-    state = make(channel)
+    clock = Clock()
+    state = make(channel, clock=clock)
     state.tick()
     assert channel.reports == []
     polls = channel.polls
+    clock.now += desired.MIN_BACKOFF_SECONDS
     state.tick()
     assert channel.polls == polls + 1
     assert channel.reports[0]["sequence"] == 42
@@ -326,8 +328,10 @@ def test_409_resumes_after_last_accepted_sequence_and_refetches(make: Make) -> N
 def test_409_without_last_accepted_sequence_jumps_forward(make: Make) -> None:
     channel = Channel()
     channel.post_errors = [refused(409)]
-    state = make(channel)
+    clock = Clock()
+    state = make(channel, clock=clock)
     state.tick()
+    clock.now += desired.MIN_BACKOFF_SECONDS
     state.tick()
     assert channel.reports[0]["sequence"] == 2 + desired.SEQUENCE_JUMP_AFTER_CONFLICT
 
@@ -453,3 +457,67 @@ def test_unreadable_identity_keeps_document_and_applies_later(make: Make, tmp_pa
     identity[0] = dict(MINE)
     state.tick()  # identity readable again: applied without network
     assert seen == [["site-b"]]
+
+
+@pytest.mark.parametrize("content", ["{trunc", "[]", "{}", '{"sequence": -1}', "\xff"])
+def test_corrupt_journal_is_set_aside_and_client_starts_fresh(
+    make: Make, tmp_path: Path, content: str
+) -> None:
+    (tmp_path / "desired.json").write_text(content, errors="surrogateescape")
+    channel = Channel()
+    state = make(channel)
+    state.boot()
+    state.tick()
+    assert (tmp_path / "desired.json.corrupt").exists()
+    assert channel.reports[0]["sequence"] == 1
+    assert journal(tmp_path)["quarantined_journals"] == 1
+
+
+def test_gaps_arriving_while_a_full_report_is_pending_are_not_lost(
+    make: Make, tmp_path: Path
+) -> None:
+    channel = Channel()
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()
+    for i in range(desired.MAX_GAPS):
+        state.gap("labels", "apply_failed", f"old {i}")
+    channel.post_errors = [httpx.ConnectError("offline")]
+    state.tick()  # a 32-gap report is now pending
+    state.gap("labels", "apply_failed", "new")
+    clock.now += desired.MAX_BACKOFF_SECONDS
+    state.tick()  # the pending report is delivered
+    clock.now += desired.MAX_BACKOFF_SECONDS
+    state.tick()  # the new gap follows in its own report
+    assert [g["detail"] for g in channel.reports[-1]["gaps"]] == ["new"]
+    assert len(channel.reports[-2]["gaps"]) == desired.MAX_GAPS
+    assert all("id" not in g for r in channel.reports for g in r["gaps"])
+    assert journal(tmp_path)["dropped_gaps"] == 0
+
+
+def test_repeated_409_backs_off(make: Make) -> None:
+    channel = Channel()
+    channel.post_errors = [refused(409), refused(409)]
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()
+    state.tick()
+    assert len(channel.attempts) == 1  # waits instead of resending at once
+    clock.now += desired.MIN_BACKOFF_SECONDS
+    state.tick()
+    assert len(channel.attempts) == 2
+
+
+def test_desired_failures_never_reach_the_capture_loop(tmp_path: Path) -> None:
+    from bagel_mcp.sink.publish.delivery.main import desired_tick
+
+    class Broken(Channel):
+        def installation(self) -> dict:
+            return dict(MINE)
+
+    not_a_directory = tmp_path / "file"
+    not_a_directory.write_text("x")
+    state = desired_tick(None, not_a_directory, Broken())  # saving fails inside
+    assert state is not None
+    (tmp_path / "desired.json").write_text("{trunc")
+    assert desired_tick(None, tmp_path, Broken()) is not None

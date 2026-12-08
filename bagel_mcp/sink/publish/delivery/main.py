@@ -449,6 +449,19 @@ def reconcile_once(agent: Agent, runtime: BagelRuntime) -> None:
     agent.tick()
 
 
+def desired_tick(desired: object | None, root: Path, channel: Channel) -> object | None:
+    """Run one desired-state tick; its failures never reach the capture loop."""
+    from bagel_mcp.sink.publish.delivery.desired import DesiredState
+
+    try:
+        if desired is None:
+            desired = DesiredState(root, channel, channel.installation)
+        desired.tick()
+    except Exception as exc:
+        log.warning("Desired state unavailable: %s", type(exc).__name__)
+    return desired
+
+
 def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and recovery
     """Run the opt-in fleet capture process."""
     parser = argparse.ArgumentParser(
@@ -497,10 +510,11 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
     # deny or stop the managed capture.
     from bagel_mcp.sink.publish.delivery.desired import DesiredState
 
-    desired = DesiredState(root, agent.channel, agent.channel.installation)
+    desired = None
     try:
+        desired = DesiredState(root, agent.channel, agent.channel.installation)
         desired.boot()  # last persisted document, without network
-    except Exception as exc:
+    except Exception as exc:  # never takes the managed capture down
         log.warning("Persisted desired state could not be applied: %s", type(exc).__name__)
     stopping = False
 
@@ -531,10 +545,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
                 if isinstance(exc, FleetNotEnrolledError | FileNotFoundError):
                     agent.deny()
                 log.warning("Control reconciliation unavailable: %s", type(exc).__name__)
-            try:
-                desired.tick()
-            except Exception as exc:
-                log.warning("Desired state unavailable: %s", type(exc).__name__)
+            desired = desired_tick(desired, root, agent.channel)
             for _ in range(args.poll_seconds * 5):
                 if stopping:
                     break

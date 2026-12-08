@@ -19,7 +19,8 @@ from pathlib import Path
 
 import httpx
 
-from bagel_mcp.sink.publish.delivery import contract
+from bagel_mcp.provenance.atomic import atomic_write
+from bagel_mcp.provenance.canonical import digest
 
 SCHEMA = "fleet.desired.v1"
 MAX_GAPS = 32
@@ -105,13 +106,27 @@ def _keep(value: object) -> None:
 APPLIERS: dict[str, Callable[[object], None]] = {"labels": _keep}
 
 
+def _journal_shape(state: object) -> bool:
+    return (
+        isinstance(state, dict)
+        and type(state.get("sequence")) is int
+        and state["sequence"] >= 0
+        and isinstance(state.get("applied"), dict)
+        and isinstance(state.get("keys"), dict)
+        and isinstance(state.get("gaps"), list)
+        and all(isinstance(g, dict) for g in state["gaps"])
+        and isinstance(state.get("effective", {}), dict)
+        and isinstance(state.get("effective_digest", ""), str)
+    )
+
+
 def _printable(text: str, limit: int) -> str:
     return "".join(c if c.isprintable() else "?" for c in str(text))[:limit]
 
 
 def observed_digest(applied: dict) -> str | None:
     """Digest of what actually runs: the applied subset, or None if nothing is."""
-    return contract.digest(applied) if applied else None
+    return digest(applied) if applied else None
 
 
 class DesiredState:
@@ -136,17 +151,37 @@ class DesiredState:
         self.backoff = {"poll": 0.0, "report": 0.0}
         self.booted = False
         self.retry_at = {"poll": 0.0, "report": 0.0}
-        self.state = json.loads(self.path.read_text()) if self.path.exists() else self._empty()
+        self.state = self._load()
 
     @staticmethod
     def _empty() -> dict:
         return {"sequence": 0, "applied": {}, "keys": {}, "gaps": [], "dropped_reports": 0}
 
+    def _load(self) -> dict:
+        """Read the journal; a corrupt one is set aside and the client starts fresh.
+
+        The sequence then recovers through last_accepted_sequence or a 409.
+        """
+        if not self.path.exists():
+            return self._empty()
+        try:
+            state = json.loads(self.path.read_text())
+            if not _journal_shape(state):
+                raise ValueError("unexpected journal shape")
+            return state
+        except (OSError, ValueError) as exc:
+            log.warning("Desired-state journal unreadable (%s); set aside", type(exc).__name__)
+            try:
+                self.path.replace(self.path.with_suffix(".json.corrupt"))
+            except OSError:
+                log.warning("Desired-state journal could not be set aside")
+            state = self._empty()
+            state["quarantined_journals"] = 1
+            return state
+
     def save(self) -> None:
         """Persist before any report so a restart never reuses a sequence."""
-        from bagel_mcp.sink.publish.delivery.main import atomic
-
-        atomic(self.path, self.state)
+        atomic_write(self.path, self.state)
 
     # Boot ---------------------------------------------------------------
 
@@ -168,7 +203,7 @@ class DesiredState:
         if (
             held.get("installation_id") != mine.get("installation_id")
             or held.get("tenant_id") != mine.get("tenant_id")
-            or contract.digest(effective) != self.state.get("effective_digest")
+            or digest(effective) != self.state.get("effective_digest")
         ):
             log.warning("Persisted desired state belongs to another enrollment; discarded")
             self.state = self._empty()
@@ -207,7 +242,7 @@ class DesiredState:
             ok = (
                 response["schema"] == SCHEMA
                 and isinstance(effective, dict)
-                and contract.digest(effective) == response["effective_digest"]
+                and digest(effective) == response["effective_digest"]
                 and isinstance(identity["credential_generation"], int)
             )
         except (KeyError, TypeError, ValueError):
@@ -257,13 +292,22 @@ class DesiredState:
                 foreign[key] = status  # never silently omitted: the cloud must see the drift
             else:
                 unreportable += 1  # the cloud refuses such names; counted locally
-        # At most 32 keys in total: known keys first, then foreign ones.
-        for key in sorted(foreign)[: max(0, MAX_KEYS_REPORTED - len(keys))]:
+        # At most 32 keys in total: known keys first, then foreign ones. The
+        # report has no field for the rest, so they are counted locally.
+        room = max(0, MAX_KEYS_REPORTED - len(keys))
+        for key in sorted(foreign)[:room]:
             keys[key] = foreign[key]
-        if unreportable:
-            log.warning("Desired document has %d key names that cannot be reported", unreportable)
+        omitted = max(0, len(foreign) - room)
+        if unreportable or omitted:
+            log.warning(
+                "Desired document keys not reported: %d refused names, %d over the cap",
+                unreportable,
+                omitted,
+            )
         changed = keys != self.state["keys"] or applied != self.state["applied"]
-        self.state.update(applied=applied, keys=keys, unreportable_keys=unreportable)
+        self.state.update(
+            applied=applied, keys=keys, unreportable_keys=unreportable, omitted_keys=omitted
+        )
         if changed and report:
             self.state["report_due"] = True
         self.save()
@@ -302,15 +346,28 @@ class DesiredState:
         """Journal a gap about a known key; it rides the next report."""
         if kind not in GAP_KINDS or key not in KEYS:
             raise ValueError("unknown gap kind or key")
-        entry = {"key": key, "kind": kind, "detail": _printable(detail, MAX_DETAIL)}
-        self.state["gaps"] = (self.state["gaps"] + [entry])[-MAX_GAPS:]
+        self.state["next_gap"] = self.state.get("next_gap", 0) + 1
+        entry = {
+            "id": self.state["next_gap"],
+            "key": key,
+            "kind": kind,
+            "detail": _printable(detail, MAX_DETAIL),
+        }
+        gaps = self.state["gaps"] + [entry]
+        # Trim the oldest. A trimmed gap already in the pending report is
+        # still delivered by it; any other is counted as lost.
+        pending = set(self.state.get("report_gap_ids", []))
+        lost = [g for g in gaps[:-MAX_GAPS] if g.get("id") not in pending]
+        self.state["dropped_gaps"] = self.state.get("dropped_gaps", 0) + len(lost)
+        self.state["gaps"] = gaps[-MAX_GAPS:]
         self.state["report_due"] = True
         self.save()
 
     def _build(self, detail_limit: int = MAX_DETAIL) -> dict:
         def short(entry: dict) -> dict:
+            entry = {k: v for k, v in entry.items() if k != "id"}  # the id stays local
             if "detail" in entry:
-                return {**entry, "detail": entry["detail"][:detail_limit]}
+                entry["detail"] = entry["detail"][:detail_limit]
             return entry
 
         self.state["sequence"] += 1
@@ -329,7 +386,7 @@ class DesiredState:
             if not self.state.get("report_due") or not self.state.get("effective_digest"):
                 return
             self.state["pending_report"] = self._build()
-            self.state["report_gaps"] = len(self.state["gaps"])
+            self.state["report_gap_ids"] = [g.get("id") for g in self.state["gaps"]]
             self.state.pop("report_due", None)
             self.save()  # sequence and body are durable before sending
         body = self.state["pending_report"]
@@ -346,7 +403,7 @@ class DesiredState:
         self._sent()
 
     def _sent(self) -> None:
-        self.state["gaps"] = self.state["gaps"][self.state.pop("report_gaps", 0) :]
+        self._forget_sent_gaps()
         self.state.pop("pending_report", None)
         self.state.pop("shortened", None)
         if self.state["gaps"]:
@@ -373,12 +430,13 @@ class DesiredState:
                 log.warning("Desired report conflict without last_accepted_sequence")
                 self.state["sequence"] += SEQUENCE_JUMP_AFTER_CONFLICT
             self._discard(report_due=True)
+            self._back_off("report")  # a server that keeps refusing is not hammered
             return
         if code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE and not self.state.get("shortened"):
             log.warning("Desired report too large; rebuilt once with shorter details")
             self._discard(report_due=True)
             self.state["pending_report"] = self._build(SHORT_DETAIL)
-            self.state["report_gaps"] = len(self.state["gaps"])
+            self.state["report_gap_ids"] = [g.get("id") for g in self.state["gaps"]]
             self.state.pop("report_due", None)
             self.state["shortened"] = True
             self.save()
@@ -391,15 +449,19 @@ class DesiredState:
             # rejected too. The rejected body's gaps go with it, so a bad gap
             # cannot loop.
             self.state["dropped_reports"] = self.state.get("dropped_reports", 0) + 1
-            self.state["gaps"] = self.state["gaps"][self.state.get("report_gaps", 0) :]
+            self._forget_sent_gaps()
             self._discard(report_due=False)
             self._back_off("report")
             return
         self._refused(code, "report")
 
+    def _forget_sent_gaps(self) -> None:
+        sent = set(self.state.pop("report_gap_ids", []))
+        self.state["gaps"] = [g for g in self.state["gaps"] if g.get("id") not in sent]
+
     def _discard(self, report_due: bool) -> None:
         self.state.pop("pending_report", None)
-        self.state.pop("report_gaps", None)
+        self.state.pop("report_gap_ids", None)
         self.state.pop("shortened", None)
         if report_due:
             self.state["report_due"] = True

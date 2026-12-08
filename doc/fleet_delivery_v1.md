@@ -86,7 +86,9 @@ only `labels` is applied. `recorder.*` arrives with recorder levels, and
 - The last effective document and its digest live in `desired.json` in the
   delivery state directory. They are applied at boot without network, after
   checking the digest and that the enrollment is the same. If the local identity
-  cannot be read yet, the document is kept and applied on a later tick. A new installation
+  cannot be read yet, the document is kept and applied on a later tick.
+  A corrupt `desired.json` is renamed to `desired.json.corrupt`, logged and
+  counted, and the client starts fresh; the managed capture keeps running. A new installation
   or credential generation discards them and restarts the report sequence.
 - `POST /v1/desired/report` is sent after every new document, every change in
   per-key status and every gap (`apply_failed`, and later
