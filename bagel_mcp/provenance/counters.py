@@ -80,7 +80,7 @@ class Counters:
         )
 
     def request(self, nbytes: int, *, refused: bool) -> None:
-        """Record one Matcha request body size (and a local oversize refusal)."""
+        """Record one fleet request body size (and a local oversize refusal)."""
 
         def change(state: dict) -> None:
             sizes = state["upload_request_bytes"]
