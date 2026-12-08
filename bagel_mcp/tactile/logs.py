@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import dataclasses
 import pathlib
+import re
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Protocol
 
+from mcap.exceptions import McapError
 from mcap.reader import make_reader
 
 from bagel_mcp import bags
@@ -97,12 +99,50 @@ class _KeepFilter:
         return key in self._result.kept_frames
 
 
+def _natural_key(path: pathlib.Path) -> list[int | str]:
+    """Sort key that puts ``recording_2.mcap`` before ``recording_10.mcap``."""
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.name)]
+
+
+def _first_log_time(mcap_file: pathlib.Path) -> int | None:
+    """Log time of the file's first message: its statistics, else its first message."""
+    with open(mcap_file, "rb") as stream:
+        reader = make_reader(stream)
+        try:
+            summary = reader.get_summary()
+        except McapError:  # unindexed or truncated: fall back to reading a message
+            summary = None
+        if summary is not None and summary.statistics is not None:
+            if summary.statistics.message_count == 0:
+                return None
+            return int(summary.statistics.message_start_time)
+        stream.seek(0)
+        for _, _, message in make_reader(stream).iter_messages(log_time_order=True):
+            return int(message.log_time)
+    return None
+
+
+def chronological(mcap_files: list[pathlib.Path]) -> list[pathlib.Path]:
+    """Order split files by first message log time; natural name order breaks ties.
+
+    A directory listing sorts names as strings (``_10`` before ``_2``), which would hand
+    the detectors frames out of time order. Files without messages go last.
+    """
+    if len(mcap_files) <= 1:
+        return list(mcap_files)
+    starts = {f: _first_log_time(f) for f in mcap_files}
+    return sorted(
+        mcap_files,
+        key=lambda f: (starts[f] is None, starts[f] or 0, _natural_key(f)),
+    )
+
+
 class McapLog:
     """An MCAP file or directory."""
 
     def __init__(self, mcap_files: list[pathlib.Path]) -> None:
-        """Read these files, in order."""
-        self.mcap_files = list(mcap_files)
+        """Read these files in recorded order (see ``chronological``)."""
+        self.mcap_files = chronological(list(mcap_files))
 
     def topic_types(self) -> dict[str, str]:
         """Return every topic mapped to its schema name ('' when schemaless)."""
