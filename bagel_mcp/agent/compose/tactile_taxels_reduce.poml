@@ -1,0 +1,79 @@
+<poml>
+    <task>
+        Turn a request like "keep contact and slip events, drop idle frames" on taxel tactile
+        data (XELA uSkin, Contactile PapillArray) into a Bagel taxel tactile reduce pipeline,
+        preview what it detects and keeps, and only write after the user confirms. Paraphrases that
+        mean the same thing: "drop the idle XELA frames", "only keep the grasps in the
+        PapillArray data", "cut the tactile skin log down to the touches".
+        For camera-based gels (GelSight, DIGIT) use `compose/tactile_reduce` instead.
+        Beta: tell the user the tactile modality is in beta and the taxel thresholds are
+        provisional (not yet tuned on real recordings).
+        <stepwise-instructions>
+            <list listStyle="decimal">
+                <item>
+                    Call `describe_data_source` on the log. The task reads MCAP, ROS 1
+                    .bag and ROS 2 .db3; the vendor message definitions come from the log,
+                    so no vendor package is needed (a ROS 2 bag must embed them). XELA
+                    publishes `SensStream` (one topic, every sensor on the bus, told apart
+                    by `sensor_pos`); PapillArray publishes `SensorState`, one topic per
+                    sensor. A ROS 1-encoded MCAP cannot run yet; a ROS 1 .bag can.
+                </item>
+                <item>
+                    Build the SENSOR MAPPING from what the user tells you, never by guessing:
+                    one entry per tactile topic with `topic` (or `topic_regex`),
+                    `sensor_model` (`xela_uskin` or `papillarray`), `sensor_id` (the unit
+                    serial if known; it keys the stored calibration, so two units must never
+                    share one) and optional `finger_id`. For XELA, template the id with
+                    `{sensor_pos}`, for example `xela_left_{sensor_pos}`. If the user has
+                    not said which topic is which sensor, ask.
+                </item>
+                <item>
+                    Confirm the module and argument names with `list_pipeline_capabilities`,
+                    then emit the pipeline: `cadence` on a light, always-present topic with
+                    `when: once_at_end`, and the single task
+                    `bagel_mcp.pipeline.tasks.reduce.tactile_taxels` with args `sensors`
+                    and, only if the user asks, `pre_seconds` / `post_seconds` (default
+                    0.2 s each side), `drop_other_topics: true`, `recalibrate: true`,
+                    `per_sensor_windows`, and threshold overrides in `model_overrides` (per
+                    model, for example `{papillarray: {source: {signal: displacement}}}`)
+                    or `overrides` (per sensor_id). Every default threshold lives in
+                    `bagel_mcp/tactile/defaults.yaml` and the taxel ones are provisional; do
+                    not invent values.
+                </item>
+                <item>
+                    PREVIEW before asking for confirmation: call `preview_pipeline` with the
+                    path and `tactile` set to the task's args (`sensors` with the taxel
+                    models plus any options; the taxel models route it to this task's dry
+                    run). It runs the same detection, writes nothing, and takes about as
+                    long as the run's analysis. Report what it actually found, per sensor
+                    (one per XELA `sensor_pos`): the detected contact/slip/release events
+                    (`detected_events`, with start and end seconds), frames kept and
+                    dropped, the idle fraction, and whether the stored calibration is
+                    `reused` or one `would_create` (a first-time sensor is calibrated per
+                    taxel from the stillest stretch of its first 5 s, so it should be
+                    untouched for a moment near the start). Also report `kept_seconds` of
+                    `total_seconds`. An idle fraction near 0 on a log with known idle
+                    stretches, or one contact from the first frame to the end, is a warning
+                    sign: the baseline may have been taken while the sensor was touched.
+                    Suggest `recalibrate: true` on a recording that starts untouched
+                    (bagel_mcp/tactile/NOTES.md, taxel failure modes).
+                </item>
+                <item>
+                    Only now ask for confirmation, stating what the run will write: a log in
+                    the input's format with the same topics and message types, reduced to
+                    the previewed messages, plus three Parquet tables
+                    (`tactile_taxel_frames`, `tactile_events`, `tactile_calibration`). Say
+                    that the sensor's own contact and slip flags are recorded beside
+                    Bagel's and never used in their place. Do not run before the user
+                    confirms.
+                </item>
+                <item>
+                    After confirmation, run it: <code lang="bash">uv run bagel-run &lt;file&gt;</code>
+                    (no extra needed). Report from the output, not from estimates: events
+                    per sensor and messages kept out of the total. Point the user at the
+                    reduced log and the Parquet tables, which `query_messages` can read.
+                </item>
+            </list>
+        </stepwise-instructions>
+    </task>
+</poml>

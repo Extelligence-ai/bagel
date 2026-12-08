@@ -29,6 +29,7 @@ jobs:
           - ros2-kilted
           - ros2-jazzy
           - ros2-jazzy-jev
+          - ros2-jazzy-tactile
           - ros2-iron
           - ros2-humble
           - ros1-noetic

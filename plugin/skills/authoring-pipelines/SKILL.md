@@ -43,12 +43,6 @@ previewed.
    as YAML. Don't shell out to the host CLI (`bagel-run`); that is for users
    working in a terminal, not plugin sessions.
 
-If the bagel tools are missing, Bagel is not connected yet. The user either
-registers the pip server (`claude mcp add bagel -- uvx --from "bagel-mcp[ros]"
-bagel-mcp --transport stdio`; `codex mcp add bagel -- uvx --from
-"bagel-mcp[ros]" bagel-mcp --transport stdio`) for recorded data (bags with the
-`ros` extra, flight logs, MCAP, CAN/MDF, CSV), or starts the Docker container
-for their data format (live ROS robots, fleet/edge) and, in Codex, connects it
-once with `codex mcp add bagel --url http://localhost:8000/mcp`. See
-references/formats.md for the format → extra / image → extra-args table.
-Codex and Cursor plugin installs start the pip server automatically (needs `uv`).
+These skills need the Bagel MCP tools. If they aren't available in this
+session, say so and stop. references/formats.md lists the source arguments each
+format needs (a CAN capture needs its DBC).

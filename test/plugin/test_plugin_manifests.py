@@ -2,6 +2,7 @@
 
 import json
 import pathlib
+import re
 import zipfile
 
 from scripts import package_codex_directory
@@ -12,17 +13,6 @@ def test_plugin_manifest_is_valid_json_with_required_fields() -> None:
     assert manifest["name"] == "bagel"
     assert manifest["description"]
     assert manifest["version"]
-
-
-def test_bundled_mcp_config_launches_the_pip_server_over_stdio() -> None:
-    config = json.loads(pathlib.Path("plugin/mcp-servers.json").read_text())
-    bagel = config["mcpServers"]["bagel"]
-    # Codex and Cursor read this file through their manifests; it is not at
-    # Claude Code's default .mcp.json path (see the skills-only test below).
-    assert bagel["type"] == "stdio"
-    assert bagel["command"] == "uvx"
-    assert bagel["args"][-3:] == ["bagel-mcp", "--transport", "stdio"]
-    assert "url" not in bagel
 
 
 def test_marketplace_lists_the_plugin() -> None:
@@ -39,12 +29,11 @@ def test_codex_manifest_mirrors_the_claude_plugin() -> None:
     assert codex["version"] == claude["version"]
     assert codex["skills"] == "./skills/"
     # Manifest paths must resolve relative to the plugin root.
-    assert (pathlib.Path("plugin") / codex["mcpServers"]).resolve().exists()
+    assert (pathlib.Path("plugin") / codex["skills"]).resolve().is_dir()
 
 
-def test_codex_manifest_reuses_the_shared_mcp_config() -> None:
+def test_codex_manifest_has_directory_metadata() -> None:
     codex = json.loads(pathlib.Path("plugin/.codex-plugin/plugin.json").read_text())
-    assert codex["mcpServers"] == "./mcp-servers.json"
     assert isinstance(codex["author"], dict) and codex["author"]["name"]
     assert isinstance(codex["interface"]["capabilities"], list)
     assert codex["interface"]["capabilities"]
@@ -67,9 +56,6 @@ def test_cursor_marketplace_resolves_shared_plugin_and_components() -> None:
     assert plugin_root.resolve() == pathlib.Path("plugin").resolve()
     manifest = json.loads((plugin_root / ".cursor-plugin/plugin.json").read_text())
     assert entry["name"] == manifest["name"] == "bagel"
-    assert (plugin_root / manifest["mcpServers"]).resolve() == pathlib.Path(
-        "plugin/mcp-servers.json"
-    ).resolve()
     skills = plugin_root / manifest["skills"]
     assert skills.resolve() == pathlib.Path("plugin/skills").resolve()
     assert {p.parent.name for p in skills.glob("*/SKILL.md")} == {
@@ -100,11 +86,10 @@ def test_cursor_directory_metadata_and_paths_match_shared_plugin() -> None:
         assert root_manifest[key] == nested[key]
     for key in ("name", "description", "version"):
         assert root_manifest[key] == claude[key]
-    for key in ("skills", "mcpServers"):
-        root_path = pathlib.Path(root_manifest[key])
-        nested_path = pathlib.Path("plugin") / nested[key]
-        assert root_path.exists()
-        assert root_path.resolve() == nested_path.resolve()
+    root_path = pathlib.Path(root_manifest["skills"])
+    nested_path = pathlib.Path("plugin") / nested["skills"]
+    assert root_path.exists()
+    assert root_path.resolve() == nested_path.resolve()
 
 
 def test_directory_package_ships_skills_without_local_mcp(tmp_path: pathlib.Path) -> None:
@@ -114,16 +99,70 @@ def test_directory_package_ships_skills_without_local_mcp(tmp_path: pathlib.Path
     with zipfile.ZipFile(out) as archive:
         names = set(archive.namelist())
         manifest = json.loads(archive.read(".codex-plugin/plugin.json"))
-    assert "mcp-servers.json" not in names
     assert not any(name.startswith(".claude-plugin/") for name in names)
     assert "mcpServers" not in manifest
     skills = {f"skills/{skill.name}/SKILL.md" for skill in pathlib.Path("plugin/skills").iterdir()}
     assert skills <= names
 
 
-def test_claude_plugin_ships_no_mcp_server() -> None:
+def test_plugin_ships_no_mcp_server_config() -> None:
     # The Claude plugin directory refuses servers that run on the user's
-    # machine from unverified organizations, so Claude Code gets skills only.
-    claude = json.loads(pathlib.Path("plugin/.claude-plugin/plugin.json").read_text())
-    assert "mcpServers" not in claude
-    assert not pathlib.Path("plugin/.mcp.json").exists()
+    # machine, and MCP config files anywhere in the plugin folder, from
+    # unverified organizations. So every manifest ships skills only.
+    for manifest_path in (
+        "plugin/.claude-plugin/plugin.json",
+        "plugin/.codex-plugin/plugin.json",
+        "plugin/.cursor-plugin/plugin.json",
+        ".cursor-plugin/plugin.json",
+    ):
+        manifest = json.loads(pathlib.Path(manifest_path).read_text())
+        assert "mcpServers" not in manifest, manifest_path
+    plugin_json = {p.name for p in pathlib.Path("plugin").rglob("*.json")}
+    assert plugin_json == {"plugin.json"}
+
+
+def test_all_manifests_share_one_version() -> None:
+    versions = {
+        json.loads(pathlib.Path(p).read_text())["version"]
+        for p in (
+            "plugin/.claude-plugin/plugin.json",
+            "plugin/.codex-plugin/plugin.json",
+            "plugin/.cursor-plugin/plugin.json",
+            ".cursor-plugin/plugin.json",
+        )
+    }
+    assert len(versions) == 1
+
+
+def test_plugin_text_has_no_server_setup_steps() -> None:
+    # The Claude plugin directory refuses plugin text that tells Claude or the
+    # user to add an MCP server the plugin does not declare, so nothing in
+    # plugin/ says how to run, install or connect the server. Setup lives in
+    # the repo docs outside plugin/.
+    for path in pathlib.Path("plugin").rglob("*"):
+        if path.suffix not in {".md", ".json"}:
+            continue
+        text = path.read_text().lower()
+        for pattern in (
+            r"mcp add",
+            r"--transport",
+            r"localhost",
+            r"\b8000\b",
+            r"\buvx\b",
+            r"pip install",
+            r"\bdocker\b",
+            r"\bcompose\b",
+            r"on your machine",
+        ):
+            assert not re.search(pattern, text), (path, pattern)
+
+
+def test_plugin_text_does_not_claim_data_never_leaves() -> None:
+    # Bagel has outbound features (bucket uploads, notifications, hosted
+    # decision backends), so the listing must not claim local-only.
+    for path in pathlib.Path("plugin").rglob("*"):
+        if path.suffix not in {".md", ".json"}:
+            continue
+        text = path.read_text().lower()
+        for claim in ("never leaves", "nothing leaves", "entirely local", "fully local"):
+            assert claim not in text, (path, claim)

@@ -96,6 +96,7 @@ jobs:
           # produce its multi-arch manifest -- see those jobs' comments).
           - service: ros2-jazzy
           - service: ros2-jazzy-jev
+          - service: ros2-jazzy-tactile
           - service: ros2-iron
           - service: ros2-humble
           - service: ros1-noetic
