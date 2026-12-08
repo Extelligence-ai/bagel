@@ -628,3 +628,34 @@ def test_managed_capture_first_stamp_uses_job_not_new_disk_owner(
         assert capture_metadata.recorded_owner(output) is None
         with pytest.raises(ValueError, match="quarantined"):
             uploads.enqueue(tmp_path, output, {}, disk_owner, already_stamped=True)
+
+
+def test_pipeline_task_oversize_refusals_are_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.provenance.counters import Counters
+    from bagel_mcp.settings import settings
+
+    path = tmp_path / "clip.mcap"
+    path.write_bytes(b"clip")
+    monkeypatch.setattr(
+        "bagel_mcp.sink.publish.capture_metadata.load_identity",
+        lambda _: SimpleNamespace(tenant="org", robot_id="robot", installation_id="install"),
+    )
+    capture_metadata.stamp(path, capture_metadata.current_owner())
+
+    class Client:
+        def __init__(self, directory: Path, owner: dict, observe: object) -> None:
+            self.observe = observe
+
+        def upload(self, *_args: object, **_kwargs: object) -> None:
+            self.observe(9000, True)
+            raise uploads.RequestTooLargeError("too big")
+
+    monkeypatch.setattr("bagel_mcp.pipeline.tasks.upload.fleet.UploadClient", Client)
+    task = UploadFilesToFleet(str(path), "run-1", "real", {"anomaly_labels": ["x"] * 2000})
+    task.execute(0, None)
+    assert task.refused == 1 and path.exists()
+    counters = Counters.for_artifacts(settings.ARTIFACT_DIRECTORY).snapshot()
+    assert counters["uploads_refused"]["request_oversize"] == 1
+    assert counters["upload_request_bytes"]["buckets"]["refused"] == 1

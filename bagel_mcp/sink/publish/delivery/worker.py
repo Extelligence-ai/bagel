@@ -232,7 +232,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
         directory,
         quota=quota,
         sublimit=records_limit(config, quota),
-        code=code_identity.current(build=build_provenance()),
+        code=code_identity.safe_current(build_provenance),
         used_bytes=lambda: artifact_bytes(directory.parent),
     )
     sink = module.provide(

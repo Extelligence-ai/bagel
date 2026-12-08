@@ -147,3 +147,19 @@ def test_an_unreadable_head_keeps_the_build_ref_but_is_incomplete(
     identity = code_identity.current(build=BUILD, root=root).identity
     assert identity["vcs_ref"] == BUILD["vcs_ref"] and identity["dirty"] is None
     assert not code_identity.CodeIdentity(identity).known_clean
+
+
+@pytest.mark.parametrize("where", ["current", "build"])
+def test_safe_current_degrades_to_unknown_when_anything_raises(
+    monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    def boom(*_args, **_kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise RuntimeError("provenance unavailable")
+
+    if where == "current":
+        monkeypatch.setattr(code_identity, "current", boom)
+        code = code_identity.safe_current(BUILD)
+    else:
+        code = code_identity.safe_current(boom)
+    assert code.identity["vcs_ref"] is None and code.identity["dirty"] is None
+    assert not code.known_clean

@@ -196,3 +196,29 @@ def test_counters_are_excluded_from_scans_but_counted_in_quota(release: dict) ->
     path = records_dir(release["directory"]) / "counters.state"
     assert is_run_records_path(path, release["directory"].parent)
     assert worker.artifact_bytes(release["directory"].parent) >= path.stat().st_size
+
+
+def test_an_unknown_code_identity_still_records_but_never_claims_reproducible(
+    release: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(**_kwargs: object) -> None:
+        raise RuntimeError("git exploded")
+
+    monkeypatch.setattr(code_identity, "current", boom)
+    rec = ManagedRecorder(
+        release["directory"],
+        quota=10**9,
+        sublimit=10**8,
+        code=code_identity.safe_current(lambda: {"build_id": "b"}),
+        used_bytes=lambda: 0,
+    )
+    event = capture(release, rec)
+    assert event["status"] == "completed" and event["run_record"] == "written"
+    run = record.read(records_dir(release["directory"]), keys.fleet(TARGET, EVENT.hex))
+    assert run.reproducible is False
+
+
+def test_the_worker_guards_code_identity_at_preparation() -> None:
+    source = Path(worker.__file__).read_text()
+    assert "code_identity.safe_current(build_provenance)" in source
+    assert "code_identity.current(" not in source

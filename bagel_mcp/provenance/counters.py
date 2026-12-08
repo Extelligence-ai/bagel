@@ -45,6 +45,17 @@ class Counters:
         """Bind to a release directory; nothing is created until the first update."""
         self.path = records_dir(Path(release)) / COUNTERS_NAME
 
+    @classmethod
+    def for_artifacts(cls, artifact_directory: Path | str) -> Counters:
+        """Bind to ``<artifact_directory>/_runs`` (pipeline tasks know only that)."""
+        counters = cls.__new__(cls)
+        counters.path = Path(artifact_directory) / RECORDS_DIRNAME / COUNTERS_NAME
+        return counters
+
+    def observe_request(self, nbytes: int, refused: bool) -> None:
+        """``UploadClient`` observer: count a request size or refusal."""
+        self.request(nbytes, refused=refused)
+
     def snapshot(self) -> dict:
         """Return the current counters (zeros when none were written)."""
         state = _empty()

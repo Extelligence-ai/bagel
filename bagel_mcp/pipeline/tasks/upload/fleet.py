@@ -40,6 +40,11 @@ class UploadFilesToFleet(base.UploadFilesTask):
         require_fleet()
 
         quarantined, uploaded, refused = 0, 0, 0
+        from bagel_mcp.provenance.counters import Counters
+
+        # Request sizes and oversize refusals land in the same persisted counters
+        # the capture worker reports (this artifact directory's _runs).
+        counters = Counters.for_artifacts(settings.ARTIFACT_DIRECTORY)
         current = capture_metadata.current_owner()
         for path, key in self._source_files():
             if any(
@@ -76,7 +81,7 @@ class UploadFilesToFleet(base.UploadFilesTask):
                     else:
                         atomic(receipt, expected)
                 try:
-                    UploadClient(self._identity_directory, owner).upload(
+                    UploadClient(self._identity_directory, owner, counters.observe_request).upload(
                         path, manifest_for(path, key, self._provenance, source), source=source
                     )
                 except RequestTooLargeError as error:
