@@ -136,14 +136,14 @@ trials.
 
 | Property | How it is enforced |
 |---|---|
-| Pinned runtime per role | `runtime_class: candidate` runs the SUT under gVisor `runsc`. `operator` runs it under `runc`, and only if the profile opts in (`runtimes.operator_sut`). The driver runs under the profile's pinned runtime. Each runtime must be installed in the engine, its configured path must name that binary, and runsc may carry only platform/debug arguments. There is no list and no fallback. |
-| Isolation profile digest | The robot digests its runtimes, their sized overheads and the fixed container and network profile. It must equal the obligation's `isolation_profile_digest`. |
-| Separate, non-root users | The driver and the SUT run as two different fixed uids, neither of them Bagel's or the worker's. `--read-only`, all capabilities dropped, SecurityOpt exactly `no-new-privileges`, masked and read-only system paths, private cgroup and IPC namespaces, no extra groups, the default cgroup parent. |
+| Pinned runtime per role | `runtime_class: candidate` runs the SUT under gVisor `runsc`. `operator` runs it under `runc`, and only if the profile opts in (`runtimes.operator_sut`). The driver runs under the profile's pinned runtime. Each runtime must be installed in the engine, its configured path must name that binary, and runsc may carry only `--platform=` (debug, strace and debug-log flags are refused: they would undo the log bound). There is no list and no fallback. |
+| Isolation profile digest | The robot digests its runtime names and arguments, the overhead formula, and the fixed container and network profile. It must equal the obligation's `isolation_profile_digest`. Host-specific facts (the runtime binary's path, the CPU count) are checked locally and recorded, but kept out of the digest, so one approval covers robots of any size. |
+| Separate, non-root users | The driver and the SUT run as two different fixed uids from a dedicated high range (default 2147400000 and +1; not distroless `nonroot` or `nobody`), neither of them Bagel's or the worker's. `--read-only`, all capabilities dropped, SecurityOpt exactly `no-new-privileges`, masked and read-only system paths, private cgroup and IPC namespaces, no extra groups, the default cgroup parent. |
 | Bounded resources | Guest PIDs held by `RLIMIT_NPROC`, plus cgroup PID and memory limits that add the runtime's own overhead (below). CPU, a size-limited `/tmp`, a fixed `/dev/shm`. `--log-driver none`. |
 | No egress | A per-attempt `--internal` network with IPv6 off and `inhibit_ipv4`, so the host bridge has no gateway address. DNS points at an address nothing listens on. The driver reaches the SUT through a fixed `sut` hosts entry, on the port the driver schema declares. After start the network must hold exactly the attempt's running containers. |
 | Nothing from the worker | No identity, state, Docker socket, configuration or environment. The driver's only mount is its scratch directory at `/out`. The SUT has no host mounts. Images that declare `VOLUME` are refused. |
 | Scratch | A dedicated, loop-mounted, fixed-size ext4 image at `scratch_host_path`. A containerized worker proves this mapping by inspecting itself. Scratch must not share a filesystem with worker state or identity. |
-| Capture exclusion (fails closed) | A trial starts only if the capture supervisor's state directory (`capture_state_directory`, mounted read-only) is readable and shows no active capture. The check runs at admission and again just before start. It is skipped only when both the obligation and the local profile set `capture_compatible`. |
+| Capture exclusion (fails closed) | A trial starts only if the capture supervisor's state (`capture_state_directory`) shows no capture running **or being activated**, at admission, again just before start, and **on every tick while the trial runs**: a capture that starts under a trial stops it as `capture_active`. The journal must exist (an empty or auto-created directory is unknown, never idle), and a containerized worker must show by self-inspection that the directory is a read-only mount. Skipped only when both the obligation and the profile set `capture_compatible`, or when the operator declares `capture_installed: false`. |
 
 Before every start, the worker checks the engine's own `inspect` output for both
 containers against this profile, field by field, together with the network's options
@@ -158,7 +158,7 @@ container's cgroup limits add the runtime's own needs:
 
 | Runtime | PID overhead | Memory overhead | Why |
 |---|---|---|---|
-| `runsc` | 64 + 4 × engine CPUs + 2 × guest `pids` (default) | 128 MiB | gVisor's sentry, gofer and systrap stubs run as host tasks charged to the container's cgroup. Without headroom, a guest storm starves the sentry and the whole sandbox exits with a bare exit code. |
+| `runsc` | 64 + 4 × engine CPUs + 2 × guest `pids` (default formula) | 128 MiB | gVisor's sentry, gofer and systrap stubs run as host tasks charged to the container's cgroup. Without headroom, a guest storm starves the sentry and the whole sandbox exits with a bare exit code. |
 | `runc` | 0 | 0 | Guest processes are the only processes in the cgroup. |
 
 Operators may override the overhead (`runtime_pid_overhead`,
@@ -180,10 +180,10 @@ The executor reads **both** containers and the cgroup `pids.events` and
 | `sut_exited` | The software under test exited first. |
 | `pids_exceeded` | A container hit its host PID ceiling (cgroup `pids.events`). A fork refused inside the guest budget is the program's own business: it sees `EAGAIN` and carries on. |
 | `oom` | A container was OOM-killed (cgroup `memory.events` or the engine's flag). |
-| `sandbox_failed` | The runtime reported an error for a container. |
 | `timeout` | The wall-clock limit was reached. |
 | `cancelled`, `preempted` | Stopped on request, or for an application install or rollback. |
 | `isolation_violation` | The network changed under the trial. |
+| `capture_active` | A capture started (or began activating) while the trial ran; the trial was stopped. |
 | `pids_unmonitored` | The container's cgroup could not be watched, so the trial was stopped. |
 
 Watching cgroups needs the host's cgroup tree readable at `host_cgroup_root`. A
@@ -191,13 +191,18 @@ containerized worker mounts the host `/sys/fs/cgroup` read-only.
 
 ### Collection and recovery
 
+Admission (`submit`) recomputes the approval digest with `validate_bound` for the
+tenant of the robot's **own enrolled identity** (`identity.yaml` `tenant`, the
+certificate CN tenant) and applies the local params policy (`check_local_params`).
+
 Collection begins only after every container of the attempt has been removed. It
 opens files with `O_NOFOLLOW` relative to a directory descriptor, accepts only
 regular, single-link files with plain names, copies and hashes each one, and counts the
 bytes actually copied against the limits. It collects into a fresh directory that is
 renamed into place, so a retry or a restart never trips over a half-collected attempt.
 After three failed collections the attempt ends `interrupted` with its scratch
-retained. Only the copies are stamped, in `CAPTURE_OWNERSHIP_DIRECTORY` on the worker's
+retained; a collection that finishes after its attempt ended is discarded (fenced), so
+evidence never changes after a terminal state. Only the copies are stamped, in `CAPTURE_OWNERSHIP_DIRECTORY` on the worker's
 state volume.
 
 On restart, recovery runs before any request. It removes every labelled trial container

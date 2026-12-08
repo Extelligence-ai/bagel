@@ -74,6 +74,7 @@ LIMITS = {
     "output_total_bytes": 64 * 2**20,
 }
 SUT_MODES = ("probe", "forks", "oom", "tmpfs")
+TENANT = "tenant-ci"
 
 
 def docker(*args: str) -> bytes:
@@ -141,7 +142,7 @@ def obligation(executor: Executor, images: dict, params: dict, sut_mode: str = "
         )
         roles[role] = {**evidence, "pid_overhead": pid, "memory_overhead": memory}
     schema = contract.load_param_schema(json.dumps(SCHEMA).encode())
-    return {
+    value = {
         "schema": contract.BODY_SCHEMA,
         "target_id": "trl_" + uuid.uuid4().hex,
         "attempt": 1,
@@ -163,6 +164,8 @@ def obligation(executor: Executor, images: dict, params: dict, sut_mode: str = "
         "approval_digest": "sha256:" + "0" * 64,
         "cancel": False,
     }
+    value["approval_digest"] = contract.approval_digest(value, TENANT)
+    return value
 
 
 def leftovers(container_ids: dict) -> list[str]:
@@ -204,8 +207,13 @@ def run(executor: Executor, value: dict, timeout: float = 420) -> dict:
 def make(images: dict, tmp_path: Path, **extra: object) -> Executor:
     capture = tmp_path / "capture"
     capture.mkdir(exist_ok=True)
+    (capture / "journal.json").write_text('{"sequence": 0, "seen_revision": 0}')
     value = Executor(
-        tmp_path / "state", profile(images, capture, **extra), Engine(), owner=lambda: None
+        tmp_path / "state",
+        profile(images, capture, **extra),
+        Engine(),
+        owner=lambda: None,
+        tenant=lambda: TENANT,
     )
     value.recover()
     assert value.accepting()

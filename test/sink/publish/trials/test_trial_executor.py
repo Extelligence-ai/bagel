@@ -31,6 +31,8 @@ DRIVER_SCHEMA = {
 }
 SCHEMA_TEXT = json.dumps(DRIVER_SCHEMA)
 EXE = "exe_" + "e" * 32
+TENANT = "tenant-test"
+IDLE_JOURNAL = {"sequence": 0, "seen_revision": 0}
 CEILING = {
     "wall_seconds": 3600,
     "memory_bytes": 4 * 2**30,
@@ -89,6 +91,8 @@ def obligation(engine: FakeEngine, profile: TrialProfile, **changes: object) -> 
     value.update(changes)
     if "isolation_profile_digest" not in changes:
         value["isolation_profile_digest"] = profile_digest(engine, profile, value["runtime_class"])
+    if "approval_digest" not in changes:
+        value["approval_digest"] = contract.approval_digest(value, TENANT)
     return value
 
 
@@ -108,6 +112,7 @@ def make_executor(
         profile,
         engine,
         owner=lambda: {"tenant_id": "t", "robot_id": "r", "installation_id": "i"},
+        tenant=lambda: TENANT,
         stamp=lambda paths, owner: stamped.append((paths, owner)),
         chown=lambda *args: None,
         clock=clock,
@@ -121,6 +126,7 @@ def make_executor(
 def setup(tmp_path: Path):  # noqa: ANN201
     (tmp_path / "scratch").mkdir()
     (tmp_path / "capture").mkdir()
+    (tmp_path / "capture" / "journal.json").write_text(json.dumps(IDLE_JOURNAL))
     profile = TrialProfile.from_config(trials_config(tmp_path))
     engine = FakeEngine(SCHEMA_TEXT)
     engine.cgroup_root = tmp_path / "cgroup"
@@ -233,7 +239,7 @@ def test_create_args_pin_runtime_limits_and_profile(setup: tuple) -> None:
         isolation.RUNSC_PID_BASE
         + isolation.RUNSC_PIDS_PER_CPU * engine.ncpu
         + isolation.RUNSC_HOST_TASKS_PER_GUEST_PID * limits["pids"]
-    )
+    )  # applied at plan time; the digest carries only the formula
     for args in (sut, driver):
         assert args[args.index("--log-driver") + 1] == "none"
         assert args[args.index("--pids-limit") + 1] == str(limits["pids"] + overhead)
@@ -268,6 +274,12 @@ def test_candidate_never_falls_back_to_runc(setup: tuple) -> None:
         ({"path": "/usr/bin/runc"}, "does not point at a runsc"),
         ({"path": "/usr/local/bin/runsc", "runtimeArgs": ["--network=host"]}, "weaken"),
         ({"path": "/usr/local/bin/runsc", "runtimeArgs": ["--TESTONLY-unsafe-nonroot"]}, "weaken"),
+        ({"path": "/usr/local/bin/runsc", "runtimeArgs": ["--debug"]}, "weaken"),
+        ({"path": "/usr/local/bin/runsc", "runtimeArgs": ["--strace"]}, "weaken"),
+        (
+            {"path": "/usr/local/bin/runsc", "runtimeArgs": ["--debug-log=/var/log/runsc/"]},
+            "weaken",
+        ),
     ],
 )
 def test_runtime_binary_and_args_are_checked(setup: tuple, runtime: dict, detail: str) -> None:
@@ -282,6 +294,7 @@ def test_runtime_binary_and_args_are_checked(setup: tuple, runtime: dict, detail
 def test_operator_class_needs_local_opt_in(tmp_path: Path) -> None:
     (tmp_path / "scratch").mkdir()
     (tmp_path / "capture").mkdir()
+    (tmp_path / "capture" / "journal.json").write_text(json.dumps(IDLE_JOURNAL))
     engine = FakeEngine(SCHEMA_TEXT)
     engine.cgroup_root = tmp_path / "cgroup"
     plain = TrialProfile.from_config(trials_config(tmp_path))
@@ -480,12 +493,30 @@ def test_cancelled_obligation_is_not_accepted(setup: tuple) -> None:
 @pytest.mark.parametrize(
     ("journal", "allowed"),
     [
-        (None, True),  # readable state directory, no capture ever activated
+        (None, False),  # empty or auto-created directory: unknown, never idle
         ({"sequence": 3}, True),
         ({"active": {"target_id": "t", "operation": "stop"}}, True),
         ({"active": {"target_id": "t", "operation": "activate"}}, False),
         ({"active": {"target_id": "t"}}, False),
+        ({"desired": {"target_id": "t", "operation": "activate"}}, False),  # activating
+        ({"desired": {"target_id": "t2"}, "active": {"target_id": "t1"}}, False),  # replacing
+        (
+            {
+                "desired": {"target_id": "t2"},
+                "active": {"target_id": "t1", "operation": "stop"},
+            },
+            False,
+        ),
+        ({"desired": {"target_id": "t"}, "failed_target": "t"}, True),  # activation failed
+        (
+            {
+                "desired": {"target_id": "t", "operation": "stop"},
+                "active": {"target_id": "t", "operation": "stop"},
+            },
+            True,
+        ),
         ("not json", False),
+        ([1, 2], False),
     ],
 )
 def test_capture_idle(tmp_path: Path, journal: object, allowed: bool) -> None:
@@ -494,6 +525,54 @@ def test_capture_idle(tmp_path: Path, journal: object, allowed: bool) -> None:
         (tmp_path / "journal.json").write_text(text)
     assert capture_idle(tmp_path) is allowed
     assert capture_idle(tmp_path / "missing") is False
+
+
+def test_containerized_worker_requires_a_read_only_capture_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.sink.publish.trials import executor as module
+
+    (tmp_path / "journal.json").write_text(json.dumps(IDLE_JOURNAL))
+    monkeypatch.setattr(module.scratch, "containerized", lambda: True)
+    monkeypatch.setattr(module.scratch, "own_container_id", lambda text: "c" * 64)
+    monkeypatch.setattr(module.Path, "read_text", lambda self: "", raising=False)
+
+    class Self:
+        def __init__(self, rw: object) -> None:
+            self.rw = rw
+
+        def inspect(self, kind: str, name: str) -> dict:
+            mounts = [] if self.rw is None else [{"Destination": str(tmp_path), "RW": self.rw}]
+            return {"Mounts": mounts}
+
+    monkeypatch.setattr(module, "load", lambda path: IDLE_JOURNAL)
+    assert capture_idle(tmp_path, Self(False)) is True
+    assert capture_idle(tmp_path, Self(True)) is False  # writable: not the read-only mount
+    assert capture_idle(tmp_path, Self(None)) is False  # not a mount at all
+    assert capture_idle(tmp_path, None) is False
+
+
+def test_capture_not_installed_must_be_declared(tmp_path: Path) -> None:
+    (tmp_path / "scratch").mkdir()
+    engine = FakeEngine(SCHEMA_TEXT)
+    engine.cgroup_root = tmp_path / "cgroup"
+    profile = TrialProfile.from_config(trials_config(tmp_path, capture_installed=False))
+    executor = make_executor(tmp_path, engine, profile, [], Clock())
+    executor.submit(obligation(engine, profile), EXE)
+    run_to(executor, "running")  # no capture state at all, by explicit operator statement
+
+
+def test_capture_starting_during_a_trial_stops_it(setup: tuple) -> None:
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "capture" / "journal.json").write_text(
+        json.dumps({"desired": {"target_id": "cap", "operation": "activate"}})
+    )
+    attempt = finish(executor)
+    assert attempt["result"]["exit_class"] == "capture_active"
+    assert attempt["result"]["status"] == "cancelled"
+    assert not engine.containers and not engine.networks
 
 
 def test_active_capture_refuses_the_trial(setup: tuple) -> None:
@@ -506,6 +585,7 @@ def test_active_capture_refuses_the_trial(setup: tuple) -> None:
 
 def test_unreadable_capture_state_refuses_the_trial(setup: tuple) -> None:
     executor, engine, clock, stamped, tmp = setup
+    (tmp / "capture" / "journal.json").unlink()
     (tmp / "capture").rmdir()
     submit(executor, engine)
     executor.tick()
@@ -546,7 +626,6 @@ def test_both_sides_capture_compatible_skips_the_check(tmp_path: Path) -> None:
         ("sut_pids", "pids_exceeded", "executed"),
         ("driver_pids", "pids_exceeded", "executed"),
         ("sut_oom_event", "oom", "executed"),
-        ("sandbox", "sandbox_failed", "executed"),
     ],
 )
 def test_outcomes_cover_both_containers(
@@ -575,8 +654,6 @@ def test_outcomes_cover_both_containers(
     elif event == "sut_oom_event":
         engine.oom_event("sut")
         engine.finish("sut", 137)
-    else:
-        engine.finish_driver(2, error="runsc: sandbox exited unexpectedly")
     attempt = finish(executor)
     assert attempt["result"]["exit_class"] == exit_class
     assert attempt["result"]["status"] == status
@@ -590,9 +667,6 @@ def test_classify_precedence() -> None:
         == "pids_exceeded"
     )
     assert classify({"exit_class": "ok", "roles": {"sut": {"oom_killed": True}}}) == "oom"
-    assert (
-        classify({"exit_class": "timeout", "roles": {"driver": {"error": "x"}}}) == "sandbox_failed"
-    )
     assert classify({"exit_class": "ok"}) == "ok"
 
 
@@ -711,14 +785,14 @@ def test_collection_failure_retries_into_a_fresh_directory(
     real = executor._collect
     calls = []
 
-    def flaky(execution_id: str, attempt: dict, *, partial: bool) -> dict:
+    def flaky(execution_id: str, attempt: dict, *, partial: bool, fence: object = None) -> dict:
         calls.append(1)
         if len(calls) == 1:
             base = executor.root / "executions" / execution_id
             (base / "artifacts.partial-x").mkdir(parents=True)
             (base / "artifacts.partial-x" / "a.txt").write_text("stale")
             raise OSError(28, "No space left on device")
-        return real(execution_id, attempt, partial=partial)
+        return real(execution_id, attempt, partial=partial, fence=fence)
 
     monkeypatch.setattr(executor, "_collect", flaky)
     engine.finish_driver(0)
@@ -833,12 +907,29 @@ def test_network_plan_addresses() -> None:
 def test_overheads_scale_with_cpus_and_guest_budget() -> None:
     facts = isolation.EngineFacts((28, 5), {}, "linux/arm64", "/var/lib/docker", 8)
     policy, memory = isolation.overheads("runsc", facts, None, None)
-    assert policy == {"base": 64 + 4 * 8, "per_guest_pid": 2}
+    assert policy == {"base": 64, "per_cpu": 4, "per_guest_pid": 2}
     assert memory == 128 * 2**20
-    assert isolation.pid_headroom(policy, 64) == 64 + 32 + 128
+    assert isolation.pid_headroom(policy, 64, 8) == 64 + 32 + 128
     fixed, memory = isolation.overheads("runsc", facts, 300, 0)
-    assert isolation.pid_headroom(fixed, 64) == 300 and memory == 0
+    assert isolation.pid_headroom(fixed, 64, 8) == 300 and memory == 0
     assert isolation.overheads("runc", facts, None, None) == ({"fixed": 0}, 0)
+
+
+def test_profile_digest_is_hardware_independent() -> None:
+    small = isolation.EngineFacts((28, 5), {}, "linux/arm64", "/var/lib/docker", 4)
+    large = isolation.EngineFacts((28, 5), {}, "linux/amd64", "/srv/docker", 64)
+    digests = set()
+    for facts, path in ((small, "/usr/local/bin/runsc"), (large, "/opt/gvisor/runsc")):
+        policy, memory = isolation.overheads("runsc", facts, None, None)
+        role = {
+            "name": "runsc",
+            "path": path,
+            "args": [],
+            "pid_overhead": policy,
+            "memory_overhead": memory,
+        }
+        digests.add(isolation.profile_digest(role, role))
+    assert len(digests) == 1
 
 
 def test_find_cgroup_v1_and_v2(tmp_path: Path) -> None:
@@ -858,3 +949,43 @@ def test_find_cgroup_v1_and_v2(tmp_path: Path) -> None:
     assert pids.find_cgroup(tmp_path / "v1", cid) == v1
     assert pids.find_cgroup(tmp_path / "v1", "short") is None
     assert pids.max_events(tmp_path / "missing") is None
+
+
+# --- approval binding and local params at admission --------------------------------------------
+
+
+def test_submit_recomputes_the_approval_digest_for_this_tenant(setup: tuple) -> None:
+    executor, engine, *_ = setup
+    value = obligation(engine, executor.profile)
+    value["approval_digest"] = contract.approval_digest(value, "another-tenant")
+    with pytest.raises(ValueError, match="re-approval"):
+        executor.submit(value, EXE)
+
+
+def test_submit_needs_an_enrolled_tenant(setup: tuple) -> None:
+    executor, engine, *_ = setup
+    executor._tenant = lambda: None
+    with pytest.raises(ValueError, match="enrolled tenant"):
+        submit(executor, engine)
+
+
+def test_submit_applies_the_local_params_policy(setup: tuple) -> None:
+    executor, engine, *_ = setup
+    with pytest.raises(ValueError, match="identity"):
+        submit(executor, engine, params={"candidate": 1}, envelope=None)
+
+
+def test_late_collection_cannot_change_evidence(setup: tuple) -> None:
+    import threading
+
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    fence = threading.Event()
+    fence.set()
+    with pytest.raises(TimeoutError):
+        executor._collect(EXE, executor.attempt(EXE), partial=False, fence=fence)
+    base = executor.root / "executions" / EXE
+    assert not (base / "artifacts").exists()
+    assert not list(base.glob("artifacts.partial-*"))

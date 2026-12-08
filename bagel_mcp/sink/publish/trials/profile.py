@@ -20,7 +20,9 @@ MIN_PREFIX = 3
 # driver registry, so it may use runsc or runc. There is no list and no fallback.
 SUT_RUNTIMES = ("runsc",)
 DRIVER_RUNTIMES = ("runsc", "runc")
-DEFAULT_SANDBOX_UID = 65532
+# A dedicated, high uid pair (driver, SUT = +1): not distroless "nonroot" (65532) or
+# "nobody" (65534), whose processes RLIMIT_NPROC would otherwise count under runc.
+DEFAULT_SANDBOX_UID = 2_147_400_000
 BAGEL_UID = 1000  # the Bagel MCP server's uid in the shipped images
 DEFAULT_NETWORK_POOL = "10.213.0.0/16"
 CEILING_KEYS = (*contract.LIMITS, "offline_grace_seconds")
@@ -70,6 +72,7 @@ class TrialProfile:
     host_cgroup_root: str = "/sys/fs/cgroup"
     operator_sut_allowed: bool = False  # runtime_class "operator" (runc SUT) needs an opt-in
     capture_compatible: bool = False  # with the obligation's flag, lets a trial run beside capture
+    capture_installed: bool = True  # an explicit operator statement that capture is not installed
     pid_overhead: int | None = None  # None: sized from the engine's CPU count
     memory_overhead: int | None = None
 
@@ -96,6 +99,7 @@ class TrialProfile:
             "runtime_pid_overhead",
             "runtime_memory_overhead",
             "capture_compatible",
+            "capture_installed",
         }
         if set(block) - allowed:
             raise ValueError("Unsupported trial profile fields.")
@@ -164,6 +168,7 @@ class TrialProfile:
             ),
             operator_sut_allowed="operator_sut" in runtimes,
             capture_compatible=block.get("capture_compatible", False) is True,
+            capture_installed=block.get("capture_installed", True) is not False,
             pid_overhead=pid_overhead,
             memory_overhead=memory_overhead,
         )

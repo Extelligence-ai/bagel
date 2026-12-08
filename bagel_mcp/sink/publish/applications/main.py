@@ -236,7 +236,6 @@ class Agent:
                 "Previous attempt failed or was interrupted; start a new rollout to retry.",
             )
             return
-        self.before_activation()  # never wait on a trial: preempt it, then proceed
         try:
             if timestamp(job["expires_at"]) <= timestamp(response["server_time"]):
                 raise ValueError("Activation admission expired.")
@@ -249,6 +248,8 @@ class Agent:
                 or runtime.platform not in job["spec"]["platforms"]
             ):
                 raise ValueError("Runtime or platform is incompatible.")
+            # A current, valid activation never waits on a trial: preempt it, then proceed.
+            self.before_activation()
             if not attempt.get("admitted"):
                 self.observe(job, "verifying", current)
             prepared = runtime.prepare(job["desired"], job["target_id"])

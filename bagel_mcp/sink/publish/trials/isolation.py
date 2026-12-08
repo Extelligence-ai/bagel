@@ -47,7 +47,9 @@ RUNSC_PIDS_PER_CPU = 4
 # plus its threads), so the headroom grows with the guest budget, not only with CPUs.
 RUNSC_HOST_TASKS_PER_GUEST_PID = 2
 RUNSC_MEMORY_OVERHEAD = 128 * 2**20
-SAFE_RUNSC_ARG = re.compile(r"--(platform=(systrap|ptrace|kvm)|debug-log=\S+|debug|strace)")
+# Only the platform may be chosen. Debug, strace and debug-log flags would turn guest
+# syscall volume into host log writes and undo the log bound, so they are refused.
+SAFE_RUNSC_ARG = re.compile(r"--platform=(systrap|ptrace|kvm)")
 SHM_BYTES = 64 * 2**20
 PROFILE_VERSION = 1
 
@@ -135,8 +137,8 @@ def overheads(
 ) -> tuple[dict, int]:
     """Return the runtime's (PID headroom policy, memory headroom) above the guest budget.
 
-    The PID policy is digested into the isolation profile as a formula, so one
-    profile digest covers obligations of any guest budget.
+    The PID policy is a formula over the guest budget and the host's CPU count, so the
+    profile digest is the same for every guest budget and every host size.
     """
     if runtime != "runsc":
         return {"fixed": 0}, 0
@@ -144,27 +146,34 @@ def overheads(
         policy = {"fixed": pid_override}
     else:
         policy = {
-            "base": RUNSC_PID_BASE + RUNSC_PIDS_PER_CPU * facts.ncpu,
+            "base": RUNSC_PID_BASE,
+            "per_cpu": RUNSC_PIDS_PER_CPU,
             "per_guest_pid": RUNSC_HOST_TASKS_PER_GUEST_PID,
         }
     return policy, RUNSC_MEMORY_OVERHEAD if memory_override is None else memory_override
 
 
-def pid_headroom(policy: dict, guest_pids: int) -> int:
-    """Apply a PID headroom policy to a guest budget."""
+def pid_headroom(policy: dict, guest_pids: int, ncpu: int) -> int:
+    """Apply a PID headroom policy to a guest budget on a host with ``ncpu`` CPUs."""
     if "fixed" in policy:
         return policy["fixed"]
-    return policy["base"] + policy["per_guest_pid"] * guest_pids
+    return policy["base"] + policy["per_cpu"] * ncpu + policy["per_guest_pid"] * guest_pids
 
 
 def profile_digest(sut: dict, driver: dict) -> str:
     """Digest the isolation profile a trial runs under (what the obligation must name)."""
     from bagel_mcp.sink.publish.trials.contract import digest
 
+    def portable(role: dict) -> dict:
+        # Host-specific facts (the runtime binary's path, the CPU count) are checked
+        # locally and recorded as evidence, but kept out of the digest, so one approval
+        # covers every robot with the same profile whatever its hardware.
+        return {k: role[k] for k in ("name", "args", "pid_overhead", "memory_overhead")}
+
     description = {
         "version": PROFILE_VERSION,
-        "sut": sut,
-        "driver": driver,
+        "sut": portable(sut),
+        "driver": portable(driver),
         "network": {"internal": True, "ipv6": False, "inhibit_ipv4": True, "dns": "none"},
         "container": {
             "read_only": True,

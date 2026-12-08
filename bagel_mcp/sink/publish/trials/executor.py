@@ -66,6 +66,7 @@ class Executor:
         engine: Engine | None = None,
         *,
         owner: Callable[[], dict | None] | None = None,
+        tenant: Callable[[], str | None] | None = None,
         stamp: Callable[[list[Path], dict | None], None] | None = None,
         chown: Callable[[str, int, int], None] = os.chown,
         clock: Callable[[], float] = time.monotonic,
@@ -79,6 +80,7 @@ class Executor:
         self.profile = profile
         self.engine = engine or Engine()
         self._owner = owner or _current_owner
+        self._tenant = tenant or _enrolled_tenant
         self._stamp = stamp or _stamp_outputs
         self._chown = chown
         self._clock = clock
@@ -121,7 +123,11 @@ class Executor:
             raise ValueError("Another trial is in flight or recovery is blocked.")
         if execution_id in self.state["attempts"]:
             raise ValueError("This execution was already accepted; a retry is a new execution.")
-        obligation = contract.validate_obligation(obligation)
+        tenant = self._tenant()  # from this robot's enrolled identity, never the obligation
+        if not tenant:
+            raise ValueError("This robot has no enrolled tenant; trials need an identity.")
+        obligation = contract.validate_bound(obligation, tenant)
+        contract.check_local_params(obligation["params"])
         if obligation["cancel"]:
             raise ValueError("The obligation is cancelled.")
         self.state["attempts"][execution_id] = {
@@ -204,12 +210,20 @@ class Executor:
     def _scratch(self, execution_id: str) -> Path:
         return Path(self.profile.scratch_mount) / execution_id
 
+    def _capture_conflict(self, attempt: dict) -> bool:
+        """Whether capture is (or may be) active and the trial must not run beside it."""
+        if attempt["obligation"]["capture_compatible"] and self.profile.capture_compatible:
+            return False
+        if not self.profile.capture_installed:
+            return False
+        return not capture_idle(
+            Path(self.profile.capture_state_directory), self.engine, self.profile
+        )
+
     def _check_capture(self, attempt: dict) -> None:
         """Fail closed unless capture is provably idle (or both sides declare compatibility)."""
-        if attempt["obligation"]["capture_compatible"] and self.profile.capture_compatible:
-            return
-        if not capture_idle(Path(self.profile.capture_state_directory)):
-            raise ValueError("Capture is active or its state cannot be read; trial refused.")
+        if self._capture_conflict(attempt):
+            raise ValueError("Capture is active or its state cannot be verified; trial refused.")
 
     def _step_seen(self, execution_id: str, attempt: dict) -> None:
         if attempt.get("cancel"):
@@ -245,6 +259,7 @@ class Executor:
         attempt["runtimes"] = runtimes
         attempt["isolation_profile_digest"] = profile_digest
         attempt["platform"] = facts.platform
+        attempt["ncpu"] = facts.ncpu
         self._verify_scratch(
             self.engine,
             self.profile.scratch_host_path,
@@ -349,7 +364,7 @@ class Executor:
                 ),
                 mounts=(("bind", out, isolation.OUT, False),) if role == "driver" else (),
                 pid_overhead=isolation.pid_headroom(
-                    runtime["pid_overhead"], obligation["limits"]["pids"]
+                    runtime["pid_overhead"], obligation["limits"]["pids"], attempt["ncpu"]
                 ),
                 memory_overhead=runtime["memory_overhead"],
             )
@@ -452,6 +467,8 @@ class Executor:
             self._stop(attempt, "isolation_violation")
             return
         done = {r for r, s in states.items() if s.get("Status") in ("exited", "dead")}
+        if not attempt.get("cancel") and self._capture_conflict(attempt):
+            attempt["cancel"] = "capture_active"  # capture started under the trial: stop it
         if attempt.get("cancel"):
             reason = attempt["cancel"]
             self._stop(attempt, reason if reason in DECIDED else "cancelled")
@@ -507,7 +524,7 @@ class Executor:
         self.save()
 
     def _step_stopped(self, execution_id: str, attempt: dict) -> None:
-        holder: dict = {}
+        holder: dict = {"fence": threading.Event()}
         thread = threading.Thread(
             target=self._collect_into, args=(execution_id, attempt, holder), daemon=True
         )
@@ -527,6 +544,7 @@ class Executor:
             return
         self._collections.pop(execution_id, None)
         if thread.is_alive() or "manifest" not in holder:
+            holder["fence"].set()  # a late thread must not change evidence after this
             reason = "collect_timeout" if thread.is_alive() else "collect_failed"
             log.warning("Trial %s %s: %s", execution_id, reason, holder.get("error", ""))
             if attempt["collect_attempts"] < COLLECT_ATTEMPTS and not thread.is_alive():
@@ -567,11 +585,20 @@ class Executor:
         self, execution_id: str, attempt: dict, holder: dict, partial: bool = False
     ) -> None:
         try:
-            holder["manifest"] = self._collect(execution_id, attempt, partial=partial)
+            holder["manifest"] = self._collect(
+                execution_id, attempt, partial=partial, fence=holder.get("fence")
+            )
         except Exception as exc:
             holder["error"] = f"{type(exc).__name__}: {exc}"[:300]
 
-    def _collect(self, execution_id: str, attempt: dict, *, partial: bool) -> dict:
+    def _collect(
+        self,
+        execution_id: str,
+        attempt: dict,
+        *,
+        partial: bool,
+        fence: threading.Event | None = None,
+    ) -> dict:
         """Collect into a fresh directory, then rename it into place (idempotent)."""
         base = self.root / "executions" / execution_id
         final = base / "artifacts"
@@ -584,6 +611,9 @@ class Executor:
         shutil.rmtree(final, ignore_errors=True)
         staging = base / f"artifacts.partial-{os.getpid()}-{time.monotonic_ns()}"
         result = collect(self._scratch(execution_id), staging, attempt["obligation"]["limits"])
+        if fence is not None and fence.is_set():
+            shutil.rmtree(staging, ignore_errors=True)
+            raise TimeoutError("Collection finished after its attempt ended; discarded.")
         os.replace(staging, final)
         self._stamp([final / f["path"] for f in result.files], attempt.get("owner"))
         manifest = {**result.manifest(), "partial": partial}
@@ -647,8 +677,9 @@ class Executor:
 def classify(attempt: dict) -> str:
     """Decide the exit class from both containers and the cgroup events.
 
-    Our own decisions first; then hard limits hit by either container; then
-    sandbox failures; then how the trial ended.
+    Our own decisions first; then hard limits hit by either container; then how the
+    trial ended. (runsc does not report runtime errors through the engine, so there is
+    no separate sandbox-failure class: a crashed sandbox shows as its exit.)
     """
     provisional = attempt.get("exit_class") or "cancelled"
     if provisional in DECIDED:
@@ -658,30 +689,77 @@ def classify(attempt: dict) -> str:
     roles = attempt.get("roles", {})
     if attempt.get("oom_events") or any(r.get("oom_killed") for r in roles.values()):
         return "oom"
-    if any(r.get("error") for r in roles.values()):
-        return "sandbox_failed"
     return provisional
 
 
-def capture_idle(directory: Path) -> bool:
-    """Read the capture supervisor's journal (mounted read-only). Unknown is not idle."""
-    if not directory.is_dir():
+def capture_idle(directory: Path, engine: Engine | None = None, profile: object = None) -> bool:
+    """Read the capture supervisor's journal (mounted read-only). Unknown is never idle.
+
+    Busy when a capture is active, or when one is being activated: the supervisor
+    journals ``desired`` before preparing and sets ``active`` only after activation.
+    The journal must exist (the supervisor writes it on its first pass), so an empty
+    or mis-pointed directory fails closed. A containerized worker must also show,
+    by self-inspection, that the directory is a read-only mount.
+    """
+    if not directory.is_dir() or not _capture_mount_ok(directory, engine):
         return False
     journal = directory / "journal.json"
-    if not journal.exists():
-        return os.access(directory, os.R_OK | os.X_OK)  # readable, and no capture ever ran
     try:
         state = load(journal)
     except (OSError, ValueError):
         return False
-    active = state.get("active") if isinstance(state, dict) else None
-    return active is None or (isinstance(active, dict) and active.get("operation") == "stop")
+    if not isinstance(state, dict):
+        return False
+    active, desired = state.get("active"), state.get("desired")
+    if active is not None and not isinstance(active, dict):
+        return False
+    if desired is not None and not isinstance(desired, dict):
+        return False
+    running = bool(active) and active.get("operation", "activate") != "stop"
+    activating = (
+        bool(desired)
+        and desired.get("operation", "activate") != "stop"
+        and state.get("failed_target") != desired.get("target_id")
+        and (
+            not active
+            or active.get("operation", "activate") == "stop"
+            or active.get("target_id") != desired.get("target_id")
+        )
+    )
+    return not running and not activating
+
+
+def _capture_mount_ok(directory: Path, engine: Engine | None) -> bool:
+    """In a container, the capture state must be a read-only mount of the worker."""
+    if not scratch.containerized():
+        return True
+    if engine is None:
+        return False
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text()
+        own = engine.inspect("container", scratch.own_container_id(mountinfo)) or {}
+    except (OSError, EngineError, IsolationError):
+        return False
+    mounts = [m for m in own.get("Mounts") or [] if m.get("Destination") == str(directory)]
+    return len(mounts) == 1 and mounts[0].get("RW") is False
 
 
 def _current_owner() -> dict | None:
     from bagel_mcp.sink.publish import capture_metadata
 
     return capture_metadata.current_owner()
+
+
+def _enrolled_tenant() -> str | None:
+    """Return the tenant of this robot's enrolled identity (its certificate CN tenant)."""
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish import FleetNotEnrolledError
+    from bagel_mcp.sink.publish.identity import load_identity
+
+    try:
+        return load_identity(Path(settings.FLEET_IDENTITY_DIRECTORY)).tenant
+    except (OSError, ValueError, FleetNotEnrolledError):
+        return None
 
 
 def _stamp_outputs(paths: list[Path], owner: dict | None) -> None:
