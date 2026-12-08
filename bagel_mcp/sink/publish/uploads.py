@@ -55,6 +55,11 @@ class RequestTooLargeError(ProvenanceError):
 
     code = REQUEST_OVERSIZE
 
+    def __init__(self, message: str, nbytes: int = 0, limit: int = MAX_REQUEST_BODY_BYTES) -> None:
+        """Keep the measured size and the limit it was refused under."""
+        super().__init__(message)
+        self.nbytes, self.limit = nbytes, limit
+
 
 def request_body_bytes(url: str, body: dict) -> int:
     """Return the exact body size httpx sends for ``json=body`` (its own encoder)."""
@@ -164,7 +169,9 @@ class UploadClient:
         if refused:
             raise RequestTooLargeError(
                 f"Fleet {operation} request body is {size} bytes; the limit is "
-                f"{MAX_REQUEST_BODY_BYTES}. Refused locally."
+                f"{MAX_REQUEST_BODY_BYTES}. Refused locally.",
+                size,
+                MAX_REQUEST_BODY_BYTES,
             )
         with httpx.Client(trust_env=False, timeout=30) as client:
             response = client.post(endpoint, json=body)
@@ -268,6 +275,7 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:  # noqa:
     """Retry durable capture receipts across worker stops and agent restarts."""
     identity = load_identity(directory)
     uploaded, quarantined, refused = 0, 0, 0
+    requeued = requeue_oversize(root)  # only those refused under a lower limit
     for receipt in _pending_receipts(root)[:limit]:
         try:
             record = json.loads(receipt.read_text())
@@ -311,13 +319,20 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:  # noqa:
             # Retain the receipt for local audit, but never resend confirmed work.
             receipt.rename(receipt.with_suffix(".confirmed"))
             uploaded += 1
-        except RequestTooLargeError:
-            # Deterministic: the same receipt would be refused forever. Keep it for
-            # local audit as `.oversize`, never retry it, and count it (counters).
+        except RequestTooLargeError as error:
+            # Deterministic under this limit: park the receipt as `.oversize` (kept,
+            # counted, not retried) with the limit it was refused under, so it is
+            # re-queued automatically once the limit is raised, or by an operator.
             refused += 1
-            with contextlib.suppress(FileNotFoundError):
-                receipt.rename(receipt.with_suffix(".oversize"))
-            log.warning("Capture upload refused locally (%s); receipt retained", REQUEST_OVERSIZE)
+            _park_oversize(receipt, error)
+            log.warning(
+                "Capture upload refused locally (%s): %s is %d bytes, limit %d; receipt kept "
+                "as .oversize (retry: python -m bagel_mcp.sink.publish.uploads retry-oversize)",
+                REQUEST_OVERSIZE,
+                receipt.name,
+                error.nbytes,
+                error.limit,
+            )
         except Exception as exc:
             # Rotate failed receipts behind work not yet attempted. A poisoned
             # capture or a previous enrollment must not starve later files.
@@ -328,7 +343,72 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:  # noqa:
         log.warning(
             "Capture upload scan: %d quarantined locally; no ownership inferred", quarantined
         )
-    return {"uploaded": uploaded, "quarantined": quarantined, "refused": refused}
+    return {
+        "uploaded": uploaded,
+        "quarantined": quarantined,
+        "refused": refused,
+        "requeued": requeued,
+    }
+
+
+def _park_oversize(receipt: Path, error: RequestTooLargeError) -> None:
+    """Replace a refused receipt with ``.oversize``, keeping its exact original bytes."""
+    try:
+        original = json.loads(receipt.read_text())
+    except (OSError, ValueError):
+        return
+    parked = {
+        "receipt": original,
+        "refused": {"code": REQUEST_OVERSIZE, "bytes": error.nbytes, "limit": error.limit},
+    }
+    _atomic_write(receipt.with_suffix(".oversize"), canonical(parked).encode(), mode=0o600)
+    receipt.unlink(missing_ok=True)
+
+
+def requeue_oversize(root: Path, *, force: bool = False) -> int:
+    """Move parked ``.oversize`` receipts back to pending; return how many.
+
+    Without ``force`` only receipts refused under a lower limit than the current
+    one are re-queued (automatic after the limit is raised). ``force`` re-queues
+    all of them (operator recovery, for example after the gateway limit changed).
+    A re-queued receipt has its original canonical bytes and name.
+    """
+    requeued = 0
+    for parked in sorted(Path(root).glob("*/uploads/*.oversize")):
+        try:
+            content = json.loads(parked.read_text())
+            limit = int(content.get("refused", {}).get("limit", 0))
+            if not force and limit >= MAX_REQUEST_BODY_BYTES:
+                continue
+            _atomic_write(
+                parked.with_suffix(".json"), canonical(content["receipt"]).encode(), mode=0o600
+            )
+            parked.unlink(missing_ok=True)
+            requeued += 1
+        except (OSError, ValueError, KeyError, TypeError):
+            log.warning("Parked oversize receipt %s could not be re-queued.", parked.name)
+    return requeued
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Operator commands for fleet upload receipts."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m bagel_mcp.sink.publish.uploads")
+    sub = parser.add_subparsers(dest="command", required=True)
+    retry = sub.add_parser(
+        "retry-oversize",
+        help="re-queue receipts refused as request_oversize (after the limit was raised)",
+    )
+    retry.add_argument("--state", required=True, help="delivery state directory")
+    args = parser.parse_args(argv)
+    count = requeue_oversize(Path(args.state) / "releases", force=True)
+    print(f"Re-queued {count} oversize receipt(s); the upload loop retries them.")  # noqa: T201
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
 
 def _request_observer(release: Path) -> Callable[[int, bool], None]:

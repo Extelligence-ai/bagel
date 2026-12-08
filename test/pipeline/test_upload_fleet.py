@@ -572,6 +572,7 @@ def test_receipt_disappearing_before_stat_is_skipped(
         "uploaded": 0,
         "quarantined": 0,
         "refused": 0,
+        "requeued": 0,
     }
 
 

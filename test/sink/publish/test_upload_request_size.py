@@ -242,3 +242,71 @@ def test_measurement_script_reports_and_escalates(tmp_path: Path, certificates: 
     big = {**managed_manifest(), "anomaly_labels": ["x" * 5000]}
     (uploads_dir / "b.confirmed").write_text(json.dumps({"manifest": big}))
     assert measure.main([str(tmp_path / "releases"), str(cert)]) == 2
+
+
+def _parked_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, bytes]:
+    release = tmp_path / "releases" / "rev1"
+    release.mkdir(parents=True)
+    artifact = release / "clip.csv"
+    artifact.write_bytes(b"clip")
+    owner = {"tenant_id": "org", "robot_id": "robot", "installation_id": "install"}
+    uploads.enqueue(release, artifact, {"run_id": "r"}, owner)
+    receipt = next((release / "uploads").glob("*.json"))
+    original = receipt.read_bytes()
+    monkeypatch.setattr(
+        uploads,
+        "load_identity",
+        lambda _: SimpleNamespace(tenant="org", robot_id="robot", installation_id="install"),
+    )
+
+    def refuse(self: uploads.UploadClient, *_args: object, **_kwargs: object) -> None:
+        raise uploads.RequestTooLargeError("too big", 9100, uploads.MAX_REQUEST_BODY_BYTES)
+
+    monkeypatch.setattr(uploads.UploadClient, "upload", refuse)
+    assert uploads.flush_pending(tmp_path / "releases", tmp_path)["refused"] == 1
+    return release, receipt, original
+
+
+def test_a_parked_receipt_records_why_and_keeps_its_original_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release, receipt, original = _parked_release(tmp_path, monkeypatch)
+    parked = json.loads(receipt.with_suffix(".oversize").read_text())
+    assert parked["refused"] == {"code": "request_oversize", "bytes": 9100, "limit": 8000}
+    assert uploads.canonical(parked["receipt"]).encode() == original
+    assert not receipt.exists()
+
+
+def test_parked_receipts_requeue_automatically_once_the_limit_is_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release, receipt, original = _parked_release(tmp_path, monkeypatch)
+    assert uploads.requeue_oversize(tmp_path / "releases") == 0  # same limit: stays parked
+    monkeypatch.setattr(uploads, "MAX_REQUEST_BODY_BYTES", 16_000)
+    sent = Mock()
+    monkeypatch.setattr(uploads.UploadClient, "upload", sent)
+    result = uploads.flush_pending(tmp_path / "releases", tmp_path)
+    assert result["requeued"] == 1 and result["uploaded"] == 1 and sent.call_count == 1
+    assert receipt.with_suffix(".confirmed").read_bytes() == original
+
+
+def test_the_operator_command_requeues_every_parked_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    release, receipt, original = _parked_release(tmp_path, monkeypatch)
+    assert uploads.main(["retry-oversize", "--state", str(tmp_path)]) == 0
+    assert "Re-queued 1" in capsys.readouterr().out
+    assert receipt.read_bytes() == original and not receipt.with_suffix(".oversize").exists()
+
+
+def test_refusals_are_logged_and_reported_without_waiting_for_a_capture(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bagel_mcp.sink.publish.delivery import main
+
+    agent = SimpleNamespace(uploads={"refused": 0, "requeued": 0})
+    with caplog.at_level("WARNING", logger="fleet-agent"):
+        main.record_upload_result(agent, {"refused": 2, "requeued": 0})
+        main.record_upload_result(agent, {"refused": 0, "requeued": 1})
+    assert agent.uploads == {"refused": 2, "requeued": 1}
+    assert "refused locally this pass: 2" in caplog.text
