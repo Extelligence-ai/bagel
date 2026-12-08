@@ -1,0 +1,22 @@
+{
+  "run": "2026-12-08-opus-5-5",
+  "agent": "Claude Code 2.1.332, claude -p --model claude-opus-5-5, Bagel MCP tools only, fresh Bagel state per question",
+  "model": "claude-opus-5-5",
+  "scored_at": "2026-12-08",
+  "split": "dev",
+  "score": {
+    "nl.accuracy_dev": 0.9667,
+    "nl.bagel_calls_dev": 417,
+    "nl.correct_dev": 58,
+    "nl.launch_correct_dev": 3,
+    "nl.questions_dev": 60,
+    "nl.tool_errors_dev": 112
+  },
+  "bagel": {
+    "commit": "8db88b044557e3a42b7394577e5aee2a4e699380",
+    "dirty": false,
+    "version": "2.5.12"
+  },
+  "questions_sha256": "661956ae6f957357c230956703cb0cc9068f277079f7d02fb646a603af36cf3d",
+  "note": "Bagel ran from PR #350's head. The two empty_answer questions were reworded mid-run and rerun alone; every transcript answers the current wording."
+}

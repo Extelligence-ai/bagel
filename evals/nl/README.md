@@ -67,7 +67,7 @@ The holdout exists to catch a tuning loop that overfits dev. It only works while
 
 An answer counts only when the agent reached it through Bagel. The scorer checks that:
 
-- every tool call is a Bagel MCP tool. The server is read from the tool name the client actually called (`mcp__bagel__...`), not from a field the transcript declares;
+- every tool call that ran is a Bagel MCP tool. The server is read from the tool name the client actually called (`mcp__bagel__...`), not from a field the transcript declares. An attempt at a disabled tool, which the client refuses, returns no data; it is counted as `refused_calls`, not disqualifying;
 - there is at least one Bagel call;
 - the run had no agent error.
 

@@ -574,12 +574,17 @@ def parse_stream_json(lines: list[str]) -> tuple[list[dict], str, dict]:
     return calls, final_text, meta
 
 
+_SPILL_DIR = re.compile(r"~/\.claude/projects/[^/\s\"]+/[^/\s\"]+/tool-results")
+
+
 def scrub_paths(text: str, replacements: dict[str, str]) -> str:
     """Replace local absolute paths so committed transcripts name no machine."""
     for old in sorted(replacements, key=len, reverse=True):
         text = text.replace(old, replacements[old])
         text = text.replace(json.dumps(old)[1:-1], replacements[old])  # JSON-escaped form
-    return text
+    # Claude Code spills long tool results under a per-session folder named after the
+    # machine's temp path; keep only that it was spilled.
+    return _SPILL_DIR.sub("<tool-results>", text)
 
 
 class ClaudeCodeAgent:
@@ -711,8 +716,17 @@ def score_question(question: Question, transcript: Transcript) -> dict:
     }
     found, answer, problem = extract_answer(transcript.final_text)
     result["answer"] = answer
+    # A non-Bagel call the client refused (the tool is disabled) returned no data;
+    # one that ran did, and disqualifies the answer.
     other = sorted(
-        {str(c.get("name", "?")) for c in transcript.tool_calls} - {c["name"] for c in bagel}
+        {
+            str(c.get("name", "?"))
+            for c in transcript.tool_calls
+            if call_server(c) != BAGEL_SERVER and not c.get("is_error")
+        }
+    )
+    result["refused_calls"] = sum(
+        1 for c in transcript.tool_calls if call_server(c) != BAGEL_SERVER and c.get("is_error")
     )
     if transcript.error:
         passed, reason = False, f"agent error: {transcript.error}"

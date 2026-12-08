@@ -338,6 +338,16 @@ def test_server_comes_from_the_tool_name_not_a_declared_field() -> None:
     assert not result["passed"] and "mcp__other__read" in result["reason"]
 
 
+def test_a_refused_attempt_at_another_tool_does_not_disqualify() -> None:
+    q = _question({"type": "count", "expected": 600})
+    calls = [
+        {"name": "mcp__bagel__read_loggings"},
+        {"name": "Bash", "is_error": True, "result_excerpt": "No such tool available: Bash"},
+    ]
+    result = score_question(q, _transcript('{"answer": 600}', calls=calls))
+    assert result["passed"] and result["refused_calls"] == 1
+
+
 def test_agent_error_fails_even_with_an_answer() -> None:
     q = _question({"type": "count", "expected": 600})
     assert not score_question(q, _transcript('{"answer": 600}', error="exit 1"))["passed"]
@@ -581,6 +591,7 @@ def test_baseline_transcripts_hold_no_local_paths() -> None:
     for path in Path("evals/nl/transcripts").rglob("*.json"):
         text = path.read_text(encoding="utf-8")
         assert "/Users/" not in text and "/private/" not in text, path
+        assert "var-folders" not in text and "var/folders" not in text, path
 
 
 def test_yaml_files_parse_with_safe_load() -> None:

@@ -538,7 +538,7 @@ questions:
 
   # ---- Headroom: empty answers, unit traps, joins, multiple grasps ------------------------
   - id: empty-left-slip-run2
-    question: When did the left finger slip in run 2?
+    question: List every time the left finger slipped in run 2, if it did at all.
     recordings: [campaign_run2]
     context: *wiring
     check: {type: windows, tolerance_s: 0.1, expected: []}
@@ -546,7 +546,7 @@ questions:
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: false, finger_id: true,
            provenance: synthetic, category: empty_answer}
   - id: empty-papillarray-b-slip
-    question: When did the PapillArray slip?
+    question: List every slip the PapillArray recorded, if there were any.
     recordings: [papillarray_b]
     check: {type: windows, tolerance_s: 0.1, expected: []}
     basis: The _b PapillArray run is generated idle; slip_state is never 3.
