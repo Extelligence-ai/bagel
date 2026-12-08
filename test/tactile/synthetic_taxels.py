@@ -127,10 +127,14 @@ def xela_values(t: float, phase: Phase, rng: np.random.Generator) -> np.ndarray:
     return np.clip(np.rint(values), 0, 65535).astype(np.uint16)
 
 
-def build_xela(path: pathlib.Path = XELA_FIXTURE) -> pathlib.Path:
-    """Write the XELA fixture deterministically."""
+def build_xela(
+    path: pathlib.Path = XELA_FIXTURE,
+    phases: dict[int, Phase] = XELA_PHASES,
+    seed: int = 20261206,
+) -> pathlib.Path:
+    """Write the XELA fixture (or another grasp timeline per ``sensor_pos``) deterministically."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(20261206)
+    rng = np.random.default_rng(seed)
     with open(path, "wb") as stream:
         writer = Ros2Writer(stream)
         sens = writer.register_msgdef("xela_server_ros2/msg/SensStream", _XELA_MSGDEF)
@@ -139,7 +143,7 @@ def build_xela(path: pathlib.Path = XELA_FIXTURE) -> pathlib.Path:
         for i in range(int(DURATION_S * XELA_HZ)):
             t = i / XELA_HZ
             sensors = []
-            for pos, phase in XELA_PHASES.items():
+            for pos, phase in phases.items():
                 values = xela_values(t, phase, rng)
                 sensors.append(
                     {

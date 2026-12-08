@@ -200,3 +200,16 @@ def test_calibration_records_its_window_start(tmp_path: pathlib.Path) -> None:
     store = CalibrationStore(tmp_path)
     store.save(cal)
     assert store.load("w").window_start_index == cal.window_start_index
+
+
+def test_lowest_variance_window_tolerance_prefers_the_earliest_still_window() -> None:
+    """Two noise-only stretches at different levels: with a tolerance the first wins."""
+    from bagel_mcp.tactile.calibration import lowest_variance_window
+
+    rng = np.random.default_rng(0)
+    idle = 100.0 + rng.normal(0.0, 2.0, (100, 48))  # 16 taxels x 3 axes
+    ramp = np.linspace(100.0, 700.0, 30)[:, None] + rng.normal(0.0, 2.0, (30, 48))
+    hold = 700.0 + rng.normal(0.0, 1.9, (100, 48))  # a hair stiller than the idle start
+    frames = np.vstack([idle, ramp, hold])
+    assert lowest_variance_window(frames, 50) >= 130  # without one: the hold
+    assert lowest_variance_window(frames, 50, tolerance=0.5) <= 50  # the idle start

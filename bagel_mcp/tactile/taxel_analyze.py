@@ -171,6 +171,16 @@ def _settings(config: TaxelModelConfig, n_taxels: int) -> dict:
     }
 
 
+# A taxel at rest and a taxel under a steady press are equally still: only noise
+# moves either. Picking the stillest window by a hair would make the baseline a
+# coin toss between the idle start and the first hold, and a hold baseline inverts
+# contact (idle reads as contact, the grasp as idle), so the real slide is missed
+# and the release unloading reads as slip. Any window within this relative margin of
+# the stillest counts as still, and the earliest wins. A window that straddles a
+# press or a slide scores far above it.
+STILL_WINDOW_TOLERANCE = 0.5
+
+
 def _calibration_ready(unit: _Unit) -> bool:
     cal = unit.config.calibration
     if cal.method == "median_first_n":
@@ -231,6 +241,7 @@ def _start_detector(
             method=cal.method,
             n_reference_frames=cal.n_reference_frames,
             sigma_floor=cal.sigma_floor,
+            window_tolerance=STILL_WINDOW_TOLERANCE,
         )
         calibration.settings = _settings(unit.config, int(calibration.reference.shape[0]))
         calibration = store.save(calibration)
