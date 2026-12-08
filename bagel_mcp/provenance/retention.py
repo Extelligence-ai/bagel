@@ -16,7 +16,7 @@ from pathlib import Path
 
 import filelock
 
-from bagel_mcp.provenance import record
+from bagel_mcp.provenance import keys, record
 
 DEFAULT_MAX_RECORDS = 10_000
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
@@ -65,13 +65,13 @@ def _records(records_dir: Path) -> list[tuple[int, Path, int]]:
     for path in records_dir.glob("*.json"):
         try:
             raw = json.loads(path.read_text())
-            pins = [a["outputs"]["manifest"]["file"] for a in raw.get("attempts", [])]
+            pins = [keys.manifest_name(raw["run_id"], a["attempt"]) for a in raw["attempts"]]
             size = path.stat().st_size + sum(
                 (records_dir / p).stat().st_size for p in pins if (records_dir / p).is_file()
             )
             entries.append((path.stat().st_mtime_ns, path, size))
         except (OSError, ValueError, KeyError, TypeError):
-            continue
+            entries.append((path.stat().st_mtime_ns, path, path.stat().st_size))
     return sorted(entries)
 
 
@@ -105,7 +105,9 @@ def prune(
             if run is not None:
                 found.extend(orphans(records_dir, base, run, run.attempts))
                 for attempt in run.attempts:
-                    (records_dir / attempt.outputs.manifest.file).unlink(missing_ok=True)
+                    # Derived from the key and attempt, never from a stored string.
+                    name = keys.manifest_name(run.run_id, attempt.attempt)
+                    (records_dir / name).unlink(missing_ok=True)
             path.unlink(missing_ok=True)
         count, total = count - 1, total - size
     return found

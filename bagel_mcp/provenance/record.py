@@ -127,10 +127,10 @@ class Identity(_Model):
 class ManifestPin(_Model):
     """How the JSON record pins its output manifest."""
 
-    file: str
-    sha256: str
-    size_bytes: int
-    rows: int
+    file: str = Field(pattern=r"^[0-9a-f]{64}\.outputs\.parquet$")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    size_bytes: int = Field(ge=0)
+    rows: int = Field(ge=0)
 
 
 class Outputs(_Model):
@@ -382,7 +382,7 @@ def write(  # noqa: PLR0913 -- one argument per record part
             edges=(edges or []) if existing is None else existing.edges,
         )
         body = _serialize(record)
-        manifest_path = directory / attempt.outputs.manifest.file
+        manifest_path = directory / keys.manifest_name(key, number)
         _write_bytes(manifest_path, data)
         try:
             _write_bytes(path, body)
@@ -409,7 +409,8 @@ def _discard(
         for old in dropped:
             orphaned.extend(surviving_outputs(directory, key, old, Path(output_base)))
     for old in dropped:
-        (directory / old.outputs.manifest.file).unlink(missing_ok=True)
+        # Derived from the key and attempt, never from a stored (editable) string.
+        (directory / keys.manifest_name(key, old.attempt)).unlink(missing_ok=True)
     return orphaned
 
 

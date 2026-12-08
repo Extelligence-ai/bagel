@@ -117,3 +117,25 @@ def test_prune_never_touches_a_managed_release(tmp_path: Path) -> None:
     runs.mkdir(parents=True)
     with pytest.raises(retention.ManagedRootError):
         retention.prune(runs, runs.parent, fleet_directory=delivery, max_records=0)
+
+
+def test_a_tampered_manifest_name_never_deletes_files_outside_the_records(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from bagel_mcp.provenance import keys
+
+    base, runs = tmp_path / "artifacts", tmp_path / "artifacts" / "_runs"
+    rows = _write_outputs(base, outputs(1))
+    result = record.write(runs, identity(), rows, path_base="artifact_directory")
+    victim = base / rows[0].path
+    record_path = runs / keys.storage_name(result.run_id)
+    raw = json.loads(record_path.read_text())
+    raw["attempts"][0]["outputs"]["manifest"]["file"] = "../" + rows[0].path
+    record_path.write_text(json.dumps(raw))
+    with pytest.raises(record.RecordError):
+        record.read(runs, result.run_id)  # the pin's file name is validated
+    retention.prune(runs, base, fleet_directory=tmp_path / "delivery", max_records=0)
+    assert victim.exists()  # deletion names come from the key and attempt only
+    assert not record_path.exists()
