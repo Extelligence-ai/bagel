@@ -177,3 +177,48 @@ def test_a_change_during_one_read_is_retried_against_a_stable_version(
     monkeypatch.setattr(fingerprint, "sha256_file", once)
     sha = fingerprint.FingerprintCache(tmp_path / "cache").fingerprint(source)
     assert sha == hashlib.sha256(b"z" * 10).hexdigest() and len(calls) == 2
+
+
+def test_a_tree_whose_files_change_between_reads_gets_no_mixed_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bag = tmp_path / "bag"
+    bag.mkdir()
+    (bag / "a.mcap").write_bytes(b"a1")
+    (bag / "b.mcap").write_bytes(b"b1")
+    cache = fingerprint.FingerprintCache(tmp_path / "cache")
+    real = cache.fingerprint
+
+    def writer_between_files(path: Path, progress: object = None) -> str:
+        sha = real(path, progress)
+        if Path(path).name == "a.mcap":  # a writer updates a, then b, mid-tree
+            (bag / "a.mcap").write_bytes((bag / "a.mcap").read_bytes() + b"+")
+            (bag / "b.mcap").write_bytes((bag / "b.mcap").read_bytes() + b"+")
+        return sha
+
+    monkeypatch.setattr(cache, "fingerprint", writer_between_files)
+    with pytest.raises(fingerprint.SourceChangedError):
+        fingerprint.source(str(bag), cache)
+
+
+def test_a_tree_that_settles_is_fingerprinted_from_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bag = tmp_path / "bag"
+    bag.mkdir()
+    (bag / "a.mcap").write_bytes(b"a1")
+    (bag / "b.mcap").write_bytes(b"b1")
+    cache = fingerprint.FingerprintCache(tmp_path / "cache")
+    real, changed = cache.fingerprint, []
+
+    def once(path: Path, progress: object = None) -> str:
+        sha = real(path, progress)
+        if not changed:
+            changed.append(True)
+            (bag / "b.mcap").write_bytes(b"b2")
+        return sha
+
+    monkeypatch.setattr(cache, "fingerprint", once)
+    tree = fingerprint.source(str(bag), cache)
+    expected = fingerprint.source(str(bag), fingerprint.FingerprintCache(tmp_path / "fresh"))
+    assert tree == expected

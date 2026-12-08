@@ -97,29 +97,46 @@ class FingerprintCache:
             stale.unlink(missing_ok=True)
 
 
+def _snapshot(root: Path, files: list[Path]) -> dict[str, list[int]]:
+    """Map each file's relative path to its version and size."""
+    return {p.relative_to(root).as_posix(): [*file_version(p), p.stat().st_size] for p in files}
+
+
+def _tree(local: Path, cache: FingerprintCache, progress: Callable[[int], None] | None) -> dict:
+    """Hash a directory as one consistent snapshot, or raise SourceChangedError.
+
+    Per-file stability is not enough: files hashed at different moments could
+    combine versions that never coexisted. The listing and every file version
+    are captured before hashing and must be unchanged afterwards.
+    """
+    for _ in range(STABLE_ATTEMPTS):
+        files = sorted(p for p in local.rglob("*") if p.is_file())
+        before = _snapshot(local, files)
+        pairs = [[p.relative_to(local).as_posix(), cache.fingerprint(p, progress)] for p in files]
+        after_files = sorted(p for p in local.rglob("*") if p.is_file())
+        if after_files == files and _snapshot(local, after_files) == before:
+            return {
+                "sha256": digest(pairs),
+                "hash_kind": "tree",
+                "size_bytes": sum(size for *_, size in before.values()),
+            }
+    raise SourceChangedError(f"{local.name} kept changing while it was hashed")
+
+
 def source(
     path: str, cache: FingerprintCache, progress: Callable[[int], None] | None = None
 ) -> dict:
     """Return ``{sha256, hash_kind, size_bytes}`` for a source path or URL.
 
-    Files hash fully; directories hash as a tree of (relative path, sha256);
-    anything else (URLs, databases) is ``hash_kind: "none"``.
+    Files hash fully; directories hash as a tree of (relative path, sha256) from
+    one consistent snapshot; anything else (URLs, databases) is ``hash_kind: "none"``.
     """
     local = Path(path)
     if local.is_file():
-        return {
-            "sha256": cache.fingerprint(local, progress),
-            "hash_kind": "full",
-            "size_bytes": local.stat().st_size,
-        }
+        sha = cache.fingerprint(local, progress)
+        return {"sha256": sha, "hash_kind": "full", "size_bytes": local.stat().st_size}
     if local.is_dir():
-        files = sorted(p for p in local.rglob("*") if p.is_file())
-        pairs = [[p.relative_to(local).as_posix(), cache.fingerprint(p, progress)] for p in files]
-        return {
-            "sha256": digest(pairs),
-            "hash_kind": "tree",
-            "size_bytes": sum(p.stat().st_size for p in files),
-        }
+        return _tree(local, cache, progress)
     return {"sha256": None, "hash_kind": "none", "size_bytes": None}
 
 
