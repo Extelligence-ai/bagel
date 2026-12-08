@@ -1,0 +1,2260 @@
+{
+  "provisional": true,
+  "note": "Provisional vectors derived by Bagel from the fleet service's trial-obligation design. Replace with the fleet service's published fixture vectors when they exist; the tests must then pass byte for byte.",
+  "schema": "fleet.obligation.trial.v1",
+  "param_schema": {
+    "text": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"grip_force\": {\n      \"type\": \"number\",\n      \"minimum\": 5,\n      \"maximum\": 60\n    },\n    \"approach\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"top\",\n        \"side\"\n      ]\n    },\n    \"seed\": {\n      \"type\": \"integer\",\n      \"minimum\": 0,\n      \"maximum\": 1000000\n    },\n    \"use_damping\": {\n      \"type\": \"boolean\"\n    }\n  },\n  \"required\": [\n    \"grip_force\",\n    \"approach\",\n    \"seed\"\n  ],\n  \"additionalProperties\": false,\n  \"bagel\": {\n    \"sut_port\": 8080\n  }\n}",
+    "digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7"
+  },
+  "valid": [
+    {
+      "name": "exact_params",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      },
+      "canonical_body": "{\"driver_image\":\"registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"limits\":{\"cpu_millis\":2000,\"memory_bytes\":2147483648,\"output_file_bytes\":268435456,\"output_files\":200,\"output_total_bytes\":1073741824,\"pids\":256,\"wall_seconds\":900},\"offline_grace_seconds\":120,\"param_schema_digest\":\"8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7\",\"params\":{\"approach\":\"top\",\"grip_force\":32.5,\"seed\":17},\"schema\":\"fleet.obligation.trial.v1\",\"software_image\":\"registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
+      "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7"
+    },
+    {
+      "name": "envelope_params",
+      "obligation": {
+        "target_id": "trl_22222222222222222222222222222222",
+        "attempt": 2,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "ae89e2b5e1b0b19346fc0077c10de789f43bab033cfabf15d3670fd782afa325",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      },
+      "canonical_body": "{\"driver_image\":\"registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"envelope\":{\"approach\":{\"enum\":[\"top\",\"side\"]},\"grip_force\":{\"maximum\":45,\"minimum\":20},\"seed\":{\"maximum\":1000,\"minimum\":0},\"use_damping\":{\"enum\":[true,false]}},\"limits\":{\"cpu_millis\":2000,\"memory_bytes\":2147483648,\"output_file_bytes\":268435456,\"output_files\":200,\"output_total_bytes\":1073741824,\"pids\":256,\"wall_seconds\":900},\"offline_grace_seconds\":120,\"param_schema_digest\":\"8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7\",\"params\":{\"approach\":\"side\",\"grip_force\":40,\"seed\":99,\"use_damping\":true},\"schema\":\"fleet.obligation.trial.v1\",\"software_image\":\"registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
+      "digest": "ae89e2b5e1b0b19346fc0077c10de789f43bab033cfabf15d3670fd782afa325"
+    },
+    {
+      "name": "cancelled",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z",
+        "cancelled_at": "2026-12-09T11:00:00+00:00"
+      },
+      "canonical_body": "{\"driver_image\":\"registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"limits\":{\"cpu_millis\":2000,\"memory_bytes\":2147483648,\"output_file_bytes\":268435456,\"output_files\":200,\"output_total_bytes\":1073741824,\"pids\":256,\"wall_seconds\":900},\"offline_grace_seconds\":120,\"param_schema_digest\":\"8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7\",\"params\":{\"approach\":\"top\",\"grip_force\":32.5,\"seed\":17},\"schema\":\"fleet.obligation.trial.v1\",\"software_image\":\"registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
+      "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "capture_target_prefix",
+      "obligation": {
+        "target_id": "tgt_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "application_target_prefix",
+      "obligation": {
+        "target_id": "apt_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "uppercase_target",
+      "obligation": {
+        "target_id": "trl_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "short_target",
+      "obligation": {
+        "target_id": "trl_1111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "attempt_zero",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 0,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "attempt_bool",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": true,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "other_kind",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "capture",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "unknown_origin",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "lab",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "digest_mismatch",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "approval_digest_shape",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "naive_expiry",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00"
+      }
+    },
+    {
+      "name": "extra_envelope_field",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z",
+        "experiment_id": "exp1"
+      }
+    },
+    {
+      "name": "tenant_field",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 32.5,
+            "approach": "top",
+            "seed": 17
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120
+        },
+        "digest": "6a57d83ff33f04f5b1ebe56b6df661cc92ec346f544ee2ffb847fd146af716d7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z",
+        "tenant_id": "t1"
+      }
+    },
+    {
+      "name": "unknown_schema",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v2",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "bcda5f7421c9c4b1638f92abaa73567d9ef09051d436a7b2af461f50c29c2920",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "unpinned_driver",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/pick:latest",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "b5670c894ebef0b93ae8aa1426df3a67cc411f2754c24d897e28daa8a49165d0",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "credential_in_image",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "user:pw@registry.example.com/x@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "694b3d409200303734aa3bc9f6cc58b66fde0d6531325338e8448e5287353f9d",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "command_field",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          },
+          "command": [
+            "sh",
+            "-c",
+            "id"
+          ]
+        },
+        "digest": "8f20ee089ce6044323be8a0804188f216d84c2309d2c3d7244f010be337d5a99",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "env_field",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          },
+          "env": {
+            "A": "1"
+          }
+        },
+        "digest": "6e20112250881d272422fa11a9797fac1c53c0fb9cd4ae4d7cf68197bdb89d20",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "mount_field",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          },
+          "mounts": [
+            "/:/host"
+          ]
+        },
+        "digest": "ac39c33895bd3e45e7be25fed967d53207820b5f0355de5052345a69e8c143b4",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "experiment_param",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true,
+            "experiment_id": 1
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            },
+            "experiment_id": {
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "digest": "482fda7b09a980db61f7ab7ba5a8d869dda309b5476057afea4584778dd850e0",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "candidate_param",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true,
+            "candidate": 1
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            },
+            "candidate": {
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "digest": "7e2b2d761bad2aba8131583be41c8da7a40bb278a3d86e5c8d429fbe2f9ccfc7",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "split_param",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true,
+            "split": 1
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            },
+            "split": {
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "digest": "082737048128fe744c26c3da65c691844fcf21e617afa6aa110851668a5c12b1",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "scenario_param",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true,
+            "scenario_seed": 1
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            },
+            "scenario_seed": {
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "digest": "43e87b68bef02e17738ac8b0d0c9f9c850e04d1ad4db61de9864fc25df1cf9ea",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "nested_param",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true,
+            "pose": {
+              "x": 1
+            }
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            },
+            "pose": {
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "digest": "a42d0001de66a4f2f4596562f087f2cd986565fde1988ecd29fc546002db3180",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "list_param",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true,
+            "poses": [
+              1,
+              2
+            ]
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            },
+            "poses": {
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "digest": "ab88e82aa9c872d76aa6b6bc21cf3717ccb7228da427701b29ea2f9367fa4c9b",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "long_string_param",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "9602ac8379d7293b2beb3cad4ed20432dcdb387d8acd645e2c77829d11344cb6",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "param_outside_envelope",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 50,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "a9299177414ca80a6ab2a5c8e22e0a3d6242dcf72e489a9a184cf8f1a33a7af3",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "enum_outside_envelope",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "under",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "e354adf644d6c97f7f8fc4cc49fcf97895d42009849c9229e9ab9d840233e2f9",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "bool_for_number_envelope",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": true,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "692b68e299129feb0365379104a825fe52336f6c850cd02b95946fd5dc078bd5",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "envelope_missing_param",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "4c113313877e4ae7f4b40661f6abb6a27f04dda2592a6d441da7dee9a0f4775b",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "envelope_extra_name",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            },
+            "other": {
+              "enum": [
+                1
+              ]
+            }
+          }
+        },
+        "digest": "2f1191250d514161a84fa9d2c7a9f903a70be8007cf5f7c2ea2919290ce40fcf",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "envelope_inverted",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 5,
+              "maximum": 1
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "004e5f8ab681ae01b3b3d887adfa799e50ccdfcb81657916195b47e2b6335982",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "grace_zero",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 0,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "5cb0ce31e5b02cb2e118895b52ed6e0a2d8835b6f4a96541752ca770721834e5",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "grace_unbounded",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 86400,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "fed05037dd908bdce2c7328e272f1a785f25d0f612e33a612eafa224d8855487",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "grace_missing",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "31798f6a7a02c013053c840ee05b8340e16d2839a6c36b314fc46c6605548c41",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "limit_missing",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "57ba0d5bae7aa887462617e4f279188c70ccc18bb2ddc9f68ffefc3f368be2f0",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "limit_extra",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824,
+            "gpus": 1
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "800ca39a8cfbdfc495187830d9df3b9a01b10d2debe49e96d156261351904e7d",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "limit_float",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900.0,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "6dda4e0874a56ef9432a5ca1d9faa64eafcf961ceb6488c4a02aec4c4c52f13b",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "limit_too_large",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 100000,
+            "output_files": 200,
+            "output_file_bytes": 268435456,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "9404c7fc091119988f58f141d0612c947c70aa5e860dd4fba025b7d891ec1cf2",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    },
+    {
+      "name": "file_above_total",
+      "obligation": {
+        "target_id": "trl_11111111111111111111111111111111",
+        "attempt": 1,
+        "installation_id": "inst_0001",
+        "credential_generation": 1,
+        "revision": 3,
+        "kind": "trial",
+        "origin": "sim",
+        "body": {
+          "schema": "fleet.obligation.trial.v1",
+          "driver_image": "registry.example.com/robotics/sim-drivers/pick@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "software_image": "registry.example.com/robotics/pick-controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "param_schema_digest": "8f4ab9f3c533a1704e502de58e1b69761d8e4f779535e3597b94b1a08af816e7",
+          "params": {
+            "grip_force": 40,
+            "approach": "side",
+            "seed": 99,
+            "use_damping": true
+          },
+          "limits": {
+            "wall_seconds": 900,
+            "memory_bytes": 2147483648,
+            "cpu_millis": 2000,
+            "pids": 256,
+            "output_files": 200,
+            "output_file_bytes": 2147483648,
+            "output_total_bytes": 1073741824
+          },
+          "offline_grace_seconds": 120,
+          "envelope": {
+            "grip_force": {
+              "minimum": 20,
+              "maximum": 45
+            },
+            "approach": {
+              "enum": [
+                "top",
+                "side"
+              ]
+            },
+            "seed": {
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "use_damping": {
+              "enum": [
+                true,
+                false
+              ]
+            }
+          }
+        },
+        "digest": "3cf35842610160c645820e1c2bf43096ebb657b13fd21fdf60e744918fe07e39",
+        "approval_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expires_at": "2026-12-09T12:00:00Z"
+      }
+    }
+  ]
+}
