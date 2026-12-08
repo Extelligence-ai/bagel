@@ -1,12 +1,9 @@
-# Resource & behavior knobs (env vars on the server container)
+# Resource & behavior knobs (server environment variables)
 
-Defined in `bagel_mcp/settings.py`; set via the container environment or `.env`.
+Defined in `bagel_mcp/settings.py`; set in the server's environment or `.env`.
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `MCP_SERVER_PORT` | 8000 | MCP endpoint port (host mapping follows it in compose) |
-| `MCP_SERVER_HOST` | `0.0.0.0` | In-container listen address; host-side exposure is governed by the compose port mapping - see SECURITY.md before sharing the endpoint beyond the machine |
-| `MCP_TRANSPORT` | `sse` | MCP transport the server runs |
 | `JSONL_BUFFER_SIZE_PER_TOPIC_BYTES` | 1 GB | Rolling live buffer per subscribed topic |
 | `SINK_TOTAL_BUFFER_BYTES` | 0 (unbounded) | Total live-buffer budget per sink; when set, subscribe() refuses topics that would exceed it (`BufferCapacityExceededError` names both knobs to adjust) |
 | `CACHE_MAX_BYTES` | 20 GB | LRU cap on the arrow query cache; 0 disables eviction. Never touches sink buffers or artifacts |

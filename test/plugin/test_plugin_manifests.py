@@ -2,6 +2,7 @@
 
 import json
 import pathlib
+import re
 import zipfile
 
 from scripts import package_codex_directory
@@ -134,14 +135,25 @@ def test_all_manifests_share_one_version() -> None:
 
 def test_plugin_text_has_no_server_setup_steps() -> None:
     # The Claude plugin directory refuses plugin text that tells Claude or the
-    # user to add an MCP server the plugin does not declare. Setup commands
-    # live in the repo docs outside plugin/; the skills link to them.
+    # user to add an MCP server the plugin does not declare, so nothing in
+    # plugin/ says how to run, install or connect the server. Setup lives in
+    # the repo docs outside plugin/.
     for path in pathlib.Path("plugin").rglob("*"):
         if path.suffix not in {".md", ".json"}:
             continue
-        text = path.read_text()
-        assert "mcp add" not in text, path
-        assert "--transport stdio" not in text, path
+        text = path.read_text().lower()
+        for pattern in (
+            r"mcp add",
+            r"--transport",
+            r"localhost",
+            r"\b8000\b",
+            r"\buvx\b",
+            r"pip install",
+            r"\bdocker\b",
+            r"\bcompose\b",
+            r"on your machine",
+        ):
+            assert not re.search(pattern, text), (path, pattern)
 
 
 def test_plugin_text_does_not_claim_data_never_leaves() -> None:

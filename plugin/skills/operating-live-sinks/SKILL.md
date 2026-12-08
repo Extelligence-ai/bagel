@@ -17,7 +17,7 @@ standing pipelines run against them.
   standing pipeline finishes its queued runs and its end-of-stream run first;
   the recorded buffer stays on disk, and the connection closes once nothing is
   subscribed.
-- Standing pipelines that must survive container restarts belong in the
+- Standing pipelines that must survive server restarts belong in the
   `STARTUP_PIPELINES_FILE` manifest: they are re-established on boot.
 - Artifacts (snippets, exports) land under the artifacts directory and are
   never cleaned up automatically: they are the user's deliverables. See

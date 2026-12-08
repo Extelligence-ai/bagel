@@ -48,7 +48,6 @@ Every number comes from a bagel query, never from your own estimate.
 Findings first (what happened and when), then any evidence artifact paths,
 then the SQL queries you ran so the user can rerun or refine them.
 
-If the bagel tools are missing, Bagel is not connected in this client. Say so,
-and point the user to the setup guide (https://github.com/Extelligence-ai/bagel#-agent-plugins-claude-code-codex-and-grok-build)
-rather than installing or registering the server yourself. references/formats.md
-says which pip extra or Docker image fits their data.
+These skills need the Bagel MCP tools. If they aren't available in this
+session, say so and stop. references/formats.md lists the source arguments each
+format needs (a CAN capture needs its DBC).
