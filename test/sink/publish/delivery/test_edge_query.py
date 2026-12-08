@@ -759,3 +759,39 @@ def test_post_lock_timeout_is_bounded_and_does_not_abort_batch(robot: tuple[Path
         assert not loop._post({}, time.monotonic() + 0.02, SimpleNamespace(request=request))
     finally:
         loop.pool.shutdown()
+
+
+def test_run_records_never_count_as_recordings_or_mark_answers_incomplete(
+    robot: tuple[Path, Path], owners: dict
+) -> None:
+    """A broad glob over releases must skip `_runs`, before the ownership check."""
+    root, sources = robot
+    _stamp_all(root, owners["tenant-a"])
+    records = root / "releases" / "rev0" / "artifacts" / "_runs"
+    records.mkdir()
+    # Unstamped by design: run records are never capture recordings.
+    duckdb.sql(
+        f"COPY (SELECT {T0} AS timestamp, 'blueberry' AS fruit, true AS success) "
+        f"TO '{records / 'manifest.outputs.parquet'}' (FORMAT parquet)"
+    )
+    (records / "record.json").write_text("{}")
+    queries = {**edge_query.load_queries(sources)}
+    queries["blueberry_pick"] = {**queries["blueberry_pick"], "files": "releases/**/*.parquet"}
+    body = edge_query.evaluate(request(), root, queries)
+    assert body["status"] == "answered" and body["count"] == 4
+    assert body["coverage"]["recordings"] == 2 and body["coverage"]["complete"] is True
+
+
+def test_a_symlink_into_run_records_is_skipped(robot: tuple[Path, Path], owners: dict) -> None:
+    root, sources = robot
+    _stamp_all(root, owners["tenant-a"])
+    records = root / "releases" / "rev0" / "artifacts" / "_runs"
+    records.mkdir()
+    target = records / "hidden.parquet"
+    duckdb.sql(
+        f"COPY (SELECT {T0} AS timestamp, 'blueberry' AS fruit, true AS success) "
+        f"TO '{target}' (FORMAT parquet)"
+    )
+    (root / "releases" / "rev0" / "artifacts" / "alias.parquet").symlink_to(target)
+    body = edge_query.evaluate(request(), root, edge_query.load_queries(sources))
+    assert body["count"] == 4 and body["coverage"]["complete"] is True
