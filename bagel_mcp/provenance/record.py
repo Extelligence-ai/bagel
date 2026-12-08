@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -332,6 +333,7 @@ def write(  # noqa: PLR0913 -- one argument per record part
     edges: list[Edge] | None = None,
     keep_attempts: int | None = LOCAL_KEEP_ATTEMPTS,
     output_base: Path | str | None = None,
+    check_budget: Callable[[int], None] | None = None,
 ) -> WriteResult:
     """Record one execution idempotently.
 
@@ -341,6 +343,8 @@ def write(  # noqa: PLR0913 -- one argument per record part
     When attempts are dropped, their outputs that still exist under
     ``output_base`` with matching bytes are returned as ``orphaned``, read from
     their manifests before those are deleted.
+    ``check_budget(nbytes)`` is called with the bytes about to be written, before
+    any file is created, and may raise to refuse the write.
     """
     if key is None:
         key = local_key(identity)
@@ -400,6 +404,8 @@ def write(  # noqa: PLR0913 -- one argument per record part
             edges=(edges or []) if existing is None else existing.edges,
         )
         body = _serialize(record)
+        if check_budget is not None:
+            check_budget(len(data) + len(body))
         manifest_path = directory / keys.manifest_name(key, number)
         _write_bytes(manifest_path, data)
         try:

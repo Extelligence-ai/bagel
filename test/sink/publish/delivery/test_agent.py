@@ -871,3 +871,15 @@ def test_query_slow_https_total_deadline_releases_enrollment_lock(tmp_path: Path
         server.shutdown()
         server.server_close()
         worker.join(2)
+
+
+def test_upload_refusals_ride_on_the_next_report(tmp_path: Path) -> None:
+    from bagel_mcp.sink.publish.delivery.main import record_upload_result
+
+    channel, runtime = Channel(), Runtime()
+    channel.fail_status = "active"
+    agent = Agent(tmp_path, channel, runtime)
+    record_upload_result(agent, {"refused": 3, "requeued": 0})
+    with pytest.raises(httpx.HTTPStatusError):
+        agent.tick()
+    assert agent.state["pending_report"]["uploads"] == {"refused": 3, "requeued": 0}

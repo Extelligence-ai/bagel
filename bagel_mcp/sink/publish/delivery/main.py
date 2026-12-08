@@ -191,6 +191,19 @@ class QueryChannel:
             raise TimeoutError("Query request deadline elapsed.") from exc
 
 
+def record_upload_result(agent: Agent, result: dict) -> None:
+    """Log refusals at once and carry the totals into the next report."""
+    for key in ("refused", "requeued"):
+        agent.uploads[key] += int(result.get(key, 0))
+    if result.get("refused"):
+        log.warning(
+            "Fleet uploads refused locally this pass: %d (request_oversize; %d total since "
+            "start). Receipts are kept as .oversize.",
+            result["refused"],
+            agent.uploads["refused"],
+        )
+
+
 class Agent:
     """Reconcile desired releases with durable local execution state."""
 
@@ -200,6 +213,9 @@ class Agent:
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "journal.json"
         self.channel, self.runtime = channel, runtime
+        # Upload refusals seen by the supervisor's upload loop, reported in the
+        # next observation (they need not wait for the next capture event).
+        self.uploads = {"refused": 0, "requeued": 0}
         self.state = (
             json.loads(self.path.read_text())
             if self.path.exists()
@@ -221,6 +237,7 @@ class Agent:
             "observed_digest": self.runtime.digest,
             "detail": detail[:1000],
             "execution": self.runtime.execution,
+            "uploads": dict(self.uploads),
         }
         self.save()
         self.flush()
@@ -443,7 +460,8 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
     def upload_loop() -> None:
         while not upload_stop.is_set():
             try:
-                flush_pending(root / "releases", Path(args.identity).parent)
+                result = flush_pending(root / "releases", Path(args.identity).parent)
+                record_upload_result(agent, result)
             except Exception as exc:
                 log.warning("Fleet upload retry unavailable: %s", type(exc).__name__)
             upload_stop.wait(30)

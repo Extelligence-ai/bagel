@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
@@ -116,6 +117,34 @@ def dirty_state(root: Path) -> tuple[bool | None, str | None]:
         except OSError:
             digest.update(b"unreadable")
     return True, digest.hexdigest()
+
+
+def unknown() -> CodeIdentity:
+    """Return a code identity that claims nothing (never reproducible)."""
+    try:
+        version = bagel_version()
+    except Exception:
+        version = "unknown"
+    identity = {
+        "bagel_version": version,
+        "vcs_ref": None,
+        "dirty": None,
+        "dirty_digest": None,
+        "libs": None,
+    }
+    return CodeIdentity(identity=identity, detail={})
+
+
+def safe_current(build: Callable[[], dict | None] | dict | None = None) -> CodeIdentity:
+    """Return ``current(build)``, or an unknown identity if computing it fails.
+
+    ``build`` may be ``build_provenance`` itself, so its own failure is guarded too.
+    Capture preparation must never fail because provenance could not be computed.
+    """
+    try:
+        return current(build=build() if callable(build) else build)
+    except Exception:
+        return unknown()
 
 
 def current(build: dict | None = None, root: Path | None | bool = True) -> CodeIdentity:
