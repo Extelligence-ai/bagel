@@ -50,8 +50,9 @@
                     (`detected_events`, with start and end seconds), frames kept and
                     dropped, the idle fraction, and whether the stored calibration is
                     `reused` or one `would_create` (a first-time sensor is calibrated per
-                    taxel from the stillest stretch of its first 5 s, so it should be
-                    untouched for a moment near the start). Also report `kept_seconds` of
+                    taxel from the earliest still stretch of its first 5 s, so it should
+                    be untouched for at least 0.5 s near the start; calibrations stored
+                    by Bagel 2.5.12 or earlier are recomputed once). Also report `kept_seconds` of
                     `total_seconds`. An idle fraction near 0 on a log with known idle
                     stretches, or one contact from the first frame to the end, is a warning
                     sign: the baseline may have been taken while the sensor was touched.

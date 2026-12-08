@@ -233,6 +233,14 @@ per-frame table is `tactile_taxel_frames`. Recipe: `compose/tactile_taxels_reduc
 - Baseline: per-taxel, per-axis median and std over the calibration window (same
   `lowest_variance_window` / `median_first_n` choice), std clamped up to
   `sigma_floor`. Stored as `n_taxels x 3` `.npy`; no PNG.
+- Calibration window (`lowest_variance_window`): the earliest still stretch, i.e.
+  the earliest window whose variance is within 50 % of the least
+  (`STILL_WINDOW_TOLERANCE`), not the single stillest one. A taxel at rest and one
+  under a steady press are equally still (only noise moves either), so the stillest
+  window was a coin toss between the idle start and the first hold; a hold baseline
+  inverts contact, misses the slide and reads the release as slip. Since 2.5.13 the
+  rule is part of the stored settings (`window_rule`), so a taxel calibration stored
+  by 2.5.12 or earlier is a settings mismatch and is recomputed on the next run.
 - Active taxel: `|z - baseline_z| > k_sigma * sigma_z` (z is the normal axis).
   `contact_score` = active taxels / taxels, through the same hysteresis.
 - `normal_force_sum` / `normal_force_max`: sum and max of `|z - baseline_z|` over all
@@ -295,7 +303,9 @@ only. No public XELA or Contactile recording has been run through them yet.
 - **Magnetic interference (XELA).** uSkin is magnetic (Hall effect): nearby magnets or
   motors shift the baseline; recalibrate in the working pose.
 - **Touched during calibration.** Same as the camera path: a held press during the
-  whole search window becomes the baseline.
+  whole search window becomes the baseline. So does a run whose idle start is
+  shorter than `n_reference_frames` (0.5 s on XELA): no idle window exists for the
+  earliest-still rule to pick.
 
 ## Tuning on your own data (beta)
 

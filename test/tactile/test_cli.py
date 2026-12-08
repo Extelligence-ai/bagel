@@ -2,6 +2,7 @@
 
 import pathlib
 
+import numpy as np
 import pytest
 import yaml
 
@@ -84,3 +85,41 @@ def test_an_unsupported_camera_does_not_block_topic_discovery(tmp_path: pathlib.
     assert rows["/camera/depth"]["frames"] == 3
     assert rows["/digit/image_raw"]["supported"] is True
     assert rows["/digit/image_raw"]["width"] == 48
+
+
+def test_rate_survives_repeated_header_stamps() -> None:
+    """A zero median stamp gap must not divide by zero; log times give the rate."""
+    from types import SimpleNamespace
+
+    def frames(stamps: list[int], log_times: list[int]) -> list:
+        return [
+            SimpleNamespace(timestamp_ns=s, log_time_ns=t)
+            for s, t in zip(stamps, log_times, strict=True)
+        ]
+
+    step = 1_000_000_000 // 20
+    log_times = [i * step for i in range(6)]
+    assert cli._rate_hz(frames([7] * 6, log_times)) == 20.0
+    assert cli._rate_hz(frames([7] * 6, [5] * 6)) is None
+    assert cli._rate_hz(frames([i * step * 2 for i in range(6)], log_times)) == 10.0
+    assert cli._rate_hz(frames([7], [5])) is None
+
+
+def test_topics_reports_a_rate_when_header_stamps_repeat(tmp_path: pathlib.Path) -> None:
+    from mcap_ros2.writer import Writer
+
+    from bagel_mcp.tactile import images
+
+    log = tmp_path / "frozen_stamp.mcap"
+    with open(log, "wb") as stream:
+        writer = Writer(stream)
+        schema = writer.register_msgdef("sensor_msgs/msg/Image", images.ROS2_IMAGE_MSGDEF)
+        rgb = synthetic.render(0.0, synthetic.DIGIT_PHASE, 48, 36, np.random.default_rng(0))
+        for i in range(10):
+            ts = synthetic.START_NS + i * 40_000_000
+            msg = images.ros2_image(synthetic.START_NS, "digit", rgb)  # stamp never moves
+            writer.write_message("/digit/image_raw", schema, msg, log_time=ts, publish_time=ts)
+        writer.finish()
+    (row,) = cli.topics(str(log))
+    assert row["supported"] is True
+    assert row["rate_hz"] == 25.0

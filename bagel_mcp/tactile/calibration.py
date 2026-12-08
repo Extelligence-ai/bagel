@@ -74,14 +74,19 @@ def baseline(frames: np.ndarray, sigma_floor: float) -> tuple[np.ndarray, np.nda
     return reference, np.maximum(std, np.float32(sigma_floor)), float(np.median(std))
 
 
-def lowest_variance_window(frames: np.ndarray, n: int) -> int:
+def lowest_variance_window(frames: np.ndarray, n: int, tolerance: float = 0.0) -> int:
     """Start index of the ``n`` consecutive frames with the least temporal variance.
 
     Variance is the mean over elements of the per-element temporal variance, computed
     with running sums so the search is O(len(frames)). With fewer than ``n`` frames the
-    whole stack (start 0) is the only window. Ties go to the earliest window. The
+    whole stack (start 0) is the only window. The earliest window whose score is within
+    ``tolerance`` (relative) of the least wins, so ties go to the earliest window. The
     score uses at most ``_SEARCH_ELEMENTS`` evenly strided elements per frame, which
     ranks windows the same way at a fraction of the memory.
+
+    A ``tolerance`` above zero makes the choice robust to sensor noise when two still
+    stretches are equally still: an idle start and a steady press read the same, and
+    the earlier one (the stream's idle start) is the baseline.
     """
     count = frames.shape[0]
     if count <= n:
@@ -91,14 +96,13 @@ def lowest_variance_window(frames: np.ndarray, n: int) -> int:
     flat = flat[:, ::stride].astype(np.float64)
     s1 = np.cumsum(np.vstack([np.zeros((1, flat.shape[1])), flat]), axis=0)
     s2 = np.cumsum(np.vstack([np.zeros((1, flat.shape[1])), flat * flat]), axis=0)
-    best_start, best_score = 0, np.inf
-    for start in range(count - n + 1):
-        total = s1[start + n] - s1[start]
-        total_sq = s2[start + n] - s2[start]
-        score = float(np.mean(total_sq / n - (total / n) ** 2))
-        if score < best_score - 1e-9:
-            best_start, best_score = start, score
-    return best_start
+    total = s1[n:] - s1[:-n]
+    total_sq = s2[n:] - s2[:-n]
+    # Running sums can leave a constant element's variance a hair below zero; clamped,
+    # so a relative tolerance on the least score never falls below every score.
+    scores = np.maximum(np.mean(total_sq / n - (total / n) ** 2, axis=1), 0.0)
+    limit = float(scores.min()) * (1.0 + tolerance) + 1e-9
+    return int(np.flatnonzero(scores <= limit)[0])
 
 
 class CalibrationStore:
@@ -275,16 +279,18 @@ def calibrate(  # noqa: PLR0913
     method: str,
     n_reference_frames: int,
     sigma_floor: float,
+    window_tolerance: float = 0.0,
 ) -> Calibration:
     """Build a calibration from the frames of the search window.
 
     ``median_first_n`` uses the first N frames (the caller asserts the stream starts
-    idle); ``lowest_variance_window`` picks the stillest N consecutive frames.
+    idle); ``lowest_variance_window`` picks the earliest N consecutive frames whose
+    variance is within ``window_tolerance`` of the least (0: the least).
     """
     if method == "median_first_n":
         start = 0
     elif method == "lowest_variance_window":
-        start = lowest_variance_window(frames, n_reference_frames)
+        start = lowest_variance_window(frames, n_reference_frames, window_tolerance)
     else:
         raise ValueError(f"Unknown calibration method {method!r}")
     window = frames[start : start + n_reference_frames]
