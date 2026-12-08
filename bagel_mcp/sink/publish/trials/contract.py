@@ -1,16 +1,19 @@
-"""Closed, versioned trial-obligation contract (`fleet.obligation.trial.v1`).
+"""Robot-side validator for ``fleet.obligation.trial.v1`` (the fleet service's trial contract).
 
 A trial obligation is finite work the fleet service asks one installation to do
 once. It arrives beside the effective desired-state document but is stored and
 validated apart from it: nothing here can be produced by editing a profile.
 
-This module is pure validation. It runs nothing, opens no network connection and
-touches no container engine. It accepts no commands, paths, URLs, environment,
-SQL or credentials; images are digest-pinned references and parameters are flat
-scalars checked against an approved envelope.
+The obligation rules below mirror the fleet service's published validator field
+for field, and the tests pin its published fixture vectors byte for byte
+(``test/sink/publish/trials/obligation_trial_v1.json``, with its source and
+sha256 recorded beside it). Canonical JSON and the digest are the shared fleet
+encoding from ``delivery/contract.py``.
 
-The schema mirrors the fleet service's published contract. Until the fleet
-service publishes its fixture vectors, the vectors in the tests are provisional.
+This module is pure validation. It runs nothing, opens no network connection and
+touches no container engine. Robot-side *policy* (sim only, local ceilings,
+approved registries, isolation profile, capture exclusion) is enforced by the
+executor, not here, so no caller may rely on this validator alone for it.
 """
 
 from __future__ import annotations
@@ -18,108 +21,81 @@ from __future__ import annotations
 import json
 import math
 import re
-from datetime import datetime
 
 from bagel_mcp.sink.publish.delivery.contract import canonical, digest
 
 __all__ = [
     "BODY_SCHEMA",
     "DEFAULT_OFFLINE_GRACE_SECONDS",
-    "KIND",
+    "FIELDS",
+    "LIMITS",
     "MAX_PARAM_SCHEMA_BYTES",
+    "RUNTIME_CLASSES",
     "canonical",
     "check_driver_schema",
     "digest",
     "effective_offline_grace",
     "load_param_schema",
-    "validate_body",
+    "obligation_digest",
     "validate_obligation",
     "validate_params",
 ]
 
 BODY_SCHEMA = "fleet.obligation.trial.v1"
-KIND = "trial"
-ORIGINS = ("sim", "real")
 DEFAULT_OFFLINE_GRACE_SECONDS = 120
 MAX_OFFLINE_GRACE_SECONDS = 3600
 MAX_PARAM_SCHEMA_BYTES = 64 * 1024
+MAX_SCHEMA_DEPTH = 8
 
 TARGET_ID = re.compile(r"trl_[0-9a-f]{32}")
-SHA256 = re.compile(r"[0-9a-f]{64}")
-IMAGE = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,447}@sha256:[0-9a-f]{64}")
-INSTALLATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+INSTALLATION_ID = re.compile(r"ins_[0-9a-f]{32}")
+SHA256_REF = re.compile(r"sha256:[0-9a-f]{64}")
+IMAGE = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,200}@sha256:[0-9a-f]{64}")
 PARAM_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
-MAX_PARAMS = 64
-MAX_STRING = 128
-MAX_ENUM = 64
-MAX_INT = 2**63 - 1
-MAX_TIMESTAMP = 64
-PRINTABLE = range(32, 127)
-
-# R7: experiment, candidate, split and scenario identity live host-side only.
-FORBIDDEN_NAME_PARTS = frozenset(
-    {
-        "experiment",
-        "experiments",
-        "candidate",
-        "candidates",
-        "split",
-        "splits",
-        "scenario",
-        "scenarios",
-    }
-)
-
-OBLIGATION_KEYS = (
+TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00")
+# candidate -> runsc, operator -> runc (the robot-side mapping). Bound into the approval.
+RUNTIME_CLASSES = {"candidate": "runsc", "operator": "runc"}
+ORIGINS = ("sim",)  # hardware trials need their own design and approval
+LIMITS = {
+    "wall_seconds": (1, 86400),
+    "memory_bytes": (1 << 20, 1 << 40),
+    "cpus": (1, 256),
+    "pids": (1, 65536),
+    "tmpfs_bytes": (0, 1 << 34),
+    "output_files": (0, 100000),
+    "output_file_bytes": (0, 1 << 40),
+    "output_total_bytes": (0, 1 << 40),
+}
+FIELDS = (
+    "schema",
     "target_id",
     "attempt",
     "installation_id",
     "credential_generation",
     "revision",
-    "kind",
     "origin",
-    "body",
-    "digest",
-    "approval_digest",
-    "expires_at",
-)
-OBLIGATION_OPTIONAL = ("cancelled_at",)
-BODY_KEYS = (
-    "schema",
+    "runtime_class",
+    "isolation_profile_digest",
+    "capture_compatible",
     "driver_image",
     "software_image",
     "param_schema_digest",
     "params",
+    "envelope",
     "limits",
     "offline_grace_seconds",
-    "runtime_class",
-    "isolation_profile_digest",
-    "capture_compatible",
+    "expires_at",
+    "approval_digest",
+    "cancel",
 )
-BODY_OPTIONAL = ("envelope",)
-# candidate -> runsc, operator -> runc. Bound into the approval digest.
-RUNTIME_CLASSES = {"candidate": "runsc", "operator": "runc"}
-ISOLATION_PROFILE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-MAX_SCHEMA_DEPTH = 8
-
-# name -> (minimum, maximum); every limit is a required integer.
-LIMITS = {
-    "wall_seconds": (1, 86400),
-    "memory_bytes": (16 * 2**20, 64 * 2**30),
-    "cpu_millis": (100, 64000),
-    "pids": (1, 4096),
-    "output_files": (1, 100000),
-    "output_file_bytes": (1, 2**40),
-    "output_total_bytes": (1, 2**40),
-}
+MAX_PARAMS, MAX_ENUM, MAX_STRING = 64, 64, 256
+PRINTABLE_FROM = 32
 
 
 def _keys(value: object, required: tuple[str, ...], optional: tuple[str, ...], what: str) -> dict:
     if not isinstance(value, dict):
         raise ValueError(f"{what} must be an object.")
-    unknown = set(value) - set(required) - set(optional)
-    missing = set(required) - set(value)
-    if unknown or missing:
+    if set(value) - set(required) - set(optional) or set(required) - set(value):
         raise ValueError(f"Unsupported or missing fields in {what}.")
     return value
 
@@ -130,45 +106,29 @@ def _integer(value: object, minimum: int, maximum: int, name: str) -> int:
     return value
 
 
-def _timestamp(value: object, name: str) -> datetime:
-    if not isinstance(value, str) or len(value) > MAX_TIMESTAMP:
-        raise ValueError(f"{name} must be an ISO-8601 timestamp.")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise ValueError(f"{name} must be an ISO-8601 timestamp.") from None
-    if parsed.tzinfo is None:
-        raise ValueError(f"{name} must include a timezone.")
-    return parsed
+def _number(value: object) -> bool:
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def _scalar(value: object, name: str) -> None:
-    if type(value) is bool:
+    if isinstance(value, bool) or _number(value):
         return
-    if type(value) is int:
-        if not -MAX_INT <= value <= MAX_INT:
-            raise ValueError(f"Parameter {name} is out of range.")
+    if (
+        isinstance(value, str)
+        and len(value) <= MAX_STRING
+        and not any(ord(c) < PRINTABLE_FROM for c in value)
+    ):
         return
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise ValueError(f"Parameter {name} must be finite.")
-        return
-    if isinstance(value, str):
-        if len(value) > MAX_STRING or any(
-            not PRINTABLE.start <= ord(c) < PRINTABLE.stop for c in value
-        ):
-            raise ValueError(f"Parameter {name} must be a short printable string.")
-        return
-    raise ValueError(f"Parameter {name} must be a number, boolean or short string.")
+    raise ValueError(f"{name} must be a finite number, a boolean or a short printable string.")
+
+
+def _match(value: object, pattern: re.Pattern, name: str) -> None:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise ValueError(f"{name} is malformed.")
 
 
 def _name(value: object, what: str) -> str:
-    if not isinstance(value, str) or not PARAM_NAME.fullmatch(value):
-        raise ValueError(f"{what} names must be short lower_snake_case identifiers.")
-    if set(value.split("_")) & FORBIDDEN_NAME_PARTS:
-        raise ValueError(
-            f"{what} names must not carry experiment, candidate, split or scenario identity."
-        )
+    _match(value, PARAM_NAME, what + " name")
     return value
 
 
@@ -176,121 +136,98 @@ def _params(value: object) -> dict:
     if not isinstance(value, dict) or len(value) > MAX_PARAMS:
         raise ValueError(f"params must be an object of at most {MAX_PARAMS} entries.")
     for key, item in value.items():
-        _name(key, "Parameter")
-        _scalar(item, key)
+        _name(key, "A parameter")
+        _scalar(item, f"params.{key}")
     return value
 
 
-def _number(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
-
-
-def _envelope(value: object, params: dict) -> dict:
-    if not isinstance(value, dict) or set(value) != set(params):
-        raise ValueError("envelope must bound exactly the supplied params.")
-    for key, bound in value.items():
-        if not isinstance(bound, dict):
-            raise ValueError(f"Envelope for {key} must be an object.")
-        if set(bound) == {"minimum", "maximum"}:
-            if not (_number(bound["minimum"]) and _number(bound["maximum"])):
-                raise ValueError(f"Envelope bounds for {key} must be finite numbers.")
-            if bound["minimum"] > bound["maximum"]:
-                raise ValueError(f"Envelope for {key} has minimum above maximum.")
-        elif set(bound) == {"enum"}:
-            choices = bound["enum"]
-            if not isinstance(choices, list) or not 1 <= len(choices) <= MAX_ENUM:
-                raise ValueError(f"Envelope enum for {key} must list 1-{MAX_ENUM} values.")
-            for choice in choices:
-                _scalar(choice, key)
+def _envelope(value: object) -> None:
+    if value is None:
+        return
+    if not isinstance(value, dict) or not value or len(value) > MAX_PARAMS:
+        raise ValueError("envelope must be null or an object of 1 to 64 parameter ranges.")
+    for key, rule in value.items():
+        _name(key, "An envelope parameter")
+        if isinstance(rule, dict) and set(rule) == {"min", "max"}:
+            low, high = rule["min"], rule["max"]
+            if (
+                isinstance(low, bool)
+                or isinstance(high, bool)
+                or not (_number(low) and _number(high))
+            ):
+                raise ValueError(f"envelope.{key} needs finite numbers with min <= max.")
+            if low > high:
+                raise ValueError(f"envelope.{key} needs finite numbers with min <= max.")
+        elif isinstance(rule, dict) and set(rule) == {"enum"}:
+            if not isinstance(rule["enum"], list) or not 0 < len(rule["enum"]) <= MAX_ENUM:
+                raise ValueError(f"envelope.{key}.enum must list 1 to {MAX_ENUM} values.")
+            for item in rule["enum"]:
+                _scalar(item, f"envelope.{key}.enum")
         else:
-            raise ValueError(f"Envelope for {key} must be minimum/maximum or enum.")
-    return value
+            raise ValueError(f"envelope.{key} is either {{min, max}} or {{enum}}.")
 
 
-def _inside(value: object, bound: dict) -> bool:
-    if "enum" in bound:
-        # Exact type and value: 1 does not match True, and 1 does not match 1.0.
-        return any(type(value) is type(choice) and value == choice for choice in bound["enum"])
-    return (
-        _number(value) and type(value) is not bool and bound["minimum"] <= value <= bound["maximum"]
-    )
+def _inside(params: dict, envelope: dict) -> None:
+    """Every parameter has a range in the envelope and lies inside it (exact types)."""
+    for key, item in params.items():
+        rule = envelope.get(key)
+        if rule is None:
+            raise ValueError(f"params.{key} is outside the approved envelope.")
+        if "enum" in rule:
+            if not any(type(item) is type(v) and item == v for v in rule["enum"]):
+                raise ValueError(f"params.{key} is not one of the approved values.")
+        elif isinstance(item, bool) or not _number(item) or not rule["min"] <= item <= rule["max"]:
+            raise ValueError(f"params.{key} is outside the approved range.")
 
 
-def validate_body(body: dict) -> dict:  # noqa: C901 -- one closed schema
-    """Validate a closed `fleet.obligation.trial.v1` body and return its canonical copy."""
-    _keys(body, BODY_KEYS, BODY_OPTIONAL, "trial obligation body")
+def validate_obligation(body: dict) -> dict:  # noqa: C901 -- one closed schema
+    """Validate exactly one ``fleet.obligation.trial.v1`` obligation; return a canonical copy.
+
+    ``approval_digest`` is checked for shape. The fleet service binds it over the
+    approved fields (including ``runtime_class``, ``isolation_profile_digest`` and
+    ``capture_compatible``) and fences the claim on it.
+    """
+    if not isinstance(body, dict) or set(body) != set(FIELDS):
+        raise ValueError("An obligation has exactly the documented fields.")
     if body["schema"] != BODY_SCHEMA:
-        raise ValueError("Unsupported trial obligation schema.")
-    for key in ("driver_image", "software_image"):
-        if not isinstance(body[key], str) or not IMAGE.fullmatch(body[key]):
-            raise ValueError(f"{key} must be pinned with @sha256 and contain no credentials.")
-    if not isinstance(body["param_schema_digest"], str) or not SHA256.fullmatch(
-        body["param_schema_digest"]
-    ):
-        raise ValueError("param_schema_digest must be a lowercase SHA-256 hex digest.")
-    params = _params(body["params"])
-    limits = _keys(body["limits"], tuple(LIMITS), (), "limits")
-    for key, (low, high) in LIMITS.items():
-        _integer(limits[key], low, high, key)
-    if limits["output_file_bytes"] > limits["output_total_bytes"]:
-        raise ValueError("output_file_bytes must not exceed output_total_bytes.")
-    _integer(body["offline_grace_seconds"], 1, MAX_OFFLINE_GRACE_SECONDS, "offline_grace_seconds")
+        raise ValueError("Unsupported obligation schema.")
+    _match(body["target_id"], TARGET_ID, "target_id")
+    _integer(body["attempt"], 1, 1000, "attempt")
+    _match(body["installation_id"], INSTALLATION_ID, "installation_id")
+    _integer(body["credential_generation"], 1, 2**31 - 1, "credential_generation")
+    _integer(body["revision"], 1, 2**63 - 1, "revision")
+    if body["origin"] not in ORIGINS:
+        raise ValueError("origin must be sim.")
     if not isinstance(body["runtime_class"], str) or body["runtime_class"] not in RUNTIME_CLASSES:
         raise ValueError("runtime_class must be candidate or operator.")
-    if not isinstance(
-        body["isolation_profile_digest"], str
-    ) or not ISOLATION_PROFILE_DIGEST.fullmatch(body["isolation_profile_digest"]):
-        raise ValueError("isolation_profile_digest must be sha256: followed by 64 lowercase hex.")
-    if type(body["capture_compatible"]) is not bool:
-        raise ValueError("capture_compatible must be a boolean; there is no default.")
-    if "envelope" in body:
-        envelope = _envelope(body["envelope"], params)
-        for key, value in params.items():
-            if not _inside(value, envelope[key]):
-                raise ValueError(f"Parameter {key} lies outside the approved envelope.")
+    for name in ("isolation_profile_digest", "param_schema_digest", "approval_digest"):
+        _match(body[name], SHA256_REF, name)
+    for name in ("capture_compatible", "cancel"):
+        if type(body[name]) is not bool:
+            raise ValueError(f"{name} must be true or false; there is no default.")
+    for name in ("driver_image", "software_image"):
+        _match(body[name], IMAGE, name + " (an image pinned by @sha256)")
+    _params(body["params"])
+    _envelope(body["envelope"])
+    if body["envelope"] is not None:
+        _inside(body["params"], body["envelope"])
+    limits = _keys(body["limits"], tuple(LIMITS), (), "limits")
+    for name, (low, high) in LIMITS.items():
+        _integer(limits[name], low, high, f"limits.{name}")
+    _integer(body["offline_grace_seconds"], 0, MAX_OFFLINE_GRACE_SECONDS, "offline_grace_seconds")
+    _match(body["expires_at"], TIMESTAMP, "expires_at (UTC, six fractional digits, +00:00)")
     return json.loads(canonical(body))
 
 
-def validate_obligation(obligation: dict) -> dict:
-    """Validate one delivered obligation, including its body digest, and return a canonical copy.
-
-    The approval digest is checked for shape here. Its binding formula (which body
-    fields and server-side approval fields it covers) is published by the fleet
-    service with its fixture vectors; robot-side recomputation lands with them.
-    Until then the fleet service fences the claim on it.
-    """
-    _keys(obligation, OBLIGATION_KEYS, OBLIGATION_OPTIONAL, "trial obligation")
-    if not isinstance(obligation["target_id"], str) or not TARGET_ID.fullmatch(
-        obligation["target_id"]
-    ):
-        raise ValueError("target_id must be a trial id (trl_ followed by 32 lowercase hex).")
-    _integer(obligation["attempt"], 1, MAX_INT, "attempt")
-    _integer(obligation["credential_generation"], 1, MAX_INT, "credential_generation")
-    _integer(obligation["revision"], 1, MAX_INT, "revision")
-    if not isinstance(obligation["installation_id"], str) or not INSTALLATION_ID.fullmatch(
-        obligation["installation_id"]
-    ):
-        raise ValueError("installation_id is malformed.")
-    if obligation["kind"] != KIND:
-        raise ValueError("Unsupported obligation kind.")
-    if obligation["origin"] not in ORIGINS:
-        raise ValueError("origin must be sim or real.")
-    for key in ("digest", "approval_digest"):
-        if not isinstance(obligation[key], str) or not SHA256.fullmatch(obligation[key]):
-            raise ValueError(f"{key} must be a lowercase SHA-256 hex digest.")
-    _timestamp(obligation["expires_at"], "expires_at")
-    if obligation.get("cancelled_at") is not None:
-        _timestamp(obligation["cancelled_at"], "cancelled_at")
-    body = validate_body(obligation["body"])
-    if digest(body) != obligation["digest"]:
-        raise ValueError("Obligation digest does not match its body.")
-    return json.loads(canonical(obligation))
+def obligation_digest(body: dict) -> str:
+    """Return the SHA-256 hex digest of the obligation's canonical form."""
+    return digest(validate_obligation(body))
 
 
 def effective_offline_grace(body: dict, local_ceiling_seconds: int) -> int:
     """Return the offline grace the robot enforces: the obligation's value, capped locally."""
     _integer(local_ceiling_seconds, 1, MAX_OFFLINE_GRACE_SECONDS, "local offline grace ceiling")
-    return min(validate_body(body)["offline_grace_seconds"], local_ceiling_seconds)
+    return min(validate_obligation(body)["offline_grace_seconds"], local_ceiling_seconds)
 
 
 # --- Driver parameter schema: a closed JSON Schema subset -------------------------------
@@ -400,8 +337,8 @@ def load_param_schema(data: bytes) -> dict:
 
 def check_driver_schema(body: dict, schema: dict) -> None:
     """Bind a loaded driver schema to an obligation body: digest first, then its params."""
-    body = validate_body(body)
-    if digest(schema) != body["param_schema_digest"]:
+    body = validate_obligation(body)
+    if "sha256:" + digest(schema) != body["param_schema_digest"]:
         raise ValueError("Driver parameter schema does not match param_schema_digest.")
     validate_params(schema, body["params"])
 

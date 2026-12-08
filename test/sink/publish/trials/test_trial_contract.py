@@ -1,11 +1,14 @@
-"""Trial-obligation contract (`fleet.obligation.trial.v1`): vectors and negative cases.
+"""Trial-obligation contract (`fleet.obligation.trial.v1`): the fleet service's published vectors.
 
-The vector file is PROVISIONAL until the fleet service publishes its fixture
-vectors; it is then replaced by theirs and these tests must pass unchanged.
+``obligation_trial_v1.json`` and ``obligation-trial-v1.schema.json`` are byte-for-byte
+copies of the fleet service's published fixture and JSON Schema (fleet-service PR #750
+at da375bcf646cbf8515eb9ccdaeb9597581cffd4f), pinned below by sha256. Re-pin them
+against the merged files; any difference is a contract change.
 """
 
 import ast
 import copy
+import hashlib
 import json
 from pathlib import Path
 
@@ -14,20 +17,40 @@ import pytest
 from bagel_mcp.sink.publish.delivery import contract as capture_contract
 from bagel_mcp.sink.publish.trials import contract
 
-VECTOR_FILE = Path(__file__).with_name("trial-obligation-v1.provisional.json")
-VECTORS = json.loads(VECTOR_FILE.read_text())
+HERE = Path(__file__).parent
+FIXTURE = HERE / "obligation_trial_v1.json"
+JSON_SCHEMA = HERE / "obligation-trial-v1.schema.json"
+SOURCE = {
+    "pull_request": "fleet-service #750",
+    "head": "da375bcf646cbf8515eb9ccdaeb9597581cffd4f",
+    "fixture_sha256": "86706cebf0e2f76179085f42dfabd0087e87e6f64a58b25fb2c6173b8140d211",
+    "schema_sha256": "ea44322e3f978c6faa4684ae0d24ca0837c0eb306a1178cf8731cfb2e40c2ac0",
+}
+VECTORS = json.loads(FIXTURE.read_text())
 VALID = VECTORS["valid"]
 INVALID = VECTORS["invalid"]
-SCHEMA_TEXT = VECTORS["param_schema"]["text"]
+DRIVER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "grip_force": {"type": "number", "minimum": 0.5, "maximum": 60.25},
+        "approach": {"type": "string", "enum": ["top", "side"]},
+        "seed": {"type": "integer", "minimum": 0, "maximum": 1000000},
+        "use_damping": {"type": "boolean"},
+    },
+    "required": ["grip_force", "approach"],
+    "additionalProperties": False,
+    "bagel": {"sut_port": 8080},
+}
+SCHEMA_TEXT = json.dumps(DRIVER_SCHEMA, indent=2)
 
 
 def _schema() -> dict:
     return json.loads(SCHEMA_TEXT)
 
 
-def test_vector_file_is_marked_provisional() -> None:
-    # Flip this (and drop the provisional file) when the fleet service's vectors land.
-    assert VECTORS["provisional"] is True
+def test_pinned_copies_are_unchanged() -> None:
+    assert hashlib.sha256(FIXTURE.read_bytes()).hexdigest() == SOURCE["fixture_sha256"]
+    assert hashlib.sha256(JSON_SCHEMA.read_bytes()).hexdigest() == SOURCE["schema_sha256"]
     assert VECTORS["schema"] == contract.BODY_SCHEMA == "fleet.obligation.trial.v1"
 
 
@@ -37,97 +60,138 @@ def test_reuses_fleet_canonical_encoding() -> None:
 
 
 @pytest.mark.parametrize("vector", VALID, ids=[v["name"] for v in VALID])
-def test_valid_vectors(vector: dict) -> None:
-    obligation = contract.validate_obligation(vector["obligation"])
-    body = contract.validate_body(vector["obligation"]["body"])
-    assert contract.canonical(body) == vector["canonical_body"]
-    assert contract.digest(body) == vector["digest"] == obligation["digest"]
+def test_valid_vectors_byte_for_byte(vector: dict) -> None:
+    body = vector["body"]
+    assert contract.validate_obligation(copy.deepcopy(body)) == body
+    assert contract.canonical(body) == vector["canonical"]
+    assert contract.obligation_digest(body) == vector["digest"]
+    assert vector["digest"] == hashlib.sha256(vector["canonical"].encode()).hexdigest()
 
 
 @pytest.mark.parametrize("vector", INVALID, ids=[v["name"] for v in INVALID])
-def test_invalid_vectors(vector: dict) -> None:
+def test_invalid_vectors_are_refused(vector: dict) -> None:
     with pytest.raises(ValueError):
-        contract.validate_obligation(vector["obligation"])
+        contract.validate_obligation(vector["body"])
 
 
-def test_digest_covers_every_body_field() -> None:
-    base = VALID[0]["obligation"]
-    for key in ("params", "limits", "offline_grace_seconds", "driver_image"):
-        changed = copy.deepcopy(base)
-        if key == "params":
-            changed["body"]["params"]["seed"] += 1
-        elif key == "limits":
-            changed["body"]["limits"]["pids"] += 1
-        elif key == "offline_grace_seconds":
-            changed["body"]["offline_grace_seconds"] += 1
-        else:
-            changed["body"]["driver_image"] = changed["body"]["driver_image"][:-1] + "f"
-        with pytest.raises(ValueError, match="digest"):
-            contract.validate_obligation(changed)
+def test_schema_matches_the_published_json_schema() -> None:
+    schema = json.loads(JSON_SCHEMA.read_text())
+    assert schema["$id"] == contract.BODY_SCHEMA
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == set(schema["properties"]) == set(contract.FIELDS)
+    assert set(schema["properties"]["limits"]["required"]) == set(contract.LIMITS)
+    assert schema["properties"]["runtime_class"]["enum"] == list(contract.RUNTIME_CLASSES)
+
+
+def test_vectors_cover_both_runtime_classes_and_capture_values() -> None:
+    assert {v["body"]["runtime_class"] for v in VALID} == set(contract.RUNTIME_CLASSES)
+    assert {v["body"]["capture_compatible"] for v in VALID} == {True, False}
+
+
+def _body() -> dict:
+    return copy.deepcopy(VALID[0]["body"])
+
+
+def test_absent_capture_compatible_is_refused() -> None:
+    body = _body()
+    del body["capture_compatible"]
+    with pytest.raises(ValueError, match="exactly the documented fields"):
+        contract.validate_obligation(body)
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false", "true"])
+def test_capture_compatible_must_be_a_real_boolean(value: object) -> None:
+    body = _body()
+    body["capture_compatible"] = value
+    with pytest.raises(ValueError, match="no default"):
+        contract.validate_obligation(body)
+
+
+@pytest.mark.parametrize(
+    "value", ["a" * 64, "sha256:" + "A" * 64, "sha256:" + "a" * 63, "sha512:" + "a" * 64, 7]
+)
+def test_bad_isolation_profile_digest_is_refused(value: object) -> None:
+    body = _body()
+    body["isolation_profile_digest"] = value
+    with pytest.raises(ValueError, match="isolation_profile_digest"):
+        contract.validate_obligation(body)
+
+
+@pytest.mark.parametrize("value", ["kata", "runsc", "Candidate", None, ""])
+def test_unknown_runtime_class_is_refused(value: object) -> None:
+    body = _body()
+    body["runtime_class"] = value
+    with pytest.raises(ValueError, match="runtime_class"):
+        contract.validate_obligation(body)
+
+
+def test_runtime_class_maps_to_runtimes() -> None:
+    assert contract.RUNTIME_CLASSES == {"candidate": "runsc", "operator": "runc"}
+
+
+@pytest.mark.parametrize("field", ["experiment_id", "candidate_id", "split", "scenario", "extra"])
+def test_unknown_fields_are_refused(field: str) -> None:
+    body = _body()
+    body[field] = "x"
+    with pytest.raises(ValueError, match="exactly the documented fields"):
+        contract.validate_obligation(body)
+
+
+def test_unknown_limit_is_refused() -> None:
+    body = _body()
+    body["limits"]["gpus"] = 1
+    with pytest.raises(ValueError, match="limits"):
+        contract.validate_obligation(body)
 
 
 def test_validate_returns_independent_copy() -> None:
-    original = copy.deepcopy(VALID[1]["obligation"])
+    original = _body()
     result = contract.validate_obligation(original)
-    result["body"]["params"]["seed"] = -1
-    assert original == VALID[1]["obligation"]
+    result["params"]["grip_force"] = -1
+    assert original == VALID[0]["body"]
 
 
 @pytest.mark.parametrize(
     ("value", "ceiling", "expected"), [(120, 300, 120), (120, 60, 60), (3600, 3600, 3600)]
 )
 def test_offline_grace_capped_by_local_ceiling(value: int, ceiling: int, expected: int) -> None:
-    body = copy.deepcopy(VALID[0]["obligation"]["body"])
+    body = _body()
     body["offline_grace_seconds"] = value
     assert contract.effective_offline_grace(body, ceiling) == expected
 
 
 def test_offline_grace_rejects_bad_local_ceiling() -> None:
     with pytest.raises(ValueError):
-        contract.effective_offline_grace(VALID[0]["obligation"]["body"], 0)
+        contract.effective_offline_grace(_body(), 0)
 
 
 def test_default_offline_grace_constant() -> None:
     assert contract.DEFAULT_OFFLINE_GRACE_SECONDS == 120
 
 
-@pytest.mark.parametrize(
-    ("value", "bound"),
-    [
-        (1, {"enum": [True]}),
-        (1.0, {"enum": [1]}),
-        (True, {"minimum": 0, "maximum": 1}),
-        ("5", {"minimum": 0, "maximum": 10}),
-    ],
-)
-def test_envelope_membership_is_type_exact(value: object, bound: dict) -> None:
-    body = copy.deepcopy(VALID[0]["obligation"]["body"])
-    body["params"] = {"p": value}
-    body["envelope"] = {"p": bound}
-    with pytest.raises(ValueError):
-        contract.validate_body(body)
-
-
 # --- Driver parameter schema --------------------------------------------------------------
 
 
-def test_param_schema_vector_digest() -> None:
-    schema = contract.load_param_schema(SCHEMA_TEXT.encode())
-    assert contract.digest(schema) == VECTORS["param_schema"]["digest"]
+def _bound_body(schema: dict) -> dict:
+    body = _body()
+    body["params"] = {"grip_force": 12.5, "approach": "top"}
+    body["param_schema_digest"] = "sha256:" + contract.digest(schema)
+    return body
 
 
-@pytest.mark.parametrize("vector", VALID, ids=[v["name"] for v in VALID])
-def test_driver_schema_binds_params(vector: dict) -> None:
+def test_driver_schema_binds_params() -> None:
     schema = contract.load_param_schema(SCHEMA_TEXT.encode())
-    contract.check_driver_schema(vector["obligation"]["body"], schema)
+    contract.check_driver_schema(_bound_body(schema), schema)
 
 
 def test_driver_schema_digest_mismatch_refused() -> None:
-    schema = _schema()
-    schema["properties"]["seed"]["maximum"] = 10**9
-    schema = contract.load_param_schema(json.dumps(schema).encode())
+    schema = contract.load_param_schema(SCHEMA_TEXT.encode())
+    body = _bound_body(schema)
+    other = _schema()
+    other["properties"]["seed"]["maximum"] = 10**9
+    other = contract.load_param_schema(json.dumps(other).encode())
     with pytest.raises(ValueError, match="param_schema_digest"):
-        contract.check_driver_schema(VALID[0]["obligation"]["body"], schema)
+        contract.check_driver_schema(body, other)
 
 
 def test_param_schema_size_cap_counts_bytes() -> None:
@@ -162,7 +226,6 @@ def _mutated(mutate: object) -> bytes:
         _mutated(lambda s: s["properties"].__setitem__("x", {"type": "array"})),
         _mutated(lambda s: s["properties"].__setitem__("x", {"type": ["number", "null"]})),
         _mutated(lambda s: s["properties"].__setitem__("Bad-Name", {"type": "number"})),
-        _mutated(lambda s: s["properties"].__setitem__("candidate_id", {"type": "number"})),
         _mutated(lambda s: s["properties"]["seed"].__setitem__("minimum", 10**7)),
         _mutated(lambda s: s["properties"]["approach"].__setitem__("maxLength", 0)),
         _mutated(lambda s: s.__setitem__("additionalProperties", True)),
@@ -228,64 +291,6 @@ def test_contract_module_has_no_runtime_imports() -> None:
     }
 
 
-# --- binding fields (runtime_class, isolation_profile_digest, capture_compatible) ---------
-
-
-def _body() -> dict:
-    return copy.deepcopy(VALID[0]["obligation"]["body"])
-
-
-def test_absent_capture_compatible_is_refused() -> None:
-    body = _body()
-    del body["capture_compatible"]
-    with pytest.raises(ValueError, match="Unsupported or missing"):
-        contract.validate_body(body)
-
-
-@pytest.mark.parametrize("value", [None, 0, 1, "false", "true"])
-def test_capture_compatible_must_be_a_real_boolean(value: object) -> None:
-    body = _body()
-    body["capture_compatible"] = value
-    with pytest.raises(ValueError, match="no default"):
-        contract.validate_body(body)
-
-
-@pytest.mark.parametrize(
-    "value", ["d" * 64, "sha256:" + "D" * 64, "sha256:" + "d" * 63, "sha512:" + "d" * 64, 7]
-)
-def test_bad_isolation_profile_digest_is_refused(value: object) -> None:
-    body = _body()
-    body["isolation_profile_digest"] = value
-    with pytest.raises(ValueError, match="isolation_profile_digest"):
-        contract.validate_body(body)
-
-
-@pytest.mark.parametrize("value", ["kata", "runsc", "Candidate", None, ""])
-def test_unknown_runtime_class_is_refused(value: object) -> None:
-    body = _body()
-    body["runtime_class"] = value
-    with pytest.raises(ValueError, match="runtime_class"):
-        contract.validate_body(body)
-
-
-def test_runtime_class_maps_to_runtimes() -> None:
-    assert contract.RUNTIME_CLASSES == {"candidate": "runsc", "operator": "runc"}
-
-
-@pytest.mark.parametrize("where", ["body", "obligation", "limits"])
-def test_unknown_fields_are_refused(where: str) -> None:
-    obligation = copy.deepcopy(VALID[0]["obligation"])
-    target = {
-        "body": obligation["body"],
-        "obligation": obligation,
-        "limits": obligation["body"]["limits"],
-    }
-    target[where]["unexpected"] = True
-    obligation["digest"] = contract.digest(obligation["body"])
-    with pytest.raises(ValueError, match="Unsupported or missing"):
-        contract.validate_obligation(obligation)
-
-
 def test_deeply_nested_schema_is_a_value_error() -> None:
     with pytest.raises(ValueError, match="nested too deeply"):
         contract.load_param_schema(b"[" * 60000)
@@ -294,11 +299,3 @@ def test_deeply_nested_schema_is_a_value_error() -> None:
         nested = {"x": nested}
     with pytest.raises(ValueError):
         contract.load_param_schema(json.dumps(nested).encode())
-
-
-@pytest.mark.parametrize("text", ["top\u202e", "top\u0085", "caf\u00e9"])
-def test_param_strings_are_printable_ascii(text: str) -> None:
-    body = _body()
-    body["params"]["approach"] = text
-    with pytest.raises(ValueError, match="printable"):
-        contract.validate_body(body)
