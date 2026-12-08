@@ -185,7 +185,7 @@ def test_an_oversize_body_is_refused_before_any_network_io(
     assert signed_client.seen[-1][1] is True and signed_client.seen[-1][0] >= 8000
 
 
-def test_oversize_receipts_are_retained_never_retried_and_counted(
+def test_oversize_receipts_are_parked_counted_and_not_retried_under_the_same_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     release = tmp_path / "releases" / "rev1"
@@ -208,8 +208,9 @@ def test_oversize_receipts_are_retained_never_retried_and_counted(
 
     monkeypatch.setattr(uploads.UploadClient, "upload", upload)
     assert uploads.flush_pending(tmp_path / "releases", tmp_path)["refused"] == 1
-    assert [p.suffix for p in (release / "uploads").iterdir()] == [".oversize"]
-    assert uploads.flush_pending(tmp_path / "releases", tmp_path)["refused"] == 0  # not retried
+    receipts = [p for p in (release / "uploads").iterdir() if not p.name.startswith(".")]
+    assert [p.suffix for p in receipts] == [".oversize"]
+    assert uploads.flush_pending(tmp_path / "releases", tmp_path)["refused"] == 0  # same limit
     counters = Counters(release).snapshot()
     assert counters["uploads_refused"]["request_oversize"] == 1
     assert counters["upload_request_bytes"]["max"] == 9100
@@ -313,3 +314,90 @@ def test_refusals_are_logged_and_reported_without_waiting_for_a_capture(
         main.record_upload_result(agent, {"refused": 0, "requeued": 1})
     assert agent.uploads == {"refused": 2, "requeued": 1}
     assert "refused locally this pass: 2" in caplog.text
+
+
+def test_a_failed_park_rotates_past_and_never_stalls_later_uploads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = tmp_path / "releases" / "rev1"
+    release.mkdir(parents=True)
+    owner = {"tenant_id": "org", "robot_id": "robot", "installation_id": "install"}
+    for name in ("big.csv", "small.csv"):
+        (release / name).write_bytes(name.encode())
+        uploads.enqueue(release, release / name, {"run_id": name}, owner)
+    monkeypatch.setattr(
+        uploads,
+        "load_identity",
+        lambda _: SimpleNamespace(tenant="org", robot_id="robot", installation_id="install"),
+    )
+    sent = []
+
+    def upload(self: uploads.UploadClient, path: Path, manifest: dict, **_: object) -> None:
+        if path.name == "big.csv":
+            raise uploads.RequestTooLargeError("too big", 9000, 8000)
+        sent.append(path.name)
+
+    real_write = uploads._atomic_write
+
+    def failing_write(target: Path, data: bytes, **kwargs: object) -> None:
+        if Path(target).suffix == ".oversize":
+            raise OSError("disk full")
+        real_write(target, data, **kwargs)
+
+    monkeypatch.setattr(uploads.UploadClient, "upload", upload)
+    monkeypatch.setattr(uploads, "_atomic_write", failing_write)
+    result = uploads.flush_pending(tmp_path / "releases", tmp_path)
+    assert sent == ["small.csv"] and result["uploaded"] == 1 and result["refused"] == 1
+    suffixes = sorted(p.suffix for p in (release / "uploads").iterdir() if p.name[0] != ".")
+    assert suffixes == [".confirmed", ".json"]  # the refused receipt is retained as pending
+
+
+def test_requeue_waits_for_a_park_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    release, receipt, original = _parked_release(tmp_path, monkeypatch)
+    lock = uploads._oversize_lock(release / "uploads")
+    lock.acquire()  # the supervisor is mid-park
+    done = []
+    worker = threading.Thread(
+        target=lambda: done.append(uploads.requeue_oversize(tmp_path / "releases", force=True))
+    )
+    worker.start()
+    worker.join(timeout=0.5)
+    assert worker.is_alive() and receipt.with_suffix(".oversize").exists()
+    lock.release()
+    worker.join(timeout=10)
+    assert done == [1] and receipt.read_bytes() == original
+
+
+def test_requeue_never_deletes_a_parked_file_that_changed_underneath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release, receipt, original = _parked_release(tmp_path, monkeypatch)
+    parked = receipt.with_suffix(".oversize")
+    real_write = uploads._atomic_write
+
+    def write_then_repark(target: Path, data: bytes, **kwargs: object) -> None:
+        real_write(target, data, **kwargs)
+        parked.write_bytes(parked.read_bytes() + b" ")  # re-parked meanwhile
+
+    monkeypatch.setattr(uploads, "_atomic_write", write_then_repark)
+    uploads.requeue_oversize(tmp_path / "releases", force=True)
+    assert parked.exists()
+
+
+def test_legacy_unwrapped_oversize_receipts_requeue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = tmp_path / "releases" / "rev1"
+    release.mkdir(parents=True)
+    (release / "clip.csv").write_bytes(b"clip")
+    owner = {"tenant_id": "org", "robot_id": "robot", "installation_id": "install"}
+    uploads.enqueue(release, release / "clip.csv", {"run_id": "r"}, owner)
+    receipt = next((release / "uploads").glob("*.json"))
+    original = receipt.read_bytes()
+    receipt.rename(receipt.with_suffix(".oversize"))  # the early dev-head format
+    assert uploads.requeue_oversize(tmp_path / "releases") == 1
+    assert receipt.read_bytes() == original

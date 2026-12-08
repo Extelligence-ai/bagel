@@ -320,19 +320,8 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:  # noqa:
             receipt.rename(receipt.with_suffix(".confirmed"))
             uploaded += 1
         except RequestTooLargeError as error:
-            # Deterministic under this limit: park the receipt as `.oversize` (kept,
-            # counted, not retried) with the limit it was refused under, so it is
-            # re-queued automatically once the limit is raised, or by an operator.
             refused += 1
-            _park_oversize(receipt, error)
-            log.warning(
-                "Capture upload refused locally (%s): %s is %d bytes, limit %d; receipt kept "
-                "as .oversize (retry: python -m bagel_mcp.sink.publish.uploads retry-oversize)",
-                REQUEST_OVERSIZE,
-                receipt.name,
-                error.nbytes,
-                error.limit,
-            )
+            _refuse(receipt, error)
         except Exception as exc:
             # Rotate failed receipts behind work not yet attempted. A poisoned
             # capture or a previous enrollment must not starve later files.
@@ -351,18 +340,71 @@ def flush_pending(root: Path, directory: Path, limit: int = 8) -> dict:  # noqa:
     }
 
 
+def _refuse(receipt: Path, error: RequestTooLargeError) -> None:
+    """Park a refused receipt; a failed park rotates past it, never stalling the queue.
+
+    Deterministic under this limit: the receipt is parked as ``.oversize`` (kept,
+    counted, not retried under the same limit) with the limit it was refused
+    under, so it is re-queued automatically once the limit is raised, or by an
+    operator with retry-oversize.
+    """
+    try:
+        _park_oversize(receipt, error)
+    except Exception as park_error:
+        _rotate_receipt(receipt)
+        log.warning(
+            "Oversize receipt %s could not be parked (%s); receipt retained",
+            receipt.name,
+            type(park_error).__name__,
+        )
+        return
+    log.warning(
+        "Capture upload refused locally (%s): %s is %d bytes, limit %d; receipt kept "
+        "as .oversize (retry: python -m bagel_mcp.sink.publish.uploads retry-oversize)",
+        REQUEST_OVERSIZE,
+        receipt.name,
+        error.nbytes,
+        error.limit,
+    )
+
+
+def _oversize_lock(uploads: Path) -> object:
+    """Serialize parking and re-queueing in one release's uploads directory.
+
+    The supervisor parks receipts while an operator may run retry-oversize; both
+    move a receipt between ``.json`` and ``.oversize`` only under this lock.
+    """
+    import filelock
+
+    return filelock.FileLock(str(uploads / ".oversize.lock"), timeout=60)
+
+
 def _park_oversize(receipt: Path, error: RequestTooLargeError) -> None:
     """Replace a refused receipt with ``.oversize``, keeping its exact original bytes."""
-    try:
-        original = json.loads(receipt.read_text())
-    except (OSError, ValueError):
-        return
-    parked = {
-        "receipt": original,
-        "refused": {"code": REQUEST_OVERSIZE, "bytes": error.nbytes, "limit": error.limit},
-    }
-    _atomic_write(receipt.with_suffix(".oversize"), canonical(parked).encode(), mode=0o600)
-    receipt.unlink(missing_ok=True)
+    with _oversize_lock(receipt.parent):
+        try:
+            original = json.loads(receipt.read_text())
+        except FileNotFoundError:
+            return  # already moved (an operator re-queued it); nothing to park
+        parked = {
+            "receipt": original,
+            "refused": {"code": REQUEST_OVERSIZE, "bytes": error.nbytes, "limit": error.limit},
+        }
+        _atomic_write(receipt.with_suffix(".oversize"), canonical(parked).encode(), mode=0o600)
+        receipt.unlink(missing_ok=True)
+
+
+def _parked_receipt(content: dict) -> tuple[dict, int]:
+    """Return (original receipt, refusal limit) from a parked file.
+
+    Early development builds renamed the receipt itself to ``.oversize`` without
+    wrapping it; those carry no limit (0), so they re-queue automatically.
+    """
+    if "receipt" in content:
+        return content["receipt"], int(content.get("refused", {}).get("limit", 0))
+    if {"path", "manifest", "owner"} <= set(content):
+        return content, 0
+    raise ValueError("Unrecognized parked receipt.")
 
 
 def requeue_oversize(root: Path, *, force: bool = False) -> int:
@@ -371,19 +413,21 @@ def requeue_oversize(root: Path, *, force: bool = False) -> int:
     Without ``force`` only receipts refused under a lower limit than the current
     one are re-queued (automatic after the limit is raised). ``force`` re-queues
     all of them (operator recovery, for example after the gateway limit changed).
-    A re-queued receipt has its original canonical bytes and name.
+    A re-queued receipt has its original canonical bytes and name. Each move is
+    done under the release's oversize lock, and the parked file is removed only
+    if it is still the one that was read.
     """
     requeued = 0
     for parked in sorted(Path(root).glob("*/uploads/*.oversize")):
         try:
-            content = json.loads(parked.read_text())
-            limit = int(content.get("refused", {}).get("limit", 0))
-            if not force and limit >= MAX_REQUEST_BODY_BYTES:
-                continue
-            _atomic_write(
-                parked.with_suffix(".json"), canonical(content["receipt"]).encode(), mode=0o600
-            )
-            parked.unlink(missing_ok=True)
+            with _oversize_lock(parked.parent):
+                data = parked.read_bytes()
+                original, limit = _parked_receipt(json.loads(data))
+                if not force and limit >= MAX_REQUEST_BODY_BYTES:
+                    continue
+                _atomic_write(parked.with_suffix(".json"), canonical(original).encode(), mode=0o600)
+                if parked.read_bytes() == data:
+                    parked.unlink()
             requeued += 1
         except (OSError, ValueError, KeyError, TypeError):
             log.warning("Parked oversize receipt %s could not be re-queued.", parked.name)
