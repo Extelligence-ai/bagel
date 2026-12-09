@@ -209,7 +209,8 @@ open descriptors are bounded by the depth limit, not by how many siblings a driv
 creates (the collector shares the application worker's descriptor limit). It collects into a fresh directory that is
 renamed into place, so a retry or a restart never trips over a half-collected attempt.
 After three failed collections the attempt ends `interrupted` with its scratch
-retained; a collection that finishes after its attempt ended is discarded (fenced), so
+retained. The count is journaled before each collection starts, so a collection that
+crashes the worker every time also stops at the cap (`collect_attempts_exhausted`); a collection that finishes after its attempt ended is discarded (fenced), so
 evidence never changes after a terminal state. Only the copies are stamped, in `CAPTURE_OWNERSHIP_DIRECTORY` on the worker's
 state volume.
 

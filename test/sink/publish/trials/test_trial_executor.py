@@ -1201,6 +1201,36 @@ def test_a_recovered_attempt_refuses_new_trials_until_terminal(
     assert restarted.attempt(other)["phase"] == "seen"
 
 
+def test_collections_that_crash_the_worker_stop_at_the_cap(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A collection that takes the worker down every time must not retry forever."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    crashed = threading.Event()  # never set: each collection "dies" with its worker
+
+    def dies(*args: object, **kwargs: object) -> dict:
+        crashed.wait(10)
+        raise OSError("worker gone")
+
+    monkeypatch.setattr(Executor, "_collect", dies)
+    current, restarts = executor, 0
+    while current.attempt(EXE)["phase"] != "interrupted":
+        assert restarts <= executor_module.COLLECT_ATTEMPTS, "collection retried forever"
+        current = make_executor(tmp, engine, executor.profile, stamped, clock)  # the crash
+        restarts += 1
+        current.tick()
+    attempt = current.attempt(EXE)
+    assert restarts == executor_module.COLLECT_ATTEMPTS + 1
+    assert attempt["collect_attempts"] == executor_module.COLLECT_ATTEMPTS
+    assert attempt["phase"] == "interrupted"
+    assert attempt["result"]["reason"] == "collect_attempts_exhausted"
+    assert attempt["result"]["started"] is True
+    assert current.accepting()
+    crashed.set()
+
+
 def test_recovery_blocks_when_containers_survive(setup: tuple) -> None:
     executor, engine, *_ = setup
     submit(executor, engine)

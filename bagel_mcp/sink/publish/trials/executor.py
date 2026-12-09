@@ -583,6 +583,22 @@ class Executor:
         self.save()
 
     def _step_stopped(self, execution_id: str, attempt: dict) -> None:
+        if attempt.get("collect_attempts", 0) >= COLLECT_ATTEMPTS:
+            # The count is journaled before each collection starts, so a collection that
+            # crashes the worker every time still reaches the cap: no crash loop in the
+            # shared application worker.
+            log.warning("Trial %s collection attempts exhausted.", execution_id)
+            attempt["phase"] = "interrupted"
+            attempt["result"] = {
+                "status": "interrupted",
+                "reason": "collect_attempts_exhausted",
+                "exit_class": attempt.get("exit_class"),
+                "scratch_retained": True,
+            }
+            if attempt.get("recovered"):
+                attempt["result"]["started"] = True
+            self.save()
+            return
         holder: dict = {"fence": threading.Event(), "lock": threading.Lock()}
         thread = threading.Thread(
             target=self._collect_into,
