@@ -411,15 +411,33 @@ class DesiredState:
             "gaps": [short(entry) for entry in self.state["gaps"]],
         }
 
+    def _install_report(self, detail_limit: int = MAX_DETAIL, shortened: bool = False) -> None:
+        """Build the next report and make its sequence and body durable.
+
+        If the save fails, the in-memory state is rolled back and the error is
+        re-raised, so no report is ever sent without being on disk first.
+        """
+        fields = ("pending_report", "report_gap_ids", "report_due", "shortened", "sequence")
+        previous = {k: self.state[k] for k in fields if k in self.state}
+        self.state["pending_report"] = self._build(detail_limit)
+        self.state["report_gap_ids"] = [g.get("id") for g in self.state["gaps"]]
+        self.state.pop("report_due", None)
+        if shortened:
+            self.state["shortened"] = True
+        try:
+            self.save()  # sequence and body are durable before sending
+        except Exception:
+            for key in fields:
+                self.state.pop(key, None)
+            self.state.update(previous)
+            raise
+
     def flush(self) -> None:
         """Send the pending report, building one when a change or gap is due."""
         if not self.state.get("pending_report"):
             if not self.state.get("report_due") or not self.state.get("effective_digest"):
                 return
-            self.state["pending_report"] = self._build()
-            self.state["report_gap_ids"] = [g.get("id") for g in self.state["gaps"]]
-            self.state.pop("report_due", None)
-            self.save()  # sequence and body are durable before sending
+            self._install_report()
         body = self.state["pending_report"]
         try:
             self.channel.request("POST", "report", body, prefix="desired")
@@ -466,11 +484,7 @@ class DesiredState:
         if code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE and not self.state.get("shortened"):
             log.warning("Desired report too large; rebuilt once with shorter details")
             self._discard(report_due=True)
-            self.state["pending_report"] = self._build(SHORT_DETAIL)
-            self.state["report_gap_ids"] = [g.get("id") for g in self.state["gaps"]]
-            self.state.pop("report_due", None)
-            self.state["shortened"] = True
-            self.save()
+            self._install_report(SHORT_DETAIL, shortened=True)
             self.flush()
             return
         if code in NEVER_RESEND:

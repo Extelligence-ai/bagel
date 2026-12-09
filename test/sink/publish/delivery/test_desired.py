@@ -634,3 +634,57 @@ def test_no_report_after_403_or_for_another_enrollment(make: Make, tmp_path: Pat
     channel.get_error = httpx.ConnectError("down")
     other.tick()
     assert len(channel.attempts) == sent
+
+
+def test_a_report_is_never_sent_before_it_is_on_disk(
+    make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    channel = Channel()
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()
+    first = channel.reports[-1]["sequence"]
+    state.gap("labels", "apply_failed", "while the disk is full")
+    on_disk = journal(tmp_path)
+    real_save, failures = DesiredState.save, [OSError("disk full"), OSError("disk full")]
+    durable_at_post = []
+
+    def flaky_save(self: DesiredState) -> None:
+        if failures and self.state.get("pending_report"):
+            raise failures.pop()
+        real_save(self)
+
+    def recording_request(*args: object, **kwargs: object) -> dict:
+        if args[0] == "POST":
+            durable_at_post.append(journal(tmp_path).get("pending_report"))
+        return Channel.request(channel, *args, **kwargs)
+
+    monkeypatch.setattr(DesiredState, "save", flaky_save)
+    monkeypatch.setattr(channel, "request", recording_request)
+    attempts = len(channel.attempts)
+
+    # 1. Installing the report fails: rolled back in memory, error re-raised.
+    with pytest.raises(OSError):
+        state.flush()
+    assert len(channel.attempts) == attempts  # nothing POSTed in that tick
+    assert state.state["sequence"] == first
+    assert "pending_report" not in state.state and "report_gap_ids" not in state.state
+    assert state.state["report_due"] is True
+    assert journal(tmp_path) == on_disk  # the sequence on disk is unchanged
+
+    # 2. A later tick whose poll fails reaches the report lane; the save fails again.
+    channel.get_error = httpx.ConnectError("down")
+    with pytest.raises(OSError):
+        state.tick()
+    assert len(channel.attempts) == attempts  # the unsaved body is never POSTed
+    assert journal(tmp_path)["sequence"] == first
+
+    # 3. Storage recovers, still inside the poll outage: a durable report goes out.
+    clock.now += desired.MAX_BACKOFF_SECONDS
+    state.tick()
+    [sent] = [r for r in channel.reports if r["sequence"] > first]
+    assert sent["sequence"] == first + 1
+    assert sent["gaps"][0]["detail"] == "while the disk is full"
+    assert durable_at_post == [sent]  # on disk, exactly, before the POST
+    sequences = [r["sequence"] for r in channel.attempts]
+    assert len(sequences) == len(set(sequences))  # no sequence sent with two bodies
