@@ -237,7 +237,7 @@ class FakeEngine:
             raise EngineError("Docker output exceeded its limit: cp")
         return self.schema
 
-    def inspect(self, kind: str, name: str) -> dict | None:
+    def inspect(self, kind: str, name: str, timeout: float = 60) -> dict | None:
         if kind == "image":
             return json.loads(json.dumps(self.images.get(name))) if name in self.images else None
         if kind == "network":
@@ -312,6 +312,23 @@ class FakeEngine:
             container["State"]["Status"] = "running"
             network = self.networks[container["HostConfig"]["NetworkMode"]]
             network["Containers"][container["Id"]] = {}
+        elif args[0] == "kill":
+            for name in args[1:]:
+                # Like the daemon: killing a container that is not running changes nothing.
+                if (
+                    name in self.containers
+                    and self.containers[name]["State"].get("Status") == "running"
+                ):
+                    self.containers[name]["State"] = {
+                        "Status": "exited",
+                        "ExitCode": 137,
+                        "OOMKilled": False,
+                        "Error": "",
+                    }
+                    container = self.containers[name]
+                    network = self.networks.get(container["HostConfig"]["NetworkMode"])
+                    if network:  # a stopped container leaves its network, as in Docker
+                        network["Containers"].pop(container["Id"], None)
         elif args[0] == "stop":
             for name in args[3:]:
                 if (

@@ -89,9 +89,9 @@ class Engine:
         """Run a command that prints JSON."""
         return json.loads(self.run(args, timeout=timeout))
 
-    def inspect(self, kind: str, name: str) -> dict | None:
+    def inspect(self, kind: str, name: str, timeout: float = DEFAULT_TIMEOUT) -> dict | None:
         """Inspect one object, or None when the daemon reports it absent."""
-        out = self.run([kind, "inspect", name], check=False)
+        out = self.run([kind, "inspect", name], timeout=timeout, check=False)
         if not out.strip():
             return None
         value = json.loads(out)

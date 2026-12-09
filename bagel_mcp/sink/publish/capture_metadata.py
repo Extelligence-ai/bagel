@@ -23,10 +23,16 @@ def directory() -> Path:
     return root
 
 
-def current_owner() -> dict | None:
-    """Return a known installation, never infer ownership for unpaired/legacy data."""
+def current_owner(directory: Path | None = None) -> dict | None:
+    """Return a known installation, never infer ownership for unpaired/legacy data.
+
+    ``directory`` is the identity directory to read; the default is
+    ``FLEET_IDENTITY_DIRECTORY``. Workers pass the identity they were given.
+    """
     try:
-        identity = load_identity(Path(settings.FLEET_IDENTITY_DIRECTORY))
+        identity = load_identity(
+            Path(directory) if directory is not None else Path(settings.FLEET_IDENTITY_DIRECTORY)
+        )
     except (OSError, ValueError, FleetNotEnrolledError):
         return None
     installation = getattr(identity, "installation_id", None)

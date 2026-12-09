@@ -96,6 +96,9 @@ def collect(source: Path, destination: Path, limits: dict) -> Collection:
     except OSError:
         return result
     _walk(root, "", 0, destination, limits, result)
+    # scandir order is filesystem order: sort so the manifest (and its hash) is the
+    # same for every collection of the same outputs, retries and recovery included.
+    result.files.sort(key=lambda f: f["path"])
     return result
 
 

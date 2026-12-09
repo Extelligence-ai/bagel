@@ -139,7 +139,7 @@ trials.
 |---|---|
 | Pinned runtime per role | `runtime_class: candidate` runs the SUT under gVisor `runsc`. `operator` runs it under `runc`, and only if the profile opts in (`runtimes.operator_sut`). The driver runs under the profile's pinned runtime. Each runtime must be installed in the engine, its configured path must name that binary, and runsc may carry only `--platform=` (debug, strace and debug-log flags are refused: they would undo the log bound). There is no list and no fallback. |
 | Isolation profile digest | The robot digests its runtime names and arguments, the overhead formula, and the fixed container and network profile. It must equal the obligation's `isolation_profile_digest`. Host-specific facts (the runtime binary's path, the CPU count) are checked locally and recorded, but kept out of the digest, so one approval covers robots of any size. |
-| Separate, non-root users | The driver and the SUT run as two different fixed uids from a dedicated high range (default 2147400000 and +1; not distroless `nonroot` or `nobody`), neither of them Bagel's or the worker's. `--read-only`, all capabilities dropped, SecurityOpt exactly `no-new-privileges`, masked and read-only system paths, private cgroup and IPC namespaces, no extra groups, the default cgroup parent. |
+| Separate, non-root users | The driver and the SUT run as two different fixed uids from a dedicated high range (default 2147400000 and +1; 65532 `nonroot` and 65534 `nobody` are refused), neither of them Bagel's or the worker's. `--read-only`, all capabilities dropped, SecurityOpt exactly `no-new-privileges`, masked and read-only system paths, private cgroup and IPC namespaces, no extra groups, the default cgroup parent. |
 | Bounded resources | Guest PIDs held by `RLIMIT_NPROC`, plus cgroup PID and memory limits that add the runtime's own overhead (below). CPU, a size-limited `/tmp`, a fixed `/dev/shm`. `--log-driver none`. |
 | No egress | A per-attempt `--internal` network with IPv6 off and `inhibit_ipv4`, so the host bridge has no gateway address. DNS points at an address nothing listens on. The driver reaches the SUT through a fixed `sut` hosts entry, on the port the driver schema declares. After start the network must hold exactly the attempt's running containers. |
 | Nothing from the worker | No identity, state, Docker socket, configuration or environment. The driver's only mount is its scratch directory at `/out`. The SUT has no host mounts. Images that declare `VOLUME` are refused. |
@@ -181,10 +181,19 @@ The executor reads **both** containers and the cgroup `pids.events` and
 | `sut_exited` | The software under test exited first. When both containers have exited by the time the worker looks, the earlier `State.FinishedAt` decides (a driver that finished first gives `ok` or `driver_error`); on a tie or an unusable timestamp the result is `sut_exited` with `exit_order_ambiguous: true`. |
 | `pids_exceeded` | A container hit its host PID ceiling (cgroup `pids.events`). A fork refused inside the guest budget is the program's own business: it sees `EAGAIN` and carries on. |
 | `oom` | A container was OOM-killed (cgroup `memory.events` or the engine's flag). |
-| `timeout` | The wall-clock limit was reached. |
+| `timeout` | The wall-clock limit was reached. A detached timer kills the containers at the deadline, independent of the worker's tick. It stays armed until removal of the containers is confirmed. It counts only the time left until the deadline recorded before the containers were
+started, so a slow start never extends the limit. When it fires it records which
+containers had already exited by themselves (each look bounded to 2 s, then it kills); if one had, that exit ended the trial and decides the class (even when the next tick comes later), otherwise the class is `timeout`. The tick reads the timer's record once and decides every
+branch from that value. If the timer saw an exit that the tick's earlier inspect did
+not, the tick decides on its next pass, from fresh state, but only once: a container
+removed from outside never reappears, and the step-based deadline check still decides.
+After a `removal_failed` end with a live container the timer stays armed, so the
+survivor still gets its deadline kill; any other end disarms it. The timer's own observation decides, never a wall-clock comparison, so a clock step cannot change the class. |
 | `cancelled`, `preempted` | Stopped on request, or for an application install or rollback. |
 | `isolation_violation` | The network changed under the trial. |
 | `capture_active` | A capture started (or began activating) while the trial ran; the trial was stopped. |
+| `engine_error` | The container engine failed while the trial ran; it was stopped. Ends `interrupted` with `failure` attached, never `cancelled`. |
+| `executor_error` | Any other executor failure while the trial ran (for example a journal write). Ends `interrupted` with `failure` attached. |
 | `pids_unmonitored` | The container's cgroup could not be watched, so the trial was stopped. |
 
 Watching cgroups needs the host's cgroup tree readable at `host_cgroup_root`. A
@@ -203,14 +212,58 @@ short writes), and counts the bytes actually copied against the limits. Its work
 bounded too, not only what it keeps: every entry it visits (kept, refused or
 discarded, directories included) counts against `output_files`, every byte it writes
 (kept or discarded) counts against `output_total_bytes`, and directories are
-streamed rather than listed whole; once the budget is spent the walk stops. The walk is
+streamed rather than listed whole; once the budget is spent the walk stops. The manifest lists files sorted by path, so it is the same for
+every collection of the same outputs (filesystem order can differ between a retry
+and a recovery re-collection); when the budget truncates a flooded tree, which
+entries were kept can still depend on that order, and `truncated` is recorded. The walk is
 depth-first and closes each directory descriptor once its entries are processed, so
 open descriptors are bounded by the depth limit, not by how many siblings a driver
 creates (the collector shares the application worker's descriptor limit). It collects into a fresh directory that is
 renamed into place, so a retry or a restart never trips over a half-collected attempt.
 After three failed collections the attempt ends `interrupted` with its scratch
-retained; a collection that finishes after its attempt ended is discarded (fenced), so
-evidence never changes after a terminal state. Only the copies are stamped, in `CAPTURE_OWNERSHIP_DIRECTORY` on the worker's
+retained. The count is journaled before each collection starts, so a collection that
+crashes the worker every time also stops at the cap (`collect_attempts_exhausted`),
+unless that last collection had already published its artifacts and manifest, in
+which case the attempt finishes with them. A collection that finishes after its
+attempt ended is discarded (fenced), so evidence never changes after a terminal state.
+The commit's writes (rename, ownership stamps, manifest) and the fence share one lock,
+and only after them is the commit decided against the fence, under a second lock that
+is never held across I/O: a commit is recorded only once its outputs are stamped.
+Either the commit is recorded and the attempt finishes with it, or the fence wins and
+the collector invalidates its stamps, rolls its writes back and leaves the scratch in
+place. A stamp hook that raises fails the collection (retried, then `interrupted`),
+never `executed` with unstamped outputs; the real stamper
+(`capture_metadata.stamp_outputs`) instead swallows and logs a per-file `OSError` or
+`ValueError`, leaving that output unstamped (not uploadable, fail-safe) while the
+collection commits. One invariant covers evidence that no result
+reports, enforced at the single exit point: when an attempt ends with a result that does
+not reference a published manifest as its outputs, `_end()` discards `artifacts/` and
+the manifest before journaling the end. The one exception is
+`commit_timeout`, which means storage is hung: no I/O on it from the worker's thread.
+Its collector rolls its writes back once the fence refuses the commit, and recovery
+discards them if the worker dies first. A manifest that is absent or invalid counts as
+unpublished; one that cannot be read right now (for example `EIO`) is never treated as
+unpublished anywhere: nothing is discarded, the skip is logged, and a later collection
+retries the read. Every file on disk is walked and its ownership
+record deleted (never re-hashed, so this is cheap on the worker's thread), then the
+directory is removed. A missing record already counts as unstamped for the uploader and
+the edge query. Recovery applies the same discard to non-terminal attempts without a
+readable published manifest, and to `commit_timeout` attempts (whose collector may have
+written after the end was journaled); it never re-reads or touches any other terminal
+attempt, so a transient read error at startup cannot delete a finished trial's evidence. Re-collecting an already published collection goes
+through the same lock and decision; at the collection cap, a published collection gets
+one more detached, deadline-bounded collection to (re)stamp it (for journals written
+by older executors), never stamping on the worker's thread. If that collection is
+fenced, a valid collection is rolled back and the attempt ends without evidence; this
+is accepted, like the `commit_timeout` case. If the worker dies after journaling
+`commit_timeout` but before the rollback, recovery discards those writes.
+`scratch_retained` is recorded only when the scratch directory actually exists. The worker's tick never waits for that lock: while the
+collector holds it, the tick looks again next time, so slow storage cannot stall the
+worker loop or application delivery. That wait is bounded: a commit still hung on
+storage 60 s after the collection deadline ends the attempt `interrupted`
+(`commit_timeout`), and the result never references a commit that completes later. Failure classes (`engine_error`,
+`executor_error`) are never overwritten by resource-limit evidence such as a
+non-fatal PID event. Only the copies are stamped, in `CAPTURE_OWNERSHIP_DIRECTORY` on the worker's
 state volume.
 
 On restart, recovery runs before any request. It journals every transition first and
@@ -234,29 +287,56 @@ with its scratch retained and nothing collected.
 Every terminal state is written in one place, and **a recorded cancel request wins**:
 an attempt that would otherwise end `executed`, `rejected` or `interrupted` ends
 `cancelled`, with `ended_as` and `cancel_reason` recording both facts and its evidence
-kept. A failure after start is recorded as `failure`, never as a cancel request.
+kept. A failure after start is recorded as `failure`, never as a cancel request, and an
+attempt stopped by a failure (`engine_error`, `executor_error`) ends `interrupted`.
 Cancel requests come from `cancel()` and `preempt()`; the trial's own decisions
 (`capture_active`, `pids_unmonitored`) are recorded the same way.
 
 | Phase | cancel | preempt (install or rollback) | crash, then restart | timeout | engine error |
 |---|---|---|---|---|---|
-| `seen` | `cancelled` | `cancelled` | `cancelled` if requested, else `interrupted` | none | `rejected` |
+| `seen` | `cancelled` | `cancelled` | `cancelled` if requested, else `interrupted` | none | `rejected`; retained scratch that leaves no room: `rejected` (`scratch_full`) |
 | `pulling` | pulls killed; `cancelled` | pulls killed; `cancelled` | as `seen` | pull deadline: pulls killed; `rejected` | pulls killed; `rejected` |
 | `pulled` (creating) | `cancelled`, nothing created | `cancelled` | as `seen`; labelled resources removed | none | created resources removed; `rejected` |
 | `verified` (starting) | containers removed; `cancelled` | `cancelled` | as `pulled` | none | as `pulled` |
-| `running` | stop; `cancelled` with evidence | removed now; `removing`; `cancelled` with evidence | `removing` (recovered); `cancelled` if requested, else `interrupted` with partial evidence | wall clock: stop; `timeout` | stop; `cancelled`, `failure` recorded |
-| `stopping` | evidence kept; `cancelled` | removed now; pids/oom still classified; `cancelled` | as `running` | none | retried next tick |
-| `removing` | as `stopping` | as `stopping` | as `running` | removal deadline: killed, survivors checked | retried next tick |
-| `stopped` | as `stopping` | evidence kept; `cancelled` | `stopped` (recovered) | none | retried next tick |
+| `running` | stop; `cancelled` with evidence | removed now; `removing`; `cancelled` with evidence | `removing` (recovered); `cancelled` if requested, else `interrupted` with partial evidence | wall clock: stop; `timeout` | stop (`engine_error`); `interrupted` with `failure`; then as `stopping` |
+| `stopping` | evidence kept; `cancelled` | removed now; pids/oom still classified; `cancelled` | as `running` | none | retried with backoff (see below) |
+| `removing` | as `stopping` | as `stopping` | as `running` | removal deadline: killed, survivors checked | retried with backoff (see below) |
+| `stopped` | as `stopping` | evidence kept; `cancelled` | `stopped` (recovered) | none | retried with backoff (see below) |
 | `collecting` | collection kept; `cancelled` | collection kept; `cancelled` | as `stopped`; a published manifest is reused and scratch removed | collection deadline: fenced; `interrupted` | collection retried (3 attempts), then `interrupted` |
 
 Recovery entry points: `recover()` at process start (above); a collection thread lost
 across a restart (`collecting` restarts collection, idempotently); pull state lost
 (`pulling` without pulls ends `rejected`, or `cancelled` if requested); removal state
-lost (`removing` proceeds to the survivor check). Two behaviours are deliberate:
-an `interrupted` attempt keeps its scratch as evidence until an operator removes it,
-and while the engine is unreachable a started attempt retries its step each tick
-rather than ending (it blocks only new trials, never application delivery).
+lost (`removing` proceeds to the survivor check).
+
+**Engine unavailable.** A *running* trial is stopped on its first engine error
+(exit class `engine_error`): it cannot be supervised without the engine. The later
+phases (`stopping`, `removing`) keep retrying their step rather than ending, with a
+backoff that doubles from 1 s up to 60 s; `stopped` and `collecting` need no engine.
+It is logged once when the engine becomes unavailable and once when it comes back,
+not every tick. It blocks only new trials (`accepting()` is false), never application
+delivery, and `status()["engine_unavailable"]` says why, with when and the last error.
+It clears on the next successful engine call, never only at restart: a step that
+actually reached the engine (a removing step still waiting on `rm` does not count), or,
+when no attempt is retrying (for example the engine was down at startup), a probe on
+the same backoff. If recover() could not reach the engine, it journals
+`recovery_unswept`; once nothing is in flight, the tick runs the sweep it owed and
+decides `recovery_blocked` again from what survives, whichever engine call succeeded
+first. A host reboot with Docker coming up after the worker therefore never leaves new
+trials refused until a restart.
+
+**Retained scratch and `scratch_full`.** An `interrupted` attempt keeps its scratch as
+evidence until an operator removes the directory, which is the only way to free it.
+Its size is measured once, when it is retained, by a walk bounded at 200,000 entries.
+`status()` lists every retained attempt (`execution_id` and `bytes`) and the total, so
+the cloud can show that cleanup is needed (`status()` never raises; a directory it
+cannot stat counts as still retained). Admission is cheap: after the image and limit
+checks (so an over-ceiling obligation reports the limit it broke), the first step sums those
+recorded sizes and makes one `statvfs` call. If the configured `scratch_max_bytes` less
+retained scratch (or the filesystem's free space, whichever is smaller) cannot hold the
+obligation's `output_total_bytes`, the trial is refused before anything is pulled,
+ending `rejected` with reason `scratch_full` and the retained list. The configured size
+stays a hard limit.
 
 ## Hard gate: real robot compute before any hardware lane
 

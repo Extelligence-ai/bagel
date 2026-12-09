@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import threading
 from pathlib import Path
 
 import pytest
@@ -333,6 +334,9 @@ def test_worker_identity_argument_reaches_the_trial_hooks(
         )
 
     monkeypatch.setattr(identity_module, "load_identity", load)
+    from bagel_mcp.sink.publish import capture_metadata
+
+    monkeypatch.setattr(capture_metadata, "load_identity", load)
     monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path / "wrong"))
     monkeypatch.setattr(settings, "CAPTURE_OWNERSHIP_DIRECTORY", str(tmp_path / "owners"))
     (tmp_path / "scratch").mkdir()
@@ -403,6 +407,8 @@ def test_open_descriptors_are_bounded_by_depth_not_siblings(tmp_path: Path) -> N
     The collector runs inside the application worker; exhausting descriptors there
     would also break installs and rollbacks.
     """
+    from bagel_mcp.sink.publish.trials import collect as module
+
     resource = pytest.importorskip("resource")
     out, dest = tmp_path / "out", tmp_path / "dest"
     siblings = 400
@@ -410,18 +416,40 @@ def test_open_descriptors_are_bounded_by_depth_not_siblings(tmp_path: Path) -> N
         (out / f"d{i:04d}").mkdir(parents=True)
         (out / f"d{i:04d}" / "f").write_bytes(b"x")
     limits = {"output_files": 2000, "output_file_bytes": 10, "output_total_bytes": 10_000}
+    # Count only this thread's opens and closes: other tests' background threads
+    # (timers, watchers, detached collections) may open files at the same time, so a
+    # process-wide /dev/fd count is racy.
+    me, held, peak = threading.get_ident(), set(), [0]
+    real_open, real_close = module.os.open, module.os.close
+
+    def tracked_open(*args: object, **kwargs: object) -> int:
+        fd = real_open(*args, **kwargs)
+        if threading.get_ident() == me:
+            held.add(fd)
+            peak[0] = max(peak[0], len(held))
+        return fd
+
+    def tracked_close(fd: int) -> None:
+        if threading.get_ident() == me:
+            held.discard(fd)
+        real_close(fd)
+
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    in_use = len(os.listdir("/dev/fd"))
-    low = in_use + 64
+    low = len(os.listdir("/dev/fd")) + 64
     assert low < siblings
-    resource.setrlimit(resource.RLIMIT_NOFILE, (low, hard))
-    try:
-        result = collect(out, dest, limits)
-    finally:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(module.os, "open", tracked_open)
+        patch.setattr(module.os, "close", tracked_close)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (low, hard))
+        try:
+            result = collect(out, dest, limits)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
     assert len(result.files) == siblings and result.directories == siblings
     assert not result.truncated and result.rejected_entries == 0
-    assert len(os.listdir("/dev/fd")) <= in_use + 1
+    assert not held  # every descriptor the collector opened was closed
+    # Directories down the current path, plus one source file and one copy target.
+    assert peak[0] <= module.MAX_DEPTH + 2  # bounded by depth, not by 400 siblings
 
 
 MIB = 1024 * 1024
@@ -463,3 +491,59 @@ def test_refused_entries_spend_the_work_budget_too(tmp_path: Path) -> None:
     result = collect(out, dest, LIMITS)
     assert result.visited_entries == LIMITS["output_files"]
     assert result.rejected_entries == LIMITS["output_files"] and result.truncated
+
+
+class _Ordered:
+    """A scandir stand-in that yields the real entries in a chosen order."""
+
+    def __init__(self, entries: object, reverse: bool) -> None:
+        with entries:
+            self.entries = sorted(entries, key=lambda e: e.name, reverse=reverse)
+
+    def __enter__(self) -> _Ordered:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def __iter__(self):  # noqa: ANN204
+        return iter(self.entries)
+
+
+def _collect_in_order(
+    monkeypatch: pytest.MonkeyPatch, out: Path, dest: Path, limits: dict, reverse: bool
+) -> dict:
+    from bagel_mcp.sink.publish.trials import collect as module
+
+    real = module.os.scandir
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "scandir", lambda fd: _Ordered(real(fd), reverse))
+        return collect(out, dest, limits).manifest()
+
+
+def test_manifest_is_the_same_whatever_the_scandir_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    (out / "sub").mkdir(parents=True)
+    for name in ("b.txt", "a.txt", "c.bin"):
+        (out / name).write_text(name)
+    (out / "sub" / "z.txt").write_text("z")
+    forward = _collect_in_order(monkeypatch, out, tmp_path / "d1", LIMITS, reverse=False)
+    backward = _collect_in_order(monkeypatch, out, tmp_path / "d2", LIMITS, reverse=True)
+    assert forward == backward
+    assert [f["path"] for f in forward["files"]] == ["a.txt", "b.txt", "c.bin", "sub/z.txt"]
+
+
+def test_a_flooded_tree_is_still_marked_truncated_in_either_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    for n in range(25):
+        (out / f"f{n:02}").write_text(str(n))
+    for reverse, dest in ((False, "d1"), (True, "d2")):
+        manifest = _collect_in_order(monkeypatch, out, tmp_path / dest, LIMITS, reverse)
+        paths = [f["path"] for f in manifest["files"]]
+        assert manifest["truncated"] is True
+        assert len(paths) == LIMITS["output_files"] and paths == sorted(paths)
