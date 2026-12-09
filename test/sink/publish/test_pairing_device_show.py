@@ -147,11 +147,9 @@ def test_main_json_honours_the_identity_directory_setting(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from bagel_mcp.settings import settings
-
     directory = tmp_path / "identity"
     write(directory, waiting, at=__import__("time").time())
-    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(directory))
+    monkeypatch.setenv("FLEET_IDENTITY_DIRECTORY", str(directory))
     assert pd.main(["--show", "--json"]) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["user_code"] == "BCDF-GH23"
@@ -164,10 +162,8 @@ def test_main_text_shows_the_grouped_fingerprint_only(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from bagel_mcp.settings import settings
-
     write(tmp_path, waiting, at=__import__("time").time())
-    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv("FLEET_IDENTITY_DIRECTORY", str(tmp_path))
     assert pd.main(["--show"]) == 0
     out = capsys.readouterr().out
     assert "BCDF-GH23" in out
@@ -181,8 +177,6 @@ def test_show_is_read_only(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from bagel_mcp.settings import settings
-
     directory = tmp_path / "identity"
     write(directory, waiting, at=__import__("time").time())
     secret = directory / pd.STATE_FILE
@@ -197,7 +191,7 @@ def test_show_is_read_only(
 
     monkeypatch.setattr(socket, "socket", no_network)
     monkeypatch.setattr(socket, "create_connection", no_network)
-    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(directory))
+    monkeypatch.setenv("FLEET_IDENTITY_DIRECTORY", str(directory))
     try:
         assert pd.main(["--show", "--json"]) == 0
     finally:
@@ -260,3 +254,62 @@ def test_module_entry_point_exit_code_without_a_status_file(tmp_path: Path) -> N
 def test_status_file_written_by_the_module_stays_owner_only(tmp_path: Path, waiting: dict) -> None:
     write(tmp_path, waiting)
     assert stat.S_IMODE((tmp_path / pd.STATUS_FILE).stat().st_mode) == 0o600
+
+
+def test_identity_directory_matches_bagel_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bagel_mcp.settings import Settings
+
+    monkeypatch.delenv("FLEET_IDENTITY_DIRECTORY", raising=False)
+    field = Settings.model_fields["FLEET_IDENTITY_DIRECTORY"]
+    assert str(pd.identity_directory()) == field.default
+    # The show command's reader uses exactly this configuration.
+    expected = {
+        "case_sensitive": True,
+        "env_file": ".env",
+        "env_file_encoding": "utf-8",
+        "extra": "ignore",
+    }
+    assert {key: Settings.model_config[key] for key in expected} == expected
+    monkeypatch.setenv("FLEET_IDENTITY_DIRECTORY", "/identity")
+    assert pd.identity_directory() == Path("/identity")
+
+
+def test_module_run_writes_nothing_on_a_fresh_host(tmp_path: Path, waiting: dict) -> None:
+    import time
+
+    home = tmp_path / "home"
+    home.mkdir()
+    identity = tmp_path / "identity"
+    write(identity, waiting, at=time.time())
+    home.chmod(0o500)  # a read-only home: creating ~/.cache/bagel would fail
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(home),
+        "FLEET_IDENTITY_DIRECTORY": str(identity),
+    }
+    probe = (
+        "import runpy, sys\n"
+        "sys.argv = ['pairing_device', '--show', '--json']\n"
+        "try:\n"
+        "    runpy.run_module('bagel_mcp.sink.publish.pairing_device', run_name='__main__')\n"
+        "except SystemExit as exit_:\n"
+        "    loaded = 'bagel_mcp.settings' in sys.modules\n"
+        "    sys.stderr.write(f'settings_loaded={loaded}\\n')\n"
+        "    raise SystemExit(exit_.code)\n"
+    )
+    try:
+        result = subprocess.run(  # noqa: S603 -- fixed interpreter and probe
+            [sys.executable, "-c", probe],
+            cwd=tmp_path,
+            env={**env, "PYTHONPATH": str(REPO)},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        home.chmod(0o700)
+    assert result.returncode == 0, result.stderr
+    assert "settings_loaded=False" in result.stderr
+    assert json.loads(result.stdout)["user_code"] == "BCDF-GH23"
+    assert list(home.iterdir()) == []

@@ -1143,6 +1143,24 @@ def _show_lines(shown: dict) -> list[str]:
     return lines
 
 
+def identity_directory() -> pathlib.Path:
+    """Resolve ``FLEET_IDENTITY_DIRECTORY`` exactly as Bagel's settings do, side-effect free.
+
+    Importing ``bagel_mcp.settings`` creates the cache directory, which a
+    read-only command must not do, so this reads the one setting through a
+    model with the same configuration and default (a test pins the two).
+    """
+    from pydantic_settings import BaseSettings, SettingsConfigDict
+
+    class _IdentitySetting(BaseSettings):
+        model_config = SettingsConfigDict(
+            case_sensitive=True, env_file=".env", env_file_encoding="utf-8", extra="ignore"
+        )
+        FLEET_IDENTITY_DIRECTORY: str = str(pathlib.Path.home() / ".bagel" / "identity")
+
+    return pathlib.Path(_IdentitySetting().FLEET_IDENTITY_DIRECTORY)
+
+
 def main(argv: list[str] | None = None) -> int:
     """``python -m bagel_mcp.sink.publish.pairing_device --show [--json]``."""
     import argparse
@@ -1156,9 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--show", action="store_true", required=True)
     parser.add_argument("--json", action="store_true", help="print one JSON object")
     args = parser.parse_args(argv)
-    from bagel_mcp.settings import settings
-
-    shown, code = show(pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY), time.time())
+    shown, code = show(identity_directory(), time.time())
     if args.json:
         sys.stdout.write(json.dumps(shown) + "\n")
     else:
