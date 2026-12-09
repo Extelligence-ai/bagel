@@ -310,47 +310,92 @@ def _run_split(directory: pathlib.Path) -> list[pathlib.Path]:
     return base.Pipeline.build(config).run_all()
 
 
-def test_stalled_header_stamps_keep_only_the_touch(tmp_path: pathlib.Path) -> None:
-    """A camera whose header stamp never moves while log time advances: one touch."""
-    import numpy as np
-    from mcap_ros2.writer import Writer
-
-    from bagel_mcp.tactile import images
+def _analyze_fixture(  # noqa: ANN202
+    fixture: pathlib.Path, store_dir: pathlib.Path, model_overrides: dict | None = None
+):
     from bagel_mcp.tactile.analyze import analyze
     from bagel_mcp.tactile.calibration import CalibrationStore
     from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
     from bagel_mcp.tactile.logs import McapLog
 
-    fixture = tmp_path / "stalled.mcap"
-    rng = np.random.default_rng(20261209)
-    with open(fixture, "wb") as stream:
-        writer = Writer(stream)
-        image = writer.register_msgdef("sensor_msgs/msg/Image", images.ROS2_IMAGE_MSGDEF)
-        for i in range(int(synthetic.DURATION_S * 30)):
-            t = i / 30
-            rgb = synthetic.render(t, synthetic.DIGIT_PHASE, 48, 36, rng)
-            msg = images.ros2_image(synthetic.START_NS, "digit", rgb)  # stamp stalled
-            log_time = _phase_ns(t)
-            writer.write_message(
-                "/digit/image_raw", image, msg, log_time=log_time, publish_time=log_time
-            )
-        writer.finish()
-
     log = McapLog([fixture])
-    sensors = resolve_topics(sorted(log.image_topics()), [SensorMapping.model_validate(SENSORS[0])])
-    result = analyze(log, sensors, TactileConfig.load(), CalibrationStore(tmp_path / "c"))
+    sensors = resolve_topics(
+        sorted(log.image_topics()), [SensorMapping.model_validate(s) for s in SENSORS]
+    )
+    config = TactileConfig.load(model_overrides=model_overrides)
+    return analyze(log, sensors, config, CalibrationStore(store_dir))
+
+
+def test_stalled_header_stamps_keep_only_the_touch(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The DIGIT's header stamp never moves while log time advances: one touch, one slip."""
+    fixture = synthetic.build(tmp_path / "stalled.mcap", digit_stamp=lambda _: synthetic.START_NS)
+    with caplog.at_level("WARNING"):
+        result = _analyze_fixture(fixture, tmp_path / "c")
+    assert "DIGIT-D20001: header stamps stood still" in caplog.text
+    assert "GS-MINI-2412" not in caplog.text
     assert result.clock == "log_time"
-    phase = synthetic.DIGIT_PHASE
-    frames = result.frames.to_pylist()
-    (contact,) = [e for e in result.events.to_pylist() if e["event_type"] == "contact"]
-    assert _phase_ns(phase.press) <= contact["t_start_ns"] <= _phase_ns(phase.hold)
-    assert _phase_ns(phase.release) <= contact["t_end_ns"] <= _phase_ns(phase.lifted + 0.2)
-    kept_times = sorted(result.log_times[key] for key in result.kept_frames)
-    assert _phase_ns(phase.press - 0.25) <= kept_times[0]
-    assert kept_times[-1] <= _phase_ns(phase.lifted + 0.45)
-    assert len(result.kept_frames) < len(frames) * 0.6
-    tagged = [f for f in frames if f["event_id"] is not None]
-    assert 0 < len(tagged) < len(frames) * 0.6
+    events = result.events.to_pylist()
+    assert {e["clock"] for e in events} == {"log_time"}
+    assert {r["clock"] for r in result.calibration.to_pylist()} == {"log_time"}
+    for sensor_id, phase in (
+        ("DIGIT-D20001", synthetic.DIGIT_PHASE),
+        ("GS-MINI-2412", synthetic.GELSIGHT_PHASE),
+    ):
+        mine = [e for e in events if e["sensor_id"] == sensor_id]
+        assert [e["event_type"] for e in mine] == ["contact", "slip", "release"], sensor_id
+        contact, slip, _ = mine
+        assert _phase_ns(phase.press) <= contact["t_start_ns"] <= _phase_ns(phase.hold)
+        assert _phase_ns(phase.release) <= contact["t_end_ns"] <= _phase_ns(phase.lifted + 0.2)
+        assert _phase_ns(phase.slide) <= slip["t_start_ns"] <= _phase_ns(phase.slide + 0.2)
+
+    digit = [f for f in result.frames.to_pylist() if f["sensor_id"] == "DIGIT-D20001"]
+    assert {f["timestamp_ns"] for f in digit} == {synthetic.START_NS}  # as recorded
+    kept = sorted(result.log_times[k] for k in result.kept_frames if k[0] == "/digit/image_raw")
+    # Both touches are kept (windows are united), the idle start and end are not.
+    first, last = synthetic.DIGIT_PHASE.press, synthetic.GELSIGHT_PHASE.lifted
+    assert _phase_ns(first - 0.25) <= kept[0] and kept[-1] <= _phase_ns(last + 0.45)
+    tagged = [f for f in digit if f["event_id"] is not None]
+    assert 0 < len(tagged) < len(digit) * 0.6
+
+
+@pytest.mark.parametrize("mode", ["static", "time_local"])
+def test_a_stalled_run_on_log_time_matches_the_same_run_with_good_stamps(
+    tmp_path: pathlib.Path, mode: str
+) -> None:
+    """The stalled fixture's log times are the normal fixture's stamps: same results.
+
+    ``time_local`` (the gelsight_markers baseline) measures its quiet and onset windows
+    in time, so it must run on log time too.
+    """
+    overrides = {m: {"baseline": {"mode": mode}} for m in ("digit", "gelsight_mini")}
+    fixture = synthetic.build(tmp_path / "stalled.mcap", digit_stamp=lambda _: synthetic.START_NS)
+    stalled = _analyze_fixture(fixture, tmp_path / "s", overrides)
+    normal = _analyze_fixture(FIXTURE, tmp_path / "n", overrides)
+    assert (stalled.clock, normal.clock) == ("log_time", "header")
+    assert stalled.events.drop(["clock"]).equals(normal.events.drop(["clock"]))
+    assert stalled.kept_frames == normal.kept_frames
+    columns = [c for c in normal.frames.column_names if c != "timestamp_ns"]
+    assert stalled.frames.select(columns).equals(normal.frames.select(columns))
+
+
+def test_one_repeated_stamp_keeps_header_time(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A single duplicate stamp is below the stall tolerance: nothing changes."""
+    dup = _phase_ns(1.0)
+    gap = round(SECOND / 30)
+    fixture = synthetic.build(
+        tmp_path / "dup.mcap", digit_stamp=lambda ts: ts - gap if dup <= ts < dup + gap else ts
+    )
+    with caplog.at_level("WARNING"):
+        result = _analyze_fixture(fixture, tmp_path / "c")
+    normal = _analyze_fixture(FIXTURE, tmp_path / "n")
+    assert "header stamps" not in caplog.text
+    assert result.clock == "header"
+    assert result.events.equals(normal.events)
+    assert result.kept_frames == normal.kept_frames
 
 
 def test_reusing_a_calibration_with_changed_preprocessing_is_refused() -> None:

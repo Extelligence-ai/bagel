@@ -294,31 +294,74 @@ def test_detection_is_repeatable(tmp_path: pathlib.Path) -> None:
     assert runs[0].events.equals(runs[1].events)
 
 
-def test_stalled_header_stamps_keep_only_the_touch(tmp_path: pathlib.Path) -> None:
-    """Every header stamped with one time, log time advancing: one touch, not the run."""
+def _analyze_papillarray(fixture: pathlib.Path, store_dir: pathlib.Path):  # noqa: ANN202
     from bagel_mcp.tactile.calibration import CalibrationStore
     from bagel_mcp.tactile.config import SensorMapping, TactileConfig
     from bagel_mcp.tactile.logs import McapLog
     from bagel_mcp.tactile.taxel_analyze import analyze_taxels, resolve_taxel_topics
 
-    fixture = synth.build_papillarray_ros2(tmp_path / "stalled.mcap", frozen_stamp_ns=_at(0.0))
     log = McapLog([fixture])
     topics = resolve_taxel_topics(
         sorted(log.topic_types()), [SensorMapping.model_validate(s) for s in PAPILLARRAY_SENSORS]
     )
-    result = analyze_taxels(log, topics, TactileConfig.load(), CalibrationStore(tmp_path / "c"))
+    return analyze_taxels(log, topics, TactileConfig.load(), CalibrationStore(store_dir))
+
+
+def test_stalled_header_stamps_keep_only_the_touch(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Every header stamped with one time, log time advancing: one touch, its slip."""
+    fixture = synth.build_papillarray_ros2(tmp_path / "stalled.mcap", stamp=lambda _: _at(0.0))
+    with caplog.at_level("WARNING"):
+        result = _analyze_papillarray(fixture, tmp_path / "c")
+    assert "PTS-0042: header stamps stood still" in caplog.text
     assert result.clock == "log_time"
-    phase = synth.PAPILLARRAY_PHASE
+    events = result.events.to_pylist()
+    assert {e["clock"] for e in events} == {"log_time"}
+    assert {r["clock"] for r in result.calibration.to_pylist()} == {"log_time"}
+    # One contact with its slip (the shear rate runs on log time too), and its release.
+    _check_events(events, "PTS-0042", synth.PAPILLARRAY_PHASE)
     frames = result.frames.to_pylist()
     assert {f["timestamp_ns"] for f in frames} == {_at(0.0)}  # as recorded
-    (contact,) = [e for e in result.events.to_pylist() if e["event_type"] == "contact"]
-    assert _at(phase.press) <= contact["t_start_ns"] <= _at(phase.hold)
-    assert _at(phase.release) <= contact["t_end_ns"] <= _at(phase.lifted + 0.1)
+    assert any(f["shear_rate"] for f in frames)
+    phase = synth.PAPILLARRAY_PHASE
     kept_times = sorted(result.log_times[key] for key in result.kept_frames)
     assert _at(phase.press - 0.25) <= kept_times[0] and kept_times[-1] <= _at(phase.lifted + 0.35)
     assert len(result.kept_frames) < len(frames) / 2
     tagged = [f for f in frames if f["event_id"] is not None]
     assert 0 < len(tagged) < len(frames) / 2
+
+
+def test_stamps_that_go_back_are_a_regression(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Stamps jumping back 0.5 s mid-run: warned as a regression, analyzed on log time."""
+    jump = _at(1.0)
+    fixture = synth.build_papillarray_ros2(
+        tmp_path / "back.mcap", stamp=lambda ts: ts - SECOND // 2 if ts >= jump else ts
+    )
+    with caplog.at_level("WARNING"):
+        result = _analyze_papillarray(fixture, tmp_path / "c")
+    assert "PTS-0042: header stamps went back" in caplog.text
+    assert result.clock == "log_time"
+    _check_events(result.events.to_pylist(), "PTS-0042", synth.PAPILLARRAY_PHASE)
+
+
+def test_one_repeated_stamp_keeps_header_time(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A single duplicate stamp is below the stall tolerance: nothing changes."""
+    dup, gap = _at(1.0), SECOND // synth.PAPILLARRAY_HZ
+    fixture = synth.build_papillarray_ros2(
+        tmp_path / "dup.mcap", stamp=lambda ts: ts - gap if dup <= ts < dup + gap else ts
+    )
+    with caplog.at_level("WARNING"):
+        result = _analyze_papillarray(fixture, tmp_path / "c")
+    normal = _analyze_papillarray(synth.PAPILLARRAY_ROS2_FIXTURE, tmp_path / "n")
+    assert "header stamps" not in caplog.text
+    assert result.clock == "header"
+    assert result.events.equals(normal.events)
+    assert result.kept_frames == normal.kept_frames
 
 
 def test_wrong_message_type_and_unknown_override_fail_before_reading() -> None:

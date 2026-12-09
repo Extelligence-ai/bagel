@@ -34,6 +34,7 @@ import cv2
 import yaml
 
 from bagel_mcp.pipeline.tasks.reduce.tactile import ReduceTactile
+from bagel_mcp.tactile import events as ev
 from bagel_mcp.tactile.analyze import TactileAnalysis
 from bagel_mcp.tactile.calibration import calibration_store
 from bagel_mcp.tactile.config import ModelConfig
@@ -155,18 +156,25 @@ def _window(center: int, length: int, total: int) -> tuple[int, int]:
     return start, min(total, start + length)
 
 
-def choose(
-    sensor_id: str, frames: list[dict], events: list[dict], length: int, count: int
+def choose(  # noqa: PLR0913
+    sensor_id: str,
+    frames: list[dict],
+    events: list[dict],
+    length: int,
+    count: int,
+    times: list[int] | None = None,
 ) -> list[Clip]:
     """Pick up to ``count`` clips of ``length`` frames for one sensor, a clip length apart.
 
-    Deterministic: candidates are ranked by strength, then by position.
+    Deterministic: candidates are ranked by strength, then by position. ``times`` are
+    the frames' times on the clock the events are on (default: ``timestamp_ns``).
     """
     total = len(frames)
     if total == 0 or count <= 0:
         return []
     length = min(length, total)
-    position = {f["timestamp_ns"]: i for i, f in enumerate(frames)}
+    times = times or [f["timestamp_ns"] for f in frames]
+    position = {t: i for i, t in enumerate(times)}
     candidates: dict[str, list[int]] = {k: [] for k in KINDS}
     for event in events:
         kind = {"contact": "press", "release": "release", "slip": "slip"}[event["event_type"]]
@@ -235,7 +243,7 @@ def _flow_for_clips(
         wanted_here = frame.frame_index in wanted[topic]
         if stateful[topic]:
             previous = detector._previous
-            measure = detector.update(frame.gray, frame.timestamp_ns)
+            measure = detector.update(frame.gray, ev.frame_time(frame, result.clock))
             if wanted_here:
                 flow = measure.flow_mag_mean
                 if flow is None and detector.last_mask is not None:
@@ -314,10 +322,12 @@ def pick_clips(  # noqa: PLR0913, PLR0915 -- check, pick, measure, write, in ord
     for topic in sorted(sensors):
         sid = sensors[topic].sensor_id
         frames = sorted((r for r in rows if r["sensor_id"] == sid), key=lambda r: r["frame_index"])
-        gaps = [b["timestamp_ns"] - a["timestamp_ns"] for a, b in itertools.pairwise(frames)]
+        times = [ev.clock_time(result, f) for f in frames]
+        gaps = [b - a for a, b in itertools.pairwise(times)]
         fps = 1e9 / statistics.median(gaps) if gaps and statistics.median(gaps) > 0 else 30.0
         mine = [e for e in events if e["sensor_id"] == sid]
-        for clip in choose(sid, frames, mine, max(2, round(seconds * fps)), per_sensor):
+        length = max(2, round(seconds * fps))
+        for clip in choose(sid, frames, mine, length, per_sensor, times):
             plan.append((clip, frames, fps))
 
     wanted: dict[str, set[int]] = {t: set() for t in sensors}

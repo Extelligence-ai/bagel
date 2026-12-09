@@ -125,10 +125,10 @@ def _start_detector(unit: _Unit, store: CalibrationStore, calibration: Calibrati
     unit.detector = VisionDetector(unit.config, calibration)
 
 
-def _measure(unit: _Unit, frame: TactileImage) -> None:
+def _measure(unit: _Unit, frame: TactileImage, clock: str) -> None:
     if unit.detector is None:
         raise RuntimeError(f"tactile sensor {unit.sensor.sensor_id!r} measured before calibration")
-    m = unit.detector.update(frame.gray, frame.timestamp_ns)
+    m = unit.detector.update(frame.gray, ev.frame_time(frame, clock))
     unit.rows.append(
         {
             "timestamp_ns": frame.timestamp_ns,
@@ -166,6 +166,8 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
     post_seconds: float | None = None,
     per_sensor_windows: bool = False,
     event_ids: ev.EventIds | None = None,
+    clock: str | None = None,
+    calibrations: dict[str, Calibration] | None = None,
 ) -> TactileAnalysis:
     """Calibrate (or reuse calibrations), detect, extract events and plan kept frames.
 
@@ -182,6 +184,11 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
             finger keeps the other finger's frames for the same span.
         event_ids: Shared ``event_id`` allocator (default: a new one starting at 0),
             so events of several analyses can share one table.
+        clock: ``"header"`` or ``"log_time"``: what detection, events and kept
+            windows run on. By default header stamps, unless a sensor's stamps stall
+            (``events.find_stall``); then the log is analyzed again on log time.
+        calibrations: Use these (by sensor_id) instead of the store: the second,
+            log-time pass reuses the first pass's calibrations.
 
     """
     present = log.image_topics()
@@ -202,20 +209,24 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
                 f"sensor {unit.sensor.sensor_id!r} is {unit.config.sensor_kind!r}; only "
                 "vision (camera) tactile sensors are supported"
             )
-        stored = None if recalibrate else store.load(unit.sensor.sensor_id)
+        if calibrations is not None:
+            stored = calibrations.get(unit.sensor.sensor_id)
+        else:
+            stored = None if recalibrate else store.load(unit.sensor.sensor_id)
         if stored is not None:
             _start_detector(unit, store, stored)
 
+    detect_clock = clock or "header"
     for frame in log.iter_frames(sorted(units)):
         unit = units[frame.topic]
         if unit.detector is not None:
-            _measure(unit, frame)
+            _measure(unit, frame, detect_clock)
             continue
         unit.buffer.append(frame)
         if _calibration_ready(unit):
             _start_detector(unit, store, None)
             for buffered in unit.buffer:
-                _measure(unit, buffered)
+                _measure(unit, buffered, detect_clock)
             unit.buffer.clear()
     for unit in units.values():  # streams shorter than the search window
         if unit.detector is None and unit.buffer:
@@ -227,8 +238,24 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
             )
             _start_detector(unit, store, None)
             for buffered in unit.buffer:
-                _measure(unit, buffered)
+                _measure(unit, buffered, detect_clock)
             unit.buffer.clear()
+
+    if clock is None and ev.warn_on_stalls({u.sensor.sensor_id: u.rows for u in units.values()}):
+        return analyze(
+            log,
+            sensors,
+            config,
+            store,
+            recalibrate=recalibrate,
+            pre_seconds=pre_seconds,
+            post_seconds=post_seconds,
+            per_sensor_windows=per_sensor_windows,
+            event_ids=event_ids,
+            clock="log_time",
+            calibrations={u.sensor.sensor_id: u.calibration for u in units.values()},
+        )
+    clock = detect_clock
 
     frame_rows: list[dict] = []
     event_rows: list[dict] = []
@@ -236,12 +263,11 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
     used: dict[str, Calibration] = {}
     windows: dict[str, list[tuple[int, int]]] = {}
     ids = event_ids or ev.EventIds()
-    clock = ev.selection_clock([unit.rows for unit in units.values()])
     for topic in sorted(units):
         unit = units[topic]
         rows = unit.rows
         if unit.calibration is not None:
-            calibration_rows.append(unit.calibration.row())
+            calibration_rows.append({**unit.calibration.row(), "clock": clock})
             used[unit.sensor.sensor_id] = unit.calibration
         timestamps = ev.clock_times(rows, clock)
         found = ev.extract_events(
@@ -265,6 +291,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
                     "peak_contact_area_px": event.peak_contact_area_px,
                     "peak_flow_mag": event.peak_flow_mag,
                     "n_frames": event.n_frames,
+                    "clock": clock,
                 }
             )
         for row, event_id in zip(rows, numbered.frame_event_ids, strict=True):

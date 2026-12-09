@@ -96,13 +96,27 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
   decodes every image an extra time.
 - `timestamp_ns` is the message header stamp, falling back to the recorded (log)
   time when the stamp is zero.
-- Stalled or repeated header stamps: when any mapped sensor's stamps repeat or go
-  back between frames, event times, the frames' `event_id` and the kept windows of
-  that analysis (camera or taxel) are computed on MCAP log time for every sensor.
-  On the stamp, every frame of a stall has the same time, so one touch inside it
-  would keep, and tag as that contact, the whole stalled interval. The frame tables
-  still record the header stamp in `timestamp_ns`; `tactile_events` times are then
-  log times.
+- Stalled or repeated header stamps. On the stamp, every frame of a stall has the
+  same time, so one touch inside it would keep, and tag as that contact, the whole
+  stalled interval; the taxel shear rate (dt 0) and the `time_local` baseline's
+  quiet and onset windows would stop working too. So an analysis (camera or taxel)
+  first runs on header stamps; if some mapped sensor's stamps stall, it logs a
+  WARNING naming the sensor ("stood still" or "went back", for how long) and runs
+  detection again on MCAP log time, reusing the first pass's calibrations. Then
+  everything timed uses log time, for every sensor of the run: detection, events,
+  the frames' `event_id`, kept windows, the dry run's seconds and clip picking
+  (one clock, because kept windows are united across sensors and events must
+  compare). A stalled run is read twice; a normal run once, unchanged.
+  - A sensor stalls when frames whose stamp is not past every earlier stamp last
+    longer than 0.1 s of log time, or a stamp goes back more than 0.1 s
+    (`events.STALL_TOLERANCE_NS`). Below that, a frame is selected at most 0.1 s
+    off, inside the default 0.2 s padding, so an isolated duplicate stamp keeps the
+    run on header time instead of moving every healthy sensor onto log time (which
+    shifts their events by the header-to-log latency).
+  - `tactile_events.clock` and `tactile_calibration.clock` say which clock a run
+    used (`header` or `log_time`), and so does the dry run's `clock`. The frame
+    tables always record the header stamp in `timestamp_ns`; with `log_time`, join
+    events to frames by `event_id`, not by time.
 - `motion_score` in `tactile_frames` is the frame's moved-pixel fraction (time-local
   mode only; null in static mode). Look at it next to `contact_score` when tuning
   `motion.*`.

@@ -278,10 +278,10 @@ _VENDOR_KEYS = (
 )
 
 
-def _measure(unit: _Unit, frame: TaxelFrame) -> None:
+def _measure(unit: _Unit, frame: TaxelFrame, clock: str) -> None:
     if unit.detector is None:
         raise RuntimeError(f"taxel sensor {unit.sensor_id!r} measured before calibration")
-    m = unit.detector.update(frame.values, frame.timestamp_ns)
+    m = unit.detector.update(frame.values, ev.frame_time(frame, clock))
     unit.rows.append(
         {
             "timestamp_ns": frame.timestamp_ns,
@@ -306,15 +306,17 @@ def _measure(unit: _Unit, frame: TaxelFrame) -> None:
     )
 
 
-def _feed(unit: _Unit, frame: TaxelFrame, store: CalibrationStore, recalibrate: bool) -> None:
+def _feed(
+    unit: _Unit, frame: TaxelFrame, store: CalibrationStore, recalibrate: bool, clock: str
+) -> None:
     if unit.detector is not None:
-        _measure(unit, frame)
+        _measure(unit, frame, clock)
         return
     unit.buffer.append(frame)
     if _calibration_ready(unit):
         _start_detector(unit, store, recalibrate)
         for buffered in unit.buffer:
-            _measure(unit, buffered)
+            _measure(unit, buffered, clock)
         unit.buffer.clear()
 
 
@@ -354,12 +356,26 @@ class _UnitConfigs:
         return self(topic, pos).source.signal
 
 
-def _detect(
+def _lookup(
+    store: CalibrationStore,
+    sensor_id: str,
+    recalibrate: bool,
+    calibrations: dict[str, Calibration] | None,
+) -> Calibration | None:
+    """Return the calibration to start on: the first pass's, else the store's one lookup."""
+    if calibrations is not None:  # the log-time pass reuses the first pass's baselines
+        return calibrations.get(sensor_id)
+    return None if recalibrate else store.load(sensor_id)
+
+
+def _detect(  # noqa: PLR0913
     log: TactileLog,
     topics: dict[str, TaxelTopic],
     config: TactileConfig,
     store: CalibrationStore,
     recalibrate: bool,
+    clock: str,
+    calibrations: dict[str, Calibration] | None = None,
 ) -> list[_Unit]:
     """Stream every mapped frame through its unit's calibration and detector."""
     _check_types(log, topics, config)
@@ -387,7 +403,7 @@ def _detect(
             model = claim.mapping.sensor_model
             unit = _Unit(sensor_id, model, finger_id, unit_config(*key))
             units[key] = unit
-            stored = None if recalibrate else store.load(sensor_id)  # the one lookup
+            stored = _lookup(store, sensor_id, recalibrate, calibrations)
             if stored is not None and _outdated_window_rule(unit, stored):
                 logging.warning(
                     "Stored tactile calibration for %s was made before 2.5.13 by a window "
@@ -397,7 +413,7 @@ def _detect(
                 unit.recalibrate, stored = True, None
             if stored is not None:
                 _start_detector(unit, store, recalibrate=False, stored=stored)
-        _feed(unit, frame, store, recalibrate or unit.recalibrate)
+        _feed(unit, frame, store, recalibrate or unit.recalibrate, clock)
     for unit in units.values():  # streams shorter than the search window
         if unit.detector is None and unit.buffer:
             logging.warning(
@@ -407,12 +423,12 @@ def _detect(
             )
             _start_detector(unit, store, recalibrate or unit.recalibrate)
             for buffered in unit.buffer:
-                _measure(unit, buffered)
+                _measure(unit, buffered, clock)
             unit.buffer.clear()
     return sorted(units.values(), key=lambda u: u.sensor_id)
 
 
-def _event_row(event_id: int, unit: _Unit, event: ev.Event) -> dict:
+def _event_row(event_id: int, unit: _Unit, event: ev.Event, clock: str) -> dict:
     return {
         "event_id": event_id,
         "sensor_id": unit.sensor_id,
@@ -425,6 +441,7 @@ def _event_row(event_id: int, unit: _Unit, event: ev.Event) -> dict:
         "n_frames": event.n_frames,
         "peak_contact_taxels": event.peak_contact_area_px,
         "peak_shear_rate": event.peak_flow_mag,
+        "clock": clock,
     }
 
 
@@ -439,15 +456,33 @@ def analyze_taxels(  # noqa: PLR0913
     post_seconds: float | None = None,
     per_sensor_windows: bool = False,
     event_ids: ev.EventIds | None = None,
+    clock: str | None = None,
+    calibrations: dict[str, Calibration] | None = None,
 ) -> TaxelAnalysis:
     """Calibrate (or reuse calibrations), detect, extract events and plan kept messages.
 
     Same arguments as :func:`bagel_mcp.tactile.analyze.analyze`, with taxel topics.
-    ``event_ids`` is the shared id allocator (``events.EventIds``).
+    ``event_ids`` is the shared id allocator (``events.EventIds``); ``clock`` and
+    ``calibrations`` work as there (a second, log-time pass on stalled stamps).
     """
     pre_ns = round((config.pre_seconds if pre_seconds is None else pre_seconds) * SECOND_NS)
     post_ns = round((config.post_seconds if post_seconds is None else post_seconds) * SECOND_NS)
-    units = _detect(log, topics, config, store, recalibrate)
+    units = _detect(log, topics, config, store, recalibrate, clock or "header", calibrations)
+    if clock is None and ev.warn_on_stalls({u.sensor_id: u.rows for u in units}):
+        return analyze_taxels(
+            log,
+            topics,
+            config,
+            store,
+            recalibrate=recalibrate,
+            pre_seconds=pre_seconds,
+            post_seconds=post_seconds,
+            per_sensor_windows=per_sensor_windows,
+            event_ids=event_ids,
+            clock="log_time",
+            calibrations={u.sensor_id: u.calibration for u in units},
+        )
+    clock = clock or "header"
     config.check_overrides([u.sensor_id for u in units])
 
     frame_rows: list[dict] = []
@@ -456,11 +491,10 @@ def analyze_taxels(  # noqa: PLR0913
     used: dict[str, Calibration] = {}
     windows: dict[str, list[tuple[int, int]]] = {}
     ids = event_ids or ev.EventIds()
-    clock = ev.selection_clock([unit.rows for unit in units])
     for unit in units:
         rows = unit.rows
         if unit.calibration is not None:
-            calibration_rows.append(unit.calibration.row())
+            calibration_rows.append({**unit.calibration.row(), "clock": clock})
             used[unit.sensor_id] = unit.calibration
         timestamps = ev.clock_times(rows, clock)
         # Lift-off unloads shear with the normal force; that is not slip (see NOTES).
@@ -481,7 +515,9 @@ def analyze_taxels(  # noqa: PLR0913
             unit.config.contact.m_off,
         )
         numbered = ev.number_events(found, timestamps, pre_ns, post_ns, ids)
-        event_rows.extend(_event_row(event_id, unit, event) for event_id, event in numbered.events)
+        event_rows.extend(
+            _event_row(event_id, unit, event, clock) for event_id, event in numbered.events
+        )
         for row, event_id in zip(rows, numbered.frame_event_ids, strict=True):
             row["event_id"] = event_id
         windows[unit.sensor_id] = numbered.windows
