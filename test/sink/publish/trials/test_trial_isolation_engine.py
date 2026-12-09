@@ -366,12 +366,18 @@ def test_hostile_sut_at_the_host_ceiling_is_pids_exceeded(starved: Executor, ima
 
 def test_local_backend_runs_the_same_isolated_trial(images: dict, tmp_path: Path) -> None:
     """LocalBackend drives the same executor and isolation, with no fleet authority."""
+    from bagel_mcp.sink.publish.trials.executor import SCRATCH_OWNER_FILE
     from bagel_mcp.sink.publish.trials.local import LocalBackend, LocalTrial
 
     capture = tmp_path / "capture"
     capture.mkdir()
     (capture / "journal.json").write_text('{"sequence": 0}')
-    backend = LocalBackend(tmp_path / "local", profile(images, capture))
+    # The fleet executors earlier in this suite claimed the shared test scratch mount
+    # and have finished: release that test-only claim, as an operator would.
+    (Path(SCRATCH) / SCRATCH_OWNER_FILE).unlink(missing_ok=True)
+    backend = LocalBackend(
+        tmp_path / "local", profile(images, capture), identity_directory=tmp_path / "none"
+    )
     params = {"mode": "probe", "host_targets": HOST_TARGETS, "host6_targets": HOST6_TARGETS}
     result = backend.run(
         LocalTrial(

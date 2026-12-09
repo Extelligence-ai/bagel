@@ -497,6 +497,9 @@ class Vandal:
         for path in artifacts.iterdir():
             path.chmod(0o600)
             path.write_text("tampered")
+        for entry in manifest["files"]:  # nested journaled data
+            entry["sha256"] = "0" * 64
+        manifest["runtimes"]["sut"]["name"] = "runc"
         return {"ok": 1}
 
 
@@ -523,9 +526,14 @@ def test_finite_float_scores_are_accepted(tmp_path: Path, no_network: None) -> N
 
 def test_the_scorer_gets_a_private_copy(tmp_path: Path, no_network: None) -> None:
     engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
-    result = backend(tmp_path, engine, scorer=Vandal()).run(trial())
+    local_backend = backend(tmp_path, engine, scorer=Vandal())
+    result = local_backend.run(trial())
     assert Vandal.seen != result.artifacts
     assert (result.artifacts / "result.json").read_text() == '{"pick_success": 1}'
+    journaled = local_backend.executor.attempt(result.execution_id)["result"]
+    assert all(f["sha256"] != "0" * 64 for f in journaled["files"])  # deep copy
+    assert journaled["runtimes"]["sut"]["name"] == "runsc"
+    assert result.provenance["runtimes"]["sut"] == "runsc"
 
 
 def test_a_fleet_bound_obligation_is_refused_locally(tmp_path: Path, no_network: None) -> None:
@@ -543,3 +551,116 @@ def test_a_fleet_bound_obligation_is_refused_locally(tmp_path: Path, no_network:
 
 def test_local_installation_is_a_fixed_marker() -> None:
     assert local.LOCAL_INSTALLATION == "ins_" + local.contract.digest("bagel-local-dev")[:32]
+
+
+def _resource(engine: FakeEngine, name: str, owner: str | None) -> None:
+    """A labelled trial network, as an executor would create it."""
+    labels = ["--label", "bagel.trial.execution=x"]
+    if owner is not None:
+        labels += ["--label", f"bagel.trial.owner={owner}"]
+    engine.run(["network", "create", "--subnet", "10.9.8.0/28", *labels, name])
+
+
+def test_the_fleet_recovery_spares_local_resources(tmp_path: Path, no_network: None) -> None:
+    """Item 6: the reverse direction; the fleet never sweeps LocalBackend's resources."""
+    engine = FakeEngine(SCHEMA_TEXT)
+    local_backend = backend(tmp_path, engine)
+    _resource(engine, "local-net", local_backend.executor.namespace)
+    _resource(engine, "legacy-net", None)
+    fleet = _fleet_executor(tmp_path, engine)  # recovers
+    assert "local-net" in engine.networks
+    assert "legacy-net" not in engine.networks  # the fleet owns pre-label orphans
+    assert fleet.state["recovery_blocked"] is False
+
+
+def test_fleet_ownership_fails_closed_when_inspect_fails(
+    tmp_path: Path, no_network: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fleet P3: an inspect returning nothing must not make a local resource legacy."""
+    engine = FakeEngine(SCHEMA_TEXT)
+    local_backend = backend(tmp_path, engine)
+    _resource(engine, "local-net", local_backend.executor.namespace)
+    monkeypatch.setattr(engine, "inspect", lambda kind, name: None)
+    _fleet_executor(tmp_path, engine)
+    assert "local-net" in engine.networks
+
+
+def test_a_moved_fleet_state_root_still_sweeps_its_own(tmp_path: Path, no_network: None) -> None:
+    """Fleet P3: the fleet namespace is constant, so a moved --state leaks nothing."""
+    from bagel_mcp.sink.publish.trials.executor import Executor
+
+    engine = FakeEngine(SCHEMA_TEXT)
+    first = _fleet_executor(tmp_path, engine)
+    _resource(engine, "fleet-net", first.namespace)
+    moved = Executor(
+        tmp_path / "moved-state",
+        first.profile,
+        engine,
+        tenant=lambda: TENANT,
+        verify_scratch=lambda *a, **k: None,
+    )
+    assert moved.namespace == first.namespace == "fleet"
+    moved.recover()
+    assert "fleet-net" not in engine.networks
+
+
+def test_ctrl_c_while_finishing_a_recovered_attempt_preempts_it(
+    tmp_path: Path, no_network: None
+) -> None:
+    """Fleet P3: finally preempts whatever is in flight, not only the new trial."""
+    engine = Running(SCHEMA_TEXT)
+    first = backend(tmp_path, engine)
+    stale = "exe_" + "a" * 32
+    first.executor.submit(first.obligation(trial()), stale)
+    for _ in range(6):
+        first.executor.tick()
+
+    def interrupt(seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    reopened = backend(tmp_path, engine, sleep=interrupt)
+    assert reopened.executor.in_flight()
+    with pytest.raises(KeyboardInterrupt):
+        reopened.run(trial())
+    assert reopened.executor.attempt(stale)["cancel"] == "cancelled"  # preempted
+
+
+def test_the_cli_refuses_an_identity_given_with_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Item 7: a robot enrolled at a non-default path is refused via --identity."""
+    import sys
+
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "enrolled").mkdir()
+    (tmp_path / "enrolled" / "identity.yaml").write_text("tenant: t\n")
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(trials_config(tmp_path)))
+    spec = tmp_path / "trial.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "driver_image": DRIVER,
+                "software_image": SOFTWARE,
+                "params": {},
+                "limits": LIMITS,
+                "candidate_id": "c",
+            }
+        )
+    )
+    argv = [
+        "local",
+        "--config",
+        str(config),
+        "--trial",
+        str(spec),
+        "--state",
+        str(tmp_path / "state"),
+        "--identity",
+        str(tmp_path / "enrolled"),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exit_info:
+        local.main()
+    assert exit_info.value.code == 2
+    assert "enrolled fleet identity" in capsys.readouterr().err

@@ -360,21 +360,31 @@ that record's typed fields, never in a free-form context. Its `installation_id`
 issued by the fleet, not a real installation.
 
 **It does not share a host's trials with the fleet worker.** Every executor labels the
-containers and networks it creates with `bagel.trial.owner` (a digest of its state
-root), and recovery and survivor checks touch only its own; the fleet executor also
-removes unlabelled ones left by older versions, LocalBackend never does. A fleet
-executor claims its scratch mount with `.bagel-trials-owner.json`, and LocalBackend
-refuses to start on a claimed mount, or on a host with an enrolled fleet identity
-(`identity.yaml` in the identity directory), with an error that says which.
+containers and networks it creates with `bagel.trial.owner`, and recovery and survivor
+checks select their own by that label alone (never by inspecting, so a failed inspect
+can never make another executor's resource look like ours). The fleet executor's owner
+value is the constant `fleet`, so moving the worker's `--state` root strands nothing;
+it also removes trial resources with no owner label, left by older versions.
+LocalBackend's owner value is `local-` plus a digest of its state root, and it never
+touches unlabelled resources: if a developer moves or deletes a LocalBackend state
+directory while a trial's containers survive, those stay until removed by hand
+(`docker rm -f` on the `bagel.trial.owner=local-…` label). A fleet executor claims its
+scratch mount with `.bagel-trials-owner.json`, and LocalBackend refuses to start on a
+claimed mount, or where an enrolled fleet identity (`identity.yaml`) exists in the
+identity directory: `FLEET_IDENTITY_DIRECTORY` by default, or the robot's own path via
+the CLI's `--identity`. On a Dockerised robot the host cannot see the worker's
+identity volume, so there the scratch claim is the only guard.
 
 `run()` cancels the trial once at its timeout, and has a hard bound (timeout plus a
 grace, 120 s by default): past it, for example with the engine down, it preempts and
-returns `timed_out`. Any exit before a terminal state, Ctrl-C included, preempts the
-attempt, so no sandbox is left running. Attempts recovered from a previous session are
+returns `timed_out`. Any exit before a terminal state, Ctrl-C included, preempts
+whatever is in flight (the new trial or one recovered from an earlier session), so no
+sandbox is left running. Attempts recovered from a previous session are
 finished before a new trial is admitted. The driver's schema pull uses the profile's
 registry policy and the engine's platform, inside the run's timeout.
 
-An optional `Scorer` scores a **private copy** of the collected outputs for the
+An optional `Scorer` scores a **private copy** of the collected outputs (and a deep
+copy of the result, so it cannot change journaled data) for the
 developer, only for a clean run (executed, `ok`, images verified, nothing truncated),
 so it cannot change the evidence the provenance digests. Scores are named finite
 numbers (ints or floats, `1.0` and `1e-8` included). A scorer that raises or returns

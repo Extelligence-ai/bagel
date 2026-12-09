@@ -37,6 +37,7 @@ Trial, attempt and candidate ids live only in the typed
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import re
@@ -311,9 +312,10 @@ class LocalBackend:
                 self.executor.tick()
                 self._sleep(0.5)
         finally:
-            attempt = self.executor.state["attempts"].get(execution_id)
-            if attempt is not None and attempt["phase"] not in TERMINAL:
-                self.executor.preempt("cancelled")  # never leave a sandbox running
+            if self.executor.in_flight():
+                # Whatever is in flight, the new trial or one recovered from an earlier
+                # session: never leave a sandbox running (Ctrl-C, timeouts, errors).
+                self.executor.preempt("cancelled")
         attempt = self.executor.attempt(execution_id)
         result = attempt.get("result") or {}
         artifacts = self.executor.root / "executions" / execution_id / "artifacts"
@@ -338,10 +340,10 @@ class LocalBackend:
         """Score a private copy; a failing scorer is recorded, never fatal to the record."""
         name = getattr(self.scorer, "name", type(self.scorer).__name__)
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
-            copy = Path(scratch) / "artifacts"
-            shutil.copytree(artifacts, copy)
+            copy_dir = Path(scratch) / "artifacts"
+            shutil.copytree(artifacts, copy_dir)
             try:
-                values = self.scorer.score(copy, dict(result))
+                values = self.scorer.score(copy_dir, copy.deepcopy(result))
                 if not isinstance(values, dict):
                     raise TypeError("A scorer returns a dict of named scores.")
                 for key, value in values.items():
@@ -404,12 +406,20 @@ def main() -> None:
     parser.add_argument("--config", required=True, help="JSON with a 'trials' profile block")
     parser.add_argument("--trial", required=True, help="JSON LocalTrial fields")
     parser.add_argument("--state", required=True, help="local state directory")
+    parser.add_argument(
+        "--identity",
+        help="a fleet identity directory to refuse (default: FLEET_IDENTITY_DIRECTORY); "
+        "pass the robot's --identity path if it was enrolled elsewhere",
+    )
     args = parser.parse_args()
     profile = TrialProfile.from_config(json.loads(Path(args.config).read_text()))
     if profile is None:
         parser.error("The config must enable trials.")
     trial = LocalTrial(**json.loads(Path(args.trial).read_text()))
-    result = LocalBackend(args.state, profile).run(trial)
+    try:
+        result = LocalBackend(args.state, profile, identity_directory=args.identity).run(trial)
+    except LocalRefusedError as exc:
+        parser.exit(2, f"refused: {exc}\n")
     print(  # noqa: T201 -- CLI output
         json.dumps(
             {

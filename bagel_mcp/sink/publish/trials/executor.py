@@ -117,7 +117,11 @@ class Executor:
         self._protected = (self.root, *protected)
         self._local_dev = local_dev
         # Labels every resource this executor creates; recovery touches only these.
-        self.namespace = contract.digest(str(self.root.resolve()))[:16]
+        # The fleet executor's namespace is a constant: moving its --state root never
+        # strands labelled resources. LocalBackend's is a digest of its own root.
+        self.namespace = (
+            "local-" + contract.digest(str(self.root.resolve()))[:16] if local_dev else "fleet"
+        )
         self._pulls: dict[str, tuple[list, float]] = {}
         self._removals: dict[str, tuple[list, float]] = {}
         self._collections: dict[str, tuple[threading.Thread, dict, float]] = {}
@@ -1212,21 +1216,18 @@ class Executor:
     def _owned(self, kind: str) -> list[str]:
         """Return the trial resources of ``kind`` that this executor owns.
 
-        Ours carry our owner label. The fleet executor also owns unlabelled ones, left
-        by versions before the label existed; LocalBackend never touches those.
+        Selected by label filters, never by inspecting: a failed or empty inspect can
+        never make another executor's resource look like ours (fail closed). Ours
+        carry our owner label; the fleet executor also owns resources with no owner
+        label at all, left by versions before the label existed. LocalBackend never
+        touches those.
         """
-        owned = []
-        for name in self.engine.labelled(kind, isolation.LABEL):
-            inspected = self.engine.inspect(kind, name) or {}
-            labels = (
-                (inspected.get("Config") or {}).get("Labels")
-                if kind == "container"
-                else inspected.get("Labels")
-            ) or {}
-            owner = labels.get(isolation.OWNER_LABEL)
-            if owner == self.namespace or (owner is None and not self._local_dev):
-                owned.append(name)
-        return owned
+        owned = set(self.engine.labelled(kind, f"{isolation.OWNER_LABEL}={self.namespace}"))
+        if not self._local_dev:
+            trial = set(self.engine.labelled(kind, isolation.LABEL))
+            with_owner = set(self.engine.labelled(kind, isolation.OWNER_LABEL))
+            owned |= trial - with_owner
+        return sorted(owned)
 
     def _sweep(self) -> bool:
         """Remove this executor's trial containers and networks; return whether any survive."""
