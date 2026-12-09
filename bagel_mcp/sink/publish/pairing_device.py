@@ -114,7 +114,9 @@ BACKOFF_BASE_S = 10.0
 BACKOFF_CAP_S = 300.0
 TRANSPORT_BACKOFF_CAP_S = 60.0
 RETRY_AFTER_CAP_S = 600.0
-EXPIRY_GRACE_S = 60.0
+# The bounded recovery path for an approved/issued request (not a grace
+# period for pending requests, which have none).
+RECOVERY_WINDOW_S = 86_400.0
 _BACKOFF_MAX_EXPONENT = 16  # 10 s * 2**16 is far above every cap
 
 # Persisted states.
@@ -142,8 +144,18 @@ _REQUEST_FIELDS = (
     "user_code",
     "verification_uri",
     "interval",
-    "expires_at",
+    "deadline_wall",
+    "deadline_mono",
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class Clock:
+    """One reading of both clocks: ``time.time()`` and ``time.monotonic()``."""
+
+    wall: float
+    mono: float
+
 
 STATUS_KEYS = (
     "state",
@@ -328,8 +340,12 @@ def _valid_pending(state: dict) -> bool:
         and DEVICE_CODE_RE.fullmatch(state["device_code"]) is not None
         and valid_user_code(state.get("user_code"))
         and type(state.get("interval")) is int
-        and isinstance(state.get("expires_at"), int | float)
+        and all(_is_number(state.get(key)) for key in ("deadline_wall", "deadline_mono"))
     )
+
+
+def _is_number(value: object) -> bool:
+    return type(value) in (int, float)
 
 
 def status_fields(
@@ -346,7 +362,7 @@ def status_fields(
         "fingerprint_display": format_fingerprint(state["public_key_sha256"]),
         "public_key_sha256": state["public_key_sha256"],
         "verification_uri": state.get("verification_uri") if pending else None,
-        "expires_at": rfc3339(state["expires_at"]) if pending else None,
+        "expires_at": rfc3339(state["deadline_wall"]) if pending else None,
         "updated_at": rfc3339(now),
         "request_id": state["request_id"],
         "pid": pid,
@@ -466,8 +482,12 @@ def _valid_uri(value: object) -> bool:
     )
 
 
-def parse_start_response(state: dict, body: object, now: float) -> dict:
-    """Validate a 201 start body and return the ``WAITING`` state to persist."""
+def parse_start_response(state: dict, body: object, sent: Clock) -> dict:
+    """Validate a 201 start body and return the ``WAITING`` state to persist.
+
+    ``sent`` is read immediately BEFORE the start request was dispatched, so
+    the local deadline is never later than the server's.
+    """
     if not isinstance(body, dict):
         raise PairingProtocolError("Malformed pairing start response.")
     if body.get("public_key_sha256") != state["public_key_sha256"]:
@@ -491,8 +511,11 @@ def parse_start_response(state: dict, body: object, now: float) -> dict:
         "user_code": body["user_code"],
         "verification_uri": body["verification_uri"],
         "interval": body["interval"],
-        "received_at": now,
-        "expires_at": now + body["expires_in"],
+        "deadline_wall": sent.wall + body["expires_in"],
+        "deadline_mono": sent.mono + body["expires_in"],
+        # The marks belong to this request's lifetime, which starts at ``sent``.
+        "wall_high_water": sent.wall,
+        "mono_high_water": sent.mono,
         "failures": 0,
     }
 
@@ -599,6 +622,9 @@ def _backoff(failures: int, cap: float, rng: Callable[[], float]) -> float:
 def _refresh(state: dict, delay: float, failures: int = 0) -> Step:
     """Restart with the same key and a new request_id; the server supersedes the old one."""
     keep = {key: state[key] for key in _KEY_FIELDS}
+    for mark in ("wall_high_water", "mono_high_water"):
+        if mark in state:
+            keep[mark] = state[mark]
     if state.get("pairing_id"):
         keep["last_request"] = {key: state[key] for key in _REQUEST_FIELDS}
     elif "last_request" in state:
@@ -607,11 +633,37 @@ def _refresh(state: dict, delay: float, failures: int = 0) -> Step:
     return Step(fresh, "start", delay)
 
 
-def resume(state: dict, now: float, enrolled: bool) -> Step:
-    """Decide the next action for a loaded state: at boot, after a pause, before each poll.
+def deadline_passed(state: dict, now: Clock, extra_s: float = 0.0) -> bool:
+    """Whether a pending request's local deadline (plus ``extra_s``) is reached.
 
-    Running this before every scheduled poll is what turns a request that
-    expired during a backoff into a refresh instead of another poll.
+    Conservative on both clocks. Within one boot the monotonic deadline is
+    exact and a wall clock set back cannot extend it. A monotonic reading
+    below the highest one recorded means a reboot: the elapsed time is then
+    unknowable, so the deadline counts as passed rather than guessed. The
+    wall deadline, compared with the highest wall time ever recorded, is a
+    second bound that a clock set back cannot reopen.
+    """
+    if now.mono < state.get("mono_high_water", now.mono):
+        return True
+    wall = max(now.wall, state.get("wall_high_water", now.wall))
+    return now.mono >= state["deadline_mono"] + extra_s or wall >= state["deadline_wall"] + extra_s
+
+
+def _raise_marks(state: dict, now: Clock) -> dict:
+    """Record the highest clock readings seen; never lower them."""
+    return {
+        **state,
+        "wall_high_water": max(now.wall, state.get("wall_high_water", now.wall)),
+        "mono_high_water": max(now.mono, state.get("mono_high_water", now.mono)),
+    }
+
+
+def resume(state: dict, now: Clock, enrolled: bool) -> Step:  # noqa: PLR0911 -- one per state
+    """Decide the next action; run at boot, after a pause, and before EVERY poll dispatch.
+
+    No poll is dispatched at or after the deadline, whatever backoff or
+    Retry-After came before. A persisted deadline is never reset or extended,
+    and the deadline is judged on the stored marks before they are raised.
     """
     if enrolled or state["state"] == ENROLLED:
         return Step({**state, "state": ENROLLED}, "stop")
@@ -619,11 +671,15 @@ def resume(state: dict, now: float, enrolled: bool) -> Step:
         return Step(state, "stop")
     if state["state"] == KEYED:
         return Step(state, "start")
-    # A request resumed after a conflict may already be issued; the server
-    # decides (issued replay, or expired_token), not the local clock.
-    if not state.get("recovering") and now > state["expires_at"] + EXPIRY_GRACE_S:
-        return _refresh(state, 0.0)
-    return Step(state, "poll")
+    if state.get("recovering"):
+        # The separate, bounded 24 h path for an already approved/issued request.
+        if deadline_passed(state, now, RECOVERY_WINDOW_S):
+            stopped = {k: v for k, v in state.items() if k != "recovering"}
+            return Step({**stopped, "state": STOPPED_CONFLICT}, "stop")
+        return Step(_raise_marks(state, now), "poll")
+    if deadline_passed(state, now):
+        return _refresh(_raise_marks(state, now), 0.0)
+    return Step(_raise_marks(state, now), "poll")
 
 
 def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter source
@@ -631,12 +687,15 @@ def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter sourc
     http_status: int,
     body: object,
     headers: Mapping[str, str] | None,
-    now: float,
+    sent: Clock,
     rng: Callable[[], float] = random.random,
 ) -> Step:
-    """Transition after a start attempt (``http_status`` 0 = transport failure)."""
+    """Transition after a start attempt (``http_status`` 0 = transport failure).
+
+    ``sent`` is the clock reading taken immediately before the request went out.
+    """
     if http_status == 201:  # noqa: PLR2004 -- protocol status code
-        waiting = parse_start_response(state, body, now)
+        waiting = parse_start_response(state, body, sent)
         return Step(waiting, "poll", float(waiting["interval"]))
     outcome = classify(http_status, body, headers)
     if outcome.kind == CONFLICT:
@@ -662,7 +721,9 @@ def after_poll(  # noqa: PLR0911 -- one return per O5 outcome
 
     Rate limits, slow_down and outages keep the SAME request: only expiry,
     an invalid request, denial or issuance end it. The caller runs
-    ``resume`` before each scheduled poll for local expiry.
+    ``resume`` before each poll dispatch for the local deadline. A response
+    to a poll already in flight is handled here even past the deadline: only
+    a fully validated ``issued`` response installs, and nothing extends it.
     """
     state = {key: value for key, value in state.items() if key != "recovering"}
     if outcome.kind == ISSUED:
