@@ -1604,3 +1604,87 @@ def test_http_date_retry_after_on_a_nonce_429_is_honoured() -> None:
     nonce, outcome = pd.parse_nonce_response(429, {"error": "rate_limited"}, headers, now)
     assert nonce is None
     assert (outcome.kind, outcome.retry_after) == (pd.RATE_LIMITED, 120.0)
+
+
+# -- slice 2a ------------------------------------------------------------------
+
+
+def test_forward_wall_step_in_the_same_boot_does_not_expire_early(waiting: dict) -> None:
+    # An NTP step of +1 h, ten monotonic seconds after the start.
+    stepped = at(NOW + 3600, mono=waiting["deadline_mono"] - 590)
+    step = pd.resume(waiting, stepped, enrolled=False)
+    assert step.action == "poll"
+    # The wall mark rose only by monotonic elapsed time plus slack.
+    assert step.state["wall_high_water"] <= NOW + 10 + pd.WALL_SLACK_S
+
+
+def test_genuine_elapse_still_expires_after_a_forward_wall_step(waiting: dict) -> None:
+    stepped = pd.resume(waiting, at(NOW + 3600, mono=waiting["deadline_mono"] - 590), False)
+    expired = at(NOW + 3600 + 600, mono=waiting["deadline_mono"])
+    assert pd.resume(stepped.state, expired, enrolled=False).action == "start"
+
+
+def test_reboot_still_expires_after_a_forward_wall_step(waiting: dict) -> None:
+    rebooted = at(NOW + 3600, mono=5.0, boot=OTHER_BOOT, process="p2")
+    assert pd.resume(waiting, rebooted, enrolled=False).action == "start"
+
+
+def test_wall_mark_still_tracks_real_time(waiting: dict) -> None:
+    later = at(NOW + 100)  # wall and monotonic advance together
+    assert pd.resume(waiting, later, enrolled=False).state["wall_high_water"] == NOW + 100
+
+
+def test_recovery_window_expiry_keeps_the_request_as_last_request(waiting: dict) -> None:
+    refreshed = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
+    recovering = pd.after_start(
+        refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half
+    ).state
+    outside = at(waiting["deadline_wall"] + pd.RECOVERY_WINDOW_S)
+    step = pd.resume(recovering, outside, enrolled=False)
+    assert (step.action, step.state["state"]) == ("stop", pd.STOPPED_CONFLICT)
+    assert step.state["last_request"]["pairing_id"] == waiting["pairing_id"]
+    assert step.state["last_request"]["device_code"] == waiting["device_code"]
+    for field in ("pairing_id", "device_code", "user_code", "deadline_wall", "recovering"):
+        assert field not in step.state
+    assert pd.recover_conflict(step.state).state["pairing_id"] == waiting["pairing_id"]
+
+
+def test_lock_file_is_0600_and_directory_0700(tmp_path: Path) -> None:
+    directory = tmp_path / "identity"
+    directory.mkdir(mode=0o755)
+    directory.chmod(0o755)
+    lock = pd.acquire_lock(directory)
+    try:
+        assert stat.S_IMODE((directory / pd.LOCK_FILE).stat().st_mode) == 0o600
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    finally:
+        lock.release()
+
+
+def test_hold_excludes_other_holders_and_reuses_for_transactions(
+    tmp_path: Path, keyed: dict
+) -> None:
+    from filelock import Timeout
+
+    pd.save_state(tmp_path, keyed)
+    with pd.hold(tmp_path) as held:
+        with pytest.raises(Timeout), pd.hold(tmp_path):
+            pass
+        with pytest.raises(Timeout), pd.transaction(tmp_path):
+            pass
+        with pd.transaction(tmp_path, held=held) as box:
+            box[0] = {**box[0], "failures": 3}
+        # The worker's lock is still held after its own transaction.
+        with pytest.raises(Timeout), pd.hold(tmp_path):
+            pass
+    assert pd.load_state(tmp_path)["failures"] == 3
+    with pd.hold(tmp_path):
+        pass
+
+
+def test_transaction_saves_nothing_when_the_caller_raises(tmp_path: Path, keyed: dict) -> None:
+    pd.save_state(tmp_path, keyed)
+    with pytest.raises(RuntimeError), pd.transaction(tmp_path) as box:
+        box[0] = {**box[0], "failures": 9}
+        raise RuntimeError
+    assert pd.load_state(tmp_path) == keyed

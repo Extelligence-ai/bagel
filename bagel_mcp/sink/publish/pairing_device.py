@@ -136,6 +136,8 @@ RETRY_AFTER_CAP_S = 600.0
 # The bounded recovery path for an approved/issued request (not a grace
 # period for pending requests, which have none).
 RECOVERY_WINDOW_S = 86_400.0
+# How far the wall mark may run ahead of monotonic elapsed time (clock jitter).
+WALL_SLACK_S = 5.0
 _BACKOFF_MAX_EXPONENT = 16  # 10 s * 2**16 is far above every cap
 
 # Persisted states.
@@ -357,20 +359,41 @@ def new_attempt(directory: pathlib.Path, enroll_url: str, previous: dict | None 
 
 
 @contextlib.contextmanager
-def transaction(directory: pathlib.Path) -> Iterator[list]:
-    """Hold the device-pairing lock across one read-transition-save.
+def transaction(directory: pathlib.Path, held: object | None = None) -> Iterator[list]:
+    """Load, let the caller transition, and save, all under the device-pairing lock.
 
-    Yields a one-item list holding the loaded state (or None); whatever the
-    caller leaves in it is saved before the lock is released. Raises
-    ``filelock.Timeout`` at once if another process holds the lock, so two
-    writers can never both act on the same state.
+    Contract:
+    - Yields a one-item list ("the box") holding the loaded state, or None if
+      there is no state file. The caller replaces ``box[0]`` with the new state.
+    - On a normal exit, a non-None ``box[0]`` is saved durably before the lock
+      is released. If the caller raises, nothing is saved.
+    - The lock is non-blocking: ``filelock.Timeout`` is raised at once if
+      another holder has it, so two writers never act on the same state.
+    - Pass ``held`` (from ``hold``) to reuse a lock this process already holds
+      for its lifetime; the lock is then neither taken nor released here.
     """
-    lock = acquire_lock(directory)
+    lock = held if held is not None else acquire_lock(directory)
     try:
         box = [load_state(directory)]
         yield box
         if box[0] is not None:
             save_state(directory, box[0])
+    finally:
+        if held is None:
+            lock.release()
+
+
+@contextlib.contextmanager
+def hold(directory: pathlib.Path) -> Iterator[object]:
+    """Hold the device-pairing lock for a long-lived owner (the worker).
+
+    Held across every request, including the start POST, so no other local
+    process can start, poll or supersede in between. Raises
+    ``filelock.Timeout`` at once if another holder has it.
+    """
+    lock = acquire_lock(directory)
+    try:
+        yield lock
     finally:
         lock.release()
 
@@ -378,13 +401,15 @@ def transaction(directory: pathlib.Path) -> Iterator[list]:
 def acquire_lock(directory: pathlib.Path) -> object:
     """Take the per-identity-directory device-pairing lock without waiting.
 
-    Only the holder may drive these transitions, so two local processes can
-    never supersede each other's requests. Raises ``filelock.Timeout`` when
-    another holder has it; the caller releases the returned lock.
+    The identity directory is made owner-only (0700) and the lock file is
+    created 0600. Raises ``filelock.Timeout`` when another holder has it; the
+    caller releases the returned lock.
     """
     from filelock import FileLock
 
-    lock = FileLock(str(directory / LOCK_FILE), thread_local=False)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory.chmod(0o700)
+    lock = FileLock(str(directory / LOCK_FILE), mode=0o600, thread_local=False)
     lock.acquire(timeout=0)
     return lock
 
@@ -877,13 +902,13 @@ def deadline_passed(state: dict, now: Clock, extra_s: float = 0.0) -> bool:
 
     Without proven monotonic continuity (another boot, or no boot identity
     after a restart) the elapsed time is unknowable, so the deadline counts
-    as passed rather than guessed. With it, the monotonic deadline is exact
-    and a wall clock set back cannot extend it. The wall deadline, against
-    the highest wall time ever recorded, is a second bound either way.
+    as passed rather than guessed. With it, the monotonic deadline is exact:
+    a wall clock stepped back cannot extend it, and a wall clock stepped
+    forward (an NTP step on a robot without an RTC) cannot shorten it.
     """
     if not monotonic_continuous(state, now) or now.mono < state.get("mono_high_water", now.mono):
         return True
-    return _wall_passed(state, now, extra_s) or now.mono >= state["deadline_mono"] + extra_s
+    return now.mono >= state["deadline_mono"] + extra_s
 
 
 def _wall_passed(state: dict, now: Clock, extra_s: float) -> bool:
@@ -892,11 +917,29 @@ def _wall_passed(state: dict, now: Clock, extra_s: float) -> bool:
 
 
 def _raise_marks(state: dict, now: Clock) -> dict:
-    """Record the highest clock readings seen; never lower them."""
-    marks = {"wall_high_water": max(now.wall, state.get("wall_high_water", now.wall))}
+    """Record the highest clock readings seen; never lower them.
+
+    While monotonic continuity holds, the wall mark rises by at most the
+    monotonic time elapsed since the last mark (plus ``WALL_SLACK_S``), so a
+    forward wall-clock step cannot inflate it. The wall mark only bounds the
+    24 h recovery path, which may span a reboot.
+    """
+    old_wall = state.get("wall_high_water", now.wall)
+    wall = max(now.wall, old_wall)
+    marks = {}
     if monotonic_continuous(state, now):
-        marks["mono_high_water"] = max(now.mono, state.get("mono_high_water", now.mono))
-    return {**state, **marks}
+        old_mono = state.get("mono_high_water", now.mono)
+        elapsed = max(now.mono - old_mono, 0.0)
+        wall = max(old_wall, min(now.wall, old_wall + elapsed + WALL_SLACK_S))
+        marks["mono_high_water"] = max(now.mono, old_mono)
+    return {**state, **marks, "wall_high_water": wall}
+
+
+def _stop_in_conflict(state: dict) -> dict:
+    """Stop in ``conflict``, moving the request fields into ``last_request``."""
+    known = {key: state[key] for key in _REQUEST_FIELDS}
+    rest = {k: v for k, v in state.items() if k not in ("recovering", *_REQUEST_FIELDS)}
+    return {**rest, "state": STOPPED_CONFLICT, "last_request": known}
 
 
 def resume(state: dict, now: Clock, enrolled: bool) -> Step:  # noqa: PLR0911 -- one per state
@@ -921,8 +964,8 @@ def resume(state: dict, now: Clock, enrolled: bool) -> Step:  # noqa: PLR0911 --
             and now.mono >= state["deadline_mono"] + RECOVERY_WINDOW_S
         )
         if passed:
-            stopped = {k: v for k, v in state.items() if k != "recovering"}
-            return Step({**stopped, "state": STOPPED_CONFLICT}, "stop")
+            # Like every other stop: keep the request as recovery evidence.
+            return Step(_stop_in_conflict(state), "stop")
         return Step(_raise_marks(state, now), "poll")
     if deadline_passed(state, now):
         return _refresh(_raise_marks(state, now), 0.0)
@@ -1011,9 +1054,7 @@ def after_poll(  # noqa: C901, PLR0911 -- one branch per O5 outcome
     if state.get("recovering") and outcome.kind in (DENIED, EXPIRED, INVALID):
         # Recovery found no deliverable identity: stop, keep the evidence, and
         # wait for explicit local recovery. Never start a replacement here.
-        known = {key: state[key] for key in _REQUEST_FIELDS}
-        stopped = {k: v for k, v in state.items() if k not in ("recovering", *_REQUEST_FIELDS)}
-        return Step({**stopped, "state": STOPPED_CONFLICT, "last_request": known}, "stop")
+        return Step(_stop_in_conflict(state), "stop")
     if outcome.kind == DENIED:
         return Step({**state, "state": STOPPED_DENIED}, "stop")
     if outcome.kind == EXPIRED:
