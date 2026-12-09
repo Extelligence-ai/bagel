@@ -837,3 +837,19 @@ def test_an_instance_level_run_on_the_callers_engine_is_still_clamped(
     local_backend.engine.labelled("container", "x")  # base method: inner run clamped too
     local_backend._until = None
     assert seen and max(seen) <= local.MIN_ENGINE_CALL_SECONDS
+
+
+def test_a_hard_timeout_is_recorded_in_the_provenance_record(
+    tmp_path: Path, no_network: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2: the record file stores timed_out, not an intermediate cleanup phase."""
+    monkeypatch.setattr(local, "MIN_ENGINE_CALL_SECONDS", 0.05)
+    engine = Hanging(SCHEMA_TEXT)
+    local_backend = backend(tmp_path, engine)
+    result = local_backend.run(trial(), timeout=0.3, hard_grace=0.3)
+    record = json.loads(
+        (tmp_path / "local" / "records" / f"{result.execution_id}.json").read_text()
+    )
+    assert result.status == "timed_out"
+    assert result.provenance["status"] == "timed_out"
+    assert record["provenance"]["status"] == "timed_out"

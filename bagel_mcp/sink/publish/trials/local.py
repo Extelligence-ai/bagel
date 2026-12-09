@@ -378,6 +378,11 @@ class LocalBackend:
         result = attempt.get("result") or {}
         artifacts = self.executor.root / "executions" / execution_id / "artifacts"
         provenance = provenance_record(trial, execution_id, attempt)
+        if timed_out:
+            # The preempted attempt may still be mid-cleanup (e.g. stopping): the run's
+            # outcome is the hard timeout, in the record exactly as in the result.
+            provenance = {**provenance, "status": "timed_out", "exit_class": None}
+            validate_provenance(provenance)
         scores = None
         if self.scorer is not None and _clean(result) and not timed_out:
             scores = self._score(artifacts, result)
