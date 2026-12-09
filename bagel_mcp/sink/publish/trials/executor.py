@@ -62,7 +62,12 @@ CANCELLED_CLASSES = (*DECIDED, "cancelled")
 FAILED_CLASSES = ("engine_error", "executor_error")
 ENGINE_BACKOFF_START = 1.0  # seconds before the first retry once the engine fails
 ENGINE_BACKOFF_MAX = 60.0  # doubling stops here
-SIZE_WALK_ENTRIES = 200_000  # bound on measuring a retained scratch directory once
+SIZE_WALK_ENTRIES = 200_000
+ENGINE_PHASES = (
+    "running",
+    "stopping",
+    "removing",
+)  # steps that call the engine  # bound on measuring a retained scratch directory once
 
 
 class Executor:
@@ -106,6 +111,7 @@ class Executor:
         self._watches: dict[str, dict[str, pids.PidsWatch]] = {}
         self._backoff: dict[str, tuple[float, float]] = {}  # id -> (delay, next try)
         self.engine_unavailable: dict | None = None  # since when, and why
+        self._probe = (ENGINE_BACKOFF_START / 2, 0.0)  # (delay, next try) when no step retries
         self.state = (
             load(self.path) if self.path.exists() else {"attempts": {}, "recovery_blocked": False}
         )
@@ -132,7 +138,11 @@ class Executor:
         that operator cleanup is needed (removing the directory is the only way to
         free it).
         """
-        retained = self._retained_scratch()
+        try:
+            retained = self._retained_scratch()
+        except Exception as exc:  # status is reported, never allowed to fail the worker
+            log.warning("Trial status incomplete: %s", type(exc).__name__)
+            retained = []
         return {
             "accepting": self.accepting(),
             "recovery_blocked": self.state["recovery_blocked"],
@@ -151,7 +161,7 @@ class Executor:
             for i, a in self.state["attempts"].items()
             if a["phase"] in TERMINAL
             and (a.get("result") or {}).get("scratch_retained")
-            and self._scratch(i).exists()
+            and _present(self._scratch(i))
         ]
 
     def accepting(self) -> bool:
@@ -245,8 +255,10 @@ class Executor:
             except (IsolationError, ValueError, OSError) as exc:
                 self._fail(execution_id, attempt, exc)
             else:
-                if execution_id in self._backoff and phase in STARTED:
+                if phase in ENGINE_PHASES:  # a step that reached the engine
                     self._engine_up(execution_id)
+        if self.engine_unavailable is not None and not self._backoff:
+            self._probe_engine()  # nothing else will try the engine (e.g. down at startup)
 
     def _engine_down(self, execution_id: str, attempt: dict, exc: Exception) -> None:
         """Retry a started attempt's step with backoff; this blocks only new trials."""
@@ -262,8 +274,33 @@ class Executor:
     def _engine_up(self, execution_id: str) -> None:
         self._backoff.pop(execution_id, None)
         if self.engine_unavailable is not None and not self._backoff:
-            log.warning("Container engine available again; trials unblocked.")
-            self.engine_unavailable = None
+            self._engine_available()
+
+    def _engine_available(self) -> None:
+        log.warning("Container engine available again; trials unblocked.")
+        self.engine_unavailable = None
+        self._probe = (ENGINE_BACKOFF_START / 2, 0.0)
+
+    def _probe_engine(self) -> None:
+        """Try the engine with the same backoff; on success, finish what recovery could not.
+
+        Clears ``engine_unavailable`` on the first successful engine call, so it is never
+        restart-required. If recovery was blocked and nothing is in flight, the orphan
+        sweep recover() could not run is done now and decides ``recovery_blocked`` again.
+        """
+        delay, next_try = self._probe
+        if self._clock() < next_try:
+            return
+        try:
+            self.engine.labelled("container", isolation.LABEL)
+            if self.state["recovery_blocked"] and not self.in_flight():
+                self.state["recovery_blocked"] = self._sweep()
+                self.save()
+        except (EngineError, OSError):
+            delay = min(delay * 2, ENGINE_BACKOFF_MAX)
+            self._probe = (delay, self._clock() + delay)
+            return
+        self._engine_available()
 
     def _fail(
         self, execution_id: str, attempt: dict, exc: Exception, *, quiet: bool = False
@@ -370,14 +407,14 @@ class Executor:
             self._cancel_before_start(execution_id, attempt)
             return
         obligation = attempt["obligation"]
-        if self._scratch_full(execution_id, attempt):
-            return
         if self.profile.sim_only and obligation["origin"] != "sim":
             raise ValueError("This robot runs sim trials only.")
         self.profile.check_images(obligation)
-        self.profile.check_limits(obligation["limits"])
+        self.profile.check_limits(obligation["limits"])  # the limit it broke, before room
         if obligation["limits"]["tmpfs_bytes"] < MIN_TMPFS_BYTES:
             raise ValueError("tmpfs_bytes below 1 MiB is not supported.")
+        if self._scratch_full(execution_id, attempt):
+            return
         self._check_capture(attempt)
         facts = isolation.preflight(self.engine)
         sut_runtime = self.profile.sut_runtime_for(obligation["runtime_class"])
@@ -555,6 +592,7 @@ class Executor:
         attempt["container_ids"] = {}
         self.save()
         self._deadlines[execution_id] = self._clock() + seconds
+        attempt["deadline_wall_ns"] = time.time_ns() + int(seconds * 1_000_000_000)
         self._watches[execution_id] = {}
         for role in ("sut", "driver"):
             self.engine.run(["start", plans[role].name])
@@ -625,7 +663,10 @@ class Executor:
         if attempt.get("cancel"):
             reason = attempt["cancel"]
             self._stop(attempt, reason if reason in DECIDED else "cancelled")
-        elif execution_id in self._deadline_fired:
+        elif execution_id in self._deadline_fired and not self._finished_before_deadline(
+            attempt, states
+        ):
+            self._deadline_fired.discard(execution_id)
             self._stop(attempt, "timeout")  # the deadline timer killed the containers
         elif done == {"sut", "driver"} and _first_exit(states) == "driver":
             self._stop(attempt, "ok" if states["driver"].get("ExitCode") == 0 else "driver_error")
@@ -638,15 +679,34 @@ class Executor:
         elif self._clock() > self._deadlines.get(execution_id, 0.0):
             self._stop(attempt, "timeout")
 
+    def _finished_before_deadline(self, attempt: dict, states: dict) -> bool:
+        """Whether the driver had already exited on its own when the deadline fired.
+
+        The timer fires on its own thread; the next tick may come later. A driver whose
+        FinishedAt is before the deadline ended by itself: its exit decides the class,
+        not the timer. Missing or unreadable timestamps keep the timeout.
+        """
+        finished = _finished_ns(states.get("driver") or {})
+        deadline = attempt.get("deadline_wall_ns")
+        if finished is None or deadline is None or finished >= deadline:
+            return False
+        execution_id = next(i for i, a in self.state["attempts"].items() if a is attempt)
+        self._deadline_fired.discard(execution_id)  # honoured nowhere: clear it
+        return True
+
     def _stop(self, attempt: dict, exit_class: str) -> None:
         attempt["exit_class"] = exit_class
         attempt["phase"] = "stopping"
         self.save()
 
-    def _finish_watches(self, execution_id: str, attempt: dict) -> None:
+    def _cancel_timer(self, execution_id: str) -> None:
         timer = self._timers.pop(execution_id, None)
         if timer is not None:
             timer.cancel()
+
+    def _finish_watches(self, execution_id: str, attempt: dict) -> None:
+        # The deadline timer is not cancelled here: it stays armed until removal of
+        # the containers is confirmed (_step_removing), so a stuck rm is still bounded.
         watches = self._watches.pop(execution_id, {})
         for watch in watches.values():
             watch.stop()
@@ -683,6 +743,7 @@ class Executor:
             self.state["recovery_blocked"] = True
             attempt["removal_failed"] = True
             if self._live(execution_id):
+                # The timer may still kill it at the deadline; leave it armed.
                 # It may still write its output: collecting now could record evidence
                 # that changes afterwards. Keep the scratch, collect nothing.
                 self._end(
@@ -695,11 +756,18 @@ class Executor:
                     },
                 )
                 return
+        self._cancel_timer(execution_id)  # removal confirmed (or only exited survivors)
         attempt["phase"] = "stopped"
         self.save()
 
     def _step_stopped(self, execution_id: str, attempt: dict) -> None:
         if attempt.get("collect_attempts", 0) >= COLLECT_ATTEMPTS:
+            published = self._published_manifest(execution_id)
+            if published is not None:
+                # The last collection committed before the worker died: finish with it.
+                shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
+                self._finish(attempt, published)
+                return
             # The count is journaled before each collection starts, so a collection that
             # crashes the worker every time still reaches the cap: no crash loop in the
             # shared application worker.
@@ -715,6 +783,7 @@ class Executor:
             self._end(attempt, "interrupted", result)
             return
         holder: dict = {"fence": threading.Event(), "lock": threading.Lock()}
+        holder["commit"] = functools.partial(holder.__setitem__, "manifest")
         thread = threading.Thread(
             target=self._collect_into,
             args=(execution_id, attempt, holder, bool(attempt.get("recovered"))),
@@ -737,10 +806,18 @@ class Executor:
         self._collections.pop(execution_id, None)
         if thread.is_alive():
             # Fence under the collector's lock: either it already committed (then the
-            # attempt finishes normally) or it can never commit after this point.
-            with holder["lock"]:
+            # attempt finishes normally) or it can never commit after this point. The
+            # tick never waits for the lock: while the collector holds it (renaming,
+            # stamping, writing the manifest) we look again on the next tick, so slow
+            # storage cannot stall the worker loop or application delivery.
+            if not holder["lock"].acquire(blocking=False):
+                self._collections[execution_id] = (thread, holder, deadline)
+                return
+            try:
                 if "manifest" not in holder:
                     holder["fence"].set()
+            finally:
+                holder["lock"].release()
         if "manifest" not in holder:
             reason = "collect_timeout" if thread.is_alive() else "collect_failed"
             log.warning("Trial %s %s: %s", execution_id, reason, holder.get("error", ""))
@@ -801,11 +878,12 @@ class Executor:
                 partial=partial,
                 fence=holder.get("fence"),
                 lock=holder.get("lock"),
+                commit=holder.get("commit"),
             )
         except Exception as exc:
             holder["error"] = f"{type(exc).__name__}: {exc}"[:300]
 
-    def _collect(
+    def _collect(  # noqa: PLR0913 -- the fence protocol's three parts are explicit
         self,
         execution_id: str,
         attempt: dict,
@@ -813,8 +891,14 @@ class Executor:
         partial: bool,
         fence: threading.Event | None = None,
         lock: threading.Lock | None = None,
+        commit: Callable[[dict], None] | None = None,
     ) -> dict:
-        """Collect into a fresh directory, then rename it into place (idempotent)."""
+        """Collect into a fresh directory, then rename it into place (idempotent).
+
+        ``commit`` is called with the manifest inside the locked block, at the commit
+        point itself: work after it (removing scratch) can never make a committed
+        collection look unfinished to the timeout path.
+        """
         base = self.root / "executions" / execution_id
         final = base / "artifacts"
         manifest_path = base / "manifest.json"
@@ -839,8 +923,16 @@ class Executor:
             os.replace(staging, final)
             self._stamp([final / f["path"] for f in result.files], attempt.get("owner"))
             atomic(manifest_path, manifest)
+            if commit is not None:
+                commit(manifest)
         shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
         return manifest
+
+    def _published_manifest(self, execution_id: str) -> dict | None:
+        base = self.root / "executions" / execution_id
+        if (base / "artifacts").exists() and (base / "manifest.json").exists():
+            return load(base / "manifest.json")
+        return None
 
     def _drop_staging(self, execution_id: str) -> None:
         for stale in (self.root / "executions" / execution_id).glob("artifacts.partial-*"):
@@ -862,6 +954,16 @@ class Executor:
             self.engine.run(["rm", "--force", "--volumes", *containers], check=False)
         for network in self.engine.labelled("network", label):
             self.engine.run(["network", "rm", network], check=False)
+
+    def _sweep(self) -> bool:
+        """Remove every labelled trial container and network; return whether any survive."""
+        for kind in ("container", "network"):
+            for orphan in self.engine.labelled(kind, isolation.LABEL):
+                args = (
+                    ["rm", "--force", orphan] if kind == "container" else ["network", "rm", orphan]
+                )
+                self.engine.run(args, check=False)
+        return self._survivors()
 
     def _survivors(self, execution_id: str | None = None) -> bool:
         label = isolation.LABEL + (f"={execution_id}" if execution_id else "")
@@ -895,21 +997,24 @@ class Executor:
                 shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
                 self._end(attempt, "interrupted", {"started": False})
         try:
-            for kind in ("container", "network"):
-                for orphan in self.engine.labelled(kind, isolation.LABEL):
-                    args = (
-                        ["rm", "--force", orphan]
-                        if kind == "container"
-                        else ["network", "rm", orphan]
-                    )
-                    self.engine.run(args, check=False)
-            blocked = self._survivors()
+            blocked = self._sweep()
         except (EngineError, OSError) as exc:
             log.warning("Trial recovery could not reach the engine: %s", type(exc).__name__)
             self.engine_unavailable = {"since": _utcnow(), "detail": str(exc)[:300]}
             blocked = True
         self.state["recovery_blocked"] = blocked
         self.save()
+
+
+def _present(path: Path) -> bool:
+    """Path.exists() that never raises (3.10 and 3.11 raise PermissionError).
+
+    Unknown counts as present: retained scratch is never silently assumed freed.
+    """
+    try:
+        return path.exists()
+    except OSError:
+        return True
 
 
 def _utcnow() -> str:
@@ -975,7 +1080,7 @@ def classify(attempt: dict) -> str:
     no separate sandbox-failure class: a crashed sandbox shows as its exit.)
     """
     provisional = attempt.get("exit_class") or "cancelled"
-    if provisional in DECIDED:
+    if provisional in DECIDED or provisional in FAILED_CLASSES:
         return provisional
     if attempt.get("pids_events"):
         return "pids_exceeded"

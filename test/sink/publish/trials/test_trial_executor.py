@@ -845,13 +845,14 @@ def test_collection_failure_retries_into_a_fresh_directory(
     real = executor._collect
     calls = []
 
-    def flaky(
+    def flaky(  # noqa: PLR0913
         execution_id: str,
         attempt: dict,
         *,
         partial: bool,
         fence: object = None,
         lock: object = None,
+        commit: object = None,
     ) -> dict:
         calls.append(1)
         if len(calls) == 1:
@@ -859,7 +860,7 @@ def test_collection_failure_retries_into_a_fresh_directory(
             (base / "artifacts.partial-x").mkdir(parents=True)
             (base / "artifacts.partial-x" / "a.txt").write_text("stale")
             raise OSError(28, "No space left on device")
-        return real(execution_id, attempt, partial=partial, fence=fence, lock=lock)
+        return real(execution_id, attempt, partial=partial, fence=fence, lock=lock, commit=commit)
 
     monkeypatch.setattr(executor, "_collect", flaky)
     engine.finish_driver(0)
@@ -1158,6 +1159,69 @@ def test_engine_down_backs_off_to_60s_logs_once_and_blocks_only_new_trials(
     assert attempt["phase"] == "executed" and attempt["result"]["exit_class"] == "ok"
     assert executor.status()["engine_unavailable"] is None
     assert [r for r in caplog.records if "available again" in r.getMessage()]
+
+
+def test_engine_down_at_startup_clears_on_the_next_successful_engine_call(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """recover() saw no engine and nothing is in flight: never restart-required."""
+    from bagel_mcp.sink.publish.trials.engine import EngineError
+
+    executor, engine, clock, stamped, tmp = setup
+    engine.run(
+        [
+            "network",
+            "create",
+            "--subnet",
+            "10.9.0.0/28",
+            "--label",
+            "bagel.trial.execution=x",
+            "orphan",
+        ]
+    )
+    real, probes = engine.labelled, []
+
+    def down(kind: str, label: str) -> list[str]:
+        probes.append(clock.now)
+        raise EngineError("Docker operation failed: container ls")
+
+    monkeypatch.setattr(engine, "labelled", down)
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    assert restarted.status()["engine_unavailable"] is not None
+    assert restarted.state["recovery_blocked"] is True and not restarted.accepting()
+    probes.clear()
+    for _ in range(200):  # still down: probed with the same backoff, not every tick
+        restarted.tick()
+        clock.now += 1
+    gaps = [round(b - a) for a, b in itertools.pairwise(probes)]
+    assert gaps[:6] == [1, 2, 4, 8, 16, 32] and set(gaps[6:]) == {60}
+    monkeypatch.setattr(engine, "labelled", real)  # the engine comes back
+    clock.now += executor_module.ENGINE_BACKOFF_MAX
+    restarted.tick()
+    assert restarted.status()["engine_unavailable"] is None
+    assert restarted.state["recovery_blocked"] is False  # the sweep recover() missed ran
+    assert not engine.networks and restarted.accepting()
+
+
+def test_a_recovered_attempt_clears_engine_unavailable_when_its_step_succeeds(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.sink.publish.trials.engine import EngineError
+
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    real = engine.labelled
+
+    def down(kind: str, label: str) -> list[str]:
+        raise EngineError("Docker operation failed: container ls")
+
+    monkeypatch.setattr(engine, "labelled", down)
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    assert restarted.status()["engine_unavailable"] is not None
+    monkeypatch.setattr(engine, "labelled", real)
+    restarted.tick()  # the removing step reaches the engine and succeeds
+    assert restarted.status()["engine_unavailable"] is None
 
 
 def _retain(executor: Executor, tmp: Path, execution_id: str, size: int) -> None:
@@ -1679,6 +1743,172 @@ def test_fence_and_commit_share_one_lock(setup: tuple) -> None:
     base = executor.root / "executions" / EXE
     assert not (base / "artifacts").exists() and not (base / "manifest.json").exists()
     assert stamped == []
+
+
+# --- Bagelistan Review P2s and P3s on #369 ---------------------------------------------------
+
+
+def test_a_commit_is_never_reported_as_a_timeout(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: the deadline lands while the collector removes scratch after committing."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    scratch_dir = tmp / "scratch" / EXE
+    (scratch_dir / "a.txt").write_text("a")
+    in_rmtree, release = threading.Event(), threading.Event()
+    real_rmtree = executor_module.shutil.rmtree
+
+    def slow_scratch_removal(path: object, *args: object, **kwargs: object) -> None:
+        if Path(path) == scratch_dir:
+            in_rmtree.set()
+            release.wait(10)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(executor_module.shutil, "rmtree", slow_scratch_removal)
+    engine.finish_driver(0)
+    run_to(executor, "collecting")
+    assert in_rmtree.wait(10)  # committed; now removing scratch
+    clock.now += executor_module.COLLECT_TIMEOUT_SECONDS + 1
+    executor.tick()
+    release.set()
+    attempt = executor.attempt(EXE)
+    assert attempt["phase"] == "executed"
+    assert "scratch_retained" not in attempt["result"]
+    assert [f["path"] for f in attempt["result"]["files"]] == ["a.txt"]
+
+
+def test_the_tick_never_waits_for_the_commit_lock(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 (also Codex P1): stamping under the lock must not stall the worker loop."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    stamping, release = threading.Event(), threading.Event()
+
+    def slow_stamp(paths: list, owner: object) -> None:
+        stamping.set()
+        release.wait(10)
+
+    monkeypatch.setattr(executor, "_stamp", slow_stamp)
+    engine.finish_driver(0)
+    run_to(executor, "collecting")
+    assert stamping.wait(10)  # the collector holds the lock
+    clock.now += executor_module.COLLECT_TIMEOUT_SECONDS + 1
+    began = time.monotonic()
+    executor.tick()
+    assert time.monotonic() - began < 1.0  # looked, did not wait
+    assert executor.attempt(EXE)["phase"] == "collecting"
+    release.set()
+    attempt = finish(executor)
+    assert attempt["phase"] == "executed"  # it committed before any fence
+
+
+def test_the_collection_cap_finishes_a_published_collection(setup: tuple) -> None:
+    """P2: committed on the last attempt, then the worker died before the journal."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    attempt = executor.attempt(EXE)
+    attempt["collect_attempts"] = executor_module.COLLECT_ATTEMPTS
+    executor._collect(EXE, attempt, partial=False)  # committed, scratch removed
+    executor.save()
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    attempt = finish(restarted)
+    assert attempt["result"].get("reason") != "collect_attempts_exhausted"
+    assert "scratch_retained" not in attempt["result"]
+    assert [f["path"] for f in attempt["result"]["files"]] == ["a.txt"]
+
+
+def test_an_engine_error_after_a_pids_event_stays_an_engine_error(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: resource-limit evidence must not turn a failure into executed."""
+    executor, engine, clock, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.pids_hit("sut")  # non-fatal: the SUT keeps running
+    _inspect_fails_once(engine, monkeypatch)
+    attempt = _tick_through(executor, clock)
+    assert attempt["result"]["pids_events"]  # the evidence is kept
+    assert attempt["result"]["exit_class"] == "engine_error"
+    assert attempt["phase"] == "interrupted"
+
+
+@pytest.mark.parametrize(
+    ("finished_offset_s", "exit_class"),
+    [(-5, "ok"), (5, "timeout")],
+)
+def test_the_deadline_flag_yields_to_an_exit_before_the_deadline(
+    setup: tuple, finished_offset_s: int, exit_class: str
+) -> None:
+    """P3 (also Codex P2): a driver that finished before the deadline was not timed out."""
+    from datetime import datetime, timezone
+
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    attempt = executor.attempt(EXE)
+    deadline_ns = attempt["deadline_wall_ns"]
+    finished = datetime.fromtimestamp(deadline_ns / 1e9 + finished_offset_s, tz=timezone.utc)
+    engine.finish("driver", 0, finished_at=finished.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+    executor._deadline_fired.add(EXE)  # the timer fired before the next tick
+    result = finish(executor)["result"]
+    assert result["exit_class"] == exit_class
+    assert EXE not in executor._deadline_fired  # cleared either way
+
+
+def test_the_deadline_timer_stays_armed_until_removal_is_confirmed(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: a stuck rm is still bounded by the deadline timer."""
+    executor, engine, clock, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    stuck = PendingPull()
+    monkeypatch.setattr(engine, "spawn", lambda args: stuck)
+    engine.finish_driver(0)
+    run_to(executor, "removing")
+    executor.tick()  # rm still running: removal not confirmed
+    assert EXE in executor._timers
+    stuck.killed = True  # rm finishes
+    run_to(executor, "collecting")
+    assert EXE not in executor._timers
+
+
+def test_limits_are_checked_before_scratch_full(setup: tuple) -> None:
+    """P3: an over-ceiling obligation reports the limit it broke, not scratch_full."""
+    executor, engine, clock, stamped, tmp = setup
+    _retain(executor, tmp, "exe_" + "c" * 32, 400_000)
+    executor.profile = dataclasses.replace(executor.profile, scratch_max_bytes=1)
+    body = obligation(engine, executor.profile)
+    body["limits"]["memory_bytes"] = executor.profile.limits_ceiling["memory_bytes"] + 1
+    body["approval_digest"] = contract.approval_digest(body, TENANT)
+    executor.submit(body, EXE)
+    attempt = finish(executor)
+    assert attempt["phase"] == "rejected"
+    assert attempt["result"]["reason"] == "rejected"  # the limit, not scratch_full
+    assert "memory" in attempt["result"]["detail"]
+
+
+def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P3: Path.exists() raises PermissionError on 3.10 and 3.11."""
+    executor, engine, clock, stamped, tmp = setup
+    other = "exe_" + "c" * 32
+    _retain(executor, tmp, other, 1000)
+
+    def denied(self: Path) -> bool:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "exists", denied)
+    status = executor.status()
+    assert [r["execution_id"] for r in status["retained_scratch"]] == [other]  # unknown kept
 
 
 @pytest.mark.parametrize("uid", [65532, 65531, 65534, 65533])

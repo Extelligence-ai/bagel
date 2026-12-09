@@ -181,7 +181,7 @@ The executor reads **both** containers and the cgroup `pids.events` and
 | `sut_exited` | The software under test exited first. When both containers have exited by the time the worker looks, the earlier `State.FinishedAt` decides (a driver that finished first gives `ok` or `driver_error`); on a tie or an unusable timestamp the result is `sut_exited` with `exit_order_ambiguous: true`. |
 | `pids_exceeded` | A container hit its host PID ceiling (cgroup `pids.events`). A fork refused inside the guest budget is the program's own business: it sees `EAGAIN` and carries on. |
 | `oom` | A container was OOM-killed (cgroup `memory.events` or the engine's flag). |
-| `timeout` | The wall-clock limit was reached. A detached timer kills the containers at the deadline, independent of the worker's tick. |
+| `timeout` | The wall-clock limit was reached. A detached timer kills the containers at the deadline, independent of the worker's tick. It stays armed until removal of the containers is confirmed. If the driver's `FinishedAt` is before the deadline, the driver ended on its own and its exit decides the class, even when the timer fired before the next tick. |
 | `cancelled`, `preempted` | Stopped on request, or for an application install or rollback. |
 | `isolation_violation` | The network changed under the trial. |
 | `capture_active` | A capture started (or began activating) while the trial ran; the trial was stopped. |
@@ -215,8 +215,17 @@ creates (the collector shares the application worker's descriptor limit). It col
 renamed into place, so a retry or a restart never trips over a half-collected attempt.
 After three failed collections the attempt ends `interrupted` with its scratch
 retained. The count is journaled before each collection starts, so a collection that
-crashes the worker every time also stops at the cap (`collect_attempts_exhausted`); a collection that finishes after its attempt ended is discarded (fenced), so
-evidence never changes after a terminal state. Only the copies are stamped, in `CAPTURE_OWNERSHIP_DIRECTORY` on the worker's
+crashes the worker every time also stops at the cap (`collect_attempts_exhausted`),
+unless that last collection had already published its artifacts and manifest, in
+which case the attempt finishes with them. A collection that finishes after its
+attempt ended is discarded (fenced), so evidence never changes after a terminal state.
+The commit (rename, stamps, manifest) and the fence share one lock, and the commit is
+recorded inside it, so removing scratch afterwards can never make a committed
+collection look unfinished. The worker's tick never waits for that lock: while the
+collector holds it, the tick looks again next time, so slow storage cannot stall the
+worker loop or application delivery. Failure classes (`engine_error`,
+`executor_error`) are never overwritten by resource-limit evidence such as a
+non-fatal PID event. Only the copies are stamped, in `CAPTURE_OWNERSHIP_DIRECTORY` on the worker's
 state volume.
 
 On restart, recovery runs before any request. It journals every transition first and
@@ -262,17 +271,26 @@ across a restart (`collecting` restarts collection, idempotently); pull state lo
 (`pulling` without pulls ends `rejected`, or `cancelled` if requested); removal state
 lost (`removing` proceeds to the survivor check).
 
-**Engine unavailable.** While the container engine fails, a started attempt keeps
-retrying its step rather than ending, with a backoff that doubles from 1 s up to 60 s.
+**Engine unavailable.** A *running* trial is stopped on its first engine error
+(exit class `engine_error`): it cannot be supervised without the engine. The later
+phases (`stopping`, `removing`) keep retrying their step rather than ending, with a
+backoff that doubles from 1 s up to 60 s; `stopped` and `collecting` need no engine.
 It is logged once when the engine becomes unavailable and once when it comes back,
 not every tick. It blocks only new trials (`accepting()` is false), never application
 delivery, and `status()["engine_unavailable"]` says why, with when and the last error.
+It clears on the next successful engine call, never only at restart: a step that
+reaches the engine, or, when no attempt is retrying (for example the engine was down
+at startup), a probe on the same backoff. If recovery was blocked because the engine
+was unreachable and nothing is in flight, that probe also runs the orphan sweep
+recover() could not, and `recovery_blocked` is decided again from what survives.
 
 **Retained scratch and `scratch_full`.** An `interrupted` attempt keeps its scratch as
 evidence until an operator removes the directory, which is the only way to free it.
 Its size is measured once, when it is retained, by a walk bounded at 200,000 entries.
 `status()` lists every retained attempt (`execution_id` and `bytes`) and the total, so
-the cloud can show that cleanup is needed. Admission is cheap: the first step sums those
+the cloud can show that cleanup is needed (`status()` never raises; a directory it
+cannot stat counts as still retained). Admission is cheap: after the image and limit
+checks (so an over-ceiling obligation reports the limit it broke), the first step sums those
 recorded sizes and makes one `statvfs` call. If the configured `scratch_max_bytes` less
 retained scratch (or the filesystem's free space, whichever is smaller) cannot hold the
 obligation's `output_total_bytes`, the trial is refused before anything is pulled,
