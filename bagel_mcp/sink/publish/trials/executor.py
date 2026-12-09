@@ -31,7 +31,7 @@ import tarfile
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from bagel_mcp.sink.publish.trials import contract, isolation, pids, scratch
@@ -57,6 +57,12 @@ MIN_TMPFS_BYTES = 2**20  # tmpfs size 0 would mean "unbounded" to the engine
 # Our own decisions outrank what the containers did; resource limits outrank exits.
 DECIDED = ("isolation_violation", "pids_unmonitored", "preempted", "capture_active")
 CANCELLED_CLASSES = (*DECIDED, "cancelled")
+# Stopped because something failed, not because anyone decided to: these end
+# ``interrupted`` with the failure attached, never ``cancelled``.
+FAILED_CLASSES = ("engine_error", "executor_error")
+ENGINE_BACKOFF_START = 1.0  # seconds before the first retry once the engine fails
+ENGINE_BACKOFF_MAX = 60.0  # doubling stops here
+SIZE_WALK_ENTRIES = 200_000  # bound on measuring a retained scratch directory once
 
 
 class Executor:
@@ -98,6 +104,8 @@ class Executor:
         self._timers: dict[str, threading.Timer] = {}
         self._deadline_fired: set[str] = set()
         self._watches: dict[str, dict[str, pids.PidsWatch]] = {}
+        self._backoff: dict[str, tuple[float, float]] = {}  # id -> (delay, next try)
+        self.engine_unavailable: dict | None = None  # since when, and why
         self.state = (
             load(self.path) if self.path.exists() else {"attempts": {}, "recovery_blocked": False}
         )
@@ -116,9 +124,43 @@ class Executor:
         """Whether any attempt has not reached a terminal phase."""
         return any(a["phase"] not in TERMINAL for a in self.state["attempts"].values())
 
+    def status(self) -> dict:
+        """Return what the worker's next status report carries about trials.
+
+        ``engine_unavailable`` says why trials are blocked; ``retained_scratch`` lists
+        interrupted attempts whose scratch is kept as evidence, so the cloud can show
+        that operator cleanup is needed (removing the directory is the only way to
+        free it).
+        """
+        retained = self._retained_scratch()
+        return {
+            "accepting": self.accepting(),
+            "recovery_blocked": self.state["recovery_blocked"],
+            "engine_unavailable": self.engine_unavailable,
+            "in_flight": [
+                i for i, a in self.state["attempts"].items() if a["phase"] not in TERMINAL
+            ],
+            "retained_scratch": retained,
+            "retained_scratch_bytes": sum(r["bytes"] for r in retained),
+        }
+
+    def _retained_scratch(self) -> list[dict]:
+        """Retained scratch still on disk, from sizes recorded once when it was retained."""
+        return [
+            {"execution_id": i, "bytes": a.get("retained_scratch_bytes", 0)}
+            for i, a in self.state["attempts"].items()
+            if a["phase"] in TERMINAL
+            and (a.get("result") or {}).get("scratch_retained")
+            and self._scratch(i).exists()
+        ]
+
     def accepting(self) -> bool:
         """Whether a new trial may be accepted (recovery problems block only new trials)."""
-        return not self.state["recovery_blocked"] and not self.in_flight()
+        return (
+            not self.state["recovery_blocked"]
+            and not self.in_flight()
+            and self.engine_unavailable is None
+        )
 
     # --- admission (supplied by the caller in this release) ----------------------------------
 
@@ -188,21 +230,58 @@ class Executor:
         for execution_id, attempt in list(self.state["attempts"].items()):
             if attempt["phase"] in TERMINAL:
                 continue
+            _, next_try = self._backoff.get(execution_id, (0.0, 0.0))
+            if self._clock() < next_try:
+                continue  # the engine was unavailable: wait out the backoff
             step = getattr(self, "_step_" + attempt["phase"])
+            phase = attempt["phase"]
             try:
                 step(execution_id, attempt)
-            except (IsolationError, ValueError, EngineError, OSError) as exc:
+            except EngineError as exc:
+                if phase in STARTED:
+                    self._engine_down(execution_id, attempt, exc)
+                else:
+                    self._fail(execution_id, attempt, exc)
+            except (IsolationError, ValueError, OSError) as exc:
                 self._fail(execution_id, attempt, exc)
+            else:
+                if execution_id in self._backoff and phase in STARTED:
+                    self._engine_up(execution_id)
 
-    def _fail(self, execution_id: str, attempt: dict, exc: Exception) -> None:
+    def _engine_down(self, execution_id: str, attempt: dict, exc: Exception) -> None:
+        """Retry a started attempt's step with backoff; this blocks only new trials."""
+        delay, _ = self._backoff.get(execution_id, (ENGINE_BACKOFF_START / 2, 0.0))
+        delay = min(delay * 2, ENGINE_BACKOFF_MAX)
+        self._backoff[execution_id] = (delay, self._clock() + delay)
+        if self.engine_unavailable is None:  # one line per state change, not per tick
+            log.warning("Container engine unavailable; trials blocked, retrying: %s", exc)
+            self.engine_unavailable = {"since": _utcnow(), "detail": str(exc)[:300]}
+        if attempt["phase"] == "running" or not attempt.get("failure"):
+            self._fail(execution_id, attempt, exc, quiet=True)
+
+    def _engine_up(self, execution_id: str) -> None:
+        self._backoff.pop(execution_id, None)
+        if self.engine_unavailable is not None and not self._backoff:
+            log.warning("Container engine available again; trials unblocked.")
+            self.engine_unavailable = None
+
+    def _fail(
+        self, execution_id: str, attempt: dict, exc: Exception, *, quiet: bool = False
+    ) -> None:
         reason = "isolation_unverified" if isinstance(exc, IsolationError) else "rejected"
-        log.warning("Trial %s %s: %s", execution_id, reason, exc)
+        if not quiet:
+            log.warning("Trial %s %s: %s", execution_id, reason, exc)
         if attempt["phase"] in STARTED:
             # Never leave a started attempt behind: stop it and keep its evidence.
             attempt["failure"] = {"reason": reason, "detail": str(exc)[:500]}
             if attempt["phase"] == "running":
-                violation = reason == "isolation_unverified"
-                self._stop(attempt, "isolation_violation" if violation else "cancelled")
+                if reason == "isolation_unverified":
+                    exit_class = "isolation_violation"
+                elif isinstance(exc, EngineError):
+                    exit_class = "engine_error"
+                else:
+                    exit_class = "executor_error"
+                self._stop(attempt, exit_class)
             self.save()
             return
         self._cleanup_before_start(execution_id)
@@ -210,6 +289,10 @@ class Executor:
 
     def _end(self, attempt: dict, status: str, result: dict) -> None:
         """Record a terminal state. A recorded cancel request wins over any other ending."""
+        if result.get("scratch_retained") and "retained_scratch_bytes" not in attempt:
+            # Measured once, here; admission only sums the recorded sizes.
+            execution_id = next(i for i, a in self.state["attempts"].items() if a is attempt)
+            attempt["retained_scratch_bytes"] = _tree_bytes(self._scratch(execution_id))
         cancel = attempt.get("cancel")
         if cancel and status != "cancelled":
             result = {**result, "ended_as": status, "cancel_reason": cancel}
@@ -232,6 +315,37 @@ class Executor:
         """End a cancellation before any code ran as ``cancelled`` (never rejected), cleaned up."""
         self._cleanup_before_start(execution_id)
         self._end(attempt, "cancelled", {"reason": attempt["cancel"]})
+
+    def _scratch_full(self, execution_id: str, attempt: dict) -> bool:
+        """Refuse to start when retained scratch leaves no room for this trial's outputs.
+
+        Cheap: a sum of sizes recorded when scratch was retained, and one statvfs. The
+        configured size stays a hard limit; only operator removal frees retained scratch.
+        """
+        need = attempt["obligation"]["limits"]["output_total_bytes"]
+        retained = self._retained_scratch()
+        room = self.profile.scratch_max_bytes - sum(r["bytes"] for r in retained)
+        try:
+            usage = os.statvfs(self.profile.scratch_mount)
+            room = min(room, usage.f_bavail * usage.f_frsize)
+        except OSError:
+            pass  # verify_scratch refuses an unusable mount on the next line of defence
+        if room >= need:
+            return False
+        log.warning(
+            "Trial %s refused: scratch_full (%d bytes free, %d needed).", execution_id, room, need
+        )
+        self._cleanup_before_start(execution_id)
+        self._end(
+            attempt,
+            "rejected",
+            {
+                "reason": "scratch_full",
+                "detail": f"{max(room, 0)} bytes of scratch free, {need} needed",
+                "retained_scratch": retained,
+            },
+        )
+        return True
 
     def _scratch(self, execution_id: str) -> Path:
         return Path(self.profile.scratch_mount) / execution_id
@@ -256,6 +370,8 @@ class Executor:
             self._cancel_before_start(execution_id, attempt)
             return
         obligation = attempt["obligation"]
+        if self._scratch_full(execution_id, attempt):
+            return
         if self.profile.sim_only and obligation["origin"] != "sim":
             raise ValueError("This robot runs sim trials only.")
         self.profile.check_images(obligation)
@@ -649,12 +765,13 @@ class Executor:
         if attempt.get("recovered"):  # the worker restarted mid-attempt: partial evidence only
             self._end(attempt, "interrupted", {"started": True, **manifest})
             return
-        cancelled = attempt["exit_class"] in CANCELLED_CLASSES
-        self._end(
-            attempt,
-            "cancelled" if cancelled else "executed",
-            self._summary(attempt, manifest),
-        )
+        if attempt["exit_class"] in FAILED_CLASSES:
+            status = "interrupted"  # a failure stopped it, not a decision
+        elif attempt["exit_class"] in CANCELLED_CLASSES:
+            status = "cancelled"
+        else:
+            status = "executed"
+        self._end(attempt, status, self._summary(attempt, manifest))
 
     def _summary(self, attempt: dict, manifest: dict) -> dict:
         return {
@@ -789,9 +906,37 @@ class Executor:
             blocked = self._survivors()
         except (EngineError, OSError) as exc:
             log.warning("Trial recovery could not reach the engine: %s", type(exc).__name__)
+            self.engine_unavailable = {"since": _utcnow(), "detail": str(exc)[:300]}
             blocked = True
         self.state["recovery_blocked"] = blocked
         self.save()
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _tree_bytes(directory: Path) -> int:
+    """Allocated bytes under ``directory``, bounded by ``SIZE_WALK_ENTRIES`` entries."""
+    total, seen, stack = 0, 0, [directory]
+    while stack and seen < SIZE_WALK_ENTRIES:
+        try:
+            entries = os.scandir(stack.pop())
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                seen += 1
+                if seen > SIZE_WALK_ENTRIES:
+                    break
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                total += getattr(info, "st_blocks", 0) * 512 or info.st_size
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+    return total
 
 
 FINISHED_AT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)")

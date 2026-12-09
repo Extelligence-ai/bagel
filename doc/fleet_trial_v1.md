@@ -185,6 +185,8 @@ The executor reads **both** containers and the cgroup `pids.events` and
 | `cancelled`, `preempted` | Stopped on request, or for an application install or rollback. |
 | `isolation_violation` | The network changed under the trial. |
 | `capture_active` | A capture started (or began activating) while the trial ran; the trial was stopped. |
+| `engine_error` | The container engine failed while the trial ran; it was stopped. Ends `interrupted` with `failure` attached, never `cancelled`. |
+| `executor_error` | Any other executor failure while the trial ran (for example a journal write). Ends `interrupted` with `failure` attached. |
 | `pids_unmonitored` | The container's cgroup could not be watched, so the trial was stopped. |
 
 Watching cgroups needs the host's cgroup tree readable at `host_cgroup_root`. A
@@ -238,29 +240,44 @@ with its scratch retained and nothing collected.
 Every terminal state is written in one place, and **a recorded cancel request wins**:
 an attempt that would otherwise end `executed`, `rejected` or `interrupted` ends
 `cancelled`, with `ended_as` and `cancel_reason` recording both facts and its evidence
-kept. A failure after start is recorded as `failure`, never as a cancel request.
+kept. A failure after start is recorded as `failure`, never as a cancel request, and an
+attempt stopped by a failure (`engine_error`, `executor_error`) ends `interrupted`.
 Cancel requests come from `cancel()` and `preempt()`; the trial's own decisions
 (`capture_active`, `pids_unmonitored`) are recorded the same way.
 
 | Phase | cancel | preempt (install or rollback) | crash, then restart | timeout | engine error |
 |---|---|---|---|---|---|
-| `seen` | `cancelled` | `cancelled` | `cancelled` if requested, else `interrupted` | none | `rejected` |
+| `seen` | `cancelled` | `cancelled` | `cancelled` if requested, else `interrupted` | none | `rejected`; retained scratch that leaves no room: `rejected` (`scratch_full`) |
 | `pulling` | pulls killed; `cancelled` | pulls killed; `cancelled` | as `seen` | pull deadline: pulls killed; `rejected` | pulls killed; `rejected` |
 | `pulled` (creating) | `cancelled`, nothing created | `cancelled` | as `seen`; labelled resources removed | none | created resources removed; `rejected` |
 | `verified` (starting) | containers removed; `cancelled` | `cancelled` | as `pulled` | none | as `pulled` |
-| `running` | stop; `cancelled` with evidence | removed now; `removing`; `cancelled` with evidence | `removing` (recovered); `cancelled` if requested, else `interrupted` with partial evidence | wall clock: stop; `timeout` | stop; `cancelled`, `failure` recorded |
-| `stopping` | evidence kept; `cancelled` | removed now; pids/oom still classified; `cancelled` | as `running` | none | retried next tick |
-| `removing` | as `stopping` | as `stopping` | as `running` | removal deadline: killed, survivors checked | retried next tick |
-| `stopped` | as `stopping` | evidence kept; `cancelled` | `stopped` (recovered) | none | retried next tick |
+| `running` | stop; `cancelled` with evidence | removed now; `removing`; `cancelled` with evidence | `removing` (recovered); `cancelled` if requested, else `interrupted` with partial evidence | wall clock: stop; `timeout` | stop (`engine_error`); `interrupted` with `failure`; then as `stopping` |
+| `stopping` | evidence kept; `cancelled` | removed now; pids/oom still classified; `cancelled` | as `running` | none | retried with backoff (see below) |
+| `removing` | as `stopping` | as `stopping` | as `running` | removal deadline: killed, survivors checked | retried with backoff (see below) |
+| `stopped` | as `stopping` | evidence kept; `cancelled` | `stopped` (recovered) | none | retried with backoff (see below) |
 | `collecting` | collection kept; `cancelled` | collection kept; `cancelled` | as `stopped`; a published manifest is reused and scratch removed | collection deadline: fenced; `interrupted` | collection retried (3 attempts), then `interrupted` |
 
 Recovery entry points: `recover()` at process start (above); a collection thread lost
 across a restart (`collecting` restarts collection, idempotently); pull state lost
 (`pulling` without pulls ends `rejected`, or `cancelled` if requested); removal state
-lost (`removing` proceeds to the survivor check). Two behaviours are deliberate:
-an `interrupted` attempt keeps its scratch as evidence until an operator removes it,
-and while the engine is unreachable a started attempt retries its step each tick
-rather than ending (it blocks only new trials, never application delivery).
+lost (`removing` proceeds to the survivor check).
+
+**Engine unavailable.** While the container engine fails, a started attempt keeps
+retrying its step rather than ending, with a backoff that doubles from 1 s up to 60 s.
+It is logged once when the engine becomes unavailable and once when it comes back,
+not every tick. It blocks only new trials (`accepting()` is false), never application
+delivery, and `status()["engine_unavailable"]` says why, with when and the last error.
+
+**Retained scratch and `scratch_full`.** An `interrupted` attempt keeps its scratch as
+evidence until an operator removes the directory, which is the only way to free it.
+Its size is measured once, when it is retained, by a walk bounded at 200,000 entries.
+`status()` lists every retained attempt (`execution_id` and `bytes`) and the total, so
+the cloud can show that cleanup is needed. Admission is cheap: the first step sums those
+recorded sizes and makes one `statvfs` call. If the configured `scratch_max_bytes` less
+retained scratch (or the filesystem's free space, whichever is smaller) cannot hold the
+obligation's `output_total_bytes`, the trial is refused before anything is pulled,
+ending `rejected` with reason `scratch_full` and the retained list. The configured size
+stays a hard limit.
 
 ## Hard gate: real robot compute before any hardware lane
 

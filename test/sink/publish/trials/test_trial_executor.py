@@ -8,8 +8,11 @@ CI job.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
+import itertools
 import json
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -1061,14 +1064,22 @@ def test_a_pull_that_fails_to_start_kills_the_one_already_running(
     assert pulls and pulls[0].killed
 
 
-def test_an_engine_error_after_start_is_recorded_as_a_failure_not_a_cancel(
-    setup: tuple, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _tick_through(executor: Executor, clock: Clock, limit: int = 30) -> dict:
+    """Tick with the clock moving on, so engine backoff never stalls the test."""
+    for _ in range(limit):
+        if executor.attempt(EXE)["phase"] in ("executed", "cancelled", "rejected", "interrupted"):
+            break
+        executor.tick()
+        clock.now += executor_module.ENGINE_BACKOFF_MAX
+        thread = executor._collections.get(EXE)
+        if thread:
+            thread[0].join(5)
+    return executor.attempt(EXE)
+
+
+def _inspect_fails_once(engine: FakeEngine, monkeypatch: pytest.MonkeyPatch) -> None:
     from bagel_mcp.sink.publish.trials.engine import EngineError
 
-    executor, engine, *_ = setup
-    submit(executor, engine)
-    run_to(executor, "running")
     real = engine.inspect
 
     def once(kind: str, name: str) -> dict | None:
@@ -1076,10 +1087,126 @@ def test_an_engine_error_after_start_is_recorded_as_a_failure_not_a_cancel(
         raise EngineError("Docker operation failed: container inspect")
 
     monkeypatch.setattr(engine, "inspect", once)
-    attempt = finish(executor)
-    assert attempt["phase"] == "cancelled"  # stopped, evidence kept
-    assert attempt["result"]["failure"]["reason"] == "rejected"
+
+
+def test_an_engine_error_while_running_ends_interrupted_not_cancelled(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract: an engine failure is not an operator decision."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "out.txt").write_text("evidence")
+    _inspect_fails_once(engine, monkeypatch)
+    attempt = _tick_through(executor, clock)
+    assert attempt["phase"] == "interrupted"
+    assert attempt["result"]["status"] == "interrupted"
+    assert attempt["result"]["exit_class"] == "engine_error"
+    assert attempt["result"]["failure"]["detail"].endswith("container inspect")
     assert "cancel_reason" not in attempt["result"]
+    assert [f["path"] for f in attempt["result"]["files"]] == ["out.txt"]  # evidence kept
+    assert executor.engine_unavailable is None  # the engine answered again
+
+
+def test_a_real_cancel_still_wins_over_an_engine_error(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor, engine, clock, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    executor.cancel(EXE)
+    _inspect_fails_once(engine, monkeypatch)
+    attempt = _tick_through(executor, clock)
+    assert attempt["phase"] == "cancelled"
+
+
+def test_engine_down_backs_off_to_60s_logs_once_and_blocks_only_new_trials(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bagel_mcp.sink.publish.trials.engine import EngineError
+
+    executor, engine, clock, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    run_to(executor, "stopping")
+    real, tries = engine.labelled, []
+
+    def down(kind: str, label: str) -> list[str]:
+        tries.append(clock.now)
+        raise EngineError("Docker operation failed: container ls")
+
+    monkeypatch.setattr(engine, "labelled", down)
+    caplog.set_level("WARNING", logger="fleet-trials")
+    start = clock.now
+    for _ in range(600):  # ten simulated minutes, one tick per second
+        executor.tick()
+        clock.now += 1
+    gaps = [round(b - a) for a, b in itertools.pairwise(tries)]
+    assert gaps[:6] == [1, 2, 4, 8, 16, 32] and set(gaps[6:]) == {60}
+    assert executor.attempt(EXE)["phase"] == "stopping"  # still retrying, never abandoned
+    status = executor.status()
+    assert status["engine_unavailable"]["detail"].endswith("container ls")
+    assert status["accepting"] is False and status["in_flight"] == [EXE]
+    down_lines = [r for r in caplog.records if "engine unavailable" in r.getMessage()]
+    assert len(down_lines) == 1  # once per state change, not per tick
+    with pytest.raises(ValueError, match="in flight"):
+        executor.submit(obligation(engine, executor.profile), "exe_" + "d" * 32)
+    monkeypatch.setattr(engine, "labelled", real)  # the engine comes back
+    clock.now = start + 3600
+    attempt = _tick_through(executor, clock)
+    assert attempt["phase"] == "executed" and attempt["result"]["exit_class"] == "ok"
+    assert executor.status()["engine_unavailable"] is None
+    assert [r for r in caplog.records if "available again" in r.getMessage()]
+
+
+def _retain(executor: Executor, tmp: Path, execution_id: str, size: int) -> None:
+    """A terminal attempt that kept its scratch as evidence (as interrupted ones do)."""
+    directory = tmp / "scratch" / execution_id
+    directory.mkdir()
+    (directory / "big.bin").write_bytes(b"x" * size)
+    executor.state["attempts"][execution_id] = {"phase": "seen", "cancel": None}
+    executor._end(
+        executor.attempt(execution_id),
+        "interrupted",
+        {"reason": "collect_failed", "scratch_retained": True},
+    )
+
+
+def test_retained_scratch_is_measured_once_and_reported(setup: tuple) -> None:
+    executor, engine, clock, stamped, tmp = setup
+    other = "exe_" + "c" * 32
+    _retain(executor, tmp, other, 300_000)
+    recorded = executor.attempt(other)["retained_scratch_bytes"]
+    assert recorded >= 300_000
+    status = executor.status()
+    assert status["retained_scratch"] == [{"execution_id": other, "bytes": recorded}]
+    assert status["retained_scratch_bytes"] == recorded
+    shutil.rmtree(tmp / "scratch" / other)  # operator cleanup is the only way to free it
+    assert executor.status()["retained_scratch"] == []
+
+
+def test_scratch_full_refuses_a_new_trial_until_the_operator_frees_it(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor, engine, clock, stamped, tmp = setup
+    other = "exe_" + "c" * 32
+    _retain(executor, tmp, other, 400_000)
+    retained = executor.attempt(other)["retained_scratch_bytes"]
+    need = obligation(engine, executor.profile)["limits"]["output_total_bytes"]
+    # The configured size stays a hard limit: leave less than one trial's outputs.
+    executor.profile = dataclasses.replace(executor.profile, scratch_max_bytes=retained + need - 1)
+    submit(executor, engine)
+    attempt = finish(executor)
+    assert attempt["phase"] == "rejected"
+    assert attempt["result"]["reason"] == "scratch_full"
+    assert attempt["result"]["retained_scratch"] == [{"execution_id": other, "bytes": retained}]
+    assert not engine.calls or not any(c[0] == "pull" for c in engine.calls)  # nothing pulled
+    shutil.rmtree(tmp / "scratch" / other)  # operator removal
+    nxt = "exe_" + "d" * 32
+    executor.submit(obligation(engine, executor.profile), nxt)
+    executor.tick()
+    assert executor.attempt(nxt)["phase"] == "pulling"
 
 
 def test_preempt_while_stopping_keeps_the_pids_classification(setup: tuple) -> None:
