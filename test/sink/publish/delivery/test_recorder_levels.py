@@ -270,7 +270,7 @@ def test_recorder_keys_are_applied_once_configured(tmp_path: Path) -> None:
         "recorder.level": {"status": "applied"},
         "recorder.max_bytes": {"status": "applied"},
     }
-    assert running.commands == ["level detailed", "max_bytes 4096"]
+    assert running.commands == ["max_bytes 4096", "level detailed"]  # the cap first
 
 
 def test_recorder_keys_unsupported_without_operator_levels(tmp_path: Path) -> None:
@@ -343,3 +343,36 @@ def test_reapply_after_a_refused_new_capture(tmp_path: Path) -> None:
     state.reapply()
     assert replacement.commands == ["level detailed"]
     assert value.recorder["level"] == "detailed"
+
+
+def test_withdrawal_returns_to_normal_before_lifting_the_cap(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    channel.response = fetched({})
+    state.tick()
+    assert running.commands[-2:] == ["level normal", "max_bytes 0"]
+
+
+def test_a_failed_revert_is_reported_and_retried(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.fail_commands = True  # the capture cannot take the withdrawal yet
+    channel.response = fetched({})
+    state.tick()
+    report = channel.reports[-1]
+    assert report["keys"]["recorder.level"]["status"] == "failed"
+    assert [g["kind"] for g in report["gaps"]] == ["apply_failed"]
+    assert value.recorder["level"] == "detailed"  # still what runs, and reported so
+    state.tick()  # still failing: no second gap
+    assert sum(len(r["gaps"]) for r in channel.reports) == 1
+    running.fail_commands = False
+    state.tick()  # the same document; the pending revert is retried
+    assert value.recorder["level"] == "normal"
+    assert channel.reports[-1]["keys"] == {}
+    assert state.state["pending_resets"] == []

@@ -111,6 +111,16 @@ def _keep(value: object) -> None:
 APPLIERS: dict[str, Callable[[object], None]] = {"labels": _keep}
 
 
+def _apply_order(key: str) -> tuple:
+    """Install a cap before the level it bounds, so detailed never runs uncapped."""
+    return (key != "recorder.max_bytes", key)
+
+
+def _revert_order(key: str) -> tuple:
+    """Return to the normal level before lifting the cap."""
+    return (key != "recorder.level", key)
+
+
 def _journal_shape(state: object) -> bool:
     return (
         isinstance(state, dict)
@@ -126,6 +136,8 @@ def _journal_shape(state: object) -> bool:
         and isinstance(state.get("pending_report", {}), dict)
         and isinstance(state.get("report_gap_ids", []), list)
         and all(type(i) is int and i > 0 for i in state.get("report_gap_ids", []))
+        and isinstance(state.get("pending_resets", []), list)
+        and all(k in KEYS for k in state.get("pending_resets", []))
         and type(state.get("next_gap", 0)) is int
         and state.get("next_gap", 0) >= 0
     )
@@ -254,6 +266,7 @@ class DesiredState:
         """One poll: fetch, apply a changed document, then send due reports."""
         if not self.booted:
             self.boot()
+        self.retry_resets()
         if self.clock() < self.retry_at["poll"]:
             self._flush_due()  # reports keep their own schedule during a poll outage
             return
@@ -341,15 +354,18 @@ class DesiredState:
     def _apply(self, effective: dict, report: bool) -> None:
         applied, keys, foreign, unreportable = {}, {}, {}, 0
         # Keys that were applied or attempted (and may have half-applied) are
-        # reverted when they leave the document.
+        # reverted when they leave the document; the level goes back to normal
+        # before its cap is lifted. A revert that fails stays pending and is
+        # reported, so a withdrawn setting is never silently left running.
         attempted = set(self.state["applied"]) | {k for k in self.state["keys"] if k in KEYS}
-        for key in sorted(set(effective) | attempted):
-            if key not in effective:
-                try:
-                    self._run(key, None)  # the key left the document: revert it
-                except KeyUnsupportedError:
-                    pass
-                continue
+        pending = []
+        for key in sorted(attempted - set(effective), key=_revert_order):
+            error = self._revert(key)
+            if error:
+                keys[key] = {"status": "failed", "detail": "not reverted: " + error}
+                pending.append(key)
+        self.state["pending_resets"] = pending
+        for key in sorted(effective, key=_apply_order):
             status = self._apply_key(key, effective[key])
             if status is None:
                 applied[key] = effective[key]
@@ -376,6 +392,35 @@ class DesiredState:
             applied=applied, keys=keys, unreportable_keys=unreportable, omitted_keys=omitted
         )
         if changed and report:
+            self.state["report_due"] = True
+        self.save()
+
+    def _revert(self, key: str, first: bool = True) -> str | None:
+        """Revert a key that left the document; return the error, if any.
+
+        Only the first failure is a gap; retries update the key status.
+        """
+        try:
+            error = self._run(key, None)
+        except KeyUnsupportedError:
+            return None
+        if error and first:
+            self.gap(key, "apply_failed", "not reverted: " + error)
+        return error
+
+    def retry_resets(self) -> None:
+        """Retry reverts that failed earlier; the document itself is unchanged."""
+        pending = self.state.get("pending_resets") or []
+        if not pending:
+            return
+        still = []
+        for key in pending:
+            if self._revert(key, first=False):
+                still.append(key)
+            else:
+                self.state["keys"].pop(key, None)
+        self.state["pending_resets"] = still
+        if still != pending:
             self.state["report_due"] = True
         self.save()
 
