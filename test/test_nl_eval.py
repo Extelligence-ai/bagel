@@ -115,11 +115,12 @@ def test_every_recording_is_committed() -> None:
     ],
 )
 def test_eval_fixtures_rebuild_byte_identically(builder: str, name: str, tmp_path: Path) -> None:
-    """The committed eval fixtures are what the script builds, on every CPU.
+    """The committed eval fixtures are what the script builds, on the locked dependencies.
 
-    These builders round XELA counts to integers and leave idle PapillArray forces
-    at noise alone, so float last-bit differences between CPUs (x86 SIMD ``np.exp``)
-    never reach the bytes. Checked on Linux x86_64 and arm64, macOS arm64 and x86_64.
+    Checked on Linux x86_64 (AVX2, AVX-512) and arm64, macOS arm64 and x86_64. That
+    holds because today's x86 float32 ``np.exp`` differences round away in the integer
+    XELA counts; other 1-ulp changes would flip a count. The ``mcap`` and ``zstandard``
+    versions also shape the bytes.
     """
     pytest.importorskip("test.tactile.synthetic_taxels")  # arrives with PR #350
     import scripts.build_nl_eval_fixtures as fixtures
@@ -130,7 +131,10 @@ def test_eval_fixtures_rebuild_byte_identically(builder: str, name: str, tmp_pat
         getattr(fixtures, func)(int(run), built)
     else:
         getattr(fixtures, func)(built)
-    assert built.read_bytes() == (fixtures.FIXTURES / name).read_bytes(), name
+    assert built.read_bytes() == (fixtures.FIXTURES / name).read_bytes(), (
+        f"{name}: rebuild with scripts/build_nl_eval_fixtures.py, or check the mcap, "
+        "zstandard and numpy versions and the CPU (x86 AVX2/AVX-512 vs arm64)"
+    )
 
 
 def test_recording_paths_do_not_give_answers_away() -> None:

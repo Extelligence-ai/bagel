@@ -45,6 +45,7 @@ def build_papillarray_idle(path: pathlib.Path = PAPILLARRAY_B) -> pathlib.Path:
     """One idle PapillArray (ROS 2 layout), as in the PapillArray ROS 2 fixture."""
     st = _taxels()
     idle = st.Phase(NEVER, NEVER, NEVER, NEVER, NEVER, NEVER)
+    # Patching works here (unlike XELA): the builder reads PAPILLARRAY_PHASE when called.
     saved = st.PAPILLARRAY_PHASE
     st.PAPILLARRAY_PHASE = idle
     try:

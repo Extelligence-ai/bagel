@@ -119,7 +119,7 @@ Another agent plugs in by implementing `Agent.run(question, prompt) -> Transcrip
 
 ## Fixtures
 
-`scripts/build_nl_eval_fixtures.py` builds these synthetic files byte-identically on every CPU checked (Linux x86_64 and arm64, macOS arm64 and x86_64). They round XELA counts to integers and the idle PapillArray carries noise only, so last-bit float differences between CPUs never reach the bytes; `test_eval_fixtures_rebuild_byte_identically` holds them to it:
+`scripts/build_nl_eval_fixtures.py` rebuilds these synthetic files byte-identically with the locked dependencies on every CPU checked: Linux x86_64 (AVX2 and AVX-512) and arm64, macOS arm64 and x86_64. `test_eval_fixtures_rebuild_byte_identically` holds them to it. This is reproducible, not guaranteed. Integer rounding of XELA counts absorbs today's x86 float32 `np.exp` differences only because they happen to round the same way; other 1-ulp changes flip a count. A different `mcap` or `zstandard` version changes every file's bytes. If the test fails, check those versions and the CPU before suspecting the builder:
 
 - **Two idle runs (`_b`):** XELA and PapillArray, never pressed.
 - **The grasp campaign (`synthetic_xela_campaign_run{1..4}_ros2.mcap`):** four XELA runs of a two-finger gripper, with sensor_pos 1 on the left finger and sensor_pos 2 on the right. Their grasps and slips are in `CAMPAIGN_GRASPS`. Run 3 drops 100 frames (3.5-4.5 s) and logs a USB disconnect on `/robot/status`.
