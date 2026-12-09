@@ -72,6 +72,41 @@ Restart restores only the durable active release, never a pending one. Rollback
 is a new approved server revision targeting an earlier release. This is capture
 delivery, not general software/configuration installation or an OTA service.
 
+## Desired state (fleet.desired.v1)
+
+The same supervisor polls `GET /v1/desired/next` on its loop, with the same
+mTLS identity as `/v1/control/*`. The document is configuration only: a closed
+set of bounded keys (`recorder.level`, `recorder.max_bytes`, `upload.threshold`,
+`labels`) that select robot-owned local settings. No key can carry topics,
+paths, code or credentials. Keys outside the closed set, and keys this agent
+cannot apply yet, are never applied and are reported as `unsupported`. Today
+only `labels` is applied. `recorder.*` arrives with recorder levels, and
+`upload.threshold` arrives with the upload gate.
+
+- The last effective document and its digest live in `desired.json` in the
+  delivery state directory. They are applied at boot without network, after
+  checking the digest and that the enrollment is the same. If the local identity
+  cannot be read yet, the document is kept and applied on a later tick.
+  A corrupt `desired.json` is renamed to `desired.json.corrupt`, logged and
+  counted, and the client starts fresh; the managed capture keeps running. A new installation
+  or credential generation discards them and restarts the report sequence.
+- `POST /v1/desired/report` is sent after every new document, every change in
+  per-key status and every gap (`apply_failed`, and later
+  recorder gaps). The sequence is persisted before sending, and it resumes
+  after the cloud's `last_accepted_sequence` when the cloud returns one.
+- HTTP 403 keeps the persisted state and retries on the reloaded certificate.
+  503 and network errors back off, up to 5 minutes. A 409 resumes the sequence
+  and refetches. 400 and 422 are never resent: the report is dropped and
+  counted locally (`dropped_reports` in `desired.json`, plus a log line). A 413
+  is rebuilt once with shorter details, then dropped the same way. Reports carry
+  at most 32 keys; key names the fleet service would refuse are counted locally
+  (`unreportable_keys`) instead of reported.
+- Desired-state failures never deny or stop the managed capture.
+
+The state directory must be on a persistent volume (see the
+`compose.fleet-delivery.yaml` override), or the robot cannot restore its last
+document after a restart.
+
 ## Build and verification
 
 The normal Dockerfiles copy the delivery package with the rest of `src` and start

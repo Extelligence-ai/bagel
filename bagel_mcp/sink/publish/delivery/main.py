@@ -82,14 +82,21 @@ class Channel:
         return identity, url, context
 
     def request(
-        self, method: str, route: str, body: dict | None = None, timeout: float = 10
+        self,
+        method: str,
+        route: str,
+        body: dict | None = None,
+        timeout: float = 10,
+        prefix: str = "control",
     ) -> dict:
-        """Exchange one bounded control request using the current client certificate."""
+        """Exchange one bounded request (control or desired) on the current certificate."""
+        if prefix not in ("control", "desired"):
+            raise ValueError("Unknown fleet channel.")
         _, url, context = self.config()  # reload renewed certificates on each call
         with httpx.Client(verify=context, trust_env=False, timeout=timeout) as client:
             response = client.request(
                 method,
-                url + "/v1/control/" + route,
+                f"{url}/v1/{prefix}/{route}",
                 json=body,
                 headers={"X-Capture-Protocol": "2"},
             )
@@ -111,6 +118,19 @@ class Channel:
 
         value = load_identity(self.identity.parent)
         return value.tenant, value.robot_id
+
+    def installation(self) -> dict | None:
+        """Tenant and installation of the local enrollment, or None if unknown."""
+        from bagel_mcp.sink.publish.identity import load_identity
+
+        try:
+            value = load_identity(self.identity.parent)
+        except Exception:
+            return None
+        installation = getattr(value, "installation_id", None)
+        if not installation:
+            return None
+        return {"tenant_id": value.tenant, "installation_id": installation}
 
 
 def query_identity(path: Path) -> tuple[dict, str]:
@@ -429,6 +449,19 @@ def reconcile_once(agent: Agent, runtime: BagelRuntime) -> None:
     agent.tick()
 
 
+def desired_tick(desired: object | None, root: Path, channel: Channel) -> object | None:
+    """Run one desired-state tick; its failures never reach the capture loop."""
+    from bagel_mcp.sink.publish.delivery.desired import DesiredState
+
+    try:
+        if desired is None:
+            desired = DesiredState(root, channel, channel.installation)
+        desired.tick()
+    except Exception as exc:
+        log.warning("Desired state unavailable: %s", type(exc).__name__)
+    return desired
+
+
 def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and recovery
     """Run the opt-in fleet capture process."""
     parser = argparse.ArgumentParser(
@@ -473,6 +506,16 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
 
     query_loop = QueryLoop(agent.channel, root, Path(args.sources).resolve())
     threading.Thread(target=query_loop.run, daemon=True).start()
+    # fleet.desired.v1 rides the same loop and identity. Its failures never
+    # deny or stop the managed capture.
+    from bagel_mcp.sink.publish.delivery.desired import DesiredState
+
+    desired = None
+    try:
+        desired = DesiredState(root, agent.channel, agent.channel.installation)
+        desired.boot()  # last persisted document, without network
+    except Exception as exc:  # never takes the managed capture down
+        log.warning("Persisted desired state could not be applied: %s", type(exc).__name__)
     stopping = False
 
     def stop(*_: object) -> None:
@@ -502,6 +545,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
                 if isinstance(exc, FleetNotEnrolledError | FileNotFoundError):
                     agent.deny()
                 log.warning("Control reconciliation unavailable: %s", type(exc).__name__)
+            desired = desired_tick(desired, root, agent.channel)
             for _ in range(args.poll_seconds * 5):
                 if stopping:
                     break

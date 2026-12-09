@@ -1,0 +1,527 @@
+"""Desired-state client (fleet.desired.v1) on the delivery loop.
+
+The cloud says how this robot should be configured; the robot polls, applies
+what it understands, persists the last effective document, and reports. The
+document is configuration only: a closed set of bounded keys that select
+robot-owned local settings. Topics, paths, code and credentials are never taken
+from it, because no key can carry them.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from collections.abc import Callable
+from http import HTTPStatus
+from pathlib import Path
+
+import httpx
+
+from bagel_mcp.provenance.atomic import atomic_write
+from bagel_mcp.provenance.canonical import digest
+
+SCHEMA = "fleet.desired.v1"
+MAX_GAPS = 32
+MAX_KEYS_REPORTED = 32
+MAX_DETAIL = 500
+SHORT_DETAIL = 80  # used when a report is rebuilt after HTTP 413
+MAX_LABELS = 16
+MIN_BACKOFF_SECONDS = 10
+MAX_BACKOFF_SECONDS = 300
+# Fallback only: when a 409 carries no last_accepted_sequence (an older fleet
+# service), the robot jumps forward by this bounded step. Remove once every
+# fleet service returns last_accepted_sequence.
+SEQUENCE_JUMP_AFTER_CONFLICT = 1000
+GAP_KINDS = frozenset(
+    {
+        "expired_before_delivery",
+        "reverted_offline",
+        "truncated_at_max_bytes",
+        "apply_failed",
+    }
+)
+# Same patterns as the fleet service's validator, so a report never carries a
+# value it refuses.
+LABEL = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
+UNKNOWN_KEY = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+NEVER_RESEND = frozenset(
+    {
+        HTTPStatus.BAD_REQUEST,
+        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+        HTTPStatus.UNPROCESSABLE_ENTITY,
+    }
+)
+
+log = logging.getLogger("fleet-desired")
+
+
+def _level(value: object) -> object:
+    if value not in ("normal", "detailed"):
+        raise ValueError("recorder.level must be normal or detailed")
+    return value
+
+
+def _max_bytes(value: object) -> object:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 2 << 30:
+        raise ValueError("recorder.max_bytes must be an integer from 1 to 2 GiB")
+    return value
+
+
+def _threshold(value: object) -> object:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= 1:
+        raise ValueError("upload.threshold must be a number from 0 to 1")
+    return value
+
+
+def _labels(value: object) -> object:
+    if (
+        not isinstance(value, list)
+        or len(value) > MAX_LABELS
+        or not all(isinstance(item, str) and LABEL.fullmatch(item) for item in value)
+        or len(set(value)) != len(value)
+    ):
+        raise ValueError("labels must be up to 16 distinct lowercase identifiers")
+    return value
+
+
+# The closed key set of fleet.desired.v1 with its bounds. Adding a key is a
+# reviewed contract change on both sides.
+KEYS: dict[str, Callable[[object], object]] = {
+    "recorder.level": _level,
+    "recorder.max_bytes": _max_bytes,
+    "upload.threshold": _threshold,
+    "labels": _labels,
+}
+
+
+def _keep(value: object) -> None:
+    """Labels take effect by being persisted with the applied state."""
+
+
+# Keys this agent can apply, each with a handler that receives the value, or
+# None when the key left the document. Others are reported as unsupported.
+# recorder.* arrives with C2 and upload.threshold with the upload gate later.
+APPLIERS: dict[str, Callable[[object], None]] = {"labels": _keep}
+
+
+def _journal_shape(state: object) -> bool:
+    return (
+        isinstance(state, dict)
+        and type(state.get("sequence")) is int
+        and state["sequence"] >= 0
+        and isinstance(state.get("applied"), dict)
+        and isinstance(state.get("keys"), dict)
+        and isinstance(state.get("gaps"), list)
+        and all(isinstance(g, dict) for g in state["gaps"])
+        and isinstance(state.get("effective", {}), dict)
+        and isinstance(state.get("effective_digest", ""), str)
+        and isinstance(state.get("identity", {}), dict)
+        and isinstance(state.get("pending_report", {}), dict)
+        and isinstance(state.get("report_gap_ids", []), list)
+        and all(type(i) is int and i > 0 for i in state.get("report_gap_ids", []))
+        and type(state.get("next_gap", 0)) is int
+        and state.get("next_gap", 0) >= 0
+    )
+
+
+def _printable(text: str, limit: int) -> str:
+    return "".join(c if c.isprintable() else "?" for c in str(text))[:limit]
+
+
+def observed_digest(applied: dict) -> str | None:
+    """Digest of what actually runs: the applied subset, or None if nothing is."""
+    return digest(applied) if applied else None
+
+
+class DesiredState:
+    """Poll, apply, persist and report fleet.desired.v1 on the delivery loop."""
+
+    def __init__(
+        self,
+        root: Path | str,
+        channel: object,
+        local_identity: Callable[[], dict | None],
+        *,
+        appliers: dict[str, Callable[[object], None]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Load the journal; local_identity returns tenant_id and installation_id."""
+        self.path = Path(root) / "desired.json"
+        self.channel, self.local_identity = channel, local_identity
+        self.appliers = APPLIERS if appliers is None else appliers
+        self.clock = clock
+        # Polling and reporting back off independently, so a successful poll
+        # never resets the wait of a report endpoint that keeps failing.
+        self.backoff = {"poll": 0.0, "report": 0.0}
+        self.booted = False
+        self.retry_at = {"poll": 0.0, "report": 0.0}
+        self.state = self._load()
+
+    @staticmethod
+    def _empty() -> dict:
+        return {"sequence": 0, "applied": {}, "keys": {}, "gaps": [], "dropped_reports": 0}
+
+    def _load(self) -> dict:
+        """Read the journal; a corrupt one is set aside and the client starts fresh.
+
+        The sequence then recovers through last_accepted_sequence or a 409.
+        """
+        if not self.path.exists():
+            return self._empty()
+        try:
+            state = json.loads(self.path.read_text())
+            if not _journal_shape(state):
+                raise ValueError("unexpected journal shape")
+            return state
+        except (OSError, ValueError) as exc:
+            log.warning("Desired-state journal unreadable (%s); set aside", type(exc).__name__)
+            try:
+                self.path.replace(self.path.with_suffix(".json.corrupt"))
+            except OSError:
+                log.warning("Desired-state journal could not be set aside")
+            state = self._empty()
+            state["quarantined_journals"] = 1
+            return state
+
+    def save(self) -> None:
+        """Persist before any report so a restart never reuses a sequence."""
+        atomic_write(self.path, self.state)
+
+    # Boot ---------------------------------------------------------------
+
+    def boot(self) -> None:
+        """Apply the last persisted document without network.
+
+        An unreadable local identity defers this to the next tick; only a
+        positive mismatch (or a corrupt document) discards the document.
+        """
+        effective = self.state.get("effective")
+        if effective is None:
+            self.booted = True
+            return
+        mine = self.local_identity()
+        if mine is None:
+            log.warning("Local identity unavailable; persisted desired state kept for later")
+            return
+        held = self.state.get("identity", {})
+        if (
+            held.get("installation_id") != mine.get("installation_id")
+            or held.get("tenant_id") != mine.get("tenant_id")
+            or digest(effective) != self.state.get("effective_digest")
+        ):
+            log.warning("Persisted desired state belongs to another enrollment; discarded")
+            self.state = self._empty()
+            self.save()
+        else:
+            self._apply(effective, report=True)  # reported once the robot is online
+        self.booted = True
+
+    # Polling ------------------------------------------------------------
+
+    def tick(self) -> None:
+        """One poll: fetch, apply a changed document, then send due reports."""
+        if not self.booted:
+            self.boot()
+        if self.clock() < self.retry_at["poll"]:
+            self._flush_due()  # reports keep their own schedule during a poll outage
+            return
+        try:
+            response = self.channel.request("GET", "next", prefix="desired")
+        except httpx.HTTPStatusError as exc:
+            self._refused(exc.response.status_code, "poll")
+            if exc.response.status_code != HTTPStatus.FORBIDDEN:
+                self._flush_due()
+            return
+        except httpx.RequestError as exc:
+            log.warning("Desired state unavailable: %s", type(exc).__name__)
+            self._back_off("poll")
+            self._flush_due()
+            return
+        if not self._accept(response):
+            return
+        self._back_off("poll", reset=True)
+        self._flush_due()
+
+    def _flush_due(self) -> None:
+        """Send a due report when the report lane allows, for this enrollment only."""
+        if self.clock() < self.retry_at["report"]:
+            return
+        mine = self.local_identity()
+        held = self.state.get("identity") or {}
+        if mine is None or (mine.get("tenant_id"), mine.get("installation_id")) != (
+            held.get("tenant_id"),
+            held.get("installation_id"),
+        ):
+            return  # the journal belongs to an enrollment this robot no longer holds
+        self.flush()
+
+    def _accept(self, response: object) -> bool:
+        """Validate a response and apply its document if it changed."""
+        try:
+            identity, effective = response["identity"], response["effective"]
+            ok = (
+                response["schema"] == SCHEMA
+                and isinstance(effective, dict)
+                and digest(effective) == response["effective_digest"]
+                and isinstance(identity["credential_generation"], int)
+            )
+        except (KeyError, TypeError, ValueError):
+            ok = False
+        mine = self.local_identity() or {}
+        if not ok or (identity.get("tenant_id"), identity.get("installation_id")) != (
+            mine.get("tenant_id"),
+            mine.get("installation_id"),
+        ):
+            log.warning("Desired state response refused: malformed or for another enrollment")
+            return False
+        enrollment = {
+            "tenant_id": identity["tenant_id"],
+            "installation_id": identity["installation_id"],
+            "credential_generation": identity["credential_generation"],
+        }
+        if self.state.get("identity") not in (None, enrollment):
+            # Re-paired: the old document and sequence belong to the old credential.
+            self._apply({}, report=False)
+            self.state = self._empty()
+        self.state["identity"] = enrollment
+        self._resume(response.get("last_accepted_sequence"))
+        if response["effective_digest"] != self.state.get("effective_digest"):
+            fields = ("effective", "effective_digest", "report_due")
+            previous = {k: self.state[k] for k in fields if k in self.state}
+            self.state["effective"] = effective
+            self.state["effective_digest"] = response["effective_digest"]
+            self.state["report_due"] = True  # every new document is acknowledged
+            try:
+                self.save()  # the document is durable before any effect
+            except Exception:
+                # Not adopted: the next poll of this document must apply it.
+                for key in fields:
+                    self.state.pop(key, None)
+                self.state.update(previous)
+                raise
+            self._apply(effective, report=True)
+        else:
+            self.save()
+        return True
+
+    # Applying -----------------------------------------------------------
+
+    def _apply(self, effective: dict, report: bool) -> None:
+        applied, keys, foreign, unreportable = {}, {}, {}, 0
+        for key in sorted(set(effective) | set(self.state["applied"])):
+            if key not in effective:
+                self._run(key, None)  # the key left the document: revert it
+                continue
+            status = self._apply_key(key, effective[key])
+            if status is None:
+                applied[key] = effective[key]
+            if key in KEYS:
+                keys[key] = status or {"status": "applied"}
+            elif UNKNOWN_KEY.fullmatch(key):
+                foreign[key] = status  # never silently omitted: the cloud must see the drift
+            else:
+                unreportable += 1  # the cloud refuses such names; counted locally
+        # At most 32 keys in total: known keys first, then foreign ones. The
+        # report has no field for the rest, so they are counted locally.
+        room = max(0, MAX_KEYS_REPORTED - len(keys))
+        for key in sorted(foreign)[:room]:
+            keys[key] = foreign[key]
+        omitted = max(0, len(foreign) - room)
+        if unreportable or omitted:
+            log.warning(
+                "Desired document keys not reported: %d refused names, %d over the cap",
+                unreportable,
+                omitted,
+            )
+        changed = keys != self.state["keys"] or applied != self.state["applied"]
+        self.state.update(
+            applied=applied, keys=keys, unreportable_keys=unreportable, omitted_keys=omitted
+        )
+        if changed and report:
+            self.state["report_due"] = True
+        self.save()
+
+    def _apply_key(self, key: str, value: object) -> dict | None:
+        """Return None when applied, else the status entry for the report."""
+        if key not in KEYS:
+            # Never applied: no key outside the closed set can select anything.
+            return {"status": "unsupported", "detail": "unknown key"}
+        try:
+            KEYS[key](value)
+        except ValueError as exc:
+            return {"status": "failed", "detail": _printable(exc, MAX_DETAIL)}
+        if key not in self.appliers:
+            return {"status": "unsupported", "detail": "not supported by this agent"}
+        error = self._run(key, value)
+        if error:
+            self.gap(key, "apply_failed", error)
+            return {"status": "failed", "detail": error}
+        return None
+
+    def _run(self, key: str, value: object) -> str | None:
+        handler = self.appliers.get(key)
+        if handler is None:
+            return None
+        try:
+            handler(value)
+        except Exception as exc:
+            log.warning("Desired key %s could not be applied: %s", key, type(exc).__name__)
+            return _printable(f"{type(exc).__name__}: {exc}", MAX_DETAIL)
+        return None
+
+    # Reporting ----------------------------------------------------------
+
+    def gap(self, key: str, kind: str, detail: str = "") -> None:
+        """Journal a gap about a known key; it rides the next report."""
+        if kind not in GAP_KINDS or key not in KEYS:
+            raise ValueError("unknown gap kind or key")
+        self.state["next_gap"] = self.state.get("next_gap", 0) + 1
+        entry = {
+            "id": self.state["next_gap"],
+            "key": key,
+            "kind": kind,
+            "detail": _printable(detail, MAX_DETAIL),
+        }
+        gaps = self.state["gaps"] + [entry]
+        # Trim the oldest. A trimmed gap already in the pending report is
+        # still delivered by it; any other is counted as lost.
+        pending = set(self.state.get("report_gap_ids", []))
+        lost = [g for g in gaps[:-MAX_GAPS] if g.get("id") not in pending]
+        self.state["dropped_gaps"] = self.state.get("dropped_gaps", 0) + len(lost)
+        self.state["gaps"] = gaps[-MAX_GAPS:]
+        self.state["report_due"] = True
+        self.save()
+
+    def _build(self, detail_limit: int = MAX_DETAIL) -> dict:
+        def short(entry: dict) -> dict:
+            entry = {k: v for k, v in entry.items() if k != "id"}  # the id stays local
+            if "detail" in entry:
+                entry["detail"] = entry["detail"][:detail_limit]
+            return entry
+
+        self.state["sequence"] += 1
+        return {
+            "schema": SCHEMA,
+            "sequence": self.state["sequence"],
+            "effective_digest": self.state.get("effective_digest"),
+            "observed_digest": observed_digest(self.state["applied"]),
+            "keys": {key: short(value) for key, value in self.state["keys"].items()},
+            "gaps": [short(entry) for entry in self.state["gaps"]],
+        }
+
+    def _install_report(self, detail_limit: int = MAX_DETAIL, shortened: bool = False) -> None:
+        """Build the next report and make its sequence and body durable.
+
+        If the save fails, the in-memory state is rolled back and the error is
+        re-raised, so no report is ever sent without being on disk first.
+        """
+        fields = ("pending_report", "report_gap_ids", "report_due", "shortened", "sequence")
+        previous = {k: self.state[k] for k in fields if k in self.state}
+        self.state["pending_report"] = self._build(detail_limit)
+        self.state["report_gap_ids"] = [g.get("id") for g in self.state["gaps"]]
+        self.state.pop("report_due", None)
+        if shortened:
+            self.state["shortened"] = True
+        try:
+            self.save()  # sequence and body are durable before sending
+        except Exception:
+            for key in fields:
+                self.state.pop(key, None)
+            self.state.update(previous)
+            raise
+
+    def flush(self) -> None:
+        """Send the pending report, building one when a change or gap is due."""
+        if not self.state.get("pending_report"):
+            if not self.state.get("report_due") or not self.state.get("effective_digest"):
+                return
+            self._install_report()
+        body = self.state["pending_report"]
+        try:
+            self.channel.request("POST", "report", body, prefix="desired")
+        except httpx.HTTPStatusError as exc:
+            self._report_refused(exc.response)
+            return
+        except httpx.RequestError as exc:
+            log.warning("Desired report unavailable: %s", type(exc).__name__)
+            self._back_off("report")
+            return  # resent unchanged later; the cloud treats it as a duplicate
+        self._back_off("report", reset=True)
+        self._sent()
+
+    def _sent(self) -> None:
+        self._forget_sent_gaps()
+        self.state.pop("pending_report", None)
+        self.state.pop("shortened", None)
+        if self.state["gaps"]:
+            self.state["report_due"] = True  # gaps that arrived while sending
+        self.save()
+
+    def _resume(self, accepted: object) -> bool:
+        """Never send a sequence at or below the cloud's last accepted one."""
+        if isinstance(accepted, bool) or not isinstance(accepted, int) or accepted < 0:
+            return False
+        self.state["sequence"] = max(self.state["sequence"], accepted)
+        return True
+
+    def _report_refused(self, response: httpx.Response) -> None:
+        code = response.status_code
+        if code == HTTPStatus.CONFLICT:
+            # Lower or conflicting sequence: resume after the cloud's last
+            # accepted sequence, refetch on the next tick, and report afresh.
+            try:
+                accepted = response.json().get("last_accepted_sequence")
+            except (ValueError, AttributeError):
+                accepted = None
+            if not self._resume(accepted):
+                log.warning("Desired report conflict without last_accepted_sequence")
+                self.state["sequence"] += SEQUENCE_JUMP_AFTER_CONFLICT
+            self._discard(report_due=True)
+            self._back_off("report")  # a server that keeps refusing is not hammered
+            return
+        if code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE and not self.state.get("shortened"):
+            log.warning("Desired report too large; rebuilt once with shorter details")
+            self._discard(report_due=True)
+            self._install_report(SHORT_DETAIL, shortened=True)
+            self.flush()
+            return
+        if code in NEVER_RESEND:
+            log.warning("Desired report rejected: HTTP %s; not resent", code)
+            # Counted and logged locally only: the fleet service has no gap kind
+            # for this yet, and an unknown kind would get every later report
+            # rejected too. The rejected body's gaps go with it, so a bad gap
+            # cannot loop.
+            self.state["dropped_reports"] = self.state.get("dropped_reports", 0) + 1
+            self._forget_sent_gaps()
+            self._discard(report_due=False)
+            self._back_off("report")
+            return
+        self._refused(code, "report")
+
+    def _forget_sent_gaps(self) -> None:
+        sent = set(self.state.pop("report_gap_ids", []))
+        self.state["gaps"] = [g for g in self.state["gaps"] if g.get("id") not in sent]
+
+    def _discard(self, report_due: bool) -> None:
+        self.state.pop("pending_report", None)
+        self.state.pop("report_gap_ids", None)
+        self.state.pop("shortened", None)
+        if report_due:
+            self.state["report_due"] = True
+        self.save()
+
+    def _refused(self, code: int, what: str) -> None:
+        # 403: keep running the persisted state and never apply a refused
+        # response; certificates are reloaded on every request, so the next
+        # attempt uses a renewed credential. 503 and anything else: back off.
+        log.warning("Desired %s refused: HTTP %s", what, code)
+        self._back_off(what)
+
+    def _back_off(self, lane: str, reset: bool = False) -> None:
+        if reset:
+            self.backoff[lane], self.retry_at[lane] = 0.0, 0.0
+            return
+        wait = min(MAX_BACKOFF_SECONDS, max(MIN_BACKOFF_SECONDS, self.backoff[lane] * 2))
+        self.backoff[lane], self.retry_at[lane] = wait, self.clock() + wait
