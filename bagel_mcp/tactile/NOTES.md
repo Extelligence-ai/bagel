@@ -96,6 +96,13 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
   decodes every image an extra time.
 - `timestamp_ns` is the message header stamp, falling back to the recorded (log)
   time when the stamp is zero.
+- Stalled or repeated header stamps: when any mapped sensor's stamps repeat or go
+  back between frames, event times, the frames' `event_id` and the kept windows of
+  that analysis (camera or taxel) are computed on MCAP log time for every sensor.
+  On the stamp, every frame of a stall has the same time, so one touch inside it
+  would keep, and tag as that contact, the whole stalled interval. The frame tables
+  still record the header stamp in `timestamp_ns`; `tactile_events` times are then
+  log times.
 - `motion_score` in `tactile_frames` is the frame's moved-pixel fraction (time-local
   mode only; null in static mode). Look at it next to `contact_score` when tuning
   `motion.*`.

@@ -310,6 +310,49 @@ def _run_split(directory: pathlib.Path) -> list[pathlib.Path]:
     return base.Pipeline.build(config).run_all()
 
 
+def test_stalled_header_stamps_keep_only_the_touch(tmp_path: pathlib.Path) -> None:
+    """A camera whose header stamp never moves while log time advances: one touch."""
+    import numpy as np
+    from mcap_ros2.writer import Writer
+
+    from bagel_mcp.tactile import images
+    from bagel_mcp.tactile.analyze import analyze
+    from bagel_mcp.tactile.calibration import CalibrationStore
+    from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
+    from bagel_mcp.tactile.logs import McapLog
+
+    fixture = tmp_path / "stalled.mcap"
+    rng = np.random.default_rng(20261209)
+    with open(fixture, "wb") as stream:
+        writer = Writer(stream)
+        image = writer.register_msgdef("sensor_msgs/msg/Image", images.ROS2_IMAGE_MSGDEF)
+        for i in range(int(synthetic.DURATION_S * 30)):
+            t = i / 30
+            rgb = synthetic.render(t, synthetic.DIGIT_PHASE, 48, 36, rng)
+            msg = images.ros2_image(synthetic.START_NS, "digit", rgb)  # stamp stalled
+            log_time = _phase_ns(t)
+            writer.write_message(
+                "/digit/image_raw", image, msg, log_time=log_time, publish_time=log_time
+            )
+        writer.finish()
+
+    log = McapLog([fixture])
+    sensors = resolve_topics(sorted(log.image_topics()), [SensorMapping.model_validate(SENSORS[0])])
+    result = analyze(log, sensors, TactileConfig.load(), CalibrationStore(tmp_path / "c"))
+    assert result.clock == "log_time"
+    phase = synthetic.DIGIT_PHASE
+    frames = result.frames.to_pylist()
+    (contact,) = [e for e in result.events.to_pylist() if e["event_type"] == "contact"]
+    assert _phase_ns(phase.press) <= contact["t_start_ns"] <= _phase_ns(phase.hold)
+    assert _phase_ns(phase.release) <= contact["t_end_ns"] <= _phase_ns(phase.lifted + 0.2)
+    kept_times = sorted(result.log_times[key] for key in result.kept_frames)
+    assert _phase_ns(phase.press - 0.25) <= kept_times[0]
+    assert kept_times[-1] <= _phase_ns(phase.lifted + 0.45)
+    assert len(result.kept_frames) < len(frames) * 0.6
+    tagged = [f for f in frames if f["event_id"] is not None]
+    assert 0 < len(tagged) < len(frames) * 0.6
+
+
 def test_reusing_a_calibration_with_changed_preprocessing_is_refused() -> None:
     _run()
     with pytest.raises(ValueError, match="recalibrate"):

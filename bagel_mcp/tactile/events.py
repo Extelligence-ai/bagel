@@ -7,6 +7,7 @@ and timestamps, so a taxel adapter can feed the same code as the camera path.
 from __future__ import annotations
 
 import bisect
+import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -202,6 +203,31 @@ def assign_event_ids(
         for position in range(lo, hi):
             ids[order[position]] = event_id
     return ids
+
+
+def stamps_stall(timestamps_ns: Sequence[int]) -> bool:
+    """Say whether a stream's header stamps ever repeat or go back between frames."""
+    return any(b <= a for a, b in itertools.pairwise(timestamps_ns))
+
+
+def selection_clock(streams: Sequence[Sequence[dict]]) -> str:
+    """Return the clock events and kept windows are computed on, for one analysis.
+
+    ``"header"`` (each row's ``timestamp_ns``) unless some sensor's header stamps
+    stall or repeat; then ``"log_time"`` (``_log_time_ns``) for every sensor, so
+    windows from different sensors stay on one clock. A stalled stamp would give
+    every frame of the stall the same time, so one touch inside it would keep, and
+    tag as that contact, the whole stalled interval.
+    """
+    if any(stamps_stall([r["timestamp_ns"] for r in rows]) for rows in streams):
+        return "log_time"
+    return "header"
+
+
+def clock_times(rows: Sequence[dict], clock: str) -> list[int]:
+    """Return each row's time on ``clock`` (see ``selection_clock``)."""
+    key = "_log_time_ns" if clock == "log_time" else "timestamp_ns"
+    return [int(r[key]) for r in rows]
 
 
 def in_windows(timestamp_ns: int, windows: Sequence[tuple[int, int]]) -> bool:

@@ -294,6 +294,33 @@ def test_detection_is_repeatable(tmp_path: pathlib.Path) -> None:
     assert runs[0].events.equals(runs[1].events)
 
 
+def test_stalled_header_stamps_keep_only_the_touch(tmp_path: pathlib.Path) -> None:
+    """Every header stamped with one time, log time advancing: one touch, not the run."""
+    from bagel_mcp.tactile.calibration import CalibrationStore
+    from bagel_mcp.tactile.config import SensorMapping, TactileConfig
+    from bagel_mcp.tactile.logs import McapLog
+    from bagel_mcp.tactile.taxel_analyze import analyze_taxels, resolve_taxel_topics
+
+    fixture = synth.build_papillarray_ros2(tmp_path / "stalled.mcap", frozen_stamp_ns=_at(0.0))
+    log = McapLog([fixture])
+    topics = resolve_taxel_topics(
+        sorted(log.topic_types()), [SensorMapping.model_validate(s) for s in PAPILLARRAY_SENSORS]
+    )
+    result = analyze_taxels(log, topics, TactileConfig.load(), CalibrationStore(tmp_path / "c"))
+    assert result.clock == "log_time"
+    phase = synth.PAPILLARRAY_PHASE
+    frames = result.frames.to_pylist()
+    assert {f["timestamp_ns"] for f in frames} == {_at(0.0)}  # as recorded
+    (contact,) = [e for e in result.events.to_pylist() if e["event_type"] == "contact"]
+    assert _at(phase.press) <= contact["t_start_ns"] <= _at(phase.hold)
+    assert _at(phase.release) <= contact["t_end_ns"] <= _at(phase.lifted + 0.1)
+    kept_times = sorted(result.log_times[key] for key in result.kept_frames)
+    assert _at(phase.press - 0.25) <= kept_times[0] and kept_times[-1] <= _at(phase.lifted + 0.35)
+    assert len(result.kept_frames) < len(frames) / 2
+    tagged = [f for f in frames if f["event_id"] is not None]
+    assert 0 < len(tagged) < len(frames) / 2
+
+
 def test_wrong_message_type_and_unknown_override_fail_before_reading() -> None:
     sensors = [{"topic": "/robot/status", "sensor_model": "xela_uskin", "sensor_id": "x"}]
     with pytest.raises(ValueError, match="SensStream"):

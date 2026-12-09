@@ -51,6 +51,13 @@ def clipped_seconds(windows: list[tuple[int, int]], bounds: tuple[int, int]) -> 
     return sum(max(0, min(b, hi) - max(a, lo)) for a, b in windows) / SECOND_NS
 
 
+def _time(frame: dict, result: Any) -> int:  # noqa: ANN401 -- either analysis
+    """Return a frame's time on the clock the analysis kept windows on."""
+    if getattr(result, "clock", "header") == "log_time":
+        return result.log_times[(frame["source_topic"], frame["frame_index"])]
+    return frame["timestamp_ns"]
+
+
 def output_format(log: object) -> str:
     """Name the format the reduced log would be written in."""
     if isinstance(log, McapLog):
@@ -115,7 +122,7 @@ def build_report(  # noqa: PLR0913
                     }
                 )
         windows = result.kept_windows.get(sensor_id, [])
-        own = [f["timestamp_ns"] for f in mine]
+        own = [_time(f, result) for f in mine]
         sensor_bounds = (min(own), max(own)) if own else (0, 0)
         total = len(mine)
         report.append(
@@ -136,7 +143,7 @@ def build_report(  # noqa: PLR0913
         )
     total = sum(r["frames_total"] for r in report)
     kept = sum(r["frames_kept"] for r in report)
-    stamps = [f["timestamp_ns"] for f in frames]
+    stamps = [_time(f, result) for f in frames]
     bounds = (min(stamps), max(stamps)) if stamps else (0, 0)
     span = (bounds[1] - bounds[0]) / SECOND_NS
     kept_seconds = clipped_seconds(merge_windows(*result.kept_windows.values()), bounds)

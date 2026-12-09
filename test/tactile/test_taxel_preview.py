@@ -126,3 +126,14 @@ def test_taxel_dry_run_reads_one_baseline_generation(
     assert cal.created_at_ns == 2  # one generation, the new one
     assert float(cal.reference.mean()) == 2.0 and float(cal.noise_sigma.mean()) == 2.0
     assert dry.reused == {"XELA-L-1"}
+
+
+def test_taxel_dry_run_with_stalled_stamps_measures_on_log_time(tmp_path: pathlib.Path) -> None:
+    """Frozen header stamps: seconds and kept frames come from log time, not one instant."""
+    fixture = synth.build_papillarray_ros2(
+        tmp_path / "stalled.mcap", frozen_stamp_ns=synth.START_NS
+    )
+    report = server.preview_pipeline(str(fixture), tactile={"sensors": PAPILLARRAY_SENSORS})
+    assert report["total_seconds"] == pytest.approx(synth.DURATION_S, abs=0.01)
+    assert 0 < report["kept_seconds"] < report["total_seconds"] / 2
+    assert 0 < report["frames_kept"] < report["frames_total"] / 2

@@ -47,6 +47,8 @@ class TactileAnalysis:
     log_times: dict[tuple[str, int], int]  # (topic, frame_index) -> MCAP log time
     # sensor_id -> the calibration (arrays included) this pass detected against.
     calibrations: dict[str, Calibration] = field(default_factory=dict)
+    # What event times and kept windows are on: "header" or "log_time" (stalled stamps).
+    clock: str = "header"
 
 
 def _calibration_ready(unit: _Unit) -> bool:
@@ -234,13 +236,14 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
     used: dict[str, Calibration] = {}
     windows: dict[str, list[tuple[int, int]]] = {}
     ids = event_ids or ev.EventIds()
+    clock = ev.selection_clock([unit.rows for unit in units.values()])
     for topic in sorted(units):
         unit = units[topic]
         rows = unit.rows
         if unit.calibration is not None:
             calibration_rows.append(unit.calibration.row())
             used[unit.sensor.sensor_id] = unit.calibration
-        timestamps = [r["timestamp_ns"] for r in rows]
+        timestamps = ev.clock_times(rows, clock)
         found = ev.extract_events(
             timestamps,
             [r["contact_state"] for r in rows],
@@ -276,7 +279,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
         key = (row["source_topic"], row["frame_index"])
         log_times[key] = row["_log_time_ns"]
         scope = windows[row["sensor_id"]] if per_sensor_windows else united
-        if ev.in_windows(row["timestamp_ns"], scope):
+        if ev.in_windows(ev.clock_times([row], clock)[0], scope):
             kept.add(key)
 
     return TactileAnalysis(
@@ -287,4 +290,5 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
         kept_windows=windows,
         kept_frames=kept,
         log_times=log_times,
+        clock=clock,
     )
