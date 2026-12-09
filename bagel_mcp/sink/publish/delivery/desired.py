@@ -459,13 +459,18 @@ class DesiredState:
             KEYS[key](value)
         except ValueError as exc:
             detail = _printable(exc, MAX_DETAIL)
-            if key in self.state["applied"]:
-                # Revert, so observed_digest matches what runs. A revert that
-                # fails stays pending and is retried like any other.
+            if key in self.state["applied"] or key in self.state["keys"]:
+                # Revert anything applied or attempted (an attempt that timed
+                # out may still have taken effect), so observed_digest matches
+                # what runs. A revert that fails stays pending and is retried.
                 error = self._revert(key)
+                pending = self.state.setdefault("pending_resets", [])
                 if error:
-                    self.state.setdefault("pending_resets", []).append(key)
+                    if key not in pending:
+                        pending.append(key)
                     detail = _printable(f"{detail}{NOT_REVERTED}{error}", MAX_DETAIL)
+                elif key in pending:
+                    pending.remove(key)  # reverted now
             return {"status": "failed", "detail": detail}
         if key not in self.appliers:
             return {"status": "unsupported", "detail": "not supported by this agent"}

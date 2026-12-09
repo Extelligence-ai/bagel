@@ -460,6 +460,7 @@ def test_a_pending_reset_survives_another_document_change(tmp_path: Path) -> Non
     channel.response = fetched({"recorder.level": "/camera/depth", "labels": ["site-b"]})
     state.tick()  # a new, still invalid document while the reset is pending
     assert state.state["pending_resets"] == ["recorder.level"]
+    assert state.state["pending_resets"].count("recorder.level") == 1
     running.fail_commands = False
     state.tick()
     assert value.recorder["level"] == "normal" and state.state["pending_resets"] == []
@@ -500,3 +501,20 @@ def test_detailed_never_runs_without_its_cap_on_mixed_changes(
     channel.response = fetched(after)
     state.tick()
     assert running.commands == expected
+
+
+def test_a_timed_out_attempt_is_reverted_when_its_replacement_is_invalid(
+    tmp_path: Path,
+) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    running.fail_commands = True  # 'level detailed' times out (it may still have run)
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    assert channel.reports[-1]["keys"]["recorder.level"]["status"] == "failed"
+    running.fail_commands = False
+    channel.response = fetched({"recorder.level": "/camera/image_raw"})  # invalid
+    state.tick()
+    assert running.commands == ["level normal"]  # the attempt is reverted, not ignored
+    assert state.state["pending_resets"] == []
