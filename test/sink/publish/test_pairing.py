@@ -109,6 +109,44 @@ def test_install_rejects_invalid_installation_id(tmp_path: Path) -> None:
     assert not identity.is_enrolled(tmp_path)
 
 
+def test_install_without_generation_writes_the_byte_identical_legacy_document(
+    tmp_path: Path,
+) -> None:
+    import yaml
+
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    pairing.install(tmp_path, pending, response(pending))
+    expected = yaml.safe_dump(
+        {
+            "tenant": "tenant",
+            "robot_id": "robot",
+            "broker_url": "mqtts://fleet.example:8883",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "enroll_url": "https://fleet.example",
+            "key_file": "robot.key",
+            "cert_file": "robot.crt",
+            "ca_file": "ca.crt",
+            "renew_url": "https://fleet.example:9443",
+        }
+    ).encode()
+    assert (tmp_path / "identity.yaml").read_bytes() == expected
+    assert identity.load_identity(tmp_path).credential_generation is None
+
+
+def test_install_stores_a_valid_credential_generation(tmp_path: Path) -> None:
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    pairing.install(tmp_path, pending, {**response(pending), "credential_generation": 4})
+    assert identity.load_identity(tmp_path).credential_generation == 4
+
+
+@pytest.mark.parametrize("bad", [0, True, 1.0, "4", 2**31])
+def test_install_rejects_an_invalid_credential_generation(tmp_path: Path, bad: object) -> None:
+    pending = pairing.prepare(tmp_path, "https://fleet.example", CODE)
+    with pytest.raises(ValueError, match="credential generation"):
+        pairing.install(tmp_path, pending, {**response(pending), "credential_generation": bad})
+    assert not (tmp_path / "identity.yaml").exists()
+
+
 def test_install_refuses_when_token_enrolment_commits_first(tmp_path: Path) -> None:
     """PR #326 review: the pairing CLI lock does not cover first-boot token
     enrolment, so install must re-check under the shared enrolment lock."""

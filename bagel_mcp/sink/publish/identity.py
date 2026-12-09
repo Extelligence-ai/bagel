@@ -65,6 +65,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from urllib.parse import urlparse
 
 import yaml
@@ -87,6 +88,21 @@ _REQUIRED_RESPONSE_FIELDS = (
 # Optional, server-assigned installation id: a stable owner id that survives
 # certificate renewal. Validated on the way in (enrol/pairing) and on load.
 _INSTALLATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+# Optional, server-assigned credential generation: informational metadata,
+# never an authorization claim. A strict JSON integer in [1, 2**31 - 1].
+CREDENTIAL_GENERATION_MAX = 2_147_483_647
+
+
+def valid_credential_generation(value: object) -> bool:
+    """Return whether ``value`` is a strict integer in [1, 2**31 - 1] (no bool, float or str)."""
+    return type(value) is int and 1 <= value <= CREDENTIAL_GENERATION_MAX
+
+
+def _valid_or_none(value: object, valid: Callable[[object], bool]) -> object:
+    """Return ``value`` if ``valid`` accepts it, else None."""
+    return value if valid(value) else None
 
 
 def valid_installation_id(value: object) -> bool:
@@ -218,6 +234,14 @@ class Identity:
     Written by enrolment and pairing when the server sends one, carried
     forward unchanged by every renewal (never taken from a renew response),
     and ``None`` for a legacy identity or an invalid stored value.
+    """
+    credential_generation: int | None = None
+    """Server-assigned credential generation; ``None`` if absent (legacy).
+
+    Optional on legacy enrol and pairing responses, written only when present
+    and valid, carried forward unchanged by every renewal (renew responses
+    never carry it), and ``None`` for an absent or invalid stored value.
+    Informational only: never used for authorization.
     """
 
     @property
@@ -368,6 +392,9 @@ def _validate_enroll_payload(status: int, payload: dict, private_key_pem: bytes)
     installation_id = payload.get("installation_id")
     if installation_id is not None and not valid_installation_id(installation_id):
         raise EnrollmentError(status, "malformed response: invalid installation_id")
+    generation = payload.get("credential_generation")
+    if generation is not None and not valid_credential_generation(generation):
+        raise EnrollmentError(status, "malformed response: invalid credential_generation")
 
 
 def enroll(token: str, enroll_url: str, directory: pathlib.Path) -> Identity:
@@ -507,6 +534,10 @@ def _commit_enrollment(
     installation_id = payload.get("installation_id")
     if installation_id is not None:
         doc["installation_id"] = installation_id
+    # Absent leaves the document exactly as a legacy enrolment wrote it.
+    generation = payload.get("credential_generation")
+    if generation is not None:
+        doc["credential_generation"] = generation
     _atomic_write(identity_path, yaml.safe_dump(doc).encode())
 
     return Identity(
@@ -520,6 +551,7 @@ def _commit_enrollment(
         ca_path=ca_path,
         renew_url=renew_url,
         installation_id=installation_id,
+        credential_generation=generation,
     )
 
 
@@ -641,9 +673,9 @@ def load_identity(directory: pathlib.Path) -> Identity:
     for path in (key_path, cert_path, ca_path):
         if not path.is_file():
             raise FleetNotEnrolledError(f"missing identity file: {path}")
-    installation_id = data.get("installation_id")
-    if not valid_installation_id(installation_id):
-        installation_id = None  # legacy or invalid: callers treat ownership as unknown
+    # Legacy or invalid stored values load as None (ownership/generation unknown).
+    installation_id = _valid_or_none(data.get("installation_id"), valid_installation_id)
+    generation = _valid_or_none(data.get("credential_generation"), valid_credential_generation)
 
     return Identity(
         tenant=tenant,
@@ -657,6 +689,7 @@ def load_identity(directory: pathlib.Path) -> Identity:
         renew_url=renew_url,
         last_renewal_attempt_at=last_renewal_attempt_at,
         installation_id=installation_id,
+        credential_generation=generation,
     )
 
 
@@ -914,6 +947,9 @@ def _write_identity_yaml(  # noqa: PLR0913 -- one field per identity.yaml key; s
     # the installation id is the stable owner id across certificate rotation.
     if identity.installation_id is not None:
         doc["installation_id"] = identity.installation_id
+    # Likewise never from a renew response: renewal keeps the generation.
+    if identity.credential_generation is not None:
+        doc["credential_generation"] = identity.credential_generation
     _atomic_write(directory / "identity.yaml", yaml.safe_dump(doc).encode())
 
 

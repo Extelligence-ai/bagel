@@ -166,6 +166,22 @@ def _validate_issued_connection(response: dict) -> None:
         raise ValueError("Issued identity has an invalid expiry time")
 
 
+def _optional_identity_fields(response: dict) -> dict:
+    """Validate the optional installation_id and credential_generation; return those present."""
+    checks = {
+        "installation_id": (identity.valid_installation_id, "installation ID"),
+        "credential_generation": (identity.valid_credential_generation, "credential generation"),
+    }
+    present = {}
+    for key, (valid, label) in checks.items():
+        value = response.get(key)
+        if value is not None:
+            if not valid(value):
+                raise ValueError(f"Issued identity has an invalid {label}")
+            present[key] = value
+    return present
+
+
 def install(directory: pathlib.Path, pending: dict, response: dict) -> None:
     """Validate the issued identity and commit the identity document last."""
     import yaml
@@ -187,17 +203,14 @@ def install(directory: pathlib.Path, pending: dict, response: dict) -> None:
     _validate_issued_connection(response)
     if response.get("renew_url"):
         identity._validate_enroll_url(response["renew_url"])
-    installation_id = response.get("installation_id")
-    if installation_id is not None and not identity.valid_installation_id(installation_id):
-        raise ValueError("Issued identity has an invalid installation ID")
+    optional = _optional_identity_fields(response)
     document = {key: response[key] for key in ("tenant", "robot_id", "broker_url", "expires_at")}
     document.update(
         enroll_url=pending["url"], key_file="robot.key", cert_file="robot.crt", ca_file="ca.crt"
     )
     if response.get("renew_url"):
         document["renew_url"] = response["renew_url"]
-    if installation_id is not None:
-        document["installation_id"] = installation_id
+    document.update(optional)  # absent fields: the document is exactly the legacy one
     # Same commit lock as first-boot token enrolment (identity.enroll): the
     # CLI's own .pairing.lock does not cover that path, so without this both
     # could pass the enrolled check and interleave writes to the same files.
