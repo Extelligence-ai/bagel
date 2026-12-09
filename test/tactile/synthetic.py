@@ -6,11 +6,15 @@ from a deterministic model so the fixture carries ground truth and no third-part
 data (no dataset license applies). It is small on purpose and is not a stand-in for
 real sensor statistics; real numbers come from the benchmark.
 
-Rebuilds are byte-identical only on arm64 (macOS or Linux), where the committed file
-was made. On x86_64, float32 ``np.exp`` (the contact blob in ``render``) rounds 1-2
-ulp differently, and at least one pixel lands on the other side of a rounding step,
-so the file's bytes change. Tests that need a variant build their reference with the
-same builder in the same run; they never compare a rebuild with the committed file.
+A rebuild reproduces the committed file only with the locked dependencies on the same
+kind of CPU it was made on (arm64). Three things change the bytes:
+- the CPU's SIMD path for float32 ``np.exp`` (the contact blob in ``render``): x86_64
+  with AVX2 or AVX-512, which every CI runner has, rounds 1-2 ulp differently, and a
+  pixel lands on the other side of a rounding step;
+- the ``mcap`` and ``zstandard`` versions (writer and chunk compression);
+- the OpenCV build (the GelSight topic is JPEG-encoded).
+Tests that need a variant build their reference with the same builder in the same
+run; they never compare a rebuild with the committed file.
 
 Two sensors, each idle -> press -> hold -> slide (slip) -> release -> idle:
 - ``/digit/image_raw``: DIGIT-like, ``sensor_msgs/msg/Image`` rgb8, 48x36 @ 30 fps.
@@ -144,5 +148,6 @@ if __name__ == "__main__":
     import sys
 
     if platform.machine().lower() in ("x86_64", "amd64"):
-        print("note: an x86_64 rebuild differs in bytes from the arm64 one", file=sys.stderr)  # noqa: T201
+        note = "note: an x86_64 AVX2/AVX-512 rebuild may differ in bytes from the arm64 one"
+        print(note, file=sys.stderr)  # noqa: T201
     print(build())  # noqa: T201 -- CLI output
