@@ -2795,6 +2795,30 @@ def test_a_persistently_unavailable_manifest_ends_without_deleting_files(
     assert (base / "artifacts" / "a.txt").exists() and (base / "manifest.json").exists()
 
 
+def test_recovery_retries_a_discard_skipped_on_an_unavailable_manifest(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EXT-108: an end that could not read the manifest leaves no valid stamp for good."""
+    executor, engine, clock, stamped, tmp = setup
+    base = _committed_then_crashed(executor, engine, tmp)
+    with monkeypatch.context() as patch:
+        _manifest_unavailable(patch)
+        restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+        attempt = finish(restarted, 30)
+        assert "files" not in attempt["result"]
+        assert attempt["discard_pending"] is True
+        # Still unreadable at the next start: nothing is deleted, the retry stays owed.
+        again = make_executor(tmp, engine, executor.profile, stamped, clock)
+    assert (base / "artifacts" / "a.txt").exists() and (base / "manifest.json").exists()
+    assert again.attempt(EXE)["discard_pending"] is True
+    stamped.clear()
+    healthy = make_executor(tmp, engine, executor.profile, stamped, clock)
+    assert not (base / "artifacts").exists() and not (base / "manifest.json").exists()
+    assert [(p.name, owner) for paths, owner in stamped for p in paths] == [("a.txt", None)]
+    assert "discard_pending" not in healthy.attempt(EXE)
+    assert healthy.attempt(EXE)["phase"] == "interrupted"
+
+
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     """P3: Path.exists() raises PermissionError on 3.10 and 3.11."""
     executor, engine, clock, stamped, tmp = setup
