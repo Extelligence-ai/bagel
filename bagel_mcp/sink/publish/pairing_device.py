@@ -37,7 +37,15 @@ PROTOCOL_VERSION = 1
 # The HTTP bodies carry the signed fields except ``domain``, plus ``proof``.
 START_DOMAIN = "bagel.pairing.device.start.v1"
 POLL_DOMAIN = "bagel.pairing.device.poll.v1"
-START_SIGNED_FIELDS = ("domain", "protocol_version", "request_id", "csr_pem", "discovery")
+# O11: the start body and envelope carry a server-issued nonce.
+START_SIGNED_FIELDS = (
+    "domain",
+    "protocol_version",
+    "request_id",
+    "nonce",
+    "csr_pem",
+    "discovery",
+)
 POLL_SIGNED_FIELDS = (
     "domain",
     "protocol_version",
@@ -65,6 +73,13 @@ FINGERPRINT_GROUP = 4
 FINGERPRINT_SEPARATOR = " "
 
 START_PATH = "/v1/pairing/device"
+NONCE_PATH = "/v1/pairing/device/nonce"
+
+# O11: two unpadded base64url segments joined by one dot, at most 512 ASCII
+# bytes. Otherwise opaque: the robot never decodes it or judges freshness.
+NONCE_RE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+NONCE_MAX_LENGTH = 512
+NONCE_EXPIRES_IN_S = 300
 POLL_PATH = "/v1/pairing/device/poll"
 
 # O5: poll success statuses (HTTP 200) and error discriminators.
@@ -225,13 +240,13 @@ def _envelope(fields: tuple[str, ...], values: Mapping) -> bytes:
 
 def start_envelope(body: Mapping) -> bytes:
     """Bytes the start proof signs, rebuilt from an HTTP start body."""
-    fields = {key: body[key] for key in START_SIGNED_FIELDS if key != "domain"}
+    fields = {key: body[key] for key in START_SIGNED_FIELDS if key != "domain" and key in body}
     return _envelope(START_SIGNED_FIELDS, {"domain": START_DOMAIN, **fields})
 
 
 def poll_envelope(body: Mapping) -> bytes:
     """Bytes the poll proof signs, rebuilt from an HTTP poll body."""
-    fields = {key: body[key] for key in POLL_SIGNED_FIELDS if key != "domain"}
+    fields = {key: body[key] for key in POLL_SIGNED_FIELDS if key != "domain" and key in body}
     return _envelope(POLL_SIGNED_FIELDS, {"domain": POLL_DOMAIN, **fields})
 
 
@@ -474,11 +489,52 @@ def install_pending(state: dict) -> dict:
 # --------------------------------------------------------------------------
 
 
-def start_request(state: dict) -> dict:
+def valid_nonce(value: object) -> bool:
+    """Whether ``value`` has the O11 nonce framing (two base64url segments, <= 512 bytes)."""
+    return (
+        isinstance(value, str)
+        and len(value) <= NONCE_MAX_LENGTH
+        and NONCE_RE.fullmatch(value) is not None
+    )
+
+
+def parse_nonce_response(
+    http_status: int, body: object, headers: Mapping[str, str] | None = None
+) -> tuple[str | None, Outcome | None]:
+    """Return ``(nonce, None)`` for a valid 200, else ``(None, Outcome)`` for after_start.
+
+    The nonce is fetched immediately before each start, held only in memory,
+    and never persisted, logged or displayed. 404/501 and malformed replies are
+    protocol errors: there is no fallback to a nonce-less start.
+    """
+    if http_status == 200:  # noqa: PLR2004 -- protocol status code
+        if (
+            isinstance(body, dict)
+            and set(body) == {"nonce", "expires_in"}
+            and valid_nonce(body["nonce"])
+            and type(body["expires_in"]) is int
+            and body["expires_in"] == NONCE_EXPIRES_IN_S
+        ):
+            return body["nonce"], None
+        return None, Outcome(PROTOCOL_ERROR, diagnostic="malformed nonce response")
+    outcome = classify(http_status, body, headers)
+    if outcome.kind not in (RATE_LIMITED, UNAVAILABLE, TRANSIENT):
+        outcome = Outcome(
+            PROTOCOL_ERROR,
+            retry_after=outcome.retry_after,
+            diagnostic=f"unexpected nonce HTTP {http_status}",
+        )
+    return None, outcome
+
+
+def start_request(state: dict, nonce: str) -> dict:
     """Build the start body: signed fields minus ``domain``, plus proof; no tenant or asset."""
+    if not valid_nonce(nonce):
+        raise ValueError("invalid nonce")
     body = {
         "protocol_version": PROTOCOL_VERSION,
         "request_id": state["request_id"],
+        "nonce": nonce,
         "csr_pem": state["csr_pem"],
         "discovery": state["discovery"],
     }
@@ -756,6 +812,15 @@ def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter sourc
         # The key already has an approved or issued identity. Keep the key and
         # state, stop automatic starts; see ``recover_conflict``.
         return Step({**state, "state": STOPPED_CONFLICT}, "stop")
+    return start_failed(state, outcome, rng)
+
+
+def start_failed(state: dict, outcome: Outcome, rng: Callable[[], float] = random.random) -> Step:
+    """Back off after a failed nonce fetch or start; then a fresh nonce and request_id.
+
+    Every failure, including a generic 400 for a stale, reused or out-of-order
+    nonce, waits at least ``BACKOFF_BASE_S``: never an immediate refetch loop.
+    """
     failures = state.get("failures", 0) + 1
     cap = TRANSPORT_BACKOFF_CAP_S if outcome.kind in (TRANSIENT, UNAVAILABLE) else BACKOFF_CAP_S
     earliest = max(BACKOFF_BASE_S, outcome.retry_after or 0.0)

@@ -1,6 +1,8 @@
 """Device-code pairing: envelopes, proofs, state persistence and transitions (dormant module)."""
 
+import base64
 import hashlib
+import hmac
 import json
 import random
 import stat
@@ -19,6 +21,7 @@ from test.sink.publish.test_identity import _build_ca_and_robot_cert
 URL = "https://fleet.example"
 DEVICE_CODE = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 PAIRING_ID = "dpair_" + "2" * 32
+NONCE = "eyJ2IjoxfQ.c2lnbmF0dXJl"  # framing only; the robot never decodes a nonce
 NOW = 1_000_000.0
 MONO_OFFSET = 990_000.0  # monotonic and wall readings differ, as they do in practice
 
@@ -43,6 +46,10 @@ FIXTURE = Path(__file__).parent / "_fixtures" / "device_pairing_v1.json"
 FIXTURE_SHA256 = "9bfaa82db0dd75a6dc8f37da69e6f567fe5044ba1d5cefd8788ed0d00314a899"
 SCHEMA = FIXTURE.with_name("device_pairing_v1.schema.json")
 SCHEMA_SHA256 = "dae9cb10d91b51123e455b5dbb56cd05a871bddbc1c17dc10a250b29cbe7ad2b"
+O11_FIXTURE = FIXTURE.with_name("device_pairing_o11.json")
+O11_FIXTURE_SHA256 = "bdf8a9c9137a5269483b5c85d48817bbe161bfdf6e4418fbbe8dd91d977d952a"
+O11_SCHEMA = FIXTURE.with_name("device_pairing_o11.schema.json")
+O11_SCHEMA_SHA256 = "aff6ee63bdf7f2b59aeb6c2a0f9d924c292cbc647a406b81a3c8043a704ef364"
 
 
 def half() -> float:
@@ -105,14 +112,25 @@ def test_fixture_key_is_marked_test_only(vectors: dict) -> None:
     assert "TEST ONLY" in vectors["warning"]
 
 
-@pytest.mark.parametrize("case", ["start", "poll"])
-def test_envelope_bytes_match_the_fixture(vectors: dict, case: str) -> None:
-    body = {k: v for k, v in vectors[case]["body"].items() if k != "proof"}
-    build = pd.start_envelope if case == "start" else pd.poll_envelope
-    envelope = build(body)
-    assert envelope == bytes.fromhex(vectors[case]["canonical_hex"])
-    assert hashlib.sha256(envelope).hexdigest() == vectors[case]["canonical_sha256"]
-    assert envelope == pd.canonical_json(vectors[case]["envelope"])
+def test_poll_envelope_bytes_match_the_fixture(vectors: dict) -> None:
+    body = {k: v for k, v in vectors["poll"]["body"].items() if k != "proof"}
+    envelope = pd.poll_envelope(body)
+    assert envelope == bytes.fromhex(vectors["poll"]["canonical_hex"])
+    assert hashlib.sha256(envelope).hexdigest() == vectors["poll"]["canonical_sha256"]
+    assert envelope == pd.canonical_json(vectors["poll"]["envelope"])
+
+
+def test_historical_start_vector_is_pre_o11_and_never_built(vectors: dict) -> None:
+    # The pinned start vector predates O11. Its signature still verifies over
+    # its own canonical bytes (signature evidence only; never runtime
+    # acceptance), but Bagel can no longer build a start envelope without a nonce.
+    body = {k: v for k, v in vectors["start"]["body"].items() if k != "proof"}
+    assert "nonce" not in body
+    assert pd.canonical_json(vectors["start"]["envelope"]) == bytes.fromhex(
+        vectors["start"]["canonical_hex"]
+    )
+    with pytest.raises(ValueError, match="contract"):
+        pd.start_envelope(body)
 
 
 @pytest.mark.parametrize("case", ["start", "poll"])
@@ -125,7 +143,7 @@ def test_fixture_signatures_verify_and_ours_verify_too(vectors: dict, case: str)
     assert not pd.verify(public_key, message + b" ", ours)
 
 
-def test_our_request_bodies_reproduce_the_fixture_bodies(vectors: dict) -> None:
+def test_our_poll_body_reproduces_the_fixture_body(vectors: dict) -> None:
     start, poll = vectors["start"]["body"], vectors["poll"]["body"]
     public_key = serialization.load_pem_public_key(vectors["public_key_pem"].encode())
     state = {
@@ -137,13 +155,26 @@ def test_our_request_bodies_reproduce_the_fixture_bodies(vectors: dict) -> None:
         "device_code": poll["device_code"],
         "public_key_sha256": pd.public_key_sha256(public_key),
     }
-    for request, expected in ((pd.start_request(state), start), (pd.poll_request(state), poll)):
-        assert {k: v for k, v in request.items() if k != "proof"} == {
-            k: v for k, v in expected.items() if k != "proof"
-        }
-        assert list(request) == list(expected)
-    assert pd.verify(public_key, pd.start_envelope(start), pd.start_request(state)["proof"])
-    assert pd.verify(public_key, pd.poll_envelope(poll), pd.poll_request(state)["proof"])
+    request = pd.poll_request(state)
+    assert {k: v for k, v in request.items() if k != "proof"} == {
+        k: v for k, v in poll.items() if k != "proof"
+    }
+    assert list(request) == list(poll)
+    assert pd.verify(public_key, pd.poll_envelope(poll), request["proof"])
+    # The O11 start body is the historical one plus the nonce, in pinned order.
+    started = pd.start_request(state, NONCE)
+    assert {k: v for k, v in started.items() if k not in ("proof", "nonce")} == {
+        k: v for k, v in start.items() if k != "proof"
+    }
+    assert list(started) == [
+        "protocol_version",
+        "request_id",
+        "nonce",
+        "csr_pem",
+        "discovery",
+        "proof",
+    ]
+    assert pd.verify(public_key, pd.start_envelope(started), started["proof"])
 
 
 def test_fixture_identifiers_and_fingerprint_follow_the_pins(vectors: dict) -> None:
@@ -199,11 +230,13 @@ def test_schema_requires_the_nullable_hardware_fields(
 def test_bodies_bagel_builds_conform_to_the_schema(
     tmp_path: Path, schemas: dict, waiting: dict
 ) -> None:
-    jsonschema.validate(pd.start_request(waiting), schemas["start"])
+    # The pinned schema predates O11, so only the poll body is checked here.
     jsonschema.validate(pd.poll_request(waiting), schemas["poll"])
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(pd.start_request(waiting, NONCE), schemas["start"])
     # The signed envelopes are those bodies minus proof plus the fixed domain.
     for body, build, domain in (
-        (pd.start_request(waiting), pd.start_envelope, pd.START_DOMAIN),
+        (pd.start_request(waiting, NONCE), pd.start_envelope, pd.START_DOMAIN),
         (pd.poll_request(waiting), pd.poll_envelope, pd.POLL_DOMAIN),
     ):
         unsigned = {k: v for k, v in body.items() if k != "proof"}
@@ -229,7 +262,13 @@ def test_envelope_puts_the_domain_inside_the_json() -> None:
 
 @pytest.mark.parametrize("version", [True, "1", 1.0])
 def test_envelope_requires_an_integer_version(version: object) -> None:
-    body = {"protocol_version": version, "request_id": "0" * 32, "csr_pem": "x", "discovery": {}}
+    body = {
+        "protocol_version": version,
+        "request_id": "0" * 32,
+        "nonce": NONCE,
+        "csr_pem": "x",
+        "discovery": {},
+    }
     with pytest.raises(ValueError, match="integer"):
         pd.start_envelope(body)
 
@@ -240,8 +279,15 @@ def test_envelope_refuses_fields_outside_the_contract() -> None:
 
 
 def test_start_request_proof_verifies_and_carries_no_tenant(keyed: dict) -> None:
-    request = pd.start_request(keyed)
-    assert set(request) == {"protocol_version", "request_id", "csr_pem", "discovery", "proof"}
+    request = pd.start_request(keyed, NONCE)
+    assert set(request) == {
+        "protocol_version",
+        "request_id",
+        "nonce",
+        "csr_pem",
+        "discovery",
+        "proof",
+    }
     assert pd.REQUEST_ID_RE.fullmatch(request["request_id"])
     csr = x509.load_pem_x509_csr(request["csr_pem"].encode())
     assert csr.is_signature_valid
@@ -995,3 +1041,204 @@ def test_read_clock_carries_boot_and_process() -> None:
     assert first.process == second.process
     assert second.mono >= first.mono
     assert first.boot_id == pd.read_boot_id()
+
+
+# -- O11 nonce ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("nonce", "ok"),
+    [
+        (NONCE, True),
+        ("a.b", True),
+        ("a" * 255 + "." + "b" * 256, True),
+        ("a" * 256 + "." + "b" * 256, False),  # 513 bytes
+        ("ab", False),
+        ("a.b.c", False),
+        ("a=.b", False),  # padded
+        ("a+/.b", False),  # standard base64
+        (".b", False),
+        ("a.b\n", False),
+        (None, False),
+    ],
+)
+def test_nonce_framing(nonce: object, ok: bool) -> None:
+    assert pd.valid_nonce(nonce) is ok
+
+
+def test_start_request_refuses_a_malformed_nonce(keyed: dict) -> None:
+    with pytest.raises(ValueError, match="nonce"):
+        pd.start_request(keyed, "not a nonce")
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "headers", "kind"),
+    [
+        (200, {"nonce": NONCE, "expires_in": 300}, {}, None),
+        (200, {"nonce": NONCE, "expires_in": 300.0}, {}, pd.PROTOCOL_ERROR),
+        (200, {"nonce": NONCE, "expires_in": True}, {}, pd.PROTOCOL_ERROR),
+        (200, {"nonce": NONCE, "expires_in": 600}, {}, pd.PROTOCOL_ERROR),
+        (200, {"nonce": NONCE, "expires_in": 300, "extra": 1}, {}, pd.PROTOCOL_ERROR),
+        (200, {"nonce": "bad", "expires_in": 300}, {}, pd.PROTOCOL_ERROR),
+        (429, {"error": "rate_limited"}, {"Retry-After": "20"}, pd.RATE_LIMITED),
+        (503, {"error": "temporarily_unavailable"}, {}, pd.UNAVAILABLE),
+        (0, None, {}, pd.TRANSIENT),
+        (404, None, {}, pd.PROTOCOL_ERROR),
+        (501, None, {}, pd.PROTOCOL_ERROR),
+        (400, {"error": "invalid_request"}, {}, pd.PROTOCOL_ERROR),
+    ],
+)
+def test_nonce_response_table(status: int, body: object, headers: dict, kind: str | None) -> None:
+    nonce, outcome = pd.parse_nonce_response(status, body, headers)
+    if kind is None:
+        assert (nonce, outcome) == (NONCE, None)
+    else:
+        assert nonce is None
+        assert outcome.kind == kind
+        assert NONCE not in (outcome.diagnostic or "")
+
+
+@pytest.mark.parametrize("status", [404, 501, 200])
+def test_no_nonce_never_falls_back_to_a_nonce_less_start(keyed: dict, status: int) -> None:
+    _, outcome = pd.parse_nonce_response(status, {"nonce": "bad"}, {})
+    step = pd.start_failed(keyed, outcome, half)
+    assert step.action == "start"
+    assert step.delay_s >= pd.BACKOFF_BASE_S
+    with pytest.raises(ValueError):
+        pd.start_request(step.state, None)  # type: ignore[arg-type]
+
+
+def test_rate_limited_nonce_fetch_obeys_retry_after(keyed: dict) -> None:
+    _, outcome = pd.parse_nonce_response(429, {"error": "rate_limited"}, {"Retry-After": "45"})
+    step = pd.start_failed(keyed, outcome, half)
+    assert step.delay_s >= 45
+    assert step.state["public_key_sha256"] == keyed["public_key_sha256"]
+
+
+def test_rejected_nonce_on_start_backs_off_then_restarts_fresh(keyed: dict) -> None:
+    # Stale, reused or out-of-order nonces are a generic, non-terminal 400.
+    step = pd.after_start(keyed, 400, {"error": "invalid_request"}, {}, at(NOW), lambda: 0.0)
+    assert step.action == "start"
+    assert step.delay_s >= pd.BACKOFF_BASE_S  # never an immediate refetch loop
+    assert step.state["request_id"] != keyed["request_id"]
+    assert step.state["public_key_sha256"] == keyed["public_key_sha256"]
+    assert step.state["state"] == pd.KEYED
+
+
+def test_nonce_never_reaches_state_or_status(tmp_path: Path, keyed: dict) -> None:
+    body = pd.start_request(keyed, NONCE)
+    step = pd.after_start(keyed, 201, start_body(keyed), {}, at(NOW), half)
+    assert NONCE not in json.dumps(step.state)
+    pd.save_state(tmp_path, step.state)
+    pd.write_status(tmp_path, step.state, now=NOW)
+    for name in (pd.STATE_FILE, pd.STATUS_FILE):
+        assert NONCE not in (tmp_path / name).read_text()
+    assert body["nonce"] == NONCE
+
+
+# -- O11 shared fixture and schema (the current wire) ----------------------------
+
+
+@pytest.fixture(scope="module")
+def o11() -> dict:
+    return json.loads(O11_FIXTURE.read_bytes())
+
+
+@pytest.fixture(scope="module")
+def o11_schemas() -> dict:
+    return json.loads(O11_SCHEMA.read_bytes())
+
+
+def _b64url_decode(segment: str) -> bytes:
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
+def test_o11_files_are_the_pinned_copies(o11: dict) -> None:
+    assert hashlib.sha256(O11_FIXTURE.read_bytes()).hexdigest() == O11_FIXTURE_SHA256
+    assert hashlib.sha256(O11_SCHEMA.read_bytes()).hexdigest() == O11_SCHEMA_SHA256
+    assert o11["historical_fixture_sha256"] == FIXTURE_SHA256
+    assert "TEST ONLY" in o11["warning"]
+
+
+def test_o11_start_envelope_bytes_match(o11: dict) -> None:
+    body = {k: v for k, v in o11["start"]["body"].items() if k != "proof"}
+    envelope = pd.start_envelope(body)
+    assert envelope == bytes.fromhex(o11["start"]["canonical_hex"])
+    assert hashlib.sha256(envelope).hexdigest() == o11["start"]["canonical_sha256"]
+    assert envelope == pd.canonical_json(o11["start"]["envelope"])
+
+
+def test_o11_start_signatures_verify(o11: dict, vectors: dict) -> None:
+    # The O11 fixture reuses the historical TEST-ONLY P-256 key.
+    public_key = serialization.load_pem_public_key(vectors["public_key_pem"].encode())
+    message = bytes.fromhex(o11["start"]["canonical_hex"])
+    assert pd.verify(public_key, message, o11["start"]["body"]["proof"])
+    ours = pd.sign(vectors["private_key_pem"], message)
+    assert pd.verify(public_key, message, ours)
+
+
+def test_our_o11_start_body_reproduces_the_fixture(o11: dict, vectors: dict) -> None:
+    expected = o11["start"]["body"]
+    public_key = serialization.load_pem_public_key(vectors["public_key_pem"].encode())
+    state = {
+        "private_key_pem": vectors["private_key_pem"],
+        "request_id": expected["request_id"],
+        "csr_pem": expected["csr_pem"],
+        "discovery": expected["discovery"],
+    }
+    body = pd.start_request(state, expected["nonce"])
+    # JSON member order is not significant; the signed bytes are canonical.
+    assert {k: v for k, v in body.items() if k != "proof"} == {
+        k: v for k, v in expected.items() if k != "proof"
+    }
+    assert pd.verify(public_key, bytes.fromhex(o11["start"]["canonical_hex"]), body["proof"])
+
+
+def test_o11_poll_is_unchanged_from_v1(o11: dict, vectors: dict) -> None:
+    assert o11["poll"] == vectors["poll"]
+    body = {k: v for k, v in o11["poll"]["body"].items() if k != "proof"}
+    assert pd.poll_envelope(body) == bytes.fromhex(o11["poll"]["canonical_hex"])
+
+
+def test_o11_nonce_framing_and_test_only_hmac(o11: dict, o11_schemas: dict) -> None:
+    nonce = o11["nonce"]
+    token = nonce["token"]
+    assert pd.valid_nonce(token)
+    assert o11["start"]["body"]["nonce"] == token
+    claims_segment, mac_segment = token.split(".")
+    claims_bytes = _b64url_decode(claims_segment)
+    assert claims_bytes == pd.canonical_json(nonce["claims"])
+    jsonschema.validate(nonce["claims"], o11_schemas["nonce"])
+    hmac_input = b"bagel.pairing.device.nonce.v1\n" + claims_bytes
+    assert hmac_input == bytes.fromhex(nonce["hmac_input_hex"])
+    mac = hmac.new(bytes.fromhex(nonce["key_hex"]), hmac_input, hashlib.sha256).digest()
+    assert _b64url_decode(mac_segment) == mac
+    assert "=" not in token
+
+
+def test_o11_bodies_conform_to_the_schema(o11: dict, o11_schemas: dict, waiting: dict) -> None:
+    for case in ("start", "poll"):
+        jsonschema.Draft202012Validator.check_schema(o11_schemas[case])
+        jsonschema.validate(o11[case]["body"], o11_schemas[case])
+    token = o11["nonce"]["token"]
+    jsonschema.validate(pd.start_request(waiting, token), o11_schemas["start"])
+    jsonschema.validate(pd.poll_request(waiting), o11_schemas["poll"])
+    historical = {k: v for k, v in o11["start"]["body"].items() if k != "nonce"}
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(historical, o11_schemas["start"])
+
+
+def test_o11_strict_integer_negatives_are_rejected_at_runtime(o11: dict, keyed: dict) -> None:
+    body = {k: v for k, v in o11["start"]["body"].items() if k != "proof"}
+    for value in o11["strict_integer_negative_values"]:
+        with pytest.raises(ValueError, match="integer"):
+            pd.start_envelope({**body, "protocol_version": value})
+        for field in ("interval", "expires_in"):
+            with pytest.raises(pd.PairingProtocolError):
+                pd.parse_start_response(keyed, start_body(keyed, **{field: value}), at(NOW))
+        assert (
+            pd.classify(200, {"status": "authorization_pending", "interval": value}).interval
+            is None
+        )
+    for value in o11["credential_generation_negative_values"]:
+        assert not pd.valid_credential_generation(value)
