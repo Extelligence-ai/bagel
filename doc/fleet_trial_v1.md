@@ -231,11 +231,12 @@ and only after them is the commit decided against the fence, under a second lock
 is never held across I/O: a commit is recorded only once its outputs are stamped.
 Either the commit is recorded and the attempt finishes with it, or the fence wins and
 the collector invalidates its stamps, rolls its writes back and leaves the scratch in
-place. A stamp hook that raises fails the collection (retried, then `interrupted`),
-never `executed` with unstamped outputs; the real stamper
-(`capture_metadata.stamp_outputs`) instead swallows and logs a per-file `OSError` or
-`ValueError`, leaving that output unstamped (not uploadable, fail-safe) while the
-collection commits. One invariant covers evidence that no result
+place. A failed stamp fails the collection (retried, then `interrupted`), never
+`executed` with unstamped outputs: the real stamper
+(`capture_metadata.stamp_outputs`) logs a per-file `OSError` or `ValueError`, leaves
+that output unstamped (not uploadable, fail-safe), stamps the rest and returns the
+failed paths, and the trials stamper raises on any, so the collection rolls back
+every stamp instead of committing. One invariant covers evidence that no result
 reports, enforced at the single exit point: when an attempt ends with a result that does
 not reference a published manifest as its outputs, `_end()` discards `artifacts/` and
 the manifest before journaling the end. The one exception is
@@ -244,7 +245,11 @@ Its collector rolls its writes back once the fence refuses the commit, and recov
 discards them if the worker dies first. A manifest that is absent or invalid counts as
 unpublished; one that cannot be read right now (for example `EIO`) is never treated as
 unpublished anywhere: nothing is discarded, the skip is logged, and a later collection
-retries the read. If `_end()` itself skips the discard this way, it journals
+retries the read. For an ending with no files, `_end()` reads `manifest.json` on the
+worker's tick thread to make that check. It is a small JSON file whose size is bounded
+by `output_files`, so this is acceptable; a change that moves any larger read (or any
+read that can hang, as under `commit_timeout`) onto that path must take it off the tick
+instead. If `_end()` itself skips the discard this way, it journals
 `discard_pending` on the attempt, and `recover()` retries the discard at the next start
 once the manifest reads again (it stays owed while the read still fails). Every file on disk is walked and its ownership
 record deleted (never re-hashed, so this is cheap on the worker's thread), then the
@@ -255,7 +260,9 @@ written after the end was journaled) and to `discard_pending` attempts; it never
 or touches any other terminal attempt, so a transient read error at startup cannot delete a finished trial's evidence. Re-collecting an already published collection goes
 through the same lock and decision; at the collection cap, a published collection gets
 one more detached, deadline-bounded collection to (re)stamp it (for journals written
-by older executors), never stamping on the worker's thread. If that collection is
+by older executors), never stamping on the worker's thread. A failed re-stamp there is
+retried twice after short pauses (unless the attempt is fenced) before the collection
+rolls back, since its scratch may already be gone and cannot be collected again. If that collection is
 fenced, a valid collection is rolled back and the attempt ends without evidence; this
 is accepted, like the `commit_timeout` case. If the worker dies after journaling
 `commit_timeout` but before the rollback, recovery discards those writes.

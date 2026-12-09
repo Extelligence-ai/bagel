@@ -2855,6 +2855,52 @@ def test_recovery_retries_a_discard_skipped_on_an_unavailable_manifest(
     assert healthy.attempt(EXE)["phase"] == "interrupted"
 
 
+def test_a_published_collection_survives_a_transient_restamp_failure(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EXT-112: committed, scratch removed, crash: the re-stamp is retried, not rolled back."""
+    executor, engine, clock, stamped, tmp = setup
+    base = _committed_then_crashed(executor, engine, tmp)
+    assert not (tmp / "scratch" / EXE).exists()  # nothing to collect again from
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    monkeypatch.setattr(executor_module, "RESTAMP_BACKOFF_SECONDS", (0.0, 0.0))
+    failures = [OSError(5, "Input/output error"), OSError(5, "Input/output error")]
+
+    def flaky(paths: list, owner: object) -> None:
+        if owner is not None and failures:
+            raise failures.pop()
+        stamped.append((paths, owner))
+
+    monkeypatch.setattr(restarted, "_stamp", flaky)
+    attempt = finish(restarted)
+    assert not failures
+    assert [f["path"] for f in attempt["result"]["files"]] == ["a.txt"]
+    assert (base / "artifacts" / "a.txt").exists() and (base / "manifest.json").exists()
+
+
+def test_a_persistent_restamp_failure_still_rolls_back(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EXT-112: the retries are bounded; the published path still never commits unstamped."""
+    executor, engine, clock, stamped, tmp = setup
+    base = _committed_then_crashed(executor, engine, tmp)
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    monkeypatch.setattr(executor_module, "RESTAMP_BACKOFF_SECONDS", (0.0, 0.0))
+    calls = []
+
+    def broken(paths: list, owner: object) -> None:
+        if owner is not None and paths:  # later fresh collections find no scratch
+            calls.append(paths)
+            raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(restarted, "_stamp", broken)
+    attempt = finish(restarted, 20)
+    assert len(calls) == len(executor_module.RESTAMP_BACKOFF_SECONDS) + 1
+    assert attempt["phase"] == "interrupted"  # a recovered attempt: partial at best
+    assert not attempt["result"].get("files")  # the unstamped collection was rolled back
+    assert not (base / "artifacts" / "a.txt").exists()
+
+
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     """P3: Path.exists() raises PermissionError on 3.10 and 3.11."""
     executor, engine, clock, stamped, tmp = setup
