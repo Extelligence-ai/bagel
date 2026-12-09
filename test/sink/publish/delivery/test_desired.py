@@ -600,3 +600,37 @@ def test_failed_journal_write_leaves_the_document_for_the_next_poll(
     assert journal(tmp_path)["effective"] == {"labels": ["site-c"]}
     assert channel.reports[-1]["effective_digest"] == contract.digest({"labels": ["site-c"]})
     assert channel.reports[-1]["keys"] == {"labels": {"status": "applied"}}
+
+
+@pytest.mark.parametrize("failure", ["503", "network"])
+def test_due_reports_are_sent_while_polling_fails(make: Make, failure: str) -> None:
+    channel = Channel()
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()
+    sent = len(channel.reports)
+    channel.get_error = refused(503) if failure == "503" else httpx.ConnectError("down")
+    state.gap("labels", "apply_failed", "during outage")
+    state.tick()  # the poll fails, the gap is still reported
+    assert len(channel.reports) == sent + 1
+    assert channel.reports[-1]["gaps"][0]["detail"] == "during outage"
+    state.gap("labels", "apply_failed", "while waiting")
+    state.tick()  # inside the poll backoff, the report lane is still served
+    assert channel.reports[-1]["gaps"][0]["detail"] == "while waiting"
+
+
+def test_no_report_after_403_or_for_another_enrollment(make: Make, tmp_path: Path) -> None:
+    channel = Channel()
+    state = make(channel)
+    state.tick()
+    sent = len(channel.attempts)
+    channel.get_error = refused(403)
+    state.gap("labels", "apply_failed", "refused")
+    state.tick()
+    assert len(channel.attempts) == sent  # a refused credential sends nothing
+    other = DesiredState(
+        tmp_path, channel, lambda: {"tenant_id": "t1", "installation_id": "i2"}, clock=Clock()
+    )
+    channel.get_error = httpx.ConnectError("down")
+    other.tick()
+    assert len(channel.attempts) == sent

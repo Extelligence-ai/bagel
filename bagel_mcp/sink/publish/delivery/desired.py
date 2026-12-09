@@ -225,21 +225,37 @@ class DesiredState:
         if not self.booted:
             self.boot()
         if self.clock() < self.retry_at["poll"]:
+            self._flush_due()  # reports keep their own schedule during a poll outage
             return
         try:
             response = self.channel.request("GET", "next", prefix="desired")
         except httpx.HTTPStatusError as exc:
             self._refused(exc.response.status_code, "poll")
+            if exc.response.status_code != HTTPStatus.FORBIDDEN:
+                self._flush_due()
             return
         except httpx.RequestError as exc:
             log.warning("Desired state unavailable: %s", type(exc).__name__)
             self._back_off("poll")
+            self._flush_due()
             return
         if not self._accept(response):
             return
         self._back_off("poll", reset=True)
-        if self.clock() >= self.retry_at["report"]:
-            self.flush()
+        self._flush_due()
+
+    def _flush_due(self) -> None:
+        """Send a due report when the report lane allows, for this enrollment only."""
+        if self.clock() < self.retry_at["report"]:
+            return
+        mine = self.local_identity()
+        held = self.state.get("identity") or {}
+        if mine is None or (mine.get("tenant_id"), mine.get("installation_id")) != (
+            held.get("tenant_id"),
+            held.get("installation_id"),
+        ):
+            return  # the journal belongs to an enrollment this robot no longer holds
+        self.flush()
 
     def _accept(self, response: object) -> bool:
         """Validate a response and apply its document if it changed."""
