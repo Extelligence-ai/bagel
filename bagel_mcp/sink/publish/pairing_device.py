@@ -1,0 +1,647 @@
+"""Device-code pairing (method A): wire format, persisted state and transitions.
+
+Dormant: nothing imports this module yet. It holds the robot side of the
+device-code flow as pure functions (envelopes, proofs, response validation,
+state transitions) plus durable state-file I/O. The worker, settings flag,
+CLI and display surfaces come later and drive these functions.
+
+Contract-pinned values ("wire pins v1") live together under "Contract
+constants" so a contract change is a one-line edit there.
+
+Secrets: ``device_code`` and the private key are stored only in
+``STATE_FILE`` (0600). ``status_fields`` is the only view meant for display
+and carries neither. Error messages are fixed strings: they never echo
+request or response bodies.
+"""
+
+from __future__ import annotations
+
+import base64
+import dataclasses
+import datetime
+import hashlib
+import json
+import pathlib
+import random
+import re
+import secrets
+from collections.abc import Callable, Mapping
+
+# --------------------------------------------------------------------------
+# Contract constants (wire pins v1)
+# --------------------------------------------------------------------------
+
+PROTOCOL_VERSION = 1
+
+# O1/O2: the domain is a JSON key inside the canonical JSON (no prefix line).
+# The HTTP bodies carry the signed fields except ``domain``, plus ``proof``.
+START_DOMAIN = "bagel.pairing.device.start.v1"
+POLL_DOMAIN = "bagel.pairing.device.poll.v1"
+START_SIGNED_FIELDS = ("domain", "protocol_version", "request_id", "csr_pem", "discovery")
+POLL_SIGNED_FIELDS = (
+    "domain",
+    "protocol_version",
+    "pairing_id",
+    "device_code",
+    "public_key_sha256",
+)
+# O3: UTF-8, no BOM, no trailing newline.
+CANONICAL_JSON = {"sort_keys": True, "separators": (",", ":"), "ensure_ascii": True}
+# O3: proofs are DER ECDSA P-256/SHA-256 in padded standard base64
+# (not base64url, not raw r||s); see ``sign``.
+
+REQUEST_ID_RE = re.compile(r"[0-9a-f]{32}")  # 16 random bytes, lowercase hex
+PAIRING_ID_RE = re.compile(r"dpair_[0-9a-f]{32}")
+DEVICE_CODE_RE = re.compile(r"[A-Za-z0-9_-]{43}")  # 32 random bytes, unpadded base64url
+
+# O8: eight characters from this alphabet, always returned as XXXX-XXXX.
+USER_CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXYZ23456789"
+USER_CODE_RE = re.compile(f"[{USER_CODE_ALPHABET}]{{4}}-[{USER_CODE_ALPHABET}]{{4}}")
+
+# O9: SHA-256 of DER SubjectPublicKeyInfo, 64 lowercase hex; displayed as
+# 16 groups of four separated by one ASCII space, no prefix, never truncated.
+FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
+FINGERPRINT_GROUP = 4
+FINGERPRINT_SEPARATOR = " "
+
+START_PATH = "/v1/pairing/device"
+POLL_PATH = "/v1/pairing/device/poll"
+
+# O5: poll success statuses (HTTP 200) and error discriminators.
+PENDING = "authorization_pending"
+ISSUED = "issued"
+SLOW_DOWN = "slow_down"  # 429
+RATE_LIMITED = "rate_limited"  # 429
+EXPIRED = "expired_token"  # 400
+DENIED = "access_denied"  # 400: denied, cancelled, superseded, recovery ended
+INVALID = "invalid_request"  # 400
+CONFLICT = "pairing_conflict"  # 409 on start: key already approved/issued
+UNAVAILABLE = "temporarily_unavailable"  # 503
+TRANSIENT = "transient"  # robot-side: transport failure or unrecognised reply
+SLOW_DOWN_INCREMENT_S = 5
+
+# O7: issued response; existing install fields plus asset_id,
+# installation_id and credential_generation. renew_url stays optional.
+ISSUED_REQUIRED_FIELDS = (
+    "cert_pem",
+    "ca_pem",
+    "broker_url",
+    "tenant",
+    "robot_id",
+    "asset_id",
+    "installation_id",
+    "credential_generation",
+    "expires_at",
+)
+
+MAX_EXPIRES_IN_S = 3600
+MAX_INTERVAL_S = 300
+MAX_URI_LENGTH = 512
+
+# --------------------------------------------------------------------------
+# Robot-side policy
+# --------------------------------------------------------------------------
+
+STATE_FILE = "pairing-device.json"
+STATUS_FILE = "pairing-device-status.json"
+LOCK_FILE = ".pairing-device.lock"
+
+BACKOFF_BASE_S = 10.0
+BACKOFF_CAP_S = 300.0
+TRANSPORT_BACKOFF_CAP_S = 60.0
+RETRY_AFTER_CAP_S = 600.0
+EXPIRY_GRACE_S = 60.0
+
+# Persisted states.
+KEYED = "keyed"  # key exists; a start is due
+WAITING = "pending"  # start accepted; polling
+STOPPED_DENIED = "denied"  # needs explicit local action
+ENROLLED = "enrolled"  # terminal; caller deletes state
+STATES = (KEYED, WAITING, STOPPED_DENIED, ENROLLED)
+# States the status file may show (the worker adds the transient ones).
+DISPLAY_STATES = ("disabled", KEYED, WAITING, "installing", ENROLLED, STOPPED_DENIED, "backoff")
+
+STATUS_KEYS = (
+    "state",
+    "user_code",
+    "fingerprint_display",
+    "public_key_sha256",
+    "verification_uri",
+    "expires_at",
+    "updated_at",
+    "request_id",
+    "pid",
+)
+STALE_AFTER_S = 180
+
+
+class PairingProtocolError(ValueError):
+    """A server response violated the contract. The message is fixed and safe to print."""
+
+
+# --------------------------------------------------------------------------
+# Envelopes and proofs
+# --------------------------------------------------------------------------
+
+
+def canonical_json(value: Mapping) -> bytes:
+    """Serialise exactly as the contract's canonical JSON."""
+    return json.dumps(value, **CANONICAL_JSON).encode()
+
+
+def _envelope(fields: tuple[str, ...], values: Mapping) -> bytes:
+    if set(values) != set(fields):
+        raise ValueError("envelope fields do not match the contract")
+    if type(values["protocol_version"]) is not int:
+        raise ValueError("protocol_version must be an integer")
+    return canonical_json(values)
+
+
+def start_envelope(body: Mapping) -> bytes:
+    """Bytes the start proof signs, rebuilt from an HTTP start body."""
+    fields = {key: body[key] for key in START_SIGNED_FIELDS if key != "domain"}
+    return _envelope(START_SIGNED_FIELDS, {"domain": START_DOMAIN, **fields})
+
+
+def poll_envelope(body: Mapping) -> bytes:
+    """Bytes the poll proof signs, rebuilt from an HTTP poll body."""
+    fields = {key: body[key] for key in POLL_SIGNED_FIELDS if key != "domain"}
+    return _envelope(POLL_SIGNED_FIELDS, {"domain": POLL_DOMAIN, **fields})
+
+
+def sign(private_key_pem: str | bytes, message: bytes) -> str:
+    """Sign ``message`` with the robot key: padded base64 of a DER ECDSA signature."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    if isinstance(private_key_pem, str):
+        private_key_pem = private_key_pem.encode()
+    key = serialization.load_pem_private_key(private_key_pem, password=None)
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
+        raise ValueError("device pairing requires a P-256 key")
+    return base64.b64encode(key.sign(message, ec.ECDSA(hashes.SHA256()))).decode()
+
+
+def verify(public_key: object, message: bytes, proof: str) -> bool:
+    """Check a proof (used by tests and fakes; the robot never verifies its own)."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    try:
+        signature = base64.b64decode(proof, validate=True)
+        public_key.verify(signature, message, ec.ECDSA(hashes.SHA256()))  # type: ignore[attr-defined]
+    except (InvalidSignature, ValueError, TypeError):
+        return False
+    return True
+
+
+def public_key_sha256(public_key: object) -> str:
+    """SHA-256 of the DER SubjectPublicKeyInfo, lowercase hex."""
+    from cryptography.hazmat.primitives import serialization
+
+    der = public_key.public_bytes(  # type: ignore[attr-defined]
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    return hashlib.sha256(der).hexdigest()
+
+
+def format_fingerprint(fingerprint: str) -> str:
+    """Group a 64-hex fingerprint for display (O9)."""
+    if not FINGERPRINT_RE.fullmatch(fingerprint):
+        raise ValueError("invalid fingerprint")
+    return FINGERPRINT_SEPARATOR.join(
+        fingerprint[i : i + FINGERPRINT_GROUP] for i in range(0, 64, FINGERPRINT_GROUP)
+    )
+
+
+def valid_user_code(value: object) -> bool:
+    """Whether ``value`` is a displayable user code (O8)."""
+    return isinstance(value, str) and USER_CODE_RE.fullmatch(value) is not None
+
+
+def rfc3339(epoch_s: float) -> str:
+    """Format as UTC with second precision and a ``Z`` suffix."""
+    moment = datetime.datetime.fromtimestamp(int(epoch_s), tz=datetime.UTC)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+
+
+_KEY_FIELDS = ("enroll_url", "private_key_pem", "csr_pem", "discovery", "public_key_sha256")
+
+
+def new_attempt(directory: pathlib.Path, enroll_url: str, previous: dict | None = None) -> dict:
+    """Return a ``KEYED`` state with a fresh request_id.
+
+    Keeps the key, CSR and discovery of ``previous`` so a refreshed code shows
+    the same fingerprint; generates them otherwise. Nothing is sent.
+    """
+    from bagel_mcp.sink.publish import identity, pairing
+
+    identity._validate_enroll_url(enroll_url)
+    if previous is not None and previous.get("enroll_url") == enroll_url:
+        keep = {key: previous[key] for key in _KEY_FIELDS}
+    else:
+        from cryptography.hazmat.primitives import serialization
+
+        key_pem, csr_pem = identity.generate_key_and_csr()
+        key = serialization.load_pem_private_key(key_pem, password=None)
+        keep = {
+            "enroll_url": enroll_url,
+            "private_key_pem": key_pem.decode(),
+            "csr_pem": csr_pem.decode(),
+            "discovery": pairing.discover(directory),
+            "public_key_sha256": public_key_sha256(key.public_key()),
+        }
+    return {**keep, "state": KEYED, "request_id": secrets.token_hex(16), "failures": 0}
+
+
+def save_state(directory: pathlib.Path, state: dict) -> None:
+    """Durably write the secret state file (0600)."""
+    from bagel_mcp.sink.publish import pairing
+
+    pairing._durable_write(directory / STATE_FILE, json.dumps(state).encode(), mode=0o600)
+
+
+def load_state(directory: pathlib.Path) -> dict | None:
+    """Load the state file; ``None`` if absent. Raises ValueError if malformed."""
+    path = directory / STATE_FILE
+    if not path.exists():
+        return None
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError("unreadable device pairing state") from exc
+    required = (
+        "state",
+        "enroll_url",
+        "request_id",
+        "private_key_pem",
+        "csr_pem",
+        "public_key_sha256",
+    )
+    if (
+        not isinstance(state, dict)
+        or state.get("state") not in STATES
+        or not all(isinstance(state.get(key), str) for key in required)
+        or not REQUEST_ID_RE.fullmatch(state["request_id"])
+        or (state["state"] == WAITING and not _valid_pending(state))
+    ):
+        raise ValueError("unreadable device pairing state")
+    return state
+
+
+def _valid_pending(state: dict) -> bool:
+    return (
+        isinstance(state.get("pairing_id"), str)
+        and PAIRING_ID_RE.fullmatch(state["pairing_id"]) is not None
+        and isinstance(state.get("device_code"), str)
+        and DEVICE_CODE_RE.fullmatch(state["device_code"]) is not None
+        and valid_user_code(state.get("user_code"))
+        and type(state.get("interval")) is int
+        and isinstance(state.get("expires_at"), int | float)
+    )
+
+
+def status_fields(
+    state: dict, now: float, display_state: str | None = None, pid: int | None = None
+) -> dict:
+    """Public, displayable fields only: never ``device_code`` or the key."""
+    shown = display_state or state["state"]
+    if shown not in DISPLAY_STATES:
+        raise ValueError("unknown display state")
+    pending = shown == WAITING
+    return {
+        "state": shown,
+        "user_code": state.get("user_code") if pending else None,
+        "fingerprint_display": format_fingerprint(state["public_key_sha256"]),
+        "public_key_sha256": state["public_key_sha256"],
+        "verification_uri": state.get("verification_uri") if pending else None,
+        "expires_at": rfc3339(state["expires_at"]) if pending else None,
+        "updated_at": rfc3339(now),
+        "request_id": state["request_id"],
+        "pid": pid,
+    }
+
+
+def write_status(
+    directory: pathlib.Path,
+    state: dict,
+    now: float,
+    display_state: str | None = None,
+    pid: int | None = None,
+) -> None:
+    """Write the public status file read by display surfaces."""
+    from bagel_mcp.sink.publish import identity
+
+    fields = status_fields(state, now, display_state, pid)
+    identity._atomic_write(directory / STATUS_FILE, json.dumps(fields).encode(), mode=0o600)
+
+
+def _parse_rfc3339(value: object) -> datetime.datetime | None:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
+        return None
+    try:
+        parsed = datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=datetime.UTC)
+
+
+def read_status(directory: pathlib.Path) -> dict | None:
+    """Read the status file as untrusted input; ``None`` if absent or invalid."""
+    try:
+        status = json.loads((directory / STATUS_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(status, dict) or set(status) != set(STATUS_KEYS):
+        return None
+    fingerprint = status["public_key_sha256"]
+    pending = status["state"] == WAITING
+    if not (
+        status["state"] in DISPLAY_STATES
+        and isinstance(fingerprint, str)
+        and FINGERPRINT_RE.fullmatch(fingerprint) is not None
+        and status["fingerprint_display"] == format_fingerprint(fingerprint)
+        and _parse_rfc3339(status["updated_at"]) is not None
+    ):
+        return None
+    if pending:
+        valid = (
+            valid_user_code(status["user_code"])
+            and _valid_uri(status["verification_uri"])
+            and _parse_rfc3339(status["expires_at"]) is not None
+        )
+    else:
+        valid = all(status[key] is None for key in ("user_code", "verification_uri", "expires_at"))
+    return status if valid else None
+
+
+def is_stale(status: dict, now: float) -> bool:
+    """Whether the writer has not refreshed the status file for ``STALE_AFTER_S``."""
+    updated = _parse_rfc3339(status.get("updated_at"))
+    return updated is None or now - updated.timestamp() > STALE_AFTER_S
+
+
+def install_pending(state: dict) -> dict:
+    """Return the ``pending`` shape ``pairing.install`` consumes."""
+    return {
+        "url": state["enroll_url"],
+        "private_key_pem": state["private_key_pem"],
+        "public_key_sha256": state["public_key_sha256"],
+    }
+
+
+# --------------------------------------------------------------------------
+# Requests and responses
+# --------------------------------------------------------------------------
+
+
+def start_request(state: dict) -> dict:
+    """Build the start body: signed fields minus ``domain``, plus proof; no tenant or asset."""
+    body = {
+        "protocol_version": PROTOCOL_VERSION,
+        "request_id": state["request_id"],
+        "csr_pem": state["csr_pem"],
+        "discovery": state["discovery"],
+    }
+    body["proof"] = sign(state["private_key_pem"], start_envelope(body))
+    return body
+
+
+def poll_request(state: dict) -> dict:
+    """Build the poll body for a ``WAITING`` state."""
+    body = {
+        "protocol_version": PROTOCOL_VERSION,
+        "pairing_id": state["pairing_id"],
+        "device_code": state["device_code"],
+        "public_key_sha256": state["public_key_sha256"],
+    }
+    body["proof"] = sign(state["private_key_pem"], poll_envelope(body))
+    return body
+
+
+def _bounded_int(value: object, maximum: int) -> bool:
+    return type(value) is int and 0 < value <= maximum
+
+
+def _valid_uri(value: object) -> bool:
+    from bagel_mcp.sink.publish import identity
+
+    return (
+        isinstance(value, str)
+        and len(value) <= MAX_URI_LENGTH
+        and value.isprintable()
+        and value.startswith(("https://", "http://"))
+        and identity._url_passes_scheme_gate(value)
+    )
+
+
+def parse_start_response(state: dict, body: object, now: float) -> dict:
+    """Validate a 201 start body and return the ``WAITING`` state to persist."""
+    if not isinstance(body, dict):
+        raise PairingProtocolError("Malformed pairing start response.")
+    if body.get("public_key_sha256") != state["public_key_sha256"]:
+        raise PairingProtocolError("Pairing service reported a different public key.")
+    if not (
+        isinstance(body.get("pairing_id"), str)
+        and PAIRING_ID_RE.fullmatch(body["pairing_id"])
+        and isinstance(body.get("device_code"), str)
+        and DEVICE_CODE_RE.fullmatch(body["device_code"])
+        and valid_user_code(body.get("user_code"))
+        and _valid_uri(body.get("verification_uri"))
+        and _bounded_int(body.get("expires_in"), MAX_EXPIRES_IN_S)
+        and _bounded_int(body.get("interval"), MAX_INTERVAL_S)
+    ):
+        raise PairingProtocolError("Malformed pairing start response.")
+    return {
+        **state,
+        "state": WAITING,
+        "pairing_id": body["pairing_id"],
+        "device_code": body["device_code"],
+        "user_code": body["user_code"],
+        "verification_uri": body["verification_uri"],
+        "interval": body["interval"],
+        "received_at": now,
+        "expires_at": now + body["expires_in"],
+        "failures": 0,
+    }
+
+
+def validate_issued(issued: Mapping) -> None:
+    """Check the O7 field set; ``pairing.install`` does the certificate checks."""
+    if any(issued.get(key) is None for key in ISSUED_REQUIRED_FIELDS):
+        raise PairingProtocolError("Issued pairing response is incomplete.")
+
+
+@dataclasses.dataclass(frozen=True)
+class Outcome:
+    """A classified start or poll HTTP result."""
+
+    kind: str  # an O5 discriminator, or TRANSIENT
+    interval: int | None = None
+    retry_after: float | None = None
+    issued: dict | None = None
+
+
+def _retry_after(headers: Mapping[str, str]) -> float | None:
+    for key, value in headers.items():
+        if key.lower() == "retry-after":
+            try:
+                return min(max(float(value), 0.0), RETRY_AFTER_CAP_S)
+            except ValueError:
+                return None
+    return None
+
+
+_ERRORS_BY_STATUS = {
+    400: (INVALID, EXPIRED, DENIED),
+    409: (CONFLICT,),
+    429: (SLOW_DOWN, RATE_LIMITED),
+    503: (UNAVAILABLE,),
+}
+
+
+def classify(  # noqa: PLR0911 -- one return per O5 table row
+    http_status: int, body: object, headers: Mapping[str, str] | None = None
+) -> Outcome:
+    """Map an HTTP result to an O5 outcome (``http_status`` 0 = transport failure)."""
+    retry_after = _retry_after(headers or {})
+    body = body if isinstance(body, dict) else {}
+    interval = body.get("interval") if _bounded_int(body.get("interval"), MAX_INTERVAL_S) else None
+    if http_status == 200:  # noqa: PLR2004 -- protocol status code
+        if body.get("status") == PENDING:
+            return Outcome(PENDING, interval=interval)
+        if body.get("status") == ISSUED:
+            return Outcome(ISSUED, issued={k: v for k, v in body.items() if k != "status"})
+        return Outcome(TRANSIENT)
+    error = body.get("error")
+    if error in _ERRORS_BY_STATUS.get(http_status, ()):
+        return Outcome(error, interval=interval, retry_after=retry_after)
+    if http_status == 429:  # noqa: PLR2004 -- unlabelled 429: still never sooner than Retry-After
+        return Outcome(RATE_LIMITED, retry_after=retry_after)
+    if http_status == 400:  # noqa: PLR2004 -- unlabelled 400 is the generic error
+        return Outcome(INVALID)
+    return Outcome(TRANSIENT, retry_after=retry_after)
+
+
+# --------------------------------------------------------------------------
+# Transitions
+# --------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Step:
+    """The next state and what the caller does next, after ``delay_s`` seconds.
+
+    ``action`` is ``start``, ``poll``, ``install``, ``stop`` or ``rekey``
+    (``new_attempt`` without ``previous``: the old key can never pair).
+    """
+
+    state: dict
+    action: str
+    delay_s: float = 0.0
+    issued: dict | None = None
+
+
+def _backoff(failures: int, cap: float, rng: Callable[[], float]) -> float:
+    """Exponential backoff with full jitter."""
+    return rng() * min(cap, BACKOFF_BASE_S * 2 ** max(failures - 1, 0))
+
+
+def _refresh(state: dict, delay: float, failures: int = 0) -> Step:
+    """Restart with the same key and a new request_id; the server supersedes the old one."""
+    keep = {key: state[key] for key in _KEY_FIELDS}
+    fresh = {**keep, "state": KEYED, "request_id": secrets.token_hex(16), "failures": failures}
+    return Step(fresh, "start", delay)
+
+
+def resume(state: dict, now: float, enrolled: bool) -> Step:
+    """Decide the next action for a loaded state: at boot, after a pause, before each poll.
+
+    Running this before every scheduled poll is what turns a request that
+    expired during a backoff into a refresh instead of another poll.
+    """
+    if enrolled or state["state"] == ENROLLED:
+        return Step({**state, "state": ENROLLED}, "stop")
+    if state["state"] == STOPPED_DENIED:
+        return Step(state, "stop")
+    if state["state"] == KEYED:
+        return Step(state, "start")
+    if now > state["expires_at"] + EXPIRY_GRACE_S:
+        return _refresh(state, 0.0)
+    return Step(state, "poll")
+
+
+def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter source
+    state: dict,
+    http_status: int,
+    body: object,
+    headers: Mapping[str, str] | None,
+    now: float,
+    rng: Callable[[], float] = random.random,
+) -> Step:
+    """Transition after a start attempt (``http_status`` 0 = transport failure)."""
+    if http_status == 201:  # noqa: PLR2004 -- protocol status code
+        waiting = parse_start_response(state, body, now)
+        return Step(waiting, "poll", float(waiting["interval"]))
+    outcome = classify(http_status, body, headers)
+    if outcome.kind == CONFLICT:
+        # This key already has an approved identity; it can never start again.
+        return Step({**state, "state": STOPPED_DENIED, "conflict": True}, "stop")
+    failures = state.get("failures", 0) + 1
+    cap = TRANSPORT_BACKOFF_CAP_S if outcome.kind in (TRANSIENT, UNAVAILABLE) else BACKOFF_CAP_S
+    earliest = max(BACKOFF_BASE_S, outcome.retry_after or 0.0)
+    delay = earliest + _backoff(failures, cap, rng)
+    # A new request_id per retry: a lost 201 is superseded, never duplicated.
+    return _refresh(state, delay, failures)
+
+
+def after_poll(  # noqa: PLR0911 -- one return per O5 outcome
+    state: dict,
+    outcome: Outcome,
+    rng: Callable[[], float] = random.random,
+) -> Step:
+    """Transition after a poll of a ``WAITING`` state.
+
+    Rate limits, slow_down and outages keep the SAME request: only expiry,
+    an invalid request, denial or issuance end it. The caller runs
+    ``resume`` before each scheduled poll for local expiry.
+    """
+    if outcome.kind == ISSUED:
+        validate_issued(outcome.issued or {})
+        return Step({**state, "failures": 0}, "install", issued=outcome.issued)
+    if outcome.kind == DENIED:
+        return Step({**state, "state": STOPPED_DENIED}, "stop")
+    if outcome.kind == EXPIRED:
+        return _refresh(state, rng() * BACKOFF_BASE_S)
+    if outcome.kind == INVALID:
+        # Unknown pairing, wrong code or bad proof: start over, backing off.
+        failures = state.get("failures", 0) + 1
+        return _refresh(state, BACKOFF_BASE_S + _backoff(failures, BACKOFF_CAP_S, rng), failures)
+    if outcome.kind == PENDING:
+        interval = max(outcome.interval or 0, state["interval"])
+        return Step({**state, "interval": interval, "failures": 0}, "poll", float(interval))
+    if outcome.kind == SLOW_DOWN:
+        raised = max(outcome.interval or 0, state["interval"] + SLOW_DOWN_INCREMENT_S)
+        interval = min(raised, MAX_INTERVAL_S)
+        delay = max(float(interval), outcome.retry_after or 0.0)
+        return Step({**state, "interval": interval, "failures": 0}, "poll", delay)
+    # rate_limited, temporarily_unavailable or a transport failure: same request.
+    failures = state.get("failures", 0) + 1
+    cap = BACKOFF_CAP_S if outcome.kind == RATE_LIMITED else TRANSPORT_BACKOFF_CAP_S
+    # Never sooner than Retry-After; jitter on top so robots sharing one
+    # ceiling do not all retry at the instant the window reopens.
+    earliest = max(float(state["interval"]), outcome.retry_after or 0.0)
+    return Step({**state, "failures": failures}, "poll", earliest + _backoff(failures, cap, rng))
+
+
+def deny_cleared(state: dict) -> Step:
+    """Explicit local retry after a denial: same key, or a new key after a conflict."""
+    if state.get("conflict"):
+        return Step(state, "rekey")
+    return _refresh(state, 0.0)
