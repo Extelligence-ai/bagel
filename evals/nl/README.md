@@ -138,7 +138,7 @@ args:
 
 Those settings are the expected answers of the provenance questions. Its messages are byte-identical to run 4's.
 
-The tactile fixtures under `test/tactile/fixtures` come with Bagel's tactile modality (PR #350 on this base). Until then, `test_every_recording_is_committed` fails.
+The tactile fixtures under `test/tactile/fixtures` come with Bagel's tactile modality.
 
 ## Baselines
 

@@ -99,7 +99,6 @@ def test_every_question_names_known_recordings_and_required_tags() -> None:
 
 
 def test_every_recording_is_committed() -> None:
-    # The test/tactile fixtures arrive on this base with PR #350.
     for rid, rec in load_recordings().items():
         assert Path(rec["path"]).exists(), f"{rid}: {rec['path']}"
 

@@ -1,0 +1,22 @@
+{
+  "run": "2026-12-09-opus-5-5",
+  "agent": "Claude Code 2.1.332, claude -p --model claude-opus-5-5, Bagel MCP tools only, fresh Bagel state per question",
+  "model": "claude-opus-5-5",
+  "scored_at": "2026-12-09",
+  "split": "dev",
+  "score": {
+    "nl.accuracy_dev": 0.9661,
+    "nl.bagel_calls_dev": 391,
+    "nl.correct_dev": 57,
+    "nl.headline_correct_dev": 3,
+    "nl.questions_dev": 59,
+    "nl.tool_errors_dev": 108
+  },
+  "bagel": {
+    "commit": "3a0ba535ea9d0f114839dddd393006805e0ca116",
+    "dirty": false,
+    "version": "2.5.15"
+  },
+  "questions_sha256": "6dff3c5468c16747917879f1e213b668a45d0f8337c70594e1e61f2e112fff92",
+  "note": "Bagel ran from the integration base after PR #350 merged (main 2.5.15 with the taxel calibration fix)."
+}
