@@ -260,7 +260,8 @@ def _is_number(value: object) -> bool:
 
 
 def _check_count(check: dict, answer: object) -> tuple[bool, str]:
-    if isinstance(answer, bool) or not isinstance(answer, int | float) or answer != int(answer):
+    # Finite first: JSON accepts 1e309 as infinity, and int(inf) would raise.
+    if not _is_number(answer) or answer != int(answer):
         return False, f"expected an integer, got {answer!r}"
     ok = int(answer) == check["expected"]
     return ok, "" if ok else f"got {int(answer)}, expected {check['expected']}"

@@ -144,6 +144,15 @@ def test_count(answer: object, ok: bool) -> None:
     ("answer", "ok"),
     [(250, True), (251.9, True), (247.9, False), (float("nan"), False), ("250", False)],
 )
+@pytest.mark.parametrize("text", ['{"answer": 1e309}', '{"answer": -1e309}', '{"answer": NaN}'])
+def test_non_finite_count_scores_as_wrong_without_aborting(text: str) -> None:
+    q = _question({"type": "count", "expected": 600})
+    result = score_question(q, _transcript(text))
+    assert not result["passed"] and "integer" in result["reason"]
+    keyed = {"type": "keyed", "of": {"type": "count"}, "expected": {"left": 4}}
+    assert not check_answer(keyed, {"left": float("inf")})[0]
+
+
 def test_number_absolute_tolerance(answer: object, ok: bool) -> None:
     check = {"type": "number", "expected": 250, "abs_tol": 2}
     assert check_answer(check, answer)[0] is ok
