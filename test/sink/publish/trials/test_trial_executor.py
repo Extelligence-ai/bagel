@@ -2901,6 +2901,36 @@ def test_a_persistent_restamp_failure_still_rolls_back(
     assert not (base / "artifacts" / "a.txt").exists()
 
 
+def test_an_idle_tick_retries_an_owed_discard(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EXT-123: an owed discard is retried while idle, not only at the next start."""
+    executor, engine, clock, stamped, tmp = setup
+    base = _committed_then_crashed(executor, engine, tmp)
+    with monkeypatch.context() as patch:
+        _manifest_unavailable(patch)
+        restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+        attempt = finish(restarted, 30)
+        assert attempt["discard_pending"] is True
+        clock.now += executor_module.DISCARD_RETRY_SECONDS + 1
+        restarted.tick()  # idle, but still unreadable: nothing is deleted
+    assert (base / "artifacts" / "a.txt").exists() and (base / "manifest.json").exists()
+    assert attempt["discard_pending"] is True
+    restarted.tick()  # readable again, but within the retry interval: not yet
+    assert (base / "artifacts" / "a.txt").exists()
+    clock.now += executor_module.DISCARD_RETRY_SECONDS + 1
+    with monkeypatch.context() as patch:
+        patch.setattr(restarted, "in_flight", lambda: True)
+        restarted.tick()  # never while a trial is in flight
+    assert (base / "artifacts" / "a.txt").exists()
+    stamped.clear()
+    restarted.tick()
+    assert not (base / "artifacts").exists() and not (base / "manifest.json").exists()
+    assert [(p.name, owner) for paths, owner in stamped for p in paths] == [("a.txt", None)]
+    assert "discard_pending" not in restarted.attempt(EXE)
+    assert "discard_pending" not in json.loads(restarted.path.read_text())["attempts"][EXE]
+
+
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     """P3: Path.exists() raises PermissionError on 3.10 and 3.11."""
     executor, engine, clock, stamped, tmp = setup
