@@ -6,6 +6,14 @@ from a deterministic model so the fixture carries ground truth and no third-part
 data (no dataset license applies). It is small on purpose and is not a stand-in for
 real sensor statistics; real numbers come from the benchmark.
 
+A rebuild reproduces the committed file on the locked ``mcap``, ``zstandard`` and
+``numpy`` versions and the same OpenCV build (the GelSight topic is JPEG-encoded); a
+different version of any of them can change the bytes. The contact blob's ``exp`` runs
+in float64 and is then cast to float32: float32 ``np.exp`` takes CPU-specific SIMD
+paths (x86_64 AVX2/AVX-512 differs from arm64 by 1-2 ulp), and with float64 the x86_64
+and arm64 rebuilds agree. Tests that need a variant build their reference with the
+same builder in the same run; they never compare a rebuild with the committed file.
+
 Two sensors, each idle -> press -> hold -> slide (slip) -> release -> idle:
 - ``/digit/image_raw``: DIGIT-like, ``sensor_msgs/msg/Image`` rgb8, 48x36 @ 30 fps.
 - ``/gelsight/image/compressed``: GelSight-Mini-like, ``CompressedImage`` JPEG,
