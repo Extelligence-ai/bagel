@@ -105,6 +105,9 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
     touch, yet its median scores 0.008 % against the idle frames 0-9 (the touch
     ramps in slowly), so it is the idle reference, and the new rule keeps it. That
     trial is the "touched reference in 1 of 4" of the dev diagnostic.
+  - A camera has no sign for load. Spatial gradient energy, the obvious candidate,
+    rises under a press on the synthetic fixture (about 2x) but falls on the Touch
+    and Go marker gel (labelled-touch windows 15-40 % below idle ones).
 - Each run also copies the units' reference files next to its output; the paths in
   `tactile_calibration` are those file names, relative to the output.
 - The calibration search ends at `search_seconds` by header stamp or by log time,
@@ -204,8 +207,11 @@ timestamp (`VisionDetector.update(gray, timestamp_ns)`).
   reference is a contact; touches then read as releases. A camera has no sign for
   "more load" (a press can brighten or darken, and the high-pass removes the mean),
   so unlike the taxel rule the camera rule cannot tell a pressed start from an idle
-  one. It also keeps a held press whose variance is more than 50 % below the idle
-  start's (then the idle start does not count as still). Calibrate on an idle stretch
+  one: when a run starts pressed and still, and its later idle stretch is stiller and
+  reads differently, 2.5.18 takes the pressed start, where 2.5.17 took the stiller
+  idle stretch (with equal stillness 2.5.17 was a coin toss between them). The rule
+  also keeps a held press whose variance is more than 50 % below the idle start's
+  (then the idle start does not count as still). Calibrate on an idle stretch
   (`median_first_n` on a known-idle start, or `recalibrate: true` on a clean
   recording).
 - **Lighting drift.** Gel LEDs warm up and room light leaks through thin gels, so
