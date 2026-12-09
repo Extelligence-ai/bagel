@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import io
 import logging
 import os
@@ -44,6 +45,9 @@ from bagel_mcp.sink.publish.trials.profile import TrialProfile
 log = logging.getLogger("fleet-trials")
 
 EXECUTION_ID = re.compile(r"exe_[0-9a-f]{32}")
+# The fixed approval_digest of developer-local obligations (LocalBackend): the sha256 of
+# "bagel-local-dev". A fleet executor refuses it; a local executor accepts only it.
+LOCAL_APPROVAL_SENTINEL = "sha256:" + hashlib.sha256(b"bagel-local-dev").hexdigest()
 TERMINAL = ("executed", "cancelled", "rejected", "interrupted")
 STARTED = ("running", "stopping", "removing", "stopped", "collecting")
 SCHEMA_PATH = "/bagel/trial-params.schema.json"
@@ -70,6 +74,9 @@ ENGINE_BACKOFF_START = 1.0  # seconds before the first retry once the engine fai
 ENGINE_BACKOFF_MAX = 60.0  # doubling stops here
 SIZE_WALK_ENTRIES = 200_000  # bound on measuring a retained scratch directory once
 ENGINE_PHASES = ("running", "stopping", "removing")  # steps that call the engine
+# A fleet executor claims its scratch mount with this file; LocalBackend refuses a
+# claimed mount rather than share it.
+SCRATCH_OWNER_FILE = ".bagel-trials-owner.json"
 
 
 class Executor:
@@ -90,6 +97,7 @@ class Executor:
         verify_scratch: Callable[..., None] = scratch.verify,
         protected: tuple[Path, ...] = (),
         identity_directory: Path | None = None,
+        local_dev: bool = False,
     ) -> None:
         """Load the journal; call ``recover()`` before the first tick."""
         self.root = Path(root)
@@ -107,6 +115,13 @@ class Executor:
         self._clock = clock
         self._verify_scratch = verify_scratch
         self._protected = (self.root, *protected)
+        self._local_dev = local_dev
+        # Labels every resource this executor creates; recovery touches only these.
+        # The fleet executor's namespace is a constant: moving its --state root never
+        # strands labelled resources. LocalBackend's is a digest of its own root.
+        self.namespace = (
+            "local-" + contract.digest(str(self.root.resolve()))[:16] if local_dev else "fleet"
+        )
         self._pulls: dict[str, tuple[list, float]] = {}
         self._removals: dict[str, tuple[list, float]] = {}
         self._collections: dict[str, tuple[threading.Thread, dict, float]] = {}
@@ -189,10 +204,18 @@ class Executor:
             raise ValueError("Another trial is in flight or recovery is blocked.")
         if execution_id in self.state["attempts"]:
             raise ValueError("This execution was already accepted; a retry is a new execution.")
-        tenant = self._tenant()  # from this robot's enrolled identity, never the obligation
-        if not tenant:
-            raise ValueError("This robot has no enrolled tenant; trials need an identity.")
-        obligation = contract.validate_bound(obligation, tenant)
+        if self._local_dev:
+            # Developer-local runs carry the fixed sentinel instead of a fleet approval.
+            obligation = contract.validate_obligation(obligation)
+            if obligation["approval_digest"] != LOCAL_APPROVAL_SENTINEL:
+                raise ValueError("A local executor runs only local-dev obligations.")
+        else:
+            if obligation.get("approval_digest") == LOCAL_APPROVAL_SENTINEL:
+                raise ValueError("A local-dev obligation is never admitted from the fleet.")
+            tenant = self._tenant()  # from this robot's enrolled identity, never the obligation
+            if not tenant:
+                raise ValueError("This robot has no enrolled tenant; trials need an identity.")
+            obligation = contract.validate_bound(obligation, tenant)
         contract.check_local_params(obligation["params"])
         if obligation["cancel"]:
             raise ValueError("The obligation is cancelled.")
@@ -461,19 +484,7 @@ class Executor:
             return
         self._check_capture(attempt)
         facts = isolation.preflight(self.engine)
-        sut_runtime = self.profile.sut_runtime_for(obligation["runtime_class"])
-        runtimes = {
-            "sut": isolation.verify_runtime(sut_runtime, facts, "SUT"),
-            "driver": isolation.verify_runtime(self.profile.driver_runtime, facts, "driver"),
-        }
-        for role in ("sut", "driver"):
-            pid, memory = isolation.overheads(
-                runtimes[role]["name"],
-                facts,
-                self.profile.pid_overhead,
-                self.profile.memory_overhead,
-            )
-            runtimes[role].update(pid_overhead=pid, memory_overhead=memory)
+        runtimes = self._runtimes(facts, obligation["runtime_class"])
         profile_digest = isolation.profile_digest(runtimes["sut"], runtimes["driver"])
         if profile_digest != obligation["isolation_profile_digest"]:
             raise IsolationError("The obligation names a different isolation profile.")
@@ -496,6 +507,27 @@ class Executor:
         self._pulls[execution_id] = (pulls, self._clock() + PULL_TIMEOUT_SECONDS)
         for key in ("driver_image", "software_image"):
             pulls.append(self.engine.pull(obligation[key], facts.platform))  # killed on failure
+
+    def _runtimes(self, facts: isolation.EngineFacts, runtime_class: str) -> dict:
+        sut_runtime = self.profile.sut_runtime_for(runtime_class)
+        runtimes = {
+            "sut": isolation.verify_runtime(sut_runtime, facts, "SUT"),
+            "driver": isolation.verify_runtime(self.profile.driver_runtime, facts, "driver"),
+        }
+        for role in ("sut", "driver"):
+            pid, memory = isolation.overheads(
+                runtimes[role]["name"],
+                facts,
+                self.profile.pid_overhead,
+                self.profile.memory_overhead,
+            )
+            runtimes[role].update(pid_overhead=pid, memory_overhead=memory)
+        return runtimes
+
+    def isolation_profile_digest(self, runtime_class: str) -> str:
+        """Return this robot's isolation profile digest for a runtime class (verified now)."""
+        runtimes = self._runtimes(isolation.preflight(self.engine), runtime_class)
+        return isolation.profile_digest(runtimes["sut"], runtimes["driver"])
 
     def _step_pulling(self, execution_id: str, attempt: dict) -> None:
         pulls, deadline = self._pulls.get(execution_id, ([], 0.0))
@@ -536,6 +568,8 @@ class Executor:
                 name,
                 "--label",
                 f"{isolation.LABEL}={execution_id}",
+                "--label",
+                f"{isolation.OWNER_LABEL}={self.namespace}",
                 "--network",
                 "none",
                 image_id,
@@ -606,7 +640,7 @@ class Executor:
         for offset in range(isolation.NETWORK_ATTEMPTS):
             plan = isolation.plan_network(execution_id, self.profile.network_pool, offset)
             try:
-                self.engine.run(isolation.network_args(plan, execution_id))
+                self.engine.run(isolation.network_args(plan, execution_id, self.namespace))
                 break
             except EngineError:
                 continue
@@ -617,7 +651,7 @@ class Executor:
         self.save()
         plans = self._plans(execution_id, attempt)
         for plan_ in plans.values():
-            self.engine.run(isolation.create_args(plan_, execution_id))
+            self.engine.run(isolation.create_args(plan_, execution_id, self.namespace))
         self._verify_all(attempt, plans)
         attempt["phase"] = "verified"
         self.save()
@@ -1179,10 +1213,26 @@ class Executor:
         for network in self.engine.labelled("network", label):
             self.engine.run(["network", "rm", network], check=False)
 
+    def _owned(self, kind: str) -> list[str]:
+        """Return the trial resources of ``kind`` that this executor owns.
+
+        Selected by label filters, never by inspecting: a failed or empty inspect can
+        never make another executor's resource look like ours (fail closed). Ours
+        carry our owner label; the fleet executor also owns resources with no owner
+        label at all, left by versions before the label existed. LocalBackend never
+        touches those.
+        """
+        owned = set(self.engine.labelled(kind, f"{isolation.OWNER_LABEL}={self.namespace}"))
+        if not self._local_dev:
+            trial = set(self.engine.labelled(kind, isolation.LABEL))
+            with_owner = set(self.engine.labelled(kind, isolation.OWNER_LABEL))
+            owned |= trial - with_owner
+        return sorted(owned)
+
     def _sweep(self) -> bool:
-        """Remove every labelled trial container and network; return whether any survive."""
+        """Remove this executor's trial containers and networks; return whether any survive."""
         for kind in ("container", "network"):
-            for orphan in self.engine.labelled(kind, isolation.LABEL):
+            for orphan in self._owned(kind):
                 args = (
                     ["rm", "--force", orphan] if kind == "container" else ["network", "rm", orphan]
                 )
@@ -1190,10 +1240,24 @@ class Executor:
         return self._survivors()
 
     def _survivors(self, execution_id: str | None = None) -> bool:
-        label = isolation.LABEL + (f"={execution_id}" if execution_id else "")
+        if execution_id is None:
+            return bool(self._owned("container") or self._owned("network"))
+        label = f"{isolation.LABEL}={execution_id}"
         return bool(
             self.engine.labelled("container", label) or self.engine.labelled("network", label)
         )
+
+    def _claim_scratch(self) -> None:
+        """Mark the scratch mount as the fleet executor's (best effort)."""
+        if self._local_dev:
+            return
+        try:
+            atomic(
+                Path(self.profile.scratch_mount) / SCRATCH_OWNER_FILE,
+                {"mode": "fleet", "root": str(self.root)},
+            )
+        except OSError as exc:
+            log.warning("Trial scratch ownership not recorded: %s", type(exc).__name__)
 
     def recover(self) -> None:
         """At process start, before any request: remove everything left behind, keep evidence.
@@ -1209,6 +1273,7 @@ class Executor:
                 self._discard_unpublished(execution_id)  # never published: never valid
             else:
                 self._recover_ended(execution_id, attempt)
+        self._claim_scratch()
         # Journal first, engine second: an unreachable engine must not leave an attempt
         # in a phase whose in-memory state (pulls, watches, deadlines) is gone.
         for execution_id, attempt in self.state["attempts"].items():

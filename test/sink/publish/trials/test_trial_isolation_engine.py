@@ -362,3 +362,38 @@ def test_hostile_sut_at_the_host_ceiling_is_pids_exceeded(starved: Executor, ima
     result = run(starved, obligation(starved, images, {"mode": "relay"}, sut_mode="forks"))
     assert result["result"]["exit_class"] == "pids_exceeded", result["result"]
     assert result["result"]["pids_events"]["sut"] > 0
+
+
+def test_local_backend_runs_the_same_isolated_trial(images: dict, tmp_path: Path) -> None:
+    """LocalBackend drives the same executor and isolation, with no fleet authority."""
+    from bagel_mcp.sink.publish.trials.executor import SCRATCH_OWNER_FILE
+    from bagel_mcp.sink.publish.trials.local import LocalBackend, LocalTrial
+
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    (capture / "journal.json").write_text('{"sequence": 0}')
+    # The fleet executors earlier in this suite claimed the shared test scratch mount
+    # and have finished: release that test-only claim, as an operator would.
+    (Path(SCRATCH) / SCRATCH_OWNER_FILE).unlink(missing_ok=True)
+    backend = LocalBackend(
+        tmp_path / "local", profile(images, capture), identity_directory=tmp_path / "none"
+    )
+    params = {"mode": "probe", "host_targets": HOST_TARGETS, "host6_targets": HOST6_TARGETS}
+    result = backend.run(
+        LocalTrial(
+            driver_image=images["driver"],
+            software_image=images["sut-probe"],
+            params=params,
+            limits=LIMITS,
+            candidate_id="hostile-probe",
+        ),
+        timeout=420,
+    )
+    print("LOCAL", json.dumps(result.provenance, sort_keys=True))  # noqa: T201
+    assert result.status == "executed", result
+    assert result.exit_class == "ok", result
+    assert result.provenance["runtimes"] == {"sut": "runsc", "driver": "runsc"}
+    report = json.loads((result.artifacts / "report.json").read_text())
+    assert escapes(report) == []
+    assert escapes(report["sut"]) == []
+    assert not Engine().labelled("container", isolation.LABEL)

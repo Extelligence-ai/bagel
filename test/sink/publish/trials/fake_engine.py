@@ -260,7 +260,7 @@ class FakeEngine:
                 result.append(name)
         return result
 
-    def run(self, args: list[str], timeout: float = 60, check: bool = True) -> bytes:  # noqa: C901, PLR0912
+    def run(self, args: list[str], timeout: float = 60, check: bool = True) -> bytes:  # noqa: C901, PLR0912, PLR0915
         self.calls.append(args)
         if args[:2] == ["network", "create"]:
             if self.fail_network_create:
@@ -268,7 +268,9 @@ class FakeEngine:
                 raise EngineError("Docker operation failed: network create")
             name = args[-1]
             subnet = args[args.index("--subnet") + 1]
-            label = args[args.index("--label") + 1].partition("=")
+            labels = dict(
+                args[i + 1].partition("=")[::2] for i, a in enumerate(args) if a == "--label"
+            )
             self.networks[name] = {
                 "Name": name,
                 "Driver": "bridge",
@@ -276,9 +278,12 @@ class FakeEngine:
                 "EnableIPv6": False,
                 "Options": {"com.docker.network.bridge.inhibit_ipv4": self.network_inhibit},
                 "IPAM": {"Config": [{"Subnet": subnet}]},
-                "Labels": {label[0]: label[2]},
+                "Labels": labels,
                 "Containers": {},
             }
+        elif args[0] == "pull":
+            if args[-1] not in self.images:
+                raise EngineError("Docker operation failed: pull")
         elif args[:2] == ["network", "rm"]:
             if not self.sticky:
                 self.networks.pop(args[2], None)
@@ -288,9 +293,11 @@ class FakeEngine:
                 self.containers[name] = {
                     "Id": name,
                     "Config": {
-                        "Labels": {
-                            "bagel.trial.execution": args[args.index("--label") + 1].split("=")[1]
-                        }
+                        "Labels": dict(
+                            args[i + 1].partition("=")[::2]
+                            for i, a in enumerate(args)
+                            if a == "--label"
+                        )
                     },
                     "State": {"Status": "created"},
                 }
