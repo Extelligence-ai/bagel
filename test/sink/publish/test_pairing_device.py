@@ -31,13 +31,18 @@ OTHER_BOOT = "99999999-8888-4777-8666-555555555555"
 
 
 def at(
-    wall: float, mono: float | None = None, boot: str | None = BOOT, process: str = "p1"
+    wall: float,
+    mono: float | None = None,
+    boot: str | None = BOOT,
+    process: str = "p1",
+    source: str = pd.CLOCK_SOURCE_BOOTTIME,
 ) -> pd.Clock:
     return pd.Clock(
         wall=wall,
         mono=wall - MONO_OFFSET if mono is None else mono,
         boot_id=boot,
         process=process,
+        source=source,
     )
 
 
@@ -1604,3 +1609,220 @@ def test_http_date_retry_after_on_a_nonce_429_is_honoured() -> None:
     nonce, outcome = pd.parse_nonce_response(429, {"error": "rate_limited"}, headers, now)
     assert nonce is None
     assert (outcome.kind, outcome.retry_after) == (pd.RATE_LIMITED, 120.0)
+
+
+# -- slice 2a ------------------------------------------------------------------
+
+
+def test_forward_wall_step_in_the_same_boot_does_not_expire_early(waiting: dict) -> None:
+    # An NTP step of +1 h, ten monotonic seconds after the start.
+    stepped = at(NOW + 3600, mono=waiting["deadline_mono"] - 590)
+    step = pd.resume(waiting, stepped, enrolled=False)
+    assert step.action == "poll"
+    # The wall mark rose only by monotonic elapsed time plus slack.
+    assert step.state["wall_high_water"] <= NOW + 10 + pd.WALL_SLACK_S
+
+
+def test_genuine_elapse_still_expires_after_a_forward_wall_step(waiting: dict) -> None:
+    stepped = pd.resume(waiting, at(NOW + 3600, mono=waiting["deadline_mono"] - 590), False)
+    expired = at(NOW + 3600 + 600, mono=waiting["deadline_mono"])
+    assert pd.resume(stepped.state, expired, enrolled=False).action == "start"
+
+
+def test_reboot_still_expires_after_a_forward_wall_step(waiting: dict) -> None:
+    rebooted = at(NOW + 3600, mono=5.0, boot=OTHER_BOOT, process="p2")
+    assert pd.resume(waiting, rebooted, enrolled=False).action == "start"
+
+
+def test_wall_mark_still_tracks_real_time(waiting: dict) -> None:
+    later = at(NOW + 100)  # wall and monotonic advance together
+    assert pd.resume(waiting, later, enrolled=False).state["wall_high_water"] == NOW + 100
+
+
+def test_recovery_window_expiry_keeps_the_request_as_last_request(waiting: dict) -> None:
+    refreshed = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
+    recovering = pd.after_start(
+        refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half
+    ).state
+    outside = at(waiting["deadline_wall"] + pd.RECOVERY_WINDOW_S)
+    step = pd.resume(recovering, outside, enrolled=False)
+    assert (step.action, step.state["state"]) == ("stop", pd.STOPPED_CONFLICT)
+    assert step.state["last_request"]["pairing_id"] == waiting["pairing_id"]
+    assert step.state["last_request"]["device_code"] == waiting["device_code"]
+    for field in ("pairing_id", "device_code", "user_code", "deadline_wall", "recovering"):
+        assert field not in step.state
+    assert pd.recover_conflict(step.state).state["pairing_id"] == waiting["pairing_id"]
+
+
+def test_new_identity_directory_is_created_0700_with_a_0600_lock(tmp_path: Path) -> None:
+    directory = tmp_path / "identity"
+    lock = pd.acquire_lock(directory)
+    try:
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert stat.S_IMODE((directory / pd.LOCK_FILE).stat().st_mode) == 0o600
+    finally:
+        lock.release()
+
+
+def test_existing_directory_is_never_chmodded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "identity"
+    directory.mkdir()
+    directory.chmod(0o755)  # a mount owned by another uid: chmod would fail
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("operation not permitted")
+
+    monkeypatch.setattr(Path, "chmod", refuse)
+    lock = pd.acquire_lock(directory)
+    lock.release()
+    monkeypatch.undo()
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o755
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o777])
+def test_group_or_other_writable_directory_is_refused_clearly(tmp_path: Path, mode: int) -> None:
+    directory = tmp_path / "identity"
+    directory.mkdir()
+    directory.chmod(mode)
+    try:
+        with pytest.raises(pd.UnsafeIdentityDirectoryError, match="group or other"):
+            pd.acquire_lock(directory)
+        assert not (directory / pd.LOCK_FILE).exists()
+        assert stat.S_IMODE(directory.stat().st_mode) == mode
+    finally:
+        directory.chmod(0o700)
+
+
+def test_held_lock_must_belong_to_the_same_directory(tmp_path: Path, keyed: dict) -> None:
+    one, other = tmp_path / "one", tmp_path / "two"
+    with pd.hold(one) as held:
+        with (
+            pytest.raises(ValueError, match="not this identity directory"),
+            pd.transaction(other, held=held),
+        ):
+            pass
+        with pd.transaction(one, held=held) as box:
+            assert box[0] is None
+
+
+class _FakeTime:
+    def __init__(self, boottime: float | None, monotonic: float, fail: bool = False) -> None:
+        if boottime is not None:
+            self.CLOCK_BOOTTIME = 7
+        self._boottime, self._monotonic, self._fail = boottime, monotonic, fail
+
+    def clock_gettime(self, clock_id: int) -> float:
+        if self._fail:
+            raise OSError("unsupported")
+        assert clock_id == 7
+        return self._boottime
+
+    def monotonic(self) -> float:
+        return self._monotonic
+
+
+@pytest.mark.parametrize(
+    ("fake", "expected"),
+    [
+        (_FakeTime(boottime=500.0, monotonic=100.0), (500.0, pd.CLOCK_SOURCE_BOOTTIME)),
+        (_FakeTime(boottime=None, monotonic=100.0), (100.0, pd.CLOCK_SOURCE_MONOTONIC)),
+        (_FakeTime(boottime=500.0, monotonic=100.0, fail=True), (100.0, "monotonic")),
+    ],
+)
+def test_monotonic_reading_prefers_boottime(fake: _FakeTime, expected: tuple) -> None:
+    assert pd.monotonic_reading(fake) == expected
+
+
+def test_read_clock_records_its_source() -> None:
+    clock = pd.read_clock()
+    assert clock.source in pd.CLOCK_SOURCES
+    assert clock.source == pd.monotonic_reading()[1]
+
+
+def _started(keyed: dict, source: str) -> dict:
+    sent = at(NOW, source=source)
+    return pd.after_start(keyed, 201, start_body(keyed), {}, sent, half).state
+
+
+def test_request_records_its_clock_source_and_anchor(keyed: dict) -> None:
+    state = _started(keyed, pd.CLOCK_SOURCE_MONOTONIC)
+    assert state["clock_source"] == pd.CLOCK_SOURCE_MONOTONIC
+    assert (state["anchor_wall"], state["anchor_mono"]) == (NOW, NOW - MONO_OFFSET)
+
+
+def test_boottime_request_ignores_a_forward_ntp_step(keyed: dict) -> None:
+    state = _started(keyed, pd.CLOCK_SOURCE_BOOTTIME)
+    stepped = at(NOW + 3600, mono=NOW - MONO_OFFSET + 10)
+    assert pd.resume(state, stepped, enrolled=False).action == "poll"
+
+
+def test_fallback_request_expires_at_the_wall_deadline_after_a_suspend(keyed: dict) -> None:
+    state = _started(keyed, pd.CLOCK_SOURCE_MONOTONIC)
+    mono_start = NOW - MONO_OFFSET
+    # Suspend for 600 s: the fallback monotonic clock advances 0, the wall 600.
+    resumed = at(NOW + 600, mono=mono_start, source=pd.CLOCK_SOURCE_MONOTONIC)
+    step = pd.resume(state, resumed, enrolled=False)
+    assert step.action == "start"
+    # Even a wall reading one second short is enough once marks were raised.
+    early = at(NOW + 599, mono=mono_start, source=pd.CLOCK_SOURCE_MONOTONIC)
+    seen = pd.resume(state, early, enrolled=False).state
+    assert seen["wall_high_water"] == NOW + 599  # unclamped on the fallback
+    later = at(NOW + 1, mono=mono_start, source=pd.CLOCK_SOURCE_MONOTONIC)  # wall stepped back
+    assert pd.resume(seen, later, enrolled=False).action == "poll"
+    assert pd.resume(seen, at(NOW + 600, mono=mono_start, source="monotonic"), False).action == (
+        "start"
+    )
+
+
+def test_boottime_request_expires_after_the_same_suspend(keyed: dict) -> None:
+    state = _started(keyed, pd.CLOCK_SOURCE_BOOTTIME)
+    # CLOCK_BOOTTIME itself advances through the suspend.
+    resumed = at(NOW + 600, mono=NOW - MONO_OFFSET + 600)
+    assert pd.resume(state, resumed, enrolled=False).action == "start"
+
+
+def test_another_clock_source_is_not_continuity(keyed: dict) -> None:
+    state = _started(keyed, pd.CLOCK_SOURCE_BOOTTIME)
+    other = at(NOW + 10, source=pd.CLOCK_SOURCE_MONOTONIC)
+    assert pd.resume(state, other, enrolled=False).action == "start"
+
+
+def test_wall_slack_never_accumulates(keyed: dict) -> None:
+    state = _started(keyed, pd.CLOCK_SOURCE_BOOTTIME)
+    mono = NOW - MONO_OFFSET
+    for step in range(1000):
+        # Zero monotonic time elapsed; the wall clock keeps jumping forward.
+        state = pd.resume(state, at(NOW + 100 * (step + 1), mono=mono), enrolled=False).state
+    assert state["wall_high_water"] <= NOW + pd.WALL_SLACK_S
+    assert state["wall_high_water"] == NOW + pd.WALL_SLACK_S
+
+
+def test_hold_excludes_other_holders_and_reuses_for_transactions(
+    tmp_path: Path, keyed: dict
+) -> None:
+    from filelock import Timeout
+
+    pd.save_state(tmp_path, keyed)
+    with pd.hold(tmp_path) as held:
+        with pytest.raises(Timeout), pd.hold(tmp_path):
+            pass
+        with pytest.raises(Timeout), pd.transaction(tmp_path):
+            pass
+        with pd.transaction(tmp_path, held=held) as box:
+            box[0] = {**box[0], "failures": 3}
+        # The worker's lock is still held after its own transaction.
+        with pytest.raises(Timeout), pd.hold(tmp_path):
+            pass
+    assert pd.load_state(tmp_path)["failures"] == 3
+    with pd.hold(tmp_path):
+        pass
+
+
+def test_transaction_saves_nothing_when_the_caller_raises(tmp_path: Path, keyed: dict) -> None:
+    pd.save_state(tmp_path, keyed)
+    with pytest.raises(RuntimeError), pd.transaction(tmp_path) as box:
+        box[0] = {**box[0], "failures": 9}
+        raise RuntimeError
+    assert pd.load_state(tmp_path) == keyed
