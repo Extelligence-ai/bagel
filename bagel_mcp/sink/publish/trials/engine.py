@@ -37,7 +37,9 @@ class Engine:
         """Use the given Docker CLI binary."""
         self.docker = docker
 
-    def run(self, args: list[str], timeout: float = DEFAULT_TIMEOUT, check: bool = True) -> bytes:
+    def run(
+        self, args: list[str], *, timeout: float = DEFAULT_TIMEOUT, check: bool = True
+    ) -> bytes:
         """Run one Docker command and return its stdout."""
         try:
             result = subprocess.run(  # noqa: S603 -- fixed Docker CLI, validated argv, no shell
@@ -49,7 +51,9 @@ class Engine:
             raise EngineError("Docker operation failed: " + " ".join(args[:2]))
         return result.stdout
 
-    def run_limited(self, args: list[str], limit: int, timeout: float = DEFAULT_TIMEOUT) -> bytes:
+    def run_limited(
+        self, args: list[str], limit: int, *, timeout: float = DEFAULT_TIMEOUT
+    ) -> bytes:
         """Run a command whose stdout comes from an image; refuse more than ``limit`` bytes."""
         process = subprocess.Popen(  # noqa: S603 -- fixed Docker CLI, validated argv, no shell
             [self.docker, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL

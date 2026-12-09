@@ -38,8 +38,8 @@ class AutoFinish(FakeEngine):
         self.scratch = scratch
         self.exit_code = exit_code
 
-    def run(self, args: list[str], timeout: float = 60, check: bool = True) -> bytes:
-        out = super().run(args, timeout, check)
+    def run(self, args: list[str], *, timeout: float = 60, check: bool = True) -> bytes:
+        out = super().run(args, timeout=timeout, check=check)
         if args[0] == "start" and args[1].endswith("-driver"):
             execution = next(self.scratch.iterdir())
             (execution / "result.json").write_text('{"pick_success": 1}')
@@ -391,8 +391,8 @@ def test_run_has_a_hard_bound_with_the_engine_down(
     local_backend = backend(tmp_path, engine, sleep=fake_sleep)
     real_run = engine.run
 
-    def down_after_start(args: list[str], timeout: float = 60, check: bool = True) -> bytes:
-        out = real_run(args, timeout, check)
+    def down_after_start(args: list[str], *, timeout: float = 60, check: bool = True) -> bytes:
+        out = real_run(args, timeout=timeout, check=check)
         if args[0] == "start" and args[1].endswith("-driver"):
 
             def broken(*a: object, **k: object) -> object:
@@ -738,7 +738,7 @@ class Hanging(FakeEngine):
 
     hung = False
 
-    def run(self, args: list[str], timeout: float = 20, check: bool = True) -> bytes:
+    def run(self, args: list[str], *, timeout: float = 20, check: bool = True) -> bytes:
         if self.hung:
             import time
 
@@ -746,7 +746,7 @@ class Hanging(FakeEngine):
             from bagel_mcp.sink.publish.trials.engine import EngineError
 
             raise EngineError("Docker operation timed out: " + args[0])
-        out = super().run(args, timeout, check)
+        out = super().run(args, timeout=timeout, check=check)
         if args[0] == "start" and args[1].endswith("-driver"):
             self.hung = True
         return out
@@ -853,3 +853,14 @@ def test_a_hard_timeout_is_recorded_in_the_provenance_record(
     assert result.status == "timed_out"
     assert result.provenance["status"] == "timed_out"
     assert record["provenance"]["status"] == "timed_out"
+
+
+@pytest.mark.parametrize("name", ["run", "run_limited"])
+def test_engine_timeout_is_keyword_only(name: str) -> None:
+    """EXT-107: the clamp wrapper takes ``timeout`` by keyword; so must the engine."""
+    import inspect
+
+    from bagel_mcp.sink.publish.trials.engine import Engine
+
+    parameter = inspect.signature(getattr(Engine, name)).parameters["timeout"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
