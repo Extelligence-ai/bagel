@@ -181,7 +181,10 @@ The executor reads **both** containers and the cgroup `pids.events` and
 | `sut_exited` | The software under test exited first. When both containers have exited by the time the worker looks, the earlier `State.FinishedAt` decides (a driver that finished first gives `ok` or `driver_error`); on a tie or an unusable timestamp the result is `sut_exited` with `exit_order_ambiguous: true`. |
 | `pids_exceeded` | A container hit its host PID ceiling (cgroup `pids.events`). A fork refused inside the guest budget is the program's own business: it sees `EAGAIN` and carries on. |
 | `oom` | A container was OOM-killed (cgroup `memory.events` or the engine's flag). |
-| `timeout` | The wall-clock limit was reached. A detached timer kills the containers at the deadline, independent of the worker's tick. It stays armed until removal of the containers is confirmed. When it fires it records which containers had already exited by themselves; if one had, that exit ended the trial and decides the class (even when the next tick comes later), otherwise the class is `timeout`. The timer's own observation decides, never a wall-clock comparison, so a clock step cannot change the class. |
+| `timeout` | The wall-clock limit was reached. A detached timer kills the containers at the deadline, independent of the worker's tick. It stays armed until removal of the containers is confirmed. It counts only the time left until the deadline recorded before the containers were
+started, so a slow start never extends the limit. When it fires it records which
+containers had already exited by themselves (each look bounded to 2 s, then it kills); if one had, that exit ended the trial and decides the class (even when the next tick comes later), otherwise the class is `timeout`. If the timer saw an exit that the tick's earlier
+inspect did not, the tick decides on its next pass, from fresh state. The timer's own observation decides, never a wall-clock comparison, so a clock step cannot change the class. |
 | `cancelled`, `preempted` | Stopped on request, or for an application install or rollback. |
 | `isolation_violation` | The network changed under the trial. |
 | `capture_active` | A capture started (or began activating) while the trial ran; the trial was stopped. |
@@ -219,9 +222,12 @@ crashes the worker every time also stops at the cap (`collect_attempts_exhausted
 unless that last collection had already published its artifacts and manifest, in
 which case the attempt finishes with them. A collection that finishes after its
 attempt ended is discarded (fenced), so evidence never changes after a terminal state.
-The commit (rename, stamps, manifest) and the fence share one lock, and the commit is
-recorded inside it, so removing scratch afterwards can never make a committed
-collection look unfinished. The worker's tick never waits for that lock: while the
+The commit (rename, manifest) and the fence share one lock, and the commit is decided
+against the fence under a second lock that is never held across I/O: either the
+commit is recorded first and the attempt finishes with it, or the fence wins and the
+collector rolls its writes back and leaves the scratch in place. Outputs are stamped
+(made uploadable) only after the commit is recorded, so a fenced late commit leaves no
+stamp behind; recovery re-stamps a published collection whose stamping never ran. The worker's tick never waits for that lock: while the
 collector holds it, the tick looks again next time, so slow storage cannot stall the
 worker loop or application delivery. That wait is bounded: a commit still hung on
 storage 60 s after the collection deadline ends the attempt `interrupted`

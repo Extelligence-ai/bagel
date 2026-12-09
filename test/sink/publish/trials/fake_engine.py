@@ -237,7 +237,7 @@ class FakeEngine:
             raise EngineError("Docker output exceeded its limit: cp")
         return self.schema
 
-    def inspect(self, kind: str, name: str) -> dict | None:
+    def inspect(self, kind: str, name: str, timeout: float = 60) -> dict | None:
         if kind == "image":
             return json.loads(json.dumps(self.images.get(name))) if name in self.images else None
         if kind == "network":
