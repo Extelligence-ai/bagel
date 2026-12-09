@@ -17,7 +17,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from bagel_mcp.sink.publish.delivery import contract
+from bagel_mcp.sink.publish.delivery import contract, recorder_levels
 
 
 def emit(value: object) -> None:
@@ -186,6 +186,63 @@ def capture_once(  # noqa: PLR0913 -- the worker's per-release capture context
     return event
 
 
+def level_topics(spec: dict, configured: dict | None) -> dict[str, list[str]]:
+    """Topics each level records: the approved capture's, plus the operator's extras."""
+    if configured is None:
+        return {recorder_levels.DEFAULT_LEVEL: list(spec["topics"])}
+    return {
+        name: spec["topics"] + [t for t in level["topics"] if t not in spec["topics"]]
+        for name, level in configured.items()
+    }
+
+
+def command(line: str, state: recorder_levels.Recorder | None, digest: str) -> dict:
+    """Apply one supervisor recorder command; the reply is the next stdout event.
+
+    Only `level <normal|detailed>` and `max_bytes <n>` exist. A level selects a
+    pipeline built at preparation, so switching never restarts the capture.
+    """
+    try:
+        verb, _, value = line.strip().partition(" ")
+        if state is None:
+            raise recorder_levels.RecorderUnsupportedError
+        if verb == "level":
+            state.set_level(value)
+        elif verb == "max_bytes":
+            state.set_max_bytes(int(value))
+        else:
+            raise ValueError("Unknown recorder command.")
+    except (ValueError, recorder_levels.RecorderUnsupportedError) as exc:
+        return {"type": "failed", "error": type(exc).__name__}
+    return {
+        "type": "recorder",
+        "digest": digest,
+        "level": state.level,
+        "max_bytes": state.max_bytes,
+    }
+
+
+def admit(state: recorder_levels.Recorder | None, digest: str) -> tuple[str, dict | None]:
+    """Choose the level for this capture; (level, None) runs it.
+
+    A skipped capture returns its reason as an event: rate limits are silent,
+    and the first capture stopped by recorder.max_bytes in a detailed window
+    emits one truncation event for the truncated_at_max_bytes gap.
+    """
+    if state is None:
+        return recorder_levels.DEFAULT_LEVEL, None
+    skip = state.admit()
+    if skip == "max_bytes" and state.first_truncation():
+        return state.level, {
+            "type": "truncated",
+            "digest": digest,
+            "level": state.level,
+            "window_bytes": state.window_bytes,
+            "max_bytes": state.max_bytes,
+        }
+    return state.level, ({"type": "skipped", "reason": skip} if skip else None)
+
+
 def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation lifecycle
     """Run the opt-in fleet capture process."""
     parent = os.getppid()
@@ -201,6 +258,11 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
         raise ValueError("Requested topics are outside the locally approved source.")
     if contract.digest(spec) != job["digest"] or job["runtime"] != contract.RUNTIME:
         raise ValueError("Artifact digest or runtime contract mismatch.")
+    # Recorder levels come only from this operator-owned file, never the cloud.
+    configured = recorder_levels.levels(config, source)
+    levels = recorder_levels.Recorder(configured) if configured else None
+    per_level = level_topics(spec, configured)
+    every_topic = list(dict.fromkeys(t for topics in per_level.values() for t in topics))
     # Pin the runtime contract at installation time. An older Bagel image must
     # fail preparation rather than silently treat an unsupported task as active.
     from bagel_mcp.di import module
@@ -217,7 +279,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
     # Per-process settings prevent different revisions sharing source buffers.
     settings.CACHE_DIRECTORY = str(directory / "cache")
     settings.ARTIFACT_DIRECTORY = str(directory / "artifacts")
-    settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES, quota = storage_limits(config, len(spec["topics"]))
+    settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES, quota = storage_limits(config, len(every_topic))
     settings.SINK_TOTAL_BUFFER_BYTES = settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES * 8
     predecessor_arg = next(iter(sys.argv[4:]), "")
     predecessor = Path(predecessor_arg) if predecessor_arg else None
@@ -240,39 +302,57 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
         {"host": source["host"], "port": source["port"], **source.get("args", {})},
     )
     try:
-        missing = set(spec["topics"]) - set(sink.available_topics)
+        missing = set(every_topic) - set(sink.available_topics)
         if missing:
             raise ValueError("Required topics are unavailable.")
-        pipeline = Pipeline.build(contract.native(spec, str(sink.directory), job["asset_id"]))
-        original = pipeline.run_at
+        # One pipeline per level, all built now; the cadence pipeline's run_at
+        # dispatches to the current level's. contract.native bounds each.
+        pipelines = {
+            name: Pipeline.build(
+                contract.native({**spec, "topics": topics}, str(sink.directory), job["asset_id"])
+            )
+            for name, topics in per_level.items()
+        }
+        originals = {name: p.run_at for name, p in pipelines.items()}
+        pipeline = pipelines[recorder_levels.DEFAULT_LEVEL]
         run_lock = threading.Lock()
 
         def capture(asof: float) -> None:
-            """Run a capture and report bounded local artifact evidence."""
+            """Run a capture at the current level and report its evidence."""
             with run_lock:
-                emit(
-                    capture_once(
-                        asof,
-                        pipeline=pipeline,
-                        original=original,
-                        directory=directory,
-                        job=job,
-                        spec=spec,
-                        source=source,
-                        quota=quota,
-                        recorder=recorder,
-                    )
+                level, skipped = admit(levels, job["digest"])
+                if skipped is not None:
+                    if skipped["type"] == "truncated":
+                        emit(skipped)
+                    return
+                event = capture_once(
+                    asof,
+                    pipeline=pipelines[level],
+                    original=originals[level],
+                    directory=directory,
+                    job=job,
+                    spec=spec,
+                    source=source,
+                    quota=quota,
+                    recorder=recorder,
                 )
+                if levels is not None:
+                    event["level"] = level
+                    if event["status"] == "completed":
+                        levels.record(sum(a["bytes"] for a in event.get("artifacts", [])))
+                emit(event)
 
         pipeline.run_at = capture
         emit({"type": "ready", "digest": job["digest"], "quota_bytes": quota})
         if sys.stdin.readline().strip() != "activate":
             return
         # Subscribe the cadence topic last so all capture buffers exist first.
+        # Every level's topics are subscribed once, so a level switch only
+        # changes which pipeline the cadence runs.
         sink.ensure_capacity(
-            spec["topics"], buffer_size_bytes=settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES
+            every_topic, buffer_size_bytes=settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES
         )
-        order = [t for t in spec["topics"] if t != spec["trigger"]["topic"]] + [
+        order = [t for t in every_topic if t != spec["trigger"]["topic"]] + [
             spec["trigger"]["topic"]
         ]
         for topic in order:
@@ -281,12 +361,19 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                 pipeline=pipeline if topic == spec["trigger"]["topic"] else None,
                 buffer_size_bytes=settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES,
             )
-        if set(sink.subscribed_topics) != set(spec["topics"]):
+        if set(sink.subscribed_topics) != set(every_topic):
             raise RuntimeError("Subscription activation was incomplete.")
         emit({"type": "active", "digest": job["digest"]})
         stop = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         signal.signal(signal.SIGINT, lambda *_: stop.set())
+
+        def commands() -> None:
+            for line in sys.stdin:
+                with run_lock:  # never between a capture's level choice and its accounting
+                    emit(command(line, levels, job["digest"]))
+
+        threading.Thread(target=commands, daemon=True).start()
         while not stop.wait(1):
             if sys.stdin.closed or os.getppid() != parent:
                 break

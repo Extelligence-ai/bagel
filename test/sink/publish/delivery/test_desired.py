@@ -569,10 +569,17 @@ def test_desired_failures_never_reach_the_capture_loop(tmp_path: Path) -> None:
 
     not_a_directory = tmp_path / "file"
     not_a_directory.write_text("x")
-    state = desired_tick(None, not_a_directory, Broken())  # saving fails inside
+
+    class Runtime:
+        def set_level(self, value: object) -> None: ...
+        def set_max_bytes(self, value: object) -> None: ...
+        def take_truncations(self) -> list:
+            return []
+
+    state = desired_tick(None, not_a_directory, Broken(), Runtime())  # saving fails inside
     assert state is not None
     (tmp_path / "desired.json").write_text("{trunc")
-    assert desired_tick(None, tmp_path, Broken()) is not None
+    assert desired_tick(None, tmp_path, Broken(), Runtime()) is not None
 
 
 def test_failed_journal_write_leaves_the_document_for_the_next_poll(

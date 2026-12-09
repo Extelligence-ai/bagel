@@ -103,6 +103,30 @@ only `labels` is applied. `recorder.*` arrives with recorder levels, and
   (`unreportable_keys`) instead of reported.
 - Desired-state failures never deny or stop the managed capture.
 
+### Recorder levels (`recorder.level`, `recorder.max_bytes`)
+
+The operator names what each level records in an optional `recorder` section
+of the same local sources file. The cloud only picks `normal` or `detailed`
+and sets a byte cap; it never sends topics, rates or paths.
+
+```json
+"recorder": {"levels": {
+  "normal":   {"topics": [], "min_interval_seconds": 60},
+  "detailed": {"topics": ["sensors/pressure"], "min_interval_seconds": 5}}}
+```
+
+- A level records the managed capture's own topics plus its listed topics,
+  which must be approved for the capture's source, at most one capture per
+  `min_interval_seconds`. Both levels must be present.
+- Every level's topics are subscribed when the capture activates, so switching
+  levels changes only which pipeline the trigger runs: the capture is not
+  restarted. A replacement capture starts at the desired level.
+- `recorder.max_bytes` caps the bytes written in a detailed window (from the
+  switch to `detailed` until the next switch). The first capture it stops
+  sends one `truncated_at_max_bytes` gap. The artifact quota still applies at
+  every level.
+- Without a `recorder` section, both keys are reported as `unsupported`.
+
 The state directory must be on a persistent volume (see the
 `compose.fleet-delivery.yaml` override), or the robot cannot restore its last
 document after a restart.

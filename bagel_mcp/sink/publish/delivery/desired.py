@@ -96,13 +96,18 @@ KEYS: dict[str, Callable[[object], object]] = {
 }
 
 
+class KeyUnsupportedError(Exception):
+    """An applier's key is understood but not available on this robot."""
+
+
 def _keep(value: object) -> None:
     """Labels take effect by being persisted with the applied state."""
 
 
 # Keys this agent can apply, each with a handler that receives the value, or
 # None when the key left the document. Others are reported as unsupported.
-# recorder.* arrives with C2 and upload.threshold with the upload gate later.
+# recorder.* handlers belong to the capture runtime (see appliers_for), and
+# upload.threshold arrives with the upload gate later.
 APPLIERS: dict[str, Callable[[object], None]] = {"labels": _keep}
 
 
@@ -124,6 +129,26 @@ def _journal_shape(state: object) -> bool:
         and type(state.get("next_gap", 0)) is int
         and state.get("next_gap", 0) >= 0
     )
+
+
+def appliers_for(runtime: object) -> dict[str, Callable[[object], None]]:
+    """Return the applier table with the capture runtime's recorder handlers."""
+    return {
+        **APPLIERS,
+        "recorder.level": runtime.set_level,
+        "recorder.max_bytes": runtime.set_max_bytes,
+    }
+
+
+def record_truncations(state: DesiredState, events: list[dict]) -> None:
+    """Turn the capture's truncation events into truncated_at_max_bytes gaps."""
+    for event in events:
+        state.gap(
+            "recorder.max_bytes",
+            "truncated_at_max_bytes",
+            f"detailed window stopped at {event.get('window_bytes')} of "
+            f"{event.get('max_bytes')} bytes",
+        )
 
 
 def _printable(text: str, limit: int) -> str:
@@ -351,10 +376,15 @@ class DesiredState:
         try:
             KEYS[key](value)
         except ValueError as exc:
+            if key in self.state["applied"]:
+                self._run(key, None)  # revert, so observed_digest matches what runs
             return {"status": "failed", "detail": _printable(exc, MAX_DETAIL)}
         if key not in self.appliers:
             return {"status": "unsupported", "detail": "not supported by this agent"}
-        error = self._run(key, value)
+        try:
+            error = self._run(key, value)
+        except KeyUnsupportedError:
+            return {"status": "unsupported", "detail": "not configured on this robot"}
         if error:
             self.gap(key, "apply_failed", error)
             return {"status": "failed", "detail": error}
@@ -366,6 +396,8 @@ class DesiredState:
             return None
         try:
             handler(value)
+        except KeyUnsupportedError:
+            raise
         except Exception as exc:
             log.warning("Desired key %s could not be applied: %s", key, type(exc).__name__)
             return _printable(f"{type(exc).__name__}: {exc}", MAX_DETAIL)

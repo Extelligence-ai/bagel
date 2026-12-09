@@ -49,6 +49,7 @@ class Worker:
         manifest.write_text(json.dumps(job))
         self.events = queue.Queue(maxsize=100)
         self.last_execution = {}
+        self.truncations: list[dict] = []
         # Share the supervisor session so forced server shutdown also kills workers.
         try:
             self.process = subprocess.Popen(  # noqa: S603 -- fixed worker module and local paths
@@ -83,6 +84,8 @@ class Worker:
                     continue
                 if event.get("type") == "execution":
                     self.last_execution = event
+                elif event.get("type") == "truncated":
+                    self.truncations.append(event)
                 else:
                     self.events.put_nowait(event)
             except (ValueError, queue.Full):
@@ -118,6 +121,12 @@ class Worker:
         self.process.stdin.write("activate\n")
         self.process.stdin.flush()
         self.wait("active")
+
+    def command(self, line: str) -> None:
+        """Send one recorder command to the running worker and await its reply."""
+        self.process.stdin.write(line + "\n")
+        self.process.stdin.flush()
+        self.wait("recorder")  # a running capture holds the worker lock briefly
 
     def stop(self) -> None:
         """Stop the owned worker and wait for termination."""
@@ -183,6 +192,8 @@ class BagelRuntime:
         """Initialize local state and the collaborators owned by this instance."""
         self.root, self.sources = root, sources
         self.worker = None
+        # Desired recorder settings outlive workers: every activation gets them.
+        self.recorder = {"level": None, "max_bytes": None}
         self.reclaim_caches()
 
     @property
@@ -229,6 +240,51 @@ class BagelRuntime:
         except Exception:
             log.warning("Edge query capability unavailable; inventory sent without it")
         return inventory
+
+    def _recorder_configured(self) -> None:
+        from bagel_mcp.sink.publish.delivery import recorder_levels as recorder
+
+        try:
+            configured = recorder.levels(json.loads(Path(self.sources).read_text()))
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise RuntimeFailureError("Recorder configuration could not be read.") from exc
+        if configured is None:
+            raise recorder.RecorderUnsupportedError
+
+    def set_level(self, value: object) -> None:
+        """Apply recorder.level (None restores normal) without restarting the capture."""
+        from bagel_mcp.sink.publish.delivery import recorder_levels as recorder
+
+        self._recorder_configured()
+        self.recorder["level"] = recorder.level_name(value)
+        if self.digest:
+            self.worker.command("level " + self.recorder["level"])
+
+    def set_max_bytes(self, value: object) -> None:
+        """Apply recorder.max_bytes (None removes the cap) to the running capture."""
+        from bagel_mcp.sink.publish.delivery import recorder_levels as recorder
+
+        self._recorder_configured()
+        self.recorder["max_bytes"] = recorder.cap(value)
+        if self.digest:
+            self.worker.command(f"max_bytes {self.recorder['max_bytes'] or 0}")
+
+    def _push_recorder(self) -> None:
+        """Give a newly active worker the desired recorder settings."""
+        try:
+            if self.recorder["level"] not in (None, "normal"):
+                self.worker.command("level " + self.recorder["level"])
+            if self.recorder["max_bytes"]:
+                self.worker.command(f"max_bytes {self.recorder['max_bytes']}")
+        except Exception as exc:
+            log.warning("Recorder settings not applied to new capture: %s", type(exc).__name__)
+
+    def take_truncations(self) -> list[dict]:
+        """Drain truncation events of the current worker for gap reports."""
+        if not self.worker:
+            return []
+        events, self.worker.truncations = self.worker.truncations, []
+        return events
 
     def reclaim_caches(self) -> None:
         """Reclaim only journaled caches whose owner and child released their lease."""
@@ -286,6 +342,7 @@ class BagelRuntime:
             self.check_storage(prepared.quota)
             prepared.activate()
             self.worker = prepared
+            self._push_recorder()
         except Exception:
             prepared.discard_prepared()
             if old_job:
@@ -295,6 +352,7 @@ class BagelRuntime:
                     self.check_storage(previous.quota)
                     previous.activate()
                     self.worker = previous
+                    self._push_recorder()
                 except Exception:
                     if previous:
                         previous.discard_prepared()
