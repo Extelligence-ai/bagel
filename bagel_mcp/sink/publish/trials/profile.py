@@ -24,6 +24,9 @@ DRIVER_RUNTIMES = ("runsc", "runc")
 # "nobody" (65534), whose processes RLIMIT_NPROC would otherwise count under runc.
 DEFAULT_SANDBOX_UID = 2_147_400_000
 BAGEL_UID = 1000  # the Bagel MCP server's uid in the shipped images
+# distroless "nonroot" and "nobody": other containers on the host often run as these,
+# and RLIMIT_NPROC under runc would count their processes against the trial.
+SHARED_IMAGE_UIDS = frozenset({65532, 65534})
 DEFAULT_NETWORK_POOL = "10.213.0.0/16"
 CEILING_KEYS = (*contract.LIMITS, "offline_grace_seconds")
 MAX_PID_OVERHEAD = 4096
@@ -136,6 +139,10 @@ class TrialProfile:
         contract._integer(uid, 1001, 2**31 - 3, "sandbox_uid")
         if {uid, uid + 1} & {BAGEL_UID, os.getuid()}:
             raise ValueError("sandbox_uid must differ from the worker's and Bagel's uids.")
+        if {uid, uid + 1} & SHARED_IMAGE_UIDS:
+            raise ValueError(
+                "sandbox_uid must not be a uid common images run as (65532 nonroot, 65534 nobody)."
+            )
         pool = ipaddress.ip_network(block.get("network_pool", DEFAULT_NETWORK_POOL))
         if pool.version != 4 or not pool.is_private or pool.prefixlen > 24:  # noqa: PLR2004
             raise ValueError("network_pool must be a private IPv4 range of at least /24.")

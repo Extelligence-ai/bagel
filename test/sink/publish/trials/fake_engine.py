@@ -312,6 +312,19 @@ class FakeEngine:
             container["State"]["Status"] = "running"
             network = self.networks[container["HostConfig"]["NetworkMode"]]
             network["Containers"][container["Id"]] = {}
+        elif args[0] == "kill":
+            for name in args[1:]:
+                if name in self.containers:
+                    self.containers[name]["State"] = {
+                        "Status": "exited",
+                        "ExitCode": 137,
+                        "OOMKilled": False,
+                        "Error": "",
+                    }
+                    container = self.containers[name]
+                    network = self.networks.get(container["HostConfig"]["NetworkMode"])
+                    if network:  # a stopped container leaves its network, as in Docker
+                        network["Containers"].pop(container["Id"], None)
         elif args[0] == "stop":
             for name in args[3:]:
                 if (

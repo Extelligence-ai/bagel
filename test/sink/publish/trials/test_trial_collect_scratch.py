@@ -333,6 +333,9 @@ def test_worker_identity_argument_reaches_the_trial_hooks(
         )
 
     monkeypatch.setattr(identity_module, "load_identity", load)
+    from bagel_mcp.sink.publish import capture_metadata
+
+    monkeypatch.setattr(capture_metadata, "load_identity", load)
     monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path / "wrong"))
     monkeypatch.setattr(settings, "CAPTURE_OWNERSHIP_DIRECTORY", str(tmp_path / "owners"))
     (tmp_path / "scratch").mkdir()

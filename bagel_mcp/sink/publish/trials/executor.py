@@ -20,6 +20,7 @@ already-authorized obligation; wiring it to the fleet claim is a later change.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import io
 import logging
@@ -94,6 +95,8 @@ class Executor:
         self._removals: dict[str, tuple[list, float]] = {}
         self._collections: dict[str, tuple[threading.Thread, dict, float]] = {}
         self._deadlines: dict[str, float] = {}
+        self._timers: dict[str, threading.Timer] = {}
+        self._deadline_fired: set[str] = set()
         self._watches: dict[str, dict[str, pids.PidsWatch]] = {}
         self.state = (
             load(self.path) if self.path.exists() else {"attempts": {}, "recovery_blocked": False}
@@ -440,7 +443,19 @@ class Executor:
         for role in ("sut", "driver"):
             self.engine.run(["start", plans[role].name])
             self._watch(execution_id, attempt, role, plans[role].name)
+        # Enforce wall_seconds independently of the worker's tick: a detached timer
+        # kills the containers at the deadline even if the next tick is late.
+        names = [plans["sut"].name, plans["driver"].name]
+        timer = threading.Timer(seconds, self._deadline_kill, (execution_id, names))
+        timer.daemon = True
+        self._timers[execution_id] = timer
+        timer.start()
         self.save()
+
+    def _deadline_kill(self, execution_id: str, names: list[str]) -> None:
+        """Kill an attempt's containers at its deadline (runs on the timer thread)."""
+        self._deadline_fired.add(execution_id)
+        self.engine.run(["kill", *names], check=False)
 
     def _watch(self, execution_id: str, attempt: dict, role: str, name: str) -> None:
         """Attach the cgroup watcher (PID and memory events) to a just-started container."""
@@ -494,6 +509,8 @@ class Executor:
         if attempt.get("cancel"):
             reason = attempt["cancel"]
             self._stop(attempt, reason if reason in DECIDED else "cancelled")
+        elif execution_id in self._deadline_fired:
+            self._stop(attempt, "timeout")  # the deadline timer killed the containers
         elif done == {"sut", "driver"} and _first_exit(states) == "driver":
             self._stop(attempt, "ok" if states["driver"].get("ExitCode") == 0 else "driver_error")
         elif "sut" in done:
@@ -511,6 +528,9 @@ class Executor:
         self.save()
 
     def _finish_watches(self, execution_id: str, attempt: dict) -> None:
+        timer = self._timers.pop(execution_id, None)
+        if timer is not None:
+            timer.cancel()
         watches = self._watches.pop(execution_id, {})
         for watch in watches.values():
             watch.stop()
@@ -563,7 +583,7 @@ class Executor:
         self.save()
 
     def _step_stopped(self, execution_id: str, attempt: dict) -> None:
-        holder: dict = {"fence": threading.Event()}
+        holder: dict = {"fence": threading.Event(), "lock": threading.Lock()}
         thread = threading.Thread(
             target=self._collect_into,
             args=(execution_id, attempt, holder, bool(attempt.get("recovered"))),
@@ -584,8 +604,13 @@ class Executor:
         if thread.is_alive() and self._clock() < deadline:
             return
         self._collections.pop(execution_id, None)
-        if thread.is_alive() or "manifest" not in holder:
-            holder["fence"].set()  # a late thread must not change evidence after this
+        if thread.is_alive():
+            # Fence under the collector's lock: either it already committed (then the
+            # attempt finishes normally) or it can never commit after this point.
+            with holder["lock"]:
+                if "manifest" not in holder:
+                    holder["fence"].set()
+        if "manifest" not in holder:
             reason = "collect_timeout" if thread.is_alive() else "collect_failed"
             log.warning("Trial %s %s: %s", execution_id, reason, holder.get("error", ""))
             if attempt["collect_attempts"] < COLLECT_ATTEMPTS and not thread.is_alive():
@@ -639,7 +664,11 @@ class Executor:
     ) -> None:
         try:
             holder["manifest"] = self._collect(
-                execution_id, attempt, partial=partial, fence=holder.get("fence")
+                execution_id,
+                attempt,
+                partial=partial,
+                fence=holder.get("fence"),
+                lock=holder.get("lock"),
             )
         except Exception as exc:
             holder["error"] = f"{type(exc).__name__}: {exc}"[:300]
@@ -651,6 +680,7 @@ class Executor:
         *,
         partial: bool,
         fence: threading.Event | None = None,
+        lock: threading.Lock | None = None,
     ) -> dict:
         """Collect into a fresh directory, then rename it into place (idempotent)."""
         base = self.root / "executions" / execution_id
@@ -667,13 +697,16 @@ class Executor:
         shutil.rmtree(final, ignore_errors=True)
         staging = base / f"artifacts.partial-{os.getpid()}-{time.monotonic_ns()}"
         result = collect(self._scratch(execution_id), staging, attempt["obligation"]["limits"])
-        if fence is not None and fence.is_set():
-            shutil.rmtree(staging, ignore_errors=True)
-            raise TimeoutError("Collection finished after its attempt ended; discarded.")
-        os.replace(staging, final)
-        self._stamp([final / f["path"] for f in result.files], attempt.get("owner"))
         manifest = {**result.manifest(), "partial": partial}
-        atomic(manifest_path, manifest)
+        # The fence check and every write that makes evidence visible (rename, stamps,
+        # manifest) happen under one lock, so nothing lands after a timeout fences it.
+        with lock or contextlib.nullcontext():
+            if fence is not None and fence.is_set():
+                shutil.rmtree(staging, ignore_errors=True)
+                raise TimeoutError("Collection finished after its attempt ended; discarded.")
+            os.replace(staging, final)
+            self._stamp([final / f["path"] for f in result.files], attempt.get("owner"))
+            atomic(manifest_path, manifest)
         shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
         return manifest
 
@@ -852,21 +885,9 @@ def _identity_directory(directory: Path | None) -> Path:
 
 def _current_owner(directory: Path | None = None) -> dict | None:
     """Return the installation that owns new outputs, from the given identity directory."""
-    from bagel_mcp.sink.publish import FleetNotEnrolledError
-    from bagel_mcp.sink.publish.identity import load_identity
+    from bagel_mcp.sink.publish import capture_metadata
 
-    try:
-        identity = load_identity(_identity_directory(directory))
-    except (OSError, ValueError, FleetNotEnrolledError):
-        return None
-    installation = getattr(identity, "installation_id", None)
-    if not installation:
-        return None
-    return {
-        "tenant_id": identity.tenant,
-        "robot_id": identity.robot_id,
-        "installation_id": installation,
-    }
+    return capture_metadata.current_owner(_identity_directory(directory))
 
 
 def _enrolled_tenant(directory: Path | None = None) -> str | None:

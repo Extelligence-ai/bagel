@@ -842,14 +842,21 @@ def test_collection_failure_retries_into_a_fresh_directory(
     real = executor._collect
     calls = []
 
-    def flaky(execution_id: str, attempt: dict, *, partial: bool, fence: object = None) -> dict:
+    def flaky(
+        execution_id: str,
+        attempt: dict,
+        *,
+        partial: bool,
+        fence: object = None,
+        lock: object = None,
+    ) -> dict:
         calls.append(1)
         if len(calls) == 1:
             base = executor.root / "executions" / execution_id
             (base / "artifacts.partial-x").mkdir(parents=True)
             (base / "artifacts.partial-x" / "a.txt").write_text("stale")
             raise OSError(28, "No space left on device")
-        return real(execution_id, attempt, partial=partial, fence=fence)
+        return real(execution_id, attempt, partial=partial, fence=fence, lock=lock)
 
     monkeypatch.setattr(executor, "_collect", flaky)
     engine.finish_driver(0)
@@ -1423,3 +1430,110 @@ def test_cn_mismatch_refuses_admission(setup: tuple, monkeypatch: pytest.MonkeyP
     with pytest.raises(ValueError, match="does not match the certificate CN"):
         submit(executor, engine)
     assert EXE not in executor.state["attempts"]
+
+
+# --- follow-ups: deadline timer, fence lock, shared uids, one owner reader ------------------
+
+
+def test_deadline_timer_kills_containers_without_waiting_for_a_tick(setup: tuple) -> None:
+    import time
+
+    executor, engine, clock, *_ = setup
+    submit(executor, engine)
+    executor.attempt(EXE)["run_seconds"] = 0.2
+    run_to(executor, "running")
+    deadline = time.monotonic() + 5
+    while not any(a[0] == "kill" for a in engine.calls):  # no tick in between
+        assert time.monotonic() < deadline, "the deadline timer never fired"
+        time.sleep(0.05)
+    assert all(
+        c["State"]["Status"] == "exited"
+        for n, c in engine.containers.items()
+        if n.endswith(("-sut", "-driver"))
+    )
+    attempt = finish(executor)
+    assert attempt["result"]["exit_class"] == "timeout"
+
+
+def test_deadline_timer_is_cancelled_when_the_trial_ends_first(setup: tuple) -> None:
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    finish(executor)
+    assert EXE not in executor._timers
+    assert not any(a[0] == "kill" for a in engine.calls)
+
+
+def test_fence_and_commit_share_one_lock(setup: tuple) -> None:
+    import threading
+
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    fence, lock = threading.Event(), threading.Lock()
+    lock.acquire()  # the timeout path holds the lock while it fences
+    result: dict = {}
+
+    def run() -> None:
+        try:
+            result["manifest"] = executor._collect(
+                EXE, executor.attempt(EXE), partial=False, fence=fence, lock=lock
+            )
+        except TimeoutError as exc:
+            result["error"] = exc
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    worker.join(0.3)
+    assert worker.is_alive()  # blocked before making anything visible
+    fence.set()
+    lock.release()
+    worker.join(5)
+    assert isinstance(result.get("error"), TimeoutError)
+    base = executor.root / "executions" / EXE
+    assert not (base / "artifacts").exists() and not (base / "manifest.json").exists()
+    assert stamped == []
+
+
+@pytest.mark.parametrize("uid", [65532, 65531, 65534, 65533])
+def test_shared_image_uids_are_refused(tmp_path: Path, uid: int) -> None:
+    with pytest.raises(ValueError, match="nonroot"):
+        TrialProfile.from_config(trials_config(tmp_path, sandbox_uid=uid))
+
+
+def test_owner_has_a_single_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bagel_mcp.sink.publish import capture_metadata
+    from bagel_mcp.sink.publish.trials import executor as module
+
+    seen = []
+
+    def current_owner(directory: Path | None = None) -> dict:
+        seen.append(directory)
+        return {"tenant_id": "t", "robot_id": "r", "installation_id": "i"}
+
+    monkeypatch.setattr(capture_metadata, "current_owner", current_owner)
+    assert module._current_owner(tmp_path / "identity")["installation_id"] == "i"
+    assert seen == [tmp_path / "identity"]
+
+
+def test_capture_metadata_current_owner_reads_the_given_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish import capture_metadata
+
+    seen = []
+
+    def load(directory: Path) -> object:
+        seen.append(Path(directory))
+        return SimpleNamespace(tenant="t", robot_id="r", installation_id="i")
+
+    monkeypatch.setattr(capture_metadata, "load_identity", load)
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path / "default"))
+    assert capture_metadata.current_owner(tmp_path / "given")["tenant_id"] == "t"
+    assert capture_metadata.current_owner()["robot_id"] == "r"
+    assert seen == [tmp_path / "given", tmp_path / "default"]
