@@ -28,11 +28,17 @@ jobs:
         env:
           PROBE_LABEL: host-${{ matrix.os }}-py${{ matrix.python }}
         run: uv run --no-sync python .probe/probe.py "probe-out"
-      - name: Tactile suite (does it pass here?)
+      - name: Tactile suite on main
         if: always()
-        env:
-          BAGEL_REQUIRE_OPTIONAL_TESTS: "1"
-        run: uv run --no-sync pytest -q -p no:cacheprovider test/tactile 2>&1 | tail -15
+        run: uv run --no-sync pytest -q -p no:cacheprovider test/tactile 2>&1 | tail -4
+      - name: "#365 before d2f02dc: rebuilt-vs-committed test"
+        if: always()
+        run: |
+          git fetch -q --depth=1 origin 26b08593cfb7f093bc9dcd33ddc035fb49bcf380
+          git worktree add -q ../pr365 FETCH_HEAD
+          cd ../pr365
+          "${GITHUB_WORKSPACE}/.venv/bin/python" -m pytest -q -p no:cacheprovider \
+            "test/tactile/test_reduce_tactile_taxels_e2e.py::test_one_repeated_stamp_keeps_header_time" 2>&1 | tail -4
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -40,6 +46,7 @@ jobs:
           path: probe-out
 
   image:
+    if: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
