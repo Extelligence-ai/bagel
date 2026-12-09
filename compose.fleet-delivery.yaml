@@ -27,6 +27,7 @@ x-fleet-delivery: &fleet-delivery
 services:
   ros2-kilted: *fleet-delivery
   ros2-jazzy: *fleet-delivery
+  ros2-jazzy-tactile: *fleet-delivery
   ros2-jazzy-jev: *fleet-delivery
   ros2-iron: *fleet-delivery
   ros2-humble: *fleet-delivery
