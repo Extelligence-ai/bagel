@@ -229,7 +229,7 @@ FORBIDDEN = (
 IDENTITY = ("bagel_mcp.sink.publish.identity", "bagel_mcp.sink.publish.capture_metadata")
 # The fleet executor's default owner/tenant/stamp hooks read the enrolled identity
 # lazily; LocalBackend replaces all three. Nothing else may touch identity code.
-IDENTITY_HOOKS = {"_current_owner", "_enrolled_tenant", "_stamp_outputs"}
+IDENTITY_HOOKS = {"_current_owner", "_enrolled_tenant", "_stamp_outputs", "_unstamp_outputs"}
 
 
 def _imports(tree: ast.AST) -> list[tuple[str, str | None]]:
@@ -270,6 +270,7 @@ def test_local_backend_replaces_every_identity_hook(tmp_path: Path) -> None:
     assert executor._owner() is None
     assert executor._tenant() is None
     assert executor._stamp([], None) is None
+    assert executor._unstamp([]) is None
 
 
 # --- Bagelistan Review and fleet P2s/P3s on #362 ----------------------------------------------
@@ -781,3 +782,36 @@ def test_run_returns_within_its_hard_bound_with_a_hanging_engine(
     attach = executor_module.CGROUP_ATTACH_SECONDS
     assert elapsed < timeout + hard_grace + attach + 1.0, elapsed
     assert local_backend._until is None  # unclamped outside run()
+
+
+def test_clamped_engine_is_private(tmp_path: Path, no_network: None) -> None:
+    """Round 6 P3: the caller's engine object is never modified."""
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    before = set(vars(engine))
+    local_backend = backend(tmp_path, engine)
+    assert local_backend.engine is not engine
+    assert "run" not in vars(engine) and "run_limited" not in vars(engine)
+    assert type(engine) is AutoFinish
+    assert set(vars(engine)) == before
+    local_backend.run(trial())  # still drives the caller's engine state
+    assert any(a[0] == "start" for a in engine.calls)
+
+
+def test_the_clamp_is_cleared_even_if_preempt_raises(
+    tmp_path: Path, no_network: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 6 P3: a raising preempt() must not leave every later call clamped."""
+    engine = Running(SCHEMA_TEXT)
+
+    def interrupt(seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    local_backend = backend(tmp_path, engine, sleep=interrupt)
+
+    def broken_preempt(reason: str = "preempted") -> None:
+        raise RuntimeError("preempt failed")
+
+    monkeypatch.setattr(local_backend.executor, "preempt", broken_preempt)
+    with pytest.raises(RuntimeError):
+        local_backend.run(trial())
+    assert local_backend._until is None
