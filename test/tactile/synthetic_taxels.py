@@ -6,6 +6,13 @@ deterministic model, so the fixtures carry ground truth and no third-party data.
 are small on purpose and are NOT a stand-in for real sensor statistics: no reduction
 or accuracy number measured on them is a claim about real sensors.
 
+Rebuilds are byte-identical only on arm64 (macOS or Linux), where the committed files
+were made. On x86_64, float32 ``np.exp`` in ``_blob`` rounds 1-2 ulp differently; the
+XELA file is unaffected (counts are rounded to integers), but the PapillArray forces
+are stored as floats, so both PapillArray files change bytes. Tests that need a variant
+build their reference with the same builder in the same run; they never compare a
+rebuild with the committed file.
+
 - ``synthetic_xela_ros2.mcap``: ``/xServTopic``, ``xela_server_ros2/msg/SensStream``
   (ROS 2 CDR) at 100 Hz, two 4x4 uSkin-like sensors (``sensor_pos`` 1 and 2) with raw
   uint16 x, y, z and an empty ``forces`` list, as the XELA server publishes them.
@@ -380,6 +387,11 @@ def build_papillarray_ros2(
 
 
 if __name__ == "__main__":
+    import platform
+    import sys
+
+    if platform.machine().lower() in ("x86_64", "amd64"):
+        print("note: x86_64 rebuilds of the PapillArray files differ in bytes", file=sys.stderr)  # noqa: T201
     print(build_xela())  # noqa: T201 -- CLI output
     print(build_papillarray())  # noqa: T201
     print(build_papillarray_ros2())  # noqa: T201

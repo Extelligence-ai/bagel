@@ -6,6 +6,12 @@ from a deterministic model so the fixture carries ground truth and no third-part
 data (no dataset license applies). It is small on purpose and is not a stand-in for
 real sensor statistics; real numbers come from the benchmark.
 
+Rebuilds are byte-identical only on arm64 (macOS or Linux), where the committed file
+was made. On x86_64, float32 ``np.exp`` (the contact blob in ``render``) rounds 1-2
+ulp differently, and at least one pixel lands on the other side of a rounding step,
+so the file's bytes change. Tests that need a variant build their reference with the
+same builder in the same run; they never compare a rebuild with the committed file.
+
 Two sensors, each idle -> press -> hold -> slide (slip) -> release -> idle:
 - ``/digit/image_raw``: DIGIT-like, ``sensor_msgs/msg/Image`` rgb8, 48x36 @ 30 fps.
 - ``/gelsight/image/compressed``: GelSight-Mini-like, ``CompressedImage`` JPEG,
@@ -134,4 +140,9 @@ def build(
 
 
 if __name__ == "__main__":
+    import platform
+    import sys
+
+    if platform.machine().lower() in ("x86_64", "amd64"):
+        print("note: an x86_64 rebuild differs in bytes from the arm64 one", file=sys.stderr)  # noqa: T201
     print(build())  # noqa: T201 -- CLI output
