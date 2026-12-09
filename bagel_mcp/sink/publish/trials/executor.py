@@ -351,10 +351,15 @@ class Executor:
         report.
         """
         execution_id = next(i for i, a in self.state["attempts"].items() if a is attempt)
-        if "files" not in result and result.get("reason") != "commit_timeout":
+        if (
+            "files" not in result
+            and result.get("reason") != "commit_timeout"
+            and self._discardable(execution_id)
+        ):
             # commit_timeout means storage is hung: no I/O on it from the tick thread.
             # The collector rolls its writes back itself once the fence refuses its
-            # commit, and recover() discards them if the worker dies first.
+            # commit, and recover() discards them if the worker dies first. An
+            # unavailable manifest is never treated as unpublished.
             self._discard_artifacts(execution_id)
         # The deadline timer stays armed through stopping and removing; it may have
         # fired after the attempt left running. Nothing reads the flag after this.
@@ -1113,18 +1118,45 @@ class Executor:
     def _discard_unpublished(self, execution_id: str) -> None:
         """Apply the rule to an artifacts/ without a (readable) published manifest."""
         final = self.root / "executions" / execution_id / "artifacts"
-        if final.exists() and self._published_manifest(execution_id) is None:
+        if not final.exists():
+            return
+        state, _ = self._manifest_state(execution_id)
+        if state == "unavailable":
+            log.warning(
+                "Trial %s manifest unreadable; its evidence is left in place.", execution_id
+            )
+        elif state != "published":
             self._discard_artifacts(execution_id)
 
+    def _manifest_state(self, execution_id: str) -> tuple[str, dict | None]:
+        """Read the manifest: published, absent, invalid, or unavailable.
+
+        Absent (no file) and invalid (not JSON, not an object) mean unpublished.
+        Unavailable (any other read error, e.g. EIO or EMFILE) means unknown: nothing
+        may be discarded on it, since a valid published collection may be behind it.
+        """
+        try:
+            manifest = load(self.root / "executions" / execution_id / "manifest.json")
+        except FileNotFoundError:
+            return "absent", None
+        except ValueError:
+            return "invalid", None
+        except OSError:
+            return "unavailable", None
+        return ("published", manifest) if isinstance(manifest, dict) else ("invalid", None)
+
     def _published_manifest(self, execution_id: str) -> dict | None:
-        base = self.root / "executions" / execution_id
-        if (base / "artifacts").exists() and (base / "manifest.json").exists():
-            try:
-                manifest = load(base / "manifest.json")
-            except (OSError, ValueError):
-                return None  # unreadable: not a published collection
-            return manifest if isinstance(manifest, dict) else None
-        return None
+        if not (self.root / "executions" / execution_id / "artifacts").exists():
+            return None
+        state, manifest = self._manifest_state(execution_id)
+        return manifest if state == "published" else None
+
+    def _discardable(self, execution_id: str) -> bool:
+        """Whether leftovers may be discarded: never on an unavailable manifest read."""
+        if self._manifest_state(execution_id)[0] != "unavailable":
+            return True
+        log.warning("Trial %s manifest unreadable; its evidence is left in place.", execution_id)
+        return False
 
     def _drop_staging(self, execution_id: str) -> None:
         for stale in (self.root / "executions" / execution_id).glob("artifacts.partial-*"):

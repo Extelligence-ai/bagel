@@ -2742,6 +2742,59 @@ def test_unstamp_survives_a_misconfigured_ownership_directory(
     executor_module._unstamp_outputs([tmp_path / "a.txt"])  # must not raise
 
 
+def _committed_then_crashed(executor: Executor, engine: FakeEngine, tmp: Path) -> Path:
+    """A collection committed and removed scratch; the worker died before journaling."""
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    attempt = executor.attempt(EXE)
+    executor._collect(EXE, attempt, partial=False)
+    attempt["phase"] = "collecting"
+    executor.save()
+    return executor.root / "executions" / EXE
+
+
+def _manifest_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_load = executor_module.load
+
+    def unavailable(path: Path) -> object:
+        if Path(path).name == "manifest.json":
+            raise OSError(5, "Input/output error")
+        return real_load(path)
+
+    monkeypatch.setattr(executor_module, "load", unavailable)
+
+
+def test_a_transient_manifest_read_error_never_deletes_a_published_collection(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2: unavailable is not unpublished; the attempt finishes with its evidence."""
+    executor, engine, clock, stamped, tmp = setup
+    base = _committed_then_crashed(executor, engine, tmp)
+    with monkeypatch.context() as patch:
+        _manifest_unavailable(patch)
+        restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    assert (base / "artifacts" / "a.txt").exists() and (base / "manifest.json").exists()
+    attempt = finish(restarted)
+    assert [f["path"] for f in attempt["result"]["files"]] == ["a.txt"]
+
+
+def test_a_persistently_unavailable_manifest_ends_without_deleting_files(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cap and the _end() invariant never treat unavailable as unpublished."""
+    executor, engine, clock, stamped, tmp = setup
+    base = _committed_then_crashed(executor, engine, tmp)
+    _manifest_unavailable(monkeypatch)
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    attempt = finish(restarted, 30)
+    assert attempt["phase"] == "interrupted"
+    assert attempt["result"]["reason"] in ("collect_failed", "collect_attempts_exhausted")
+    assert (base / "artifacts" / "a.txt").exists() and (base / "manifest.json").exists()
+
+
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     """P3: Path.exists() raises PermissionError on 3.10 and 3.11."""
     executor, engine, clock, stamped, tmp = setup

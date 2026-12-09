@@ -241,7 +241,10 @@ not reference a published manifest as its outputs, `_end()` discards `artifacts/
 the manifest before journaling the end. The one exception is
 `commit_timeout`, which means storage is hung: no I/O on it from the worker's thread.
 Its collector rolls its writes back once the fence refuses the commit, and recovery
-discards them if the worker dies first. Every file on disk is walked and its ownership
+discards them if the worker dies first. A manifest that is absent or invalid counts as
+unpublished; one that cannot be read right now (for example `EIO`) is never treated as
+unpublished anywhere: nothing is discarded, the skip is logged, and a later collection
+retries the read. Every file on disk is walked and its ownership
 record deleted (never re-hashed, so this is cheap on the worker's thread), then the
 directory is removed. A missing record already counts as unstamped for the uploader and
 the edge query. Recovery applies the same discard to non-terminal attempts without a
