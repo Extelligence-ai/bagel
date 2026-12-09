@@ -1177,6 +1177,30 @@ def test_restart_with_the_engine_down_still_journals_recovery(
     assert attempt["phase"] == "interrupted" and attempt["result"]["started"] is True
 
 
+def test_a_recovered_attempt_refuses_new_trials_until_terminal(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One active attempt: a recovered attempt holds the slot in every phase until terminal."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    release = _hold_collection(monkeypatch)
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    other = "exe_" + "d" * 32
+    for phase in ("removing", "stopped", "collecting"):
+        assert restarted.attempt(EXE)["phase"] == phase
+        assert not restarted.accepting()
+        with pytest.raises(ValueError, match="in flight"):
+            restarted.submit(obligation(engine, restarted.profile), other)
+        restarted.tick()
+    assert other not in restarted.state["attempts"]
+    release.set()
+    assert finish(restarted)["phase"] == "interrupted"
+    assert restarted.accepting()
+    restarted.submit(obligation(engine, restarted.profile), other)
+    assert restarted.attempt(other)["phase"] == "seen"
+
+
 def test_recovery_blocks_when_containers_survive(setup: tuple) -> None:
     executor, engine, *_ = setup
     submit(executor, engine)
