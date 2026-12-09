@@ -1021,8 +1021,12 @@ def _identity_with_cert(tmp_path: Path, cn: str, tenant: str, robot: str) -> obj
 def test_enrolled_tenant_is_cross_checked_with_the_certificate_cn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from bagel_mcp.sink.publish import identity as identity_module
+    import importlib
+
     from bagel_mcp.sink.publish.trials import executor as module
+
+    # Other suites reload this module; patch the object the function will import.
+    identity_module = importlib.import_module("bagel_mcp.sink.publish.identity")
 
     good = _identity_with_cert(tmp_path, "acme/robot1", "acme", "robot1")
     monkeypatch.setattr(identity_module, "load_identity", lambda directory: good)
@@ -1035,8 +1039,12 @@ def test_enrolled_tenant_is_cross_checked_with_the_certificate_cn(
 
 
 def test_cn_mismatch_refuses_admission(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
-    from bagel_mcp.sink.publish import identity as identity_module
+    import importlib
+
     from bagel_mcp.sink.publish.trials import executor as module
+
+    # Other suites reload this module; patch the object the function will import.
+    identity_module = importlib.import_module("bagel_mcp.sink.publish.identity")
 
     executor, engine, clock, stamped, tmp = setup
     bad = _identity_with_cert(tmp, "other/robot1", TENANT, "robot1")
