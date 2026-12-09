@@ -238,7 +238,10 @@ never `executed` with unstamped outputs; the real stamper
 collection commits. One invariant covers evidence that no result
 reports, enforced at the single exit point: when an attempt ends with a result that does
 not reference a published manifest as its outputs, `_end()` discards `artifacts/` and
-the manifest before journaling the end. Every file on disk is walked and its ownership
+the manifest before journaling the end. The one exception is
+`commit_timeout`, which means storage is hung: no I/O on it from the worker's thread.
+Its collector rolls its writes back once the fence refuses the commit, and recovery
+discards them if the worker dies first. Every file on disk is walked and its ownership
 record deleted (never re-hashed, so this is cheap on the worker's thread), then the
 directory is removed. A missing record already counts as unstamped for the uploader and
 the edge query. Recovery applies the same discard to non-terminal attempts without a

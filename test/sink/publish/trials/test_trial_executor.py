@@ -2609,7 +2609,6 @@ def test_invalidation_never_reads_the_files(
         ("interrupted", {"reason": "collect_failed", "scratch_retained": True}),
         ("interrupted", {"reason": "collect_timeout", "scratch_retained": True}),
         ("interrupted", {"reason": "collect_attempts_exhausted", "scratch_retained": True}),
-        ("interrupted", {"reason": "commit_timeout", "scratch_retained": True}),
         ("interrupted", {"reason": "removal_failed", "scratch_retained": True}),
         ("interrupted", {"started": False}),
         ("rejected", {"reason": "rejected", "detail": "x"}),
@@ -2619,7 +2618,13 @@ def test_invalidation_never_reads_the_files(
 def test_every_ending_without_evidence_leaves_no_valid_stamp(
     setup: tuple, status: str, result: dict
 ) -> None:
-    """The _end() invariant: no terminal attempt keeps a stamp it does not report."""
+    """The _end() invariant: no terminal attempt keeps a stamp it does not report.
+
+    commit_timeout is the one exception at _end() (storage is hung): its collector
+    rolls back once the fence refuses its commit, and recover() discards otherwise;
+    test_a_commit_hung_on_storage_ends_commit_timeout asserts no valid stamp remains
+    once the hung write is released.
+    """
     executor, engine, clock, stamped, tmp = setup
     submit(executor, engine)
     final = _unpublished(executor, EXE, ["a.txt", "b.txt"])
@@ -2687,6 +2692,54 @@ def test_a_sequential_timer_look_never_overrides_the_exit_order(
     monkeypatch.setattr(engine, "inspect", real_inspect)
     assert executor._deadline_fired[EXE] == {"sut", "driver"}  # order not decided here
     assert finish(executor)["result"]["exit_class"] == "sut_exited"
+
+
+def test_commit_timeout_does_no_storage_io_on_the_tick(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 7 P2: the tick ends commit_timeout at once while storage stays hung."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    hung, release = threading.Event(), threading.Event()
+    real_atomic = executor_module.atomic
+
+    def hung_manifest(path: Path, data: object) -> None:
+        if Path(path).name == "manifest.json":
+            hung.set()
+            release.wait(10)
+        real_atomic(path, data)
+
+    def hung_unstamp(paths: list) -> None:  # any invalidation on this storage hangs too
+        release.wait(10)
+
+    monkeypatch.setattr(executor_module, "atomic", hung_manifest)
+    monkeypatch.setattr(executor, "_unstamp", hung_unstamp)
+    engine.finish_driver(0)
+    run_to(executor, "collecting")
+    assert hung.wait(10)
+    thread = executor._collections[EXE][0]
+    clock.now += executor_module.COLLECT_TIMEOUT_SECONDS + executor_module.COMMIT_GRACE_SECONDS + 2
+    began = time.monotonic()
+    executor.tick()
+    assert time.monotonic() - began < 1.0  # no discard on the hung storage
+    assert executor.attempt(EXE)["result"]["reason"] == "commit_timeout"
+    release.set()
+    thread.join(10)
+
+
+def test_unstamp_survives_a_misconfigured_ownership_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round 7 P3: capture_metadata.directory() can raise ValueError."""
+    from bagel_mcp.sink.publish import capture_metadata
+
+    def misconfigured(path: Path) -> Path:
+        raise ValueError("CAPTURE_OWNERSHIP_DIRECTORY is not absolute")
+
+    monkeypatch.setattr(capture_metadata, "metadata_path", misconfigured)
+    executor_module._unstamp_outputs([tmp_path / "a.txt"])  # must not raise
 
 
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:

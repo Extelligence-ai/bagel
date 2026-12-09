@@ -351,7 +351,10 @@ class Executor:
         report.
         """
         execution_id = next(i for i, a in self.state["attempts"].items() if a is attempt)
-        if "files" not in result:
+        if "files" not in result and result.get("reason") != "commit_timeout":
+            # commit_timeout means storage is hung: no I/O on it from the tick thread.
+            # The collector rolls its writes back itself once the fence refuses its
+            # commit, and recover() discards them if the worker dies first.
             self._discard_artifacts(execution_id)
         # The deadline timer stays armed through stopping and removing; it may have
         # fired after the attempt left running. Nothing reads the flag after this.
@@ -1391,7 +1394,7 @@ def _unstamp_outputs(paths: list[Path]) -> None:
     for path in paths:
         try:
             capture_metadata.metadata_path(Path(path)).unlink(missing_ok=True)
-        except OSError:
+        except (OSError, ValueError):  # ValueError: a misconfigured ownership directory
             log.warning("Trial output stamp not removed; it stays unverifiable locally.")
 
 
