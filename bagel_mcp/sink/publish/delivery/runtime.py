@@ -92,8 +92,12 @@ class Worker:
             except (ValueError, queue.Full):
                 continue
 
-    def wait(self, kind: str, timeout: float = 30) -> None:
-        """Wait for a matching worker acknowledgment within the deadline."""
+    def wait(self, kind: str, timeout: float = 30, command_id: str | None = None) -> None:
+        """Wait for a matching worker acknowledgment within the deadline.
+
+        With a command id, only the reply to that command counts: a late reply
+        to an earlier, timed-out command is discarded.
+        """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
@@ -102,6 +106,8 @@ class Worker:
                 event = self.events.get(timeout=0.1)
             except queue.Empty:
                 continue
+            if "id" in event and event["id"] != command_id:
+                continue  # the reply to another (timed-out) command
             if event.get("type") == "failed":
                 raise RuntimeFailureError(
                     "Bagel preparation or activation failed: " + event.get("error", "unknown")
@@ -134,10 +140,13 @@ class Worker:
         self.wait("active")
 
     def command(self, line: str) -> None:
-        """Send one recorder command to the running worker and await its reply."""
-        self.process.stdin.write(line + "\n")
+        """Send one recorder command to the worker and await the reply to it."""
+        self.commands_sent = getattr(self, "commands_sent", 0) + 1
+        command_id = str(self.commands_sent)
+        self.process.stdin.write(f"#{command_id} {line}\n")
         self.process.stdin.flush()
-        self.wait("recorder")  # a running capture holds the worker lock briefly
+        # A running capture holds the worker lock briefly.
+        self.wait("recorder", command_id=command_id)
 
     def stop(self) -> None:
         """Stop the owned worker and wait for termination."""

@@ -376,3 +376,52 @@ def test_a_failed_revert_is_reported_and_retried(tmp_path: Path) -> None:
     assert value.recorder["level"] == "normal"
     assert channel.reports[-1]["keys"] == {}
     assert state.state["pending_resets"] == []
+
+
+def test_worker_echoes_the_command_id() -> None:
+    state = recorder_levels.Recorder(LEVELS)
+    assert worker.command("#7 level detailed", state, "d1")["id"] == "7"
+    assert worker.command("#8 level turbo", state, "d1") == {
+        "type": "failed",
+        "error": "ValueError",
+        "id": "8",
+    }
+    assert "id" not in worker.command("level normal", state, "d1")
+
+
+def _live_worker() -> object:
+    import io
+    import queue
+
+    from bagel_mcp.sink.publish.delivery.runtime import Worker
+
+    class Proc:
+        stdin = io.StringIO()
+
+        def poll(self) -> None:
+            return None
+
+    value = object.__new__(Worker)
+    value.job, value.events, value.process = {"digest": "d1"}, queue.Queue(), Proc()
+    return value
+
+
+def test_a_late_reply_never_acknowledges_a_later_command() -> None:
+    running = _live_worker()
+    running.commands_sent = 1  # command #1 timed out earlier
+    running.events.put({"type": "recorder", "digest": "d1", "id": "1", "level": "detailed"})
+    running.events.put({"type": "failed", "error": "ValueError", "id": "1"})
+    with pytest.raises(RuntimeFailureError, match="did not acknowledge"):
+        running.wait("recorder", timeout=0.5, command_id="2")  # stale replies only
+    running.events.put({"type": "recorder", "digest": "d1", "id": "1"})
+    running.events.put({"type": "recorder", "digest": "d1", "id": "2", "max_bytes": 5})
+    running.wait("recorder", timeout=2, command_id="2")  # the matching reply counts
+
+
+def test_commands_carry_increasing_ids() -> None:
+    running = _live_worker()
+    running.events.put({"type": "recorder", "digest": "d1", "id": "1"})
+    running.events.put({"type": "recorder", "digest": "d1", "id": "2"})
+    running.command("max_bytes 5")
+    running.command("level detailed")
+    assert running.process.stdin.getvalue() == "#1 max_bytes 5\n#2 level detailed\n"

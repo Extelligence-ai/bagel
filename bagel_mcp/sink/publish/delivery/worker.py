@@ -202,8 +202,12 @@ def command(line: str, state: recorder_levels.Recorder | None, digest: str) -> d
     Only `level <normal|detailed>` and `max_bytes <n>` exist. A level selects a
     pipeline built at preparation, so switching never restarts the capture.
     """
+    command_id = None
+    text = line.strip()
+    if text.startswith("#"):  # the supervisor's id, echoed so replies match commands
+        command_id, _, text = text[1:].partition(" ")
     try:
-        verb, _, value = line.strip().partition(" ")
+        verb, _, value = text.partition(" ")
         if state is None:
             raise recorder_levels.RecorderUnsupportedError
         if verb == "level":
@@ -213,13 +217,17 @@ def command(line: str, state: recorder_levels.Recorder | None, digest: str) -> d
         else:
             raise ValueError("Unknown recorder command.")
     except (ValueError, recorder_levels.RecorderUnsupportedError) as exc:
-        return {"type": "failed", "error": type(exc).__name__}
-    return {
-        "type": "recorder",
-        "digest": digest,
-        "level": state.level,
-        "max_bytes": state.max_bytes,
-    }
+        reply = {"type": "failed", "error": type(exc).__name__}
+    else:
+        reply = {
+            "type": "recorder",
+            "digest": digest,
+            "level": state.level,
+            "max_bytes": state.max_bytes,
+        }
+    if command_id is not None:
+        reply["id"] = command_id
+    return reply
 
 
 def admit(state: recorder_levels.Recorder | None, digest: str) -> tuple[str, dict | None]:
