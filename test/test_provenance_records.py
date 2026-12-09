@@ -196,7 +196,7 @@ LIBS = {"numpy": "2.5.4", "pyarrow": "18"}
 
 def test_a_result_that_differs_only_by_machine_is_arch_changed(tmp_path: Path) -> None:
     ident = identity()
-    x86 = {"machine": "x86_64", "libs": LIBS}
+    x86 = {"machine": "x86_64", "system": "Linux", "libs": LIBS}
     record.write(tmp_path, ident, outputs(2), path_base="artifact_directory", code_detail=x86)
     same = record.write(
         tmp_path, ident, outputs(2, salt="1"), path_base="artifact_directory", code_detail=x86
@@ -207,7 +207,7 @@ def test_a_result_that_differs_only_by_machine_is_arch_changed(tmp_path: Path) -
         ident,
         outputs(2, salt="2"),
         path_base="artifact_directory",
-        code_detail={"machine": "aarch64", "libs": LIBS},
+        code_detail={"machine": "aarch64", "system": "Linux", "libs": LIBS},
     )
     assert arm.mismatch == "arch_changed"
     both = record.write(
@@ -215,13 +215,87 @@ def test_a_result_that_differs_only_by_machine_is_arch_changed(tmp_path: Path) -
         ident,
         outputs(2, salt="3"),
         path_base="artifact_directory",
-        code_detail={"machine": "x86_64", "libs": {**LIBS, "numpy": "2.2.6"}},
+        code_detail={"machine": "x86_64", "system": "Linux", "libs": {**LIBS, "numpy": "2.2.6"}},
     )
     assert both.mismatch == "code_changed"  # a library moved too
     missing = record.write(
         tmp_path, ident, outputs(2, salt="4"), path_base="artifact_directory", code_detail={}
     )
     assert missing.mismatch == "code_changed"  # no machine recorded: not an arch change
+
+
+def _attempt_detail(detail: dict) -> record.Attempt:
+    """An earlier attempt with this code detail (only the detail matters to classify)."""
+    return record.Attempt(
+        attempt=1,
+        outputs=record.Outputs(
+            count=0,
+            by_task=[],
+            manifest=record.ManifestPin(
+                file="0" * 64 + ".outputs.parquet", sha256="0" * 64, size_bytes=0, rows=0
+            ),
+        ),
+        result_digest="r",
+        code_detail=detail,
+    )
+
+
+MAC = {"machine": "arm64", "system": "Darwin", "libs": LIBS}
+LINUX_ARM = {"machine": "aarch64", "system": "Linux", "libs": LIBS}
+LINUX_X86 = {"machine": "x86_64", "system": "Linux", "libs": LIBS}
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        (MAC, LINUX_ARM, "platform_changed"),  # Darwin/arm64 vs Linux/aarch64
+        ({**MAC, "machine": "x86_64"}, MAC, "arch_changed"),  # macOS Intel vs Apple silicon
+        (LINUX_X86, LINUX_ARM, "arch_changed"),  # machine only
+        (LINUX_ARM, {**LINUX_ARM, "system": "Darwin"}, "platform_changed"),  # system only
+        (MAC, {**LINUX_ARM, "libs": {**LIBS, "numpy": "2.2.6"}}, "code_changed"),  # libs too
+        ({"machine": "x86_64", "libs": LIBS}, LINUX_ARM, "code_changed"),  # no system: older
+        (LINUX_ARM, {"machine": "aarch64", "libs": LIBS}, "code_changed"),  # no system: older
+    ],
+)
+def test_platform_mismatch_classes(before: dict, after: dict, expected: str) -> None:
+    assert record.classify(_attempt_detail(before), after, identity()) == expected
+
+
+def test_a_darwin_arm64_and_a_linux_aarch64_run_get_different_run_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.provenance import code_identity
+
+    build = {"build_id": "image-1", "vcs_ref": "a" * 40}
+    run_ids = {}
+    for os_name, arch in (("Darwin", "arm64"), ("Linux", "aarch64")):
+        monkeypatch.setattr(code_identity.platform, "system", lambda os_name=os_name: os_name)
+        monkeypatch.setattr(code_identity.platform, "machine", lambda arch=arch: arch)
+        code = code_identity.current(build=build, root=None)
+        ident = identity()
+        ident = ident.model_copy(update={"code": record.Code(**code.identity)})
+        result = record.write(
+            tmp_path,
+            ident,
+            outputs(1, salt=os_name),
+            path_base="artifact_directory",
+            code_detail=code.detail,
+        )
+        assert result.status == "created"
+        run = record.read(tmp_path, result.run_id)
+        assert (run.identity.code.system, run.identity.code.machine) == (os_name, arch)
+        assert run.attempts[0].code_detail["system"] == os_name
+        run_ids[os_name] = result.run_id
+    assert run_ids["Darwin"] != run_ids["Linux"]
+
+
+def test_a_record_written_before_the_system_field_still_reads(tmp_path: Path) -> None:
+    result = record.write(tmp_path, identity(), outputs(1), path_base="artifact_directory")
+    path = tmp_path / keys.storage_name(result.run_id)
+    data = json.loads(path.read_text())
+    data["identity"]["code"].pop("system")
+    path.write_text(json.dumps(data))
+    assert record.read(tmp_path, result.run_id).identity.code.system is None
 
 
 def test_x86_and_arm64_runs_of_the_same_inputs_get_different_run_ids(

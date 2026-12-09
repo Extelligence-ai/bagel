@@ -5,9 +5,12 @@ Git is read per run (a long-lived server's checkout can change), only when a
 ``GIT_OPTIONAL_LOCKS=0`` so it never takes the index lock. A timeout, failure or
 missing ``git`` means *unknown*, never clean.
 
-The CPU architecture (``platform.machine()``) is always part of the identity: float
-kernels (numpy's SIMD ``np.exp``, OpenCV's Farneback) give last-bit different
-outputs on x86_64 and arm64, so the same inputs on two architectures are two runs.
+The platform is always part of the identity: the CPU architecture
+(``platform.machine()``) and the OS (``platform.system()``). Float kernels give last-bit
+different outputs across them (numpy's SIMD ``np.exp`` on x86_64 vs arm64; OpenCV's
+Farneback on Linux arm64 vs macOS arm64), so the same inputs on two platforms are two
+runs. Names are recorded as the OS reports them, not normalized: macOS ``arm64`` and
+Linux ``aarch64`` are different platforms with different outputs.
 """
 
 from __future__ import annotations
@@ -66,9 +69,14 @@ def machine() -> str:
     return platform.machine() or "unknown"
 
 
+def system() -> str:
+    """Return the OS as Python reports it (``Linux``, ``Darwin``, ``Windows``, ...)."""
+    return platform.system() or "unknown"
+
+
 def detail_of(libs: dict[str, str]) -> dict:
-    """Return the code detail every attempt records: architecture and lib versions."""
-    return {"machine": machine(), "libs": libs}
+    """Return the code detail every attempt records: platform and lib versions."""
+    return {"machine": machine(), "system": system(), "libs": libs}
 
 
 def output_libs() -> dict[str, str]:
@@ -146,6 +154,10 @@ def unknown() -> CodeIdentity:
     except Exception:
         arch = "unknown"
     try:
+        os_name = system()
+    except Exception:
+        os_name = "unknown"
+    try:
         libs = output_libs()
     except Exception:
         libs = {}
@@ -156,8 +168,10 @@ def unknown() -> CodeIdentity:
         "dirty_digest": None,
         "libs": None,
         "machine": arch,
+        "system": os_name,
     }
-    return CodeIdentity(identity=identity, detail={"machine": arch, "libs": libs})
+    detail = {"machine": arch, "system": os_name, "libs": libs}
+    return CodeIdentity(identity=identity, detail=detail)
 
 
 def safe_current(build: Callable[[], dict | None] | dict | None = None) -> CodeIdentity:
@@ -210,6 +224,7 @@ def current(build: dict | None = None, root: Path | None | bool = True) -> CodeI
         identity["dirty"] = False if build.get("build_id") else None
         identity["dirty_digest"] = None
     identity["libs"] = None if build.get("build_id") else libs
-    # Always identity, even for an immutable build: one image runs on several CPUs.
+    # Always identity, even for an immutable build: one image runs on several platforms.
     identity["machine"] = machine()
+    identity["system"] = system()
     return CodeIdentity(identity=identity, detail=detail_of(libs))
