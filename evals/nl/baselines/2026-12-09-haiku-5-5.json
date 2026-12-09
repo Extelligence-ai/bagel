@@ -6,7 +6,7 @@
   "split": "dev",
   "score": {
     "nl.accuracy_dev": 0.8644,
-    "nl.bagel_calls_dev": 567,
+    "nl.bagel_calls_dev": 564,
     "nl.correct_dev": 51,
     "nl.headline_correct_dev": 1,
     "nl.questions_dev": 59,
@@ -17,6 +17,6 @@
     "dirty": false,
     "version": "2.5.15"
   },
-  "questions_sha256": "6dff3c5468c16747917879f1e213b668a45d0f8337c70594e1e61f2e112fff92",
-  "note": "Bagel ran from the integration base after PR #350 merged (main 2.5.15 with the taxel calibration fix)."
+  "questions_sha256": "38e73b17afc27d5da7a76aa7bd36455f9ece9778c9f0ebb2c20a4d955c8e2e20",
+  "note": "Bagel ran from the integration base after PR #350 merged (main 2.5.15 with the taxel calibration fix). dropped-how-much was reworded on 2026-12-09 (\"dropped\" also names frames a reduction discards) and re-scored alone; its expected answer is unchanged."
 }

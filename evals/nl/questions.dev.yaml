@@ -311,7 +311,10 @@ questions:
     tags: {modality: tactile/taxel, difficulty: hard, multi_run: true, finger_id: false,
            provenance: synthetic, category: dropped_data}
   - id: dropped-how-much
-    question: How much of run 3's tactile data was dropped?
+    # Not "dropped": in Bagel that also names frames a reduction discards.
+    question: >-
+      How many seconds of run 3's tactile stream never made it into the recording,
+      because the sensor's frames were lost before they were logged?
     recordings: [campaign_run3]
     check: {type: number, unit: seconds, expected: 1.0, abs_tol: 0.1}
     basis: 100 frames at 100 Hz (3.5-4.5 s) never reached the recorder.
