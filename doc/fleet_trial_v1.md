@@ -239,8 +239,9 @@ collection commits. One rule covers evidence that was never published: an
 `artifacts/` without a readable published manifest is never valid. Recovery, the
 collection cap, a fresh collection and the late-commit cleanup all apply it the same
 way: every file on disk is walked, its stamp invalidated, then the directory removed. Re-collecting an already published collection goes
-through the same lock and decision; the collection cap stamps one idempotently (for
-journals written by older executors). If the worker dies after journaling
+through the same lock and decision; at the collection cap, a published collection gets
+one more detached, deadline-bounded collection to (re)stamp it (for journals written
+by older executors), never stamping on the worker's thread. If the worker dies after journaling
 `commit_timeout` but before the rollback, recovery discards those writes.
 `scratch_retained` is recorded only when the scratch directory actually exists. The worker's tick never waits for that lock: while the
 collector holds it, the tick looks again next time, so slow storage cannot stall the

@@ -2329,8 +2329,7 @@ def test_the_cap_path_stamps_a_published_collection(setup: tuple) -> None:
     atomic(base / "manifest.json", {"files": [{"path": "a.txt"}], "partial": False})
     executor.attempt(EXE)["collect_attempts"] = executor_module.COLLECT_ATTEMPTS
     stamped.clear()
-    executor.tick()
-    assert executor.attempt(EXE)["phase"] == "executed"
+    assert finish(executor)["phase"] == "executed"  # via one detached collection
     assert [p.name for p in stamped[-1][0]] == ["a.txt"] and stamped[-1][1] is not None
 
 
@@ -2477,6 +2476,45 @@ def test_scratch_retained_is_false_when_the_scratch_is_gone(
     thread.join(10)
     assert attempt["result"]["reason"] == "commit_timeout"
     assert attempt["result"]["scratch_retained"] is False  # it no longer existed
+
+
+def test_the_cap_never_stamps_on_the_worker_thread(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P1: re-stamping a published collection at the cap is detached and bounded."""
+    from bagel_mcp.sink.publish.trials.journal import atomic
+
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    base = executor.root / "executions" / EXE
+    (base / "artifacts").mkdir(parents=True)
+    (base / "artifacts" / "a.txt").write_text("a")
+    atomic(base / "manifest.json", {"files": [{"path": "a.txt"}], "partial": False})
+    executor.attempt(EXE)["collect_attempts"] = executor_module.COLLECT_ATTEMPTS
+    stamping, release = threading.Event(), threading.Event()
+
+    def stalled_stamp(paths: list, owner: object) -> None:
+        if owner is not None:
+            stamping.set()
+            release.wait(10)
+
+    monkeypatch.setattr(executor, "_stamp", stalled_stamp)
+    began = time.monotonic()
+    executor.tick()  # starts the detached collection, returns at once
+    assert time.monotonic() - began < 1.0
+    assert stamping.wait(10)
+    executor.tick()  # the stamp is still stalled: the tick does not wait
+    assert time.monotonic() - began < 2.0
+    thread = executor._collections[EXE][0]
+    clock.now += executor_module.COLLECT_TIMEOUT_SECONDS + executor_module.COMMIT_GRACE_SECONDS + 2
+    executor.tick()
+    attempt = executor.attempt(EXE)
+    release.set()
+    thread.join(10)
+    assert attempt["result"]["reason"] == "commit_timeout"  # bounded, not stuck
 
 
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:

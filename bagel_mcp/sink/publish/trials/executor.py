@@ -814,19 +814,18 @@ class Executor:
         self.save()
 
     def _step_stopped(self, execution_id: str, attempt: dict) -> None:
-        if attempt.get("collect_attempts", 0) >= COLLECT_ATTEMPTS:
-            published = self._published_manifest(execution_id)
-            if published is not None:
-                # The last collection committed before the worker died: finish with it,
-                # stamping idempotently (a journal from an older executor may have
-                # committed before stamping). No collector thread runs here, so no fence.
-                base = self.root / "executions" / execution_id / "artifacts"
-                self._stamp(
-                    [base / f["path"] for f in published.get("files", [])], attempt.get("owner")
-                )
-                shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
-                self._finish(attempt, published)
-                return
+        published_left = (
+            attempt.get("collect_attempts", 0) >= COLLECT_ATTEMPTS
+            and not attempt.get("finishing_published")
+            and self._published_manifest(execution_id) is not None
+        )
+        if published_left:
+            # The last collection published before the worker died. Finishing it means
+            # (re)stamping every file, which hashes whole files: never inline on the
+            # worker's thread. One more detached, deadline-bounded collection takes the
+            # published path (lock, fence and commit decision); it is allowed once.
+            attempt["finishing_published"] = True
+        elif attempt.get("collect_attempts", 0) >= COLLECT_ATTEMPTS:
             # The count is journaled before each collection starts, so a collection that
             # crashes the worker every time still reaches the cap: no crash loop in the
             # shared application worker.
