@@ -245,13 +245,15 @@ Its collector rolls its writes back once the fence refuses the commit, and recov
 discards them if the worker dies first. A manifest that is absent or invalid counts as
 unpublished; one that cannot be read right now (for example `EIO`) is never treated as
 unpublished anywhere: nothing is discarded, the skip is logged, and a later collection
-retries the read. For an ending with no files, `_end()` reads `manifest.json` on the
-worker's tick thread to make that check. It is a small JSON file whose size is bounded
-by `output_files`, so this is acceptable; a change that moves any larger read (or any
-read that can hang, as under `commit_timeout`) onto that path must take it off the tick
-instead. If `_end()` itself skips the discard this way, it journals
-`discard_pending` on the attempt, and `recover()` retries the discard at the next start
-once the manifest reads again (it stays owed while the read still fails). Every file on disk is walked and its ownership
+retries the read. For an ending with no files, `_end()` on the worker's tick thread
+reads `manifest.json` and, when it discards, walks and removes `artifacts/`; both are
+bounded by `output_files`, and both are skipped for `commit_timeout`. This is
+acceptable; a change that moves any larger read (or any I/O that can hang, as under
+`commit_timeout`) onto that path must take it off the tick instead. If `_end()` itself
+skips the discard on an unreadable manifest, it journals `discard_pending` on the
+attempt, and the discard is retried once the manifest reads again: by `recover()` at
+the next start, and by the tick at most once a minute while no trial is in flight (it
+stays owed while the read still fails). Every file on disk is walked and its ownership
 record deleted (never re-hashed, so this is cheap on the worker's thread), then the
 directory is removed. A missing record already counts as unstamped for the uploader and
 the edge query. Recovery applies the same discard to non-terminal attempts without a

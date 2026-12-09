@@ -65,6 +65,8 @@ COMMIT_GRACE_SECONDS = 60
 # A published collection's scratch may already be gone: a failed re-stamp rolls back
 # evidence that cannot be collected again, so it is retried after these pauses first.
 RESTAMP_BACKOFF_SECONDS = (0.5, 2.0)
+# How often an idle tick retries a discard that _end() skipped on an unreadable manifest.
+DISCARD_RETRY_SECONDS = 60
 CGROUP_ATTACH_SECONDS = 2.0
 MIN_TMPFS_BYTES = 2**20  # tmpfs size 0 would mean "unbounded" to the engine
 # Our own decisions outrank what the containers did; resource limits outrank exits.
@@ -137,6 +139,7 @@ class Executor:
         self._backoff: dict[str, tuple[float, float]] = {}  # id -> (delay, next try)
         self.engine_unavailable: dict | None = None  # since when, and why
         self._probe = (ENGINE_BACKOFF_START / 2, 0.0)  # (delay, next try) when no step retries
+        self._discard_retry_at = 0.0  # next idle retry of an owed discard
         self.state = (
             load(self.path) if self.path.exists() else {"attempts": {}, "recovery_blocked": False}
         )
@@ -295,6 +298,22 @@ class Executor:
             # Nothing else will try the engine (e.g. it was down at startup), or the
             # sweep recover() could not run is still owed once nothing is in flight.
             self._probe_engine()
+        self._retry_owed_discards()
+
+    def _retry_owed_discards(self) -> None:
+        """Retry, while idle, the discards _end() skipped on an unreadable manifest."""
+        if self.in_flight() or self._clock() < self._discard_retry_at:
+            return
+        self._discard_retry_at = self._clock() + DISCARD_RETRY_SECONDS
+        for execution_id, attempt in self.state["attempts"].items():
+            if attempt["phase"] in TERMINAL and attempt.get("discard_pending"):
+                try:
+                    retried = self._retry_discard(execution_id, attempt)
+                except OSError as exc:  # still owed; the next idle retry tries again
+                    log.warning("Trial %s discard not finished: %s", execution_id, exc)
+                    continue
+                if retried:
+                    self.save()
 
     def _engine_down(self, execution_id: str, attempt: dict, exc: Exception) -> None:
         """Retry a started attempt's step with backoff; this blocks only new trials."""
@@ -1324,12 +1343,17 @@ class Executor:
             # Its collector may have written after the end was journaled.
             self._discard_artifacts(execution_id)
         elif attempt.get("discard_pending"):
-            # _end() could not read the manifest; retry only once it reads again.
-            if self._discardable(execution_id):
-                self._discard_artifacts(execution_id)
-                del attempt["discard_pending"]
+            self._retry_discard(execution_id, attempt)
         # Any other terminal attempt is left alone, its manifest not even re-read:
         # _end() already guaranteed that it holds no unreferenced evidence.
+
+    def _retry_discard(self, execution_id: str, attempt: dict) -> bool:
+        """_end() could not read the manifest; discard only once it reads again."""
+        if not self._discardable(execution_id):
+            return False
+        self._discard_artifacts(execution_id)
+        del attempt["discard_pending"]
+        return True
 
 
 def _present(path: Path) -> bool:
