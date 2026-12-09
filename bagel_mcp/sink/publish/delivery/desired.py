@@ -200,6 +200,9 @@ class DesiredState:
         # never resets the wait of a report endpoint that keeps failing.
         self.backoff = {"poll": 0.0, "report": 0.0}
         self.booted = False
+        # Set on any 403 and cleared by an accepted poll: while the credential
+        # is refused, the report lane sends nothing.
+        self.forbidden = False
         self.retry_at = {"poll": 0.0, "report": 0.0}
         self.state = self._load()
 
@@ -281,8 +284,7 @@ class DesiredState:
             response = self.channel.request("GET", "next", prefix="desired")
         except httpx.HTTPStatusError as exc:
             self._refused(exc.response.status_code, "poll")
-            if exc.response.status_code != HTTPStatus.FORBIDDEN:
-                self._flush_due()
+            self._flush_due()  # nothing goes out after a 403 (the forbidden flag)
             return
         except httpx.RequestError as exc:
             log.warning("Desired state unavailable: %s", type(exc).__name__)
@@ -292,11 +294,12 @@ class DesiredState:
         if not self._accept(response):
             return
         self._back_off("poll", reset=True)
+        self.forbidden = False
         self._flush_due()
 
     def _flush_due(self) -> None:
         """Send a due report when the report lane allows, for this enrollment only."""
-        if self.clock() < self.retry_at["report"]:
+        if self.forbidden or self.clock() < self.retry_at["report"]:
             return
         mine = self.local_identity()
         held = self.state.get("identity") or {}
@@ -634,6 +637,8 @@ class DesiredState:
         # response; certificates are reloaded on every request, so the next
         # attempt uses a renewed credential. 503 and anything else: back off.
         log.warning("Desired %s refused: HTTP %s", what, code)
+        if code == HTTPStatus.FORBIDDEN:
+            self.forbidden = True
         self._back_off(what)
 
     def _back_off(self, lane: str, reset: bool = False) -> None:
