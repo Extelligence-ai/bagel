@@ -470,7 +470,8 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
 - **Numbers** (script output: `tactile_reduction.dev.md`, `tactile_reduction.md`
   for test, `tactile_reduction.holdout.md`, all generated from the clean commit
   `638e050` (2.5.18); earlier test runs in `benchmarks/results/history/`; since then
-  only documentation changed, so the numbers describe this code).
+  only documentation changed, plus #375's `query_messages` serialization from the
+  rebase onto 2.5.17, outside the tactile code, so the numbers describe this code).
   **This is the fifth run on the Touch and Go test split, and runs 3 onward are
   test-informed.** Run 1 (`64d54a8`) had a bug: a partly pressed gel could become
   the reference, turning its lift into a contact that never ended. Run 2 (`f391c39`)
