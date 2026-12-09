@@ -23,8 +23,19 @@ NOW = 1_000_000.0
 MONO_OFFSET = 990_000.0  # monotonic and wall readings differ, as they do in practice
 
 
-def at(wall: float) -> pd.Clock:
-    return pd.Clock(wall=wall, mono=wall - MONO_OFFSET)
+BOOT = "11111111-2222-4333-8444-555555555555"
+OTHER_BOOT = "99999999-8888-4777-8666-555555555555"
+
+
+def at(
+    wall: float, mono: float | None = None, boot: str | None = BOOT, process: str = "p1"
+) -> pd.Clock:
+    return pd.Clock(
+        wall=wall,
+        mono=wall - MONO_OFFSET if mono is None else mono,
+        boot_id=boot,
+        process=process,
+    )
 
 
 FIXTURE = Path(__file__).parent / "_fixtures" / "device_pairing_v1.json"
@@ -829,7 +840,7 @@ def test_restart_keeps_the_deadline_and_never_extends_it(tmp_path: Path, waiting
     assert restored["deadline_wall"] == waiting["deadline_wall"]
     assert restored["deadline_mono"] == waiting["deadline_mono"]
     # Same boot, wall clock set back an hour: the monotonic deadline still holds.
-    behind = pd.Clock(wall=NOW - 3600, mono=waiting["deadline_mono"])
+    behind = at(NOW - 3600, mono=waiting["deadline_mono"], process="p2")
     assert pd.resume(restored, behind, enrolled=False).action == "start"
     # A process restart in the same boot keeps polling only until the deadline.
     same_boot = at(NOW + 400)
@@ -838,7 +849,7 @@ def test_restart_keeps_the_deadline_and_never_extends_it(tmp_path: Path, waiting
     # After a reboot the elapsed time is unknown: with the wall clock set back
     # or not, the request is treated as expired instead of being extended.
     for wall in (NOW - 3600, NOW + 310):
-        rebooted = pd.Clock(wall=wall, mono=5.0)
+        rebooted = at(wall, mono=5.0, boot=OTHER_BOOT, process="p2")
         step = pd.resume(restored, rebooted, enrolled=False)
         assert step.action == "start"
         assert step.state["public_key_sha256"] == waiting["public_key_sha256"]
@@ -847,7 +858,7 @@ def test_restart_keeps_the_deadline_and_never_extends_it(tmp_path: Path, waiting
 def test_resume_raises_the_wall_high_water_mark_only(waiting: dict) -> None:
     forward = pd.resume(waiting, at(NOW + 100), enrolled=False).state
     assert forward["wall_high_water"] == NOW + 100
-    back = pd.resume(forward, pd.Clock(wall=NOW, mono=NOW + 101 - MONO_OFFSET), enrolled=False)
+    back = pd.resume(forward, at(NOW, mono=NOW + 101 - MONO_OFFSET), enrolled=False)
     assert back.state["wall_high_water"] == NOW + 100
     assert back.state["deadline_wall"] == waiting["deadline_wall"]
 
@@ -883,11 +894,11 @@ def test_conflict_recovery_is_bounded_by_the_recovery_window(waiting: dict) -> N
 
 
 def test_a_new_code_after_a_reboot_with_the_clock_set_back_is_usable(waiting: dict) -> None:
-    rebooted = pd.Clock(wall=NOW - 3600, mono=5.0)
+    rebooted = at(NOW - 3600, mono=5.0, boot=OTHER_BOOT, process="p2")
     keyed_again = pd.resume(waiting, rebooted, enrolled=False).state
     fresh = pd.after_start(keyed_again, 201, start_body(keyed_again), {}, rebooted, half)
     assert fresh.state["deadline_wall"] == NOW - 3600 + 600
-    later = pd.Clock(wall=NOW - 3600 + 10, mono=15.0)
+    later = at(NOW - 3600 + 10, mono=15.0, boot=OTHER_BOOT, process="p2")
     assert pd.resume(fresh.state, later, enrolled=False).action == "poll"
 
 
@@ -905,3 +916,82 @@ def test_conflict_recovery_survives_retryable_poll_failures(waiting: dict, kind:
     done = pd.after_poll(again.state, pd.Outcome(pd.ISSUED, issued=issued), half)
     assert done.action == "install"
     assert "recovering" not in done.state
+
+
+# -- monotonic continuity is proven by boot identity, never by value ordering -------
+
+
+def test_reboot_with_more_uptime_than_the_old_high_expires(waiting: dict) -> None:
+    uptime_beyond = waiting["mono_high_water"] + 50
+    rebooted = at(NOW + 10, mono=uptime_beyond, boot=OTHER_BOOT, process="p2")
+    step = pd.resume(waiting, rebooted, enrolled=False)
+    assert step.action == "start"
+    assert step.state["public_key_sha256"] == waiting["public_key_sha256"]
+
+
+def test_same_boot_new_process_with_a_higher_monotonic_keeps_the_deadline(waiting: dict) -> None:
+    restarted = at(NOW + 100, process="p2")
+    step = pd.resume(waiting, restarted, enrolled=False)
+    assert step.action == "poll"
+    assert step.state["deadline_mono"] == waiting["deadline_mono"]
+    assert pd.resume(step.state, at(NOW + 600, process="p2"), enrolled=False).action == "start"
+
+
+def test_unknown_boot_identity_after_a_restart_expires(keyed: dict) -> None:
+    sent = at(NOW, boot=None)
+    pending = pd.after_start(keyed, 201, start_body(keyed), {}, sent, half).state
+    # The same process can still poll its own fresh code: no start loop.
+    assert pd.resume(pending, at(NOW + 10, boot=None), enrolled=False).action == "poll"
+    restarted = at(NOW + 10, boot=None, process="p2")
+    assert pd.resume(pending, restarted, enrolled=False).action == "start"
+
+
+def test_changed_boot_and_clock_set_back_expires_without_a_start_loop(waiting: dict) -> None:
+    rebooted = at(NOW - 7200, mono=3.0, boot=OTHER_BOOT, process="p2")
+    refresh = pd.resume(waiting, rebooted, enrolled=False)
+    assert refresh.action == "start"
+    fresh = pd.after_start(refresh.state, 201, start_body(refresh.state), {}, rebooted, half)
+    assert fresh.state["boot_id"] == OTHER_BOOT
+    later = at(NOW - 7200 + 30, mono=33.0, boot=OTHER_BOOT, process="p2")
+    assert pd.resume(fresh.state, later, enrolled=False).action == "poll"
+
+
+def test_reboot_refresh_answered_by_409_recovers_instead_of_looping(waiting: dict) -> None:
+    rebooted = at(NOW + 20, mono=1.0, boot=OTHER_BOOT, process="p2")
+    refresh = pd.resume(waiting, rebooted, enrolled=False)
+    assert refresh.action == "start"
+    # Confirmation already won on the server: the start is answered 409.
+    step = pd.after_start(refresh.state, 409, {"error": "pairing_conflict"}, {}, rebooted, half)
+    assert (step.action, step.state["state"]) == ("stop", pd.STOPPED_CONFLICT)
+    assert pd.resume(step.state, rebooted, enrolled=False).action == "stop"
+    recovery = pd.recover_conflict(step.state)
+    assert recovery.action == "poll"
+    assert recovery.state["pairing_id"] == waiting["pairing_id"]
+    # The recovery poll survives the reboot (wall-bounded), then installs.
+    assert pd.resume(recovery.state, rebooted, enrolled=False).action == "poll"
+    issued = issued_fields(waiting)
+    done = pd.after_poll(recovery.state, pd.Outcome(pd.ISSUED, issued=issued), half)
+    assert done.action == "install"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("11111111-2222-4333-8444-555555555555\n", "11111111-2222-4333-8444-555555555555"),
+        ("", None),
+        ("not-a-boot-id\n", None),
+        (None, None),
+    ],
+)
+def test_read_boot_id(tmp_path: Path, content: str | None, expected: str | None) -> None:
+    path = tmp_path / "boot_id"
+    if content is not None:
+        path.write_text(content)
+    assert pd.read_boot_id(path) == expected
+
+
+def test_read_clock_carries_boot_and_process() -> None:
+    first, second = pd.read_clock(), pd.read_clock()
+    assert first.process == second.process
+    assert second.mono >= first.mono
+    assert first.boot_id == pd.read_boot_id()

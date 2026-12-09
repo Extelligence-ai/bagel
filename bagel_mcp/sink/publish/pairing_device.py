@@ -146,15 +146,45 @@ _REQUEST_FIELDS = (
     "interval",
     "deadline_wall",
     "deadline_mono",
+    "boot_id",
+    "process",
 )
 
 
 @dataclasses.dataclass(frozen=True)
 class Clock:
-    """One reading of both clocks: ``time.time()`` and ``time.monotonic()``."""
+    """One reading of the clocks, plus what makes the monotonic value comparable.
+
+    A monotonic value is only comparable with one from the same boot.
+    ``boot_id`` is the kernel's boot identity, or None when none can be read.
+    ``process`` identifies this process, which proves continuity on its own.
+    """
 
     wall: float
     mono: float
+    boot_id: str | None
+    process: str
+
+
+BOOT_ID_PATH = pathlib.Path("/proc/sys/kernel/random/boot_id")
+_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_PROCESS = secrets.token_hex(16)
+
+
+def read_boot_id(path: pathlib.Path = BOOT_ID_PATH) -> str | None:
+    """Return the Linux boot identity, or None if missing, unreadable or malformed."""
+    try:
+        value = path.read_text().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return value if _BOOT_ID_RE.fullmatch(value) else None
+
+
+def read_clock() -> Clock:
+    """Read the clocks for a pending-deadline decision."""
+    import time
+
+    return Clock(time.time(), time.monotonic(), read_boot_id(), _PROCESS)
 
 
 STATUS_KEYS = (
@@ -341,6 +371,8 @@ def _valid_pending(state: dict) -> bool:
         and valid_user_code(state.get("user_code"))
         and type(state.get("interval")) is int
         and all(_is_number(state.get(key)) for key in ("deadline_wall", "deadline_mono"))
+        and (state.get("boot_id") is None or isinstance(state["boot_id"], str))
+        and isinstance(state.get("process"), str)
     )
 
 
@@ -516,6 +548,8 @@ def parse_start_response(state: dict, body: object, sent: Clock) -> dict:
         # The marks belong to this request's lifetime, which starts at ``sent``.
         "wall_high_water": sent.wall,
         "mono_high_water": sent.mono,
+        "boot_id": sent.boot_id,
+        "process": sent.process,
         "failures": 0,
     }
 
@@ -633,29 +667,43 @@ def _refresh(state: dict, delay: float, failures: int = 0) -> Step:
     return Step(fresh, "start", delay)
 
 
+def monotonic_continuous(state: dict, now: Clock) -> bool:
+    """Whether ``now.mono`` is comparable with the request's stored monotonic values.
+
+    Only a matching boot identity, or the very same process, proves it.
+    Value ordering never does: a rebooted host can already have more uptime
+    than the old recorded high.
+    """
+    if now.process == state.get("process"):
+        return True
+    return now.boot_id is not None and now.boot_id == state.get("boot_id")
+
+
 def deadline_passed(state: dict, now: Clock, extra_s: float = 0.0) -> bool:
     """Whether a pending request's local deadline (plus ``extra_s``) is reached.
 
-    Conservative on both clocks. Within one boot the monotonic deadline is
-    exact and a wall clock set back cannot extend it. A monotonic reading
-    below the highest one recorded means a reboot: the elapsed time is then
-    unknowable, so the deadline counts as passed rather than guessed. The
-    wall deadline, compared with the highest wall time ever recorded, is a
-    second bound that a clock set back cannot reopen.
+    Without proven monotonic continuity (another boot, or no boot identity
+    after a restart) the elapsed time is unknowable, so the deadline counts
+    as passed rather than guessed. With it, the monotonic deadline is exact
+    and a wall clock set back cannot extend it. The wall deadline, against
+    the highest wall time ever recorded, is a second bound either way.
     """
-    if now.mono < state.get("mono_high_water", now.mono):
+    if not monotonic_continuous(state, now) or now.mono < state.get("mono_high_water", now.mono):
         return True
+    return _wall_passed(state, now, extra_s) or now.mono >= state["deadline_mono"] + extra_s
+
+
+def _wall_passed(state: dict, now: Clock, extra_s: float) -> bool:
     wall = max(now.wall, state.get("wall_high_water", now.wall))
-    return now.mono >= state["deadline_mono"] + extra_s or wall >= state["deadline_wall"] + extra_s
+    return wall >= state["deadline_wall"] + extra_s
 
 
 def _raise_marks(state: dict, now: Clock) -> dict:
     """Record the highest clock readings seen; never lower them."""
-    return {
-        **state,
-        "wall_high_water": max(now.wall, state.get("wall_high_water", now.wall)),
-        "mono_high_water": max(now.mono, state.get("mono_high_water", now.mono)),
-    }
+    marks = {"wall_high_water": max(now.wall, state.get("wall_high_water", now.wall))}
+    if monotonic_continuous(state, now):
+        marks["mono_high_water"] = max(now.mono, state.get("mono_high_water", now.mono))
+    return {**state, **marks}
 
 
 def resume(state: dict, now: Clock, enrolled: bool) -> Step:  # noqa: PLR0911 -- one per state
@@ -672,8 +720,14 @@ def resume(state: dict, now: Clock, enrolled: bool) -> Step:  # noqa: PLR0911 --
     if state["state"] == KEYED:
         return Step(state, "start")
     if state.get("recovering"):
-        # The separate, bounded 24 h path for an already approved/issued request.
-        if deadline_passed(state, now, RECOVERY_WINDOW_S):
+        # The separate, bounded 24 h path for an already approved/issued
+        # request. It may span a reboot, so it is bounded by the wall clock
+        # (plus monotonic time when continuous); the server enforces 24 h.
+        passed = _wall_passed(state, now, RECOVERY_WINDOW_S) or (
+            monotonic_continuous(state, now)
+            and now.mono >= state["deadline_mono"] + RECOVERY_WINDOW_S
+        )
+        if passed:
             stopped = {k: v for k, v in state.items() if k != "recovering"}
             return Step({**stopped, "state": STOPPED_CONFLICT}, "stop")
         return Step(_raise_marks(state, now), "poll")
