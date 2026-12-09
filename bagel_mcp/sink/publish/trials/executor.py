@@ -162,18 +162,18 @@ class Executor:
             try:
                 log.warning("Trial %s preempted by application delivery.", execution_id)
                 attempt["cancel"] = attempt.get("cancel") or reason
-                for pull in self._pulls.pop(execution_id, ([], 0.0))[0]:
-                    pull.kill()
+                if attempt["phase"] not in STARTED:
+                    self._cancel_before_start(execution_id, attempt)
+                    continue
                 self._finish_watches(execution_id, attempt)
+                attempt.setdefault("exit_class", reason)
+                attempt["exit_class"] = classify(attempt)  # pids/oom events still count
+                for process in self._removals.pop(execution_id, ([], 0.0))[0]:
+                    process.kill()
                 self._force_remove(execution_id)
-                if attempt["phase"] in STARTED:
-                    attempt.setdefault("exit_class", reason)
-                    if attempt["phase"] != "collecting":
-                        attempt["phase"] = "stopped"
-                else:
-                    shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
-                    attempt["phase"] = "cancelled"
-                    attempt["result"] = {"status": "cancelled", "reason": reason}
+                if attempt["phase"] in ("running", "stopping", "removing"):
+                    # Removed now; the removing step re-checks survivors before collection.
+                    attempt["phase"] = "removing"
                 self.save()
             except Exception as exc:
                 log.warning("Trial preemption incomplete: %s", type(exc).__name__)
@@ -196,20 +196,39 @@ class Executor:
         log.warning("Trial %s %s: %s", execution_id, reason, exc)
         if attempt["phase"] in STARTED:
             # Never leave a started attempt behind: stop it and keep its evidence.
-            attempt["cancel"] = attempt.get("cancel") or reason
+            attempt["failure"] = {"reason": reason, "detail": str(exc)[:500]}
             if attempt["phase"] == "running":
                 violation = reason == "isolation_unverified"
                 self._stop(attempt, "isolation_violation" if violation else "cancelled")
             self.save()
             return
+        self._cleanup_before_start(execution_id)
+        self._end(attempt, "rejected", {"reason": reason, "detail": str(exc)[:500]})
+
+    def _end(self, attempt: dict, status: str, result: dict) -> None:
+        """Record a terminal state. A recorded cancel request wins over any other ending."""
+        cancel = attempt.get("cancel")
+        if cancel and status != "cancelled":
+            result = {**result, "ended_as": status, "cancel_reason": cancel}
+            status = "cancelled"
+        attempt["phase"] = status
+        attempt["result"] = {"status": status, **result}
+        self.save()
+
+    def _cleanup_before_start(self, execution_id: str) -> None:
+        """Kill pulls, remove anything created, drop the scratch directory."""
+        for pull in self._pulls.pop(execution_id, ([], 0.0))[0]:
+            pull.kill()
         try:
             self._force_remove(execution_id)
         except (EngineError, OSError):
             self.state["recovery_blocked"] = True
         shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
-        attempt["phase"] = "rejected"
-        attempt["result"] = {"status": "rejected", "reason": reason, "detail": str(exc)[:500]}
-        self.save()
+
+    def _cancel_before_start(self, execution_id: str, attempt: dict) -> None:
+        """End a cancellation before any code ran as ``cancelled`` (never rejected), cleaned up."""
+        self._cleanup_before_start(execution_id)
+        self._end(attempt, "cancelled", {"reason": attempt["cancel"]})
 
     def _scratch(self, execution_id: str) -> Path:
         return Path(self.profile.scratch_mount) / execution_id
@@ -231,9 +250,7 @@ class Executor:
 
     def _step_seen(self, execution_id: str, attempt: dict) -> None:
         if attempt.get("cancel"):
-            attempt["phase"] = "cancelled"
-            attempt["result"] = {"status": "cancelled", "reason": attempt["cancel"]}
-            self.save()
+            self._cancel_before_start(execution_id, attempt)
             return
         obligation = attempt["obligation"]
         if self.profile.sim_only and obligation["origin"] != "sim":
@@ -275,21 +292,20 @@ class Executor:
         attempt["owner"] = self._owner()
         attempt["phase"] = "pulling"
         self.save()
-        pulls = [
-            self.engine.pull(obligation[key], facts.platform)
-            for key in ("driver_image", "software_image")
-        ]
+        pulls: list = []
         self._pulls[execution_id] = (pulls, self._clock() + PULL_TIMEOUT_SECONDS)
+        for key in ("driver_image", "software_image"):
+            pulls.append(self.engine.pull(obligation[key], facts.platform))  # killed on failure
 
     def _step_pulling(self, execution_id: str, attempt: dict) -> None:
         pulls, deadline = self._pulls.get(execution_id, ([], 0.0))
+        if attempt.get("cancel"):
+            self._cancel_before_start(execution_id, attempt)
+            return
         if not pulls:
             raise ValueError("Image pull state was lost; a retry is a new execution.")
-        if attempt.get("cancel") or self._clock() > deadline:
-            for pull in pulls:
-                pull.kill()
-            self._pulls.pop(execution_id, None)
-            raise ValueError("Image pull cancelled or timed out.")
+        if self._clock() > deadline:
+            raise ValueError("Image pull timed out.")  # _fail kills the pulls
         if any(pull.poll() is None for pull in pulls):
             return
         self._pulls.pop(execution_id, None)
@@ -381,8 +397,9 @@ class Executor:
             )
 
     def _step_pulled(self, execution_id: str, attempt: dict) -> None:
-        if attempt.get("cancel"):
-            raise ValueError("Cancelled before start.")
+        if attempt.get("cancel"):  # before anything is created
+            self._cancel_before_start(execution_id, attempt)
+            return
         directory = self._scratch(execution_id)
         directory.mkdir(mode=0o700)  # must be fresh: never reuse another attempt's output
         self._chown(str(directory), self.profile.sandbox_uid, self.profile.sandbox_uid)
@@ -406,8 +423,9 @@ class Executor:
         self.save()
 
     def _step_verified(self, execution_id: str, attempt: dict) -> None:
-        if attempt.get("cancel"):
-            raise ValueError("Cancelled before start.")
+        if attempt.get("cancel"):  # created and verified, never started
+            self._cancel_before_start(execution_id, attempt)
+            return
         self._check_capture(attempt)  # again, immediately before any code runs
         plans = self._plans(execution_id, attempt)
         self._verify_all(attempt, plans)
@@ -528,6 +546,19 @@ class Executor:
             # Could not remove it: block new trials only, keep evidence, end the attempt.
             self.state["recovery_blocked"] = True
             attempt["removal_failed"] = True
+            if self._live(execution_id):
+                # It may still write its output: collecting now could record evidence
+                # that changes afterwards. Keep the scratch, collect nothing.
+                self._end(
+                    attempt,
+                    "interrupted",
+                    {
+                        "reason": "removal_failed",
+                        "exit_class": attempt.get("exit_class"),
+                        "scratch_retained": True,
+                    },
+                )
+                return
         attempt["phase"] = "stopped"
         self.save()
 
@@ -559,30 +590,34 @@ class Executor:
             log.warning("Trial %s %s: %s", execution_id, reason, holder.get("error", ""))
             if attempt["collect_attempts"] < COLLECT_ATTEMPTS and not thread.is_alive():
                 attempt["phase"] = "stopped"  # retry into a fresh directory
-            else:
-                attempt["phase"] = "interrupted"
-                attempt["result"] = {
-                    "status": "interrupted",
-                    "reason": reason,
-                    "exit_class": attempt.get("exit_class"),
-                    "scratch_retained": True,
-                }
-                if attempt.get("recovered"):
-                    attempt["result"]["started"] = True
-            self.save()
+                self.save()
+                return
+            if not thread.is_alive():  # a live thread removes its own staging
+                self._drop_staging(execution_id)
+            result = {
+                "reason": reason,
+                "exit_class": attempt.get("exit_class"),
+                "scratch_retained": True,
+            }
+            if attempt.get("recovered"):
+                result["started"] = True
+            self._end(attempt, "interrupted", result)
             return
         self._finish(attempt, holder["manifest"])
 
     def _finish(self, attempt: dict, manifest: dict) -> None:
         if attempt.get("recovered"):  # the worker restarted mid-attempt: partial evidence only
-            attempt["phase"] = "interrupted"
-            attempt["result"] = {"status": "interrupted", "started": True, **manifest}
-            self.save()
+            self._end(attempt, "interrupted", {"started": True, **manifest})
             return
         cancelled = attempt["exit_class"] in CANCELLED_CLASSES
-        attempt["phase"] = "cancelled" if cancelled else "executed"
-        attempt["result"] = {
-            "status": attempt["phase"],
+        self._end(
+            attempt,
+            "cancelled" if cancelled else "executed",
+            self._summary(attempt, manifest),
+        )
+
+    def _summary(self, attempt: dict, manifest: dict) -> dict:
+        return {
             "exit_class": attempt["exit_class"],
             "roles": attempt.get("roles", {}),
             "pids_events": attempt.get("pids_events"),
@@ -593,9 +628,9 @@ class Executor:
             "obligation_digest": attempt.get("obligation_digest"),
             "removal_failed": attempt.get("removal_failed", False),
             **({"exit_order_ambiguous": True} if attempt.get("exit_order_ambiguous") else {}),
+            **({"failure": attempt["failure"]} if attempt.get("failure") else {}),
             **manifest,
         }
-        self.save()
 
     # --- collection, cleanup, recovery -------------------------------------------------------
 
@@ -622,7 +657,10 @@ class Executor:
         final = base / "artifacts"
         manifest_path = base / "manifest.json"
         if final.exists() and manifest_path.exists():
-            return load(manifest_path)  # already collected before a restart
+            # Already collected before a restart, maybe before scratch was removed:
+            # finish that cleanup (idempotent) so scratch is never stranded.
+            shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
+            return load(manifest_path)
         base.mkdir(parents=True, exist_ok=True)
         for stale in base.glob("artifacts.partial-*"):
             shutil.rmtree(stale, ignore_errors=True)
@@ -638,6 +676,18 @@ class Executor:
         atomic(manifest_path, manifest)
         shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
         return manifest
+
+    def _drop_staging(self, execution_id: str) -> None:
+        for stale in (self.root / "executions" / execution_id).glob("artifacts.partial-*"):
+            shutil.rmtree(stale, ignore_errors=True)
+
+    def _live(self, execution_id: str) -> bool:
+        """Whether any surviving container of the attempt is (or may be) running."""
+        for name in self.engine.labelled("container", f"{isolation.LABEL}={execution_id}"):
+            state = (self.engine.inspect("container", name) or {}).get("State") or {}
+            if state.get("Status") not in ("exited", "dead"):
+                return True
+        return False
 
     def _force_remove(self, execution_id: str) -> None:
         """Remove an attempt's containers and network now (each call is engine-bounded)."""
@@ -663,19 +713,23 @@ class Executor:
         huge recovery never delays application reconciliation (installs and rollbacks).
         They then end as interrupted, with partial evidence or the collection error.
         """
-        try:
-            for execution_id, attempt in self.state["attempts"].items():
-                if attempt["phase"] in TERMINAL:
-                    continue
-                self._force_remove(execution_id)
-                if attempt["phase"] in STARTED:
-                    attempt["recovered"] = True
-                    attempt["phase"] = "stopped"  # collected on later ticks, off this path
+        # Journal first, engine second: an unreachable engine must not leave an attempt
+        # in a phase whose in-memory state (pulls, watches, deadlines) is gone.
+        for execution_id, attempt in self.state["attempts"].items():
+            if attempt["phase"] in TERMINAL:
+                continue
+            if attempt["phase"] in STARTED:
+                attempt["recovered"] = True
+                if attempt["phase"] in ("running", "stopping", "removing"):
+                    # Through the survivor-checked removal step before any collection.
+                    attempt["phase"] = "removing"
                 else:
-                    shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
-                    attempt["phase"] = "interrupted"
-                    attempt["result"] = {"status": "interrupted", "started": False}
+                    attempt["phase"] = "stopped"  # collected on later ticks, off this path
                 self.save()
+            else:
+                shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
+                self._end(attempt, "interrupted", {"started": False})
+        try:
             for kind in ("container", "network"):
                 for orphan in self.engine.labelled(kind, isolation.LABEL):
                     args = (

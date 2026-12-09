@@ -213,11 +213,50 @@ retained; a collection that finishes after its attempt ended is discarded (fence
 evidence never changes after a terminal state. Only the copies are stamped, in `CAPTURE_OWNERSHIP_DIRECTORY` on the worker's
 state volume.
 
-On restart, recovery runs before any request. It removes every labelled trial container
-and network and returns at once: a started attempt goes back to `stopped`, and the
+On restart, recovery runs before any request. It journals every transition first and
+only then removes every labelled trial container and network, so an unreachable engine
+cannot leave an attempt in a phase whose in-memory state (pulls, watches, deadlines) is
+gone. It returns at once: a started attempt goes back through the survivor-checked
+`removing` step (or straight to `stopped` if removal had already finished), and the
 normal detached collection, bounded by the collection deadline, gathers its partial
 output as evidence on later ticks before the attempt ends `interrupted`. A slow or huge
 recovery therefore never delays application reconciliation (installs and rollbacks).
+If the worker died after publishing a manifest but before removing scratch, the
+reused manifest still finishes that cleanup.
+
+Collection never runs while a container of the attempt may still be running. If
+removal fails and a survivor has exited, its output is collected (`removal_failed:
+true`); if a survivor may still run, the attempt ends `interrupted` (`removal_failed`)
+with its scratch retained and nothing collected.
+
+### Attempt lifecycle
+
+Every terminal state is written in one place, and **a recorded cancel request wins**:
+an attempt that would otherwise end `executed`, `rejected` or `interrupted` ends
+`cancelled`, with `ended_as` and `cancel_reason` recording both facts and its evidence
+kept. A failure after start is recorded as `failure`, never as a cancel request.
+Cancel requests come from `cancel()` and `preempt()`; the trial's own decisions
+(`capture_active`, `pids_unmonitored`) are recorded the same way.
+
+| Phase | cancel | preempt (install or rollback) | crash, then restart | timeout | engine error |
+|---|---|---|---|---|---|
+| `seen` | `cancelled` | `cancelled` | `cancelled` if requested, else `interrupted` | none | `rejected` |
+| `pulling` | pulls killed; `cancelled` | pulls killed; `cancelled` | as `seen` | pull deadline: pulls killed; `rejected` | pulls killed; `rejected` |
+| `pulled` (creating) | `cancelled`, nothing created | `cancelled` | as `seen`; labelled resources removed | none | created resources removed; `rejected` |
+| `verified` (starting) | containers removed; `cancelled` | `cancelled` | as `pulled` | none | as `pulled` |
+| `running` | stop; `cancelled` with evidence | removed now; `removing`; `cancelled` with evidence | `removing` (recovered); `cancelled` if requested, else `interrupted` with partial evidence | wall clock: stop; `timeout` | stop; `cancelled`, `failure` recorded |
+| `stopping` | evidence kept; `cancelled` | removed now; pids/oom still classified; `cancelled` | as `running` | none | retried next tick |
+| `removing` | as `stopping` | as `stopping` | as `running` | removal deadline: killed, survivors checked | retried next tick |
+| `stopped` | as `stopping` | evidence kept; `cancelled` | `stopped` (recovered) | none | retried next tick |
+| `collecting` | collection kept; `cancelled` | collection kept; `cancelled` | as `stopped`; a published manifest is reused and scratch removed | collection deadline: fenced; `interrupted` | collection retried (3 attempts), then `interrupted` |
+
+Recovery entry points: `recover()` at process start (above); a collection thread lost
+across a restart (`collecting` restarts collection, idempotently); pull state lost
+(`pulling` without pulls ends `rejected`, or `cancelled` if requested); removal state
+lost (`removing` proceeds to the survivor check). Two behaviours are deliberate:
+an `interrupted` attempt keeps its scratch as evidence until an operator removes it,
+and while the engine is unreachable a started attempt retries its step each tick
+rather than ending (it blocks only new trials, never application delivery).
 
 ## Hard gate: real robot compute before any hardware lane
 

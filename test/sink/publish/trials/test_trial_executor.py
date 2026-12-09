@@ -20,7 +20,7 @@ from bagel_mcp.sink.publish.trials import contract, isolation
 from bagel_mcp.sink.publish.trials import executor as executor_module
 from bagel_mcp.sink.publish.trials.executor import Executor, capture_idle, classify
 from bagel_mcp.sink.publish.trials.profile import TrialProfile
-from test.sink.publish.trials.fake_engine import DRIVER, SOFTWARE, FakeEngine
+from test.sink.publish.trials.fake_engine import DRIVER, SOFTWARE, FakeEngine, FakePull
 
 VECTORS = json.loads(Path(__file__).with_name("obligation_trial_v1.json").read_text())
 DRIVER_SCHEMA = {
@@ -801,16 +801,35 @@ def test_recovery_problems_block_only_new_trials(setup: tuple) -> None:
 
 
 def test_removal_failure_ends_the_attempt_and_blocks_only_new_trials(setup: tuple) -> None:
+    """Exited survivors cannot write any more: their output is collected."""
     executor, engine, *_ = setup
     submit(executor, engine)
     run_to(executor, "running")
     engine.sticky = True
+    engine.finish("sut", 0)
     engine.finish_driver(0)
     attempt = finish(executor)
     assert attempt["phase"] == "executed"
     assert attempt["result"]["removal_failed"] is True
     assert executor.state["recovery_blocked"] is True
     assert not executor.in_flight()
+
+
+def test_a_live_survivor_is_never_collected(setup: tuple) -> None:
+    """A container that could not be removed and still runs may change its output."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "partial.txt").write_text("half")
+    engine.sticky = True
+    engine.finish_driver(0)  # the SUT keeps running and cannot be removed
+    attempt = finish(executor)
+    assert attempt["phase"] == "interrupted"
+    assert attempt["result"]["reason"] == "removal_failed"
+    assert attempt["result"]["scratch_retained"] is True
+    assert (tmp / "scratch" / EXE / "partial.txt").exists()
+    assert not (executor.root / "executions" / EXE / "manifest.json").exists()
+    assert executor.state["recovery_blocked"] is True
 
 
 def test_collection_failure_retries_into_a_fresh_directory(
@@ -865,7 +884,8 @@ def test_recovery_stops_survivors_and_keeps_partial_evidence(setup: tuple) -> No
     (tmp / "scratch" / EXE / "partial.txt").write_text("half")
     restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
     assert not engine.containers and not engine.networks
-    assert restarted.attempt(EXE)["phase"] == "stopped"  # collected on later ticks
+    # Through the survivor-checked removal step, then collected on later ticks.
+    assert restarted.attempt(EXE)["phase"] == "removing"
     attempt = finish(restarted)
     assert attempt["phase"] == "interrupted"
     assert attempt["result"]["started"] is True
@@ -909,7 +929,7 @@ def test_slow_recovery_collection_never_delays_application_delivery(
     monkeypatch.setattr(Executor, "_collect", hung)
     began = time.monotonic()
     restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
-    restarted.tick()  # starts the detached collection
+    run_to(restarted, "collecting")  # removal re-check, then the detached collection
     assert started.wait(5)
     restarted.tick()  # still collecting: returns without waiting
     restarted.preempt("rollback")  # application delivery proceeds
@@ -918,10 +938,236 @@ def test_slow_recovery_collection_never_delays_application_delivery(
     clock.now += executor_module.COLLECT_TIMEOUT_SECONDS + 1
     restarted.tick()
     attempt = restarted.attempt(EXE)
-    assert attempt["phase"] == "interrupted"
+    # The preempt recorded a cancel request, and a cancel request wins.
+    assert attempt["phase"] == "cancelled"
+    assert attempt["result"]["ended_as"] == "interrupted"
+    assert attempt["result"]["cancel_reason"] == "rollback"
     assert attempt["result"]["reason"] == "collect_timeout"
     assert attempt["result"]["started"] is True
     release.set()
+
+
+# --- lifecycle: cancellation wins in every phase -----------------------------------------------
+
+
+class PendingPull(FakePull):
+    def poll(self) -> int | None:
+        return None if not self.killed else -9
+
+
+def _hold_collection(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    release = threading.Event()
+    real = Executor._collect
+
+    def held(self: Executor, *args: object, **kwargs: object) -> dict:
+        release.wait(5)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Executor, "_collect", held)
+    return release
+
+
+@pytest.mark.parametrize("phase", ["seen", "pulling", "pulled", "verified"])
+def test_cancel_before_start_ends_cancelled_and_cleans_up(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    """pulling, creating (pulled) and starting (verified) cancel like seen: never rejected."""
+    executor, engine, clock, stamped, tmp = setup
+    pulls: list = []
+    if phase == "pulling":
+        real_pull = engine.pull
+
+        def pending(image: str, platform: str) -> FakePull:
+            real_pull(image, platform)
+            pulls.append(PendingPull())
+            return pulls[-1]
+
+        monkeypatch.setattr(engine, "pull", pending)
+    submit(executor, engine)
+    run_to(executor, phase)
+    executor.cancel(EXE)
+    attempt = finish(executor)
+    assert attempt["phase"] == "cancelled"
+    assert attempt["result"] == {"status": "cancelled", "reason": "cancelled"}
+    assert all(p.killed for p in pulls) and (phase != "pulling" or pulls)
+    assert not engine.containers and not engine.networks
+    assert not (tmp / "scratch" / EXE).exists()
+    assert executor.accepting()
+
+
+@pytest.mark.parametrize("phase", ["running", "stopping", "removing", "stopped", "collecting"])
+def test_cancel_after_start_ends_cancelled_with_its_evidence(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    executor, engine, clock, stamped, tmp = setup
+    release = _hold_collection(monkeypatch)
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "out.txt").write_text("evidence")
+    if phase != "running":
+        engine.finish_driver(0)
+        run_to(executor, phase)
+    executor.cancel(EXE)
+    release.set()
+    attempt = finish(executor)
+    assert attempt["phase"] == "cancelled"
+    assert [f["path"] for f in attempt["result"]["files"]] == ["out.txt"]
+    if phase == "running":
+        assert attempt["result"]["exit_class"] == "cancelled"
+    else:  # the run had already ended ok; the request still wins, the facts are kept
+        assert attempt["result"]["exit_class"] == "ok"
+        assert attempt["result"]["ended_as"] == "executed"
+        assert attempt["result"]["cancel_reason"] == "cancelled"
+
+
+def test_a_pull_timeout_is_still_a_rejection(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    executor, engine, clock, *_ = setup
+    pulls: list = []
+    monkeypatch.setattr(engine, "pull", lambda *a: pulls.append(PendingPull()) or pulls[-1])
+    submit(executor, engine)
+    run_to(executor, "pulling")
+    clock.now += executor_module.PULL_TIMEOUT_SECONDS + 1
+    attempt = finish(executor)
+    assert attempt["phase"] == "rejected"
+    assert "timed out" in attempt["result"]["detail"]
+    assert len(pulls) == 2 and all(p.killed for p in pulls)
+
+
+def test_a_pull_that_fails_to_start_kills_the_one_already_running(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.sink.publish.trials.engine import EngineError
+
+    executor, engine, *_ = setup
+    pulls: list = []
+
+    def second_fails(image: str, platform: str) -> FakePull:
+        if pulls:
+            raise EngineError("Docker operation failed: pull")
+        pulls.append(PendingPull())
+        return pulls[-1]
+
+    monkeypatch.setattr(engine, "pull", second_fails)
+    submit(executor, engine)
+    attempt = finish(executor)
+    assert attempt["phase"] == "rejected"
+    assert pulls and pulls[0].killed
+
+
+def test_an_engine_error_after_start_is_recorded_as_a_failure_not_a_cancel(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.sink.publish.trials.engine import EngineError
+
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    real = engine.inspect
+
+    def once(kind: str, name: str) -> dict | None:
+        monkeypatch.setattr(engine, "inspect", real)
+        raise EngineError("Docker operation failed: container inspect")
+
+    monkeypatch.setattr(engine, "inspect", once)
+    attempt = finish(executor)
+    assert attempt["phase"] == "cancelled"  # stopped, evidence kept
+    assert attempt["result"]["failure"]["reason"] == "rejected"
+    assert "cancel_reason" not in attempt["result"]
+
+
+def test_preempt_while_stopping_keeps_the_pids_classification(setup: tuple) -> None:
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.pids_hit("sut")
+    engine.finish("sut", 2)
+    run_to(executor, "stopping")
+    executor.preempt()
+    attempt = finish(executor)
+    assert attempt["result"]["exit_class"] == "pids_exceeded"
+    assert attempt["phase"] == "cancelled"  # the preempt request still wins
+
+
+# --- lifecycle: crash or restart at each step ------------------------------------------------
+
+
+def test_crash_between_manifest_and_scratch_cleanup_is_finished_by_recovery(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2: a reused manifest must still remove the attempt's scratch."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    scratch_dir = tmp / "scratch" / EXE
+    (scratch_dir / "out.txt").write_text("evidence")
+    real_rmtree = executor_module.shutil.rmtree
+
+    def crash_before_scratch_cleanup(path: object, *args: object, **kwargs: object) -> None:
+        if Path(path) == scratch_dir:
+            raise SystemExit("worker killed")  # after the manifest was published
+        real_rmtree(path, *args, **kwargs)
+
+    attempt = executor.attempt(EXE)
+    attempt["phase"] = "collecting"
+    executor.save()
+    with monkeypatch.context() as patch:
+        patch.setattr(executor_module.shutil, "rmtree", crash_before_scratch_cleanup)
+        with pytest.raises(SystemExit):
+            executor._collect(EXE, attempt, partial=False)
+    manifest_path = executor.root / "executions" / EXE / "manifest.json"
+    published = json.loads(manifest_path.read_text())
+    assert scratch_dir.exists()
+    for _ in range(2):  # recovery is idempotent
+        restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    result = finish(restarted)["result"]
+    assert not scratch_dir.exists()
+    assert [f["path"] for f in result["files"]] == ["out.txt"]
+    assert json.loads(manifest_path.read_text()) == published
+    assert restarted.accepting()
+
+
+@pytest.mark.parametrize("phase", ["seen", "pulling", "pulled", "verified", "running"])
+def test_a_cancel_recorded_before_a_crash_still_wins(setup: tuple, phase: str) -> None:
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, phase)
+    executor.cancel(EXE)  # journaled; the worker dies before the next tick
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    attempt = finish(restarted)
+    assert attempt["phase"] == "cancelled"
+    assert attempt["result"]["cancel_reason"] == "cancelled"
+    assert attempt["result"]["ended_as"] == "interrupted"
+    assert not engine.containers and not engine.networks
+
+
+@pytest.mark.parametrize("phase", ["running", "stopping", "removing", "stopped", "collecting"])
+def test_restart_with_the_engine_down_still_journals_recovery(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    """An unreachable engine must not leave an attempt in a phase whose state is gone."""
+    from bagel_mcp.sink.publish.trials.engine import EngineError
+
+    executor, engine, clock, stamped, tmp = setup
+    _hold_collection(monkeypatch).set()
+    submit(executor, engine)
+    run_to(executor, "running")
+    if phase != "running":
+        engine.finish_driver(0)
+        run_to(executor, phase)
+    real = engine.labelled
+
+    def down(kind: str, label: str) -> list[str]:
+        raise EngineError("Docker operation failed: container ls")
+
+    monkeypatch.setattr(engine, "labelled", down)
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    attempt = restarted.attempt(EXE)
+    assert attempt["recovered"] is True
+    assert attempt["phase"] in ("removing", "stopped")
+    assert restarted.state["recovery_blocked"] is True
+    monkeypatch.setattr(engine, "labelled", real)  # the engine comes back
+    attempt = finish(restarted)
+    assert attempt["phase"] == "interrupted" and attempt["result"]["started"] is True
 
 
 def test_recovery_blocks_when_containers_survive(setup: tuple) -> None:
