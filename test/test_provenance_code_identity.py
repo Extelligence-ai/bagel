@@ -163,3 +163,53 @@ def test_safe_current_degrades_to_unknown_when_anything_raises(
         code = code_identity.safe_current(boom)
     assert code.identity["vcs_ref"] is None and code.identity["dirty"] is None
     assert not code.known_clean
+
+
+# -- CPU architecture and output libraries ----------------------------------------------------
+
+
+@pytest.mark.parametrize("build", [BUILD, None])
+def test_the_machine_is_always_identity_and_detail(
+    build: dict | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(code_identity.platform, "machine", lambda: "aarch64")
+    code = code_identity.current(build=build, root=None)
+    assert code.identity["machine"] == "aarch64"
+    assert code.detail["machine"] == "aarch64"
+
+
+def test_a_checkout_records_the_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(code_identity.platform, "machine", lambda: "x86_64")
+    code = code_identity.current(build=None, root=_repo(tmp_path))
+    assert code.identity["machine"] == code.detail["machine"] == "x86_64"
+
+
+def test_an_unknown_identity_still_records_the_machine_and_libs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(code_identity.platform, "machine", lambda: "arm64")
+    code = code_identity.unknown()
+    assert code.identity["machine"] == code.detail["machine"] == "arm64"
+    assert "numpy" in code.detail["libs"]
+
+
+def test_x86_and_arm64_builds_of_one_image_have_different_identities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(code_identity.platform, "machine", lambda: "x86_64")
+    x86 = code_identity.current(build=BUILD, root=None).identity
+    monkeypatch.setattr(code_identity.platform, "machine", lambda: "aarch64")
+    arm = code_identity.current(build=BUILD, root=None).identity
+    assert x86 != arm and {k: v for k, v in x86.items() if k != "machine"} == {
+        k: v for k, v in arm.items() if k != "machine"
+    }
+
+
+def test_numpy_and_opencv_shape_outputs() -> None:
+    assert {"numpy", "opencv-python-headless"} <= set(code_identity.OUTPUT_LIBS)
+    libs = code_identity.output_libs()
+    assert "numpy" in libs  # a hard dependency
+    # Without a build id they are identity; with one, detail only.
+    assert "numpy" in code_identity.current(build=None, root=None).identity["libs"]
+    image = code_identity.current(build=BUILD, root=None)
+    assert image.identity["libs"] is None and "numpy" in image.detail["libs"]

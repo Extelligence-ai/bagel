@@ -191,6 +191,81 @@ def test_mismatch_classes(tmp_path: Path) -> None:
     assert not record.read(tmp_path, changed.run_id).reproducible
 
 
+LIBS = {"numpy": "2.5.4", "pyarrow": "18"}
+
+
+def test_a_result_that_differs_only_by_machine_is_arch_changed(tmp_path: Path) -> None:
+    ident = identity()
+    x86 = {"machine": "x86_64", "libs": LIBS}
+    record.write(tmp_path, ident, outputs(2), path_base="artifact_directory", code_detail=x86)
+    same = record.write(
+        tmp_path, ident, outputs(2, salt="1"), path_base="artifact_directory", code_detail=x86
+    )
+    assert same.mismatch == "unexplained_same_code"  # identical identity and detail
+    arm = record.write(
+        tmp_path,
+        ident,
+        outputs(2, salt="2"),
+        path_base="artifact_directory",
+        code_detail={"machine": "aarch64", "libs": LIBS},
+    )
+    assert arm.mismatch == "arch_changed"
+    both = record.write(
+        tmp_path,
+        ident,
+        outputs(2, salt="3"),
+        path_base="artifact_directory",
+        code_detail={"machine": "x86_64", "libs": {**LIBS, "numpy": "2.2.6"}},
+    )
+    assert both.mismatch == "code_changed"  # a library moved too
+    missing = record.write(
+        tmp_path, ident, outputs(2, salt="4"), path_base="artifact_directory", code_detail={}
+    )
+    assert missing.mismatch == "code_changed"  # no machine recorded: not an arch change
+
+
+def test_x86_and_arm64_runs_of_the_same_inputs_get_different_run_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.provenance import code_identity
+
+    build = {"build_id": "image-1", "vcs_ref": "a" * 40}
+    results = {}
+    for arch in ("x86_64", "aarch64"):
+        monkeypatch.setattr(code_identity.platform, "machine", lambda arch=arch: arch)
+        code = code_identity.current(build=build, root=None)
+        ident = record.Identity(
+            code=record.Code(**code.identity),
+            source=record.Source(kind="mcap", sha256="b" * 64, hash_kind="full", size_bytes=10),
+            pipeline=record.PipelineIdentity(
+                name="tactile_reduce",
+                config_digest="c" * 64,
+                tasks=[record.Step(name="reduce", module="m", config_digest="d" * 64)],
+            ),
+        )
+        results[arch] = record.write(
+            tmp_path,
+            ident,
+            outputs(2, salt=arch),
+            path_base="artifact_directory",
+            code_detail=code.detail,
+        )
+    assert results["x86_64"].run_id != results["aarch64"].run_id
+    assert {r.status for r in results.values()} == {"created"}
+    run = record.read(tmp_path, results["aarch64"].run_id)
+    assert run.identity.code.machine == "aarch64"
+    assert run.attempts[0].code_detail["machine"] == "aarch64"
+
+
+def test_a_record_written_before_the_machine_field_still_reads(tmp_path: Path) -> None:
+    result = record.write(tmp_path, identity(), outputs(1), path_base="artifact_directory")
+    path = tmp_path / keys.storage_name(result.run_id)
+    data = json.loads(path.read_text())
+    data["identity"]["code"].pop("machine")
+    path.write_text(json.dumps(data))
+    assert record.read(tmp_path, result.run_id).identity.code.machine is None
+
+
 def test_local_records_keep_the_latest_five_attempts(tmp_path: Path) -> None:
     ident = identity()
     dropped = []
