@@ -203,7 +203,10 @@ short writes), and counts the bytes actually copied against the limits. Its work
 bounded too, not only what it keeps: every entry it visits (kept, refused or
 discarded, directories included) counts against `output_files`, every byte it writes
 (kept or discarded) counts against `output_total_bytes`, and directories are
-streamed rather than listed whole; once the budget is spent the walk stops. The walk is
+streamed rather than listed whole; once the budget is spent the walk stops. The manifest lists files sorted by path, so it is the same for
+every collection of the same outputs (filesystem order can differ between a retry
+and a recovery re-collection); when the budget truncates a flooded tree, which
+entries were kept can still depend on that order, and `truncated` is recorded. The walk is
 depth-first and closes each directory descriptor once its entries are processed, so
 open descriptors are bounded by the depth limit, not by how many siblings a driver
 creates (the collector shares the application worker's descriptor limit). It collects into a fresh directory that is
