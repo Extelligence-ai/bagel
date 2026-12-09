@@ -338,6 +338,69 @@ obligation's `output_total_bytes`, the trial is refused before anything is pulle
 ending `rejected` with reason `scratch_full` and the retained list. The configured size
 stays a hard limit.
 
+## LocalBackend (developer simulator adapter)
+
+`bagel_mcp.sink.publish.trials.local.LocalBackend` runs one simulator trial on a
+developer's machine through **the same executor and isolation** as a robot: the
+candidate under runsc, the field-by-field inspect check, no egress, loop-mounted
+scratch, capture exclusion and owned-output collection. It refuses whenever isolation
+cannot be verified.
+
+It has no fleet or hardware authority, by construction: it never claims, reports,
+uploads or contacts a service. The trial modules import no fleet transport or upload
+code; identity code is reached only through the fleet executor's default owner, tenant
+and stamp hooks, all of which LocalBackend replaces (tests enforce both). Its
+obligations carry a fixed sentinel approval digest (the sha256 of `bagel-local-dev`),
+which a fleet executor refuses. Its outputs are not ownership-stamped,
+so fleet upload would quarantine them. The synthetic obligation is `origin: sim` with a
+local approval marker. Results carry a typed `bagel.trial.provenance.v1` record with a
+`local:` run id and `origin: local-dev`. Trial, attempt and candidate ids live only in
+that record's typed fields, never in a free-form context. Its `installation_id`
+(`LOCAL_INSTALLATION`) is a fixed local marker, the same on every machine and never
+issued by the fleet, not a real installation.
+
+**It does not share a host's trials with the fleet worker.** Every executor labels the
+containers and networks it creates with `bagel.trial.owner`, and recovery and survivor
+checks select their own by that label alone (never by inspecting, so a failed inspect
+can never make another executor's resource look like ours). The fleet executor's owner
+value is the constant `fleet`, so moving the worker's `--state` root strands nothing;
+it also removes trial resources with no owner label, left by older versions. Run one
+fleet trial worker per Docker daemon: fleet executors share the `fleet` owner value
+and would sweep each other's trials.
+LocalBackend's owner value is `local-` plus a digest of its state root, and it never
+touches unlabelled resources: if a developer moves or deletes a LocalBackend state
+directory while a trial's containers survive, those stay until removed by hand
+(`docker rm -f` on the `bagel.trial.owner=local-…` label). A fleet executor claims its
+scratch mount with `.bagel-trials-owner.json`, and LocalBackend refuses to start on a
+claimed mount, or where an enrolled fleet identity (`identity.yaml`) exists in the
+identity directory: `FLEET_IDENTITY_DIRECTORY` by default, or the robot's own path via
+the CLI's `--identity` (the worker's identity file, or its directory). On a Dockerised robot the host cannot see the worker's
+identity volume, so there the scratch claim is the only guard.
+
+`run()` cancels the trial once at its timeout, and has a hard bound (timeout plus a
+grace, 120 s by default): past it, for example with the engine down, it preempts and
+returns `timed_out`. Any exit before a terminal state, Ctrl-C included, preempts
+whatever is in flight (the new trial or one recovered from an earlier session), so no
+sandbox is left running. Attempts recovered from a previous session are
+finished before a new trial is admitted. The driver's schema pull uses the profile's
+registry policy and the engine's platform, inside the run's timeout.
+
+An optional `Scorer` scores a **private copy** of the collected outputs (and a deep
+copy of the result, so it cannot change journaled data) for the
+developer, only for a clean run (executed, `ok`, images verified, nothing truncated),
+so it cannot change the evidence the provenance digests. Scores are named finite
+numbers (ints or floats, `1.0` and `1e-8` included). A scorer that raises or returns
+anything else is recorded as a scoring error, and the provenance record is written
+either way. Such a score is never a score of record. The outputs are derived from
+candidate code: a `Scorer` runs in-process and must treat them as **untrusted input**.
+
+```sh
+python -m bagel_mcp.sink.publish.trials.local --config trials.json --trial trial.json --state ./local-trials
+```
+
+The driver and software images must be pinned by digest in a registry the profile
+approves. A local `registry:2` is enough.
+
 ## Hard gate: real robot compute before any hardware lane
 
 The CI evidence comes from GitHub's hosted `ubuntu-24.04` (amd64) and

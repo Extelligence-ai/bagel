@@ -24,6 +24,10 @@ from dataclasses import dataclass
 from bagel_mcp.sink.publish.trials.engine import Engine, EngineError
 
 LABEL = "bagel.trial.execution"
+# Which executor created a resource (a digest of its state root). Recovery and survivor
+# checks touch only their own executor's resources, so a developer's LocalBackend and
+# the fleet trial worker on one Docker daemon can never remove each other's trials.
+OWNER_LABEL = "bagel.trial.owner"
 INHIBIT_IPV4 = "com.docker.network.bridge.inhibit_ipv4"
 MIN_ENGINE = (27, 1)  # first Docker Engine release with bridge inhibit_ipv4
 SUBNET_PREFIX = 28
@@ -218,7 +222,7 @@ def plan_network(execution_id: str, pool: str, offset: int = 0) -> NetworkPlan:
     )
 
 
-def network_args(plan: NetworkPlan, execution_id: str) -> list[str]:
+def network_args(plan: NetworkPlan, execution_id: str, owner: str | None = None) -> list[str]:
     """Arguments for ``docker network create``."""
     return [
         "network",
@@ -235,6 +239,7 @@ def network_args(plan: NetworkPlan, execution_id: str) -> list[str]:
         INHIBIT_IPV4 + "=true",
         "--label",
         f"{LABEL}={execution_id}",
+        *(["--label", f"{OWNER_LABEL}={owner}"] if owner else []),
         plan.name,
     ]
 
@@ -298,7 +303,7 @@ def _tmpfs(size: int) -> str:
     return f"rw,noexec,nosuid,size={size}"
 
 
-def create_args(plan: ContainerPlan, execution_id: str) -> list[str]:
+def create_args(plan: ContainerPlan, execution_id: str, owner: str | None = None) -> list[str]:
     """Arguments for ``docker create``. The image is referenced by its verified id."""
     limits = plan.limits
     args = [
@@ -307,6 +312,7 @@ def create_args(plan: ContainerPlan, execution_id: str) -> list[str]:
         plan.name,
         "--label",
         f"{LABEL}={execution_id}",
+        *(["--label", f"{OWNER_LABEL}={owner}"] if owner else []),
         "--label",
         "bagel.trial.role=" + plan.role,
         "--runtime",
