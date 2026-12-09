@@ -86,9 +86,9 @@ def test_pending_shows_the_code_with_exit_0(tmp_path: Path, waiting: dict) -> No
         ("denied", 3600, 5),
         ("conflict", 0, 6),
         ("conflict", 3600, 6),
-        ("keyed", 0, 1),
-        ("backoff", 0, 1),
-        ("installing", 0, 1),
+        ("keyed", 0, 7),
+        ("backoff", 0, 7),
+        ("installing", 0, 7),
         ("keyed", 181, 4),
         ("backoff", 181, 4),
     ],
@@ -313,3 +313,16 @@ def test_module_run_writes_nothing_on_a_fresh_host(tmp_path: Path, waiting: dict
     assert "settings_loaded=False" in result.stderr
     assert json.loads(result.stdout)["user_code"] == "BCDF-GH23"
     assert list(home.iterdir()) == []
+
+
+@pytest.mark.parametrize("display", ["keyed", "backoff", "installing"])
+def test_working_states_exit_7_not_the_error_code(
+    tmp_path: Path, waiting: dict, display: str
+) -> None:
+    write(tmp_path, waiting, shown=display)
+    shown, code = pd.show(tmp_path, NOW + pd.STALE_AFTER_S)
+    assert code == pd.EXIT_WORKING == 7
+    assert code != pd.EXIT_ERROR
+    assert shown["user_code"] is None
+    _, stale_code = pd.show(tmp_path, NOW + pd.STALE_AFTER_S + 1)
+    assert stale_code == pd.EXIT_STALE

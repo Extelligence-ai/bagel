@@ -8,6 +8,15 @@ CLI and display surfaces come later and drive these functions.
 Contract-pinned values ("wire pins v1") live together under "Contract
 constants" so a contract change is a one-line edit there.
 
+Show command (``python -m bagel_mcp.sink.publish.pairing_device --show
+[--json]``): read-only, it reads only the public status file. Exit codes:
+0 code shown (pending, not stale), 1 error (including an invalid status
+file), 2 enrolled, 3 no status file or disabled, 4 stale, 5 denied,
+6 conflict, 7 working with no code to show yet (keyed, backoff or
+installing, not stale). Enrolled, disabled, denied and conflict keep their
+own codes even when stale; stale (4) applies only to pending, keyed,
+backoff and installing.
+
 Secrets: ``device_code`` and the private key are stored only in
 ``STATE_FILE`` (0600). ``status_fields`` is the only view meant for display
 and carries neither. Error messages are fixed strings: they never echo
@@ -1082,6 +1091,8 @@ EXIT_NONE = 3  # no status file, or pairing disabled
 EXIT_STALE = 4  # status file older than STALE_AFTER_S
 EXIT_DENIED = 5  # only a local ``pair --new`` clears it
 EXIT_CONFLICT = 6  # explicit local recovery or replacement needed
+EXIT_WORKING = 7  # keyed, backoff or installing, not stale: no code to show yet
+_WORKING_STATES = (KEYED, "backoff", "installing")
 
 SHOW_KEYS = (
     "state",
@@ -1102,6 +1113,13 @@ def show(directory: pathlib.Path, now: float) -> tuple[dict, int]:
     Reads only ``STATUS_FILE``: never ``STATE_FILE`` (the only file holding the
     device_code and key), never discovery, never the network. A missing file
     gives the ``none`` shape (exit 3); an invalid one gives it with exit 1.
+
+    Exit codes: 0 code shown (pending, not stale); 1 error; 2 enrolled;
+    3 no status file or disabled; 4 stale; 5 denied; 6 conflict; 7 working
+    with no code yet (keyed, backoff or installing, not stale). Enrolled,
+    disabled, denied and conflict keep their own codes even when stale, since
+    the worker may stop refreshing a terminal state; stale (4) applies only
+    to pending, keyed, backoff and installing.
     """
     path = directory / STATUS_FILE
     if not path.is_file():
@@ -1123,6 +1141,8 @@ def show(directory: pathlib.Path, now: float) -> tuple[dict, int]:
             code = EXIT_STALE
         elif state == WAITING:
             code = EXIT_CODE_SHOWN
+        elif state in _WORKING_STATES:
+            code = EXIT_WORKING
         else:
             code = EXIT_ERROR
     return shown, code
