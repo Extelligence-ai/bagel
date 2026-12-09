@@ -469,45 +469,52 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
 
 - **Numbers** (script output: `tactile_reduction.dev.md`, `tactile_reduction.md`
   for test, `tactile_reduction.holdout.md`, all generated from the clean commit
-  `0450826`; earlier test runs in `benchmarks/results/history/`; since then
-  `vision.py` only gained a lint `noqa` comment, so the numbers describe this code).
-  **This is the fourth run on the Touch and Go test split, and it is
+  `638e050` (2.5.18); earlier test runs in `benchmarks/results/history/`; since then
+  only documentation changed, so the numbers describe this code).
+  **This is the fifth run on the Touch and Go test split, and runs 3 onward are
   test-informed.** Run 1 (`64d54a8`) had a bug: a partly pressed gel could become
   the reference, turning its lift into a contact that never ended. Run 2 (`f391c39`)
   fixed that with a guard on the whole-frame score, which also refused re-references
   when drift followed a release and regressed on the long walking trials. The region
   guard of run 3 (`a1d87f1`) was designed **after seeing run 2 on the test split**,
-  so runs 3 and 4 are not unbiased held-out estimates. Run 4 adds a review fix
+  so runs 3, 4 and 5 are not unbiased held-out estimates. Run 4 adds a review fix
   (undoing a re-reference whose lift matches the replaced reference); it did not
-  change the dev numbers. Thresholds were tuned on the dev split only, and each run
-  is reported as it came out.
-  - YCB-Slide (DIGIT, static baseline): 3.8 % idle by the detector, unchanged.
+  change the dev numbers. Run 5 (`638e050`) changes only the calibration window
+  rule ("Calibration window" above), chosen on the dev split and the synthetic
+  fixture; on the test split every trial kept its window and its results, so run 5
+  equals run 4 there. Thresholds were tuned on the dev split only, and each run is
+  reported as it came out.
+  - YCB-Slide (DIGIT, static baseline): 3.6 % idle by the detector (3.8 % before
+    2.5.18: the window moved in 2 of 10 logs, both touched at the start; see
+    "Calibration window").
   - Touch and Go **dev** (4 trials, 10,253 frames, `gelsight_markers`): detector
-    idle 60.3 % (labels 74.9 %; static reference 2.4 %), 115 contact events for 96
+    idle 60.4 % (labels 74.9 %; static reference 2.4 %), 115 contact events for 96
     labelled touches (static 10), 0 spanning several touches, 19 overlapping none;
-    frame precision 57.2 %, frame recall 90.7 %.
-  - Touch and Go **test** (12 trials, 38,225 frames, run 4): detector idle 39.0 %
+    frame precision 57.4 %, frame recall 90.8 % (2.5.17: 60.3 %, 57.2 %, 90.7 %;
+    one trial's window moved).
+  - Touch and Go **test** (12 trials, 38,225 frames, run 5): detector idle 39.0 %
     (labels 80.8 %), 303 contact events for 266 labelled touches, 11 spanning several
     and 74 overlapping none; frame precision 31.1 %, frame recall 98.9 %. The script
     still flags recall/precision as degenerate (39.0 % idle is just under half the
     label idle).
   - **Clean check** (`tactile_reduction.holdout.md`): trial 20220318_022611, the
     only downloaded labelled trial outside the dev and test sample, which no
-    decision looked at. 436 frames: idle 43.6 % (labels 60.3 %), all 6 labelled
+    decision looked at (run twice, at `0450826` and `638e050`, with the same
+    results). 436 frames: idle 43.6 % (labels 60.3 %), all 6 labelled
     touches found in 5 contact events (one spans two touches), none outside the
     labels; frame precision 58.5 %, frame recall 83.2 %. One short trial; it says
     nothing about the long walking trials.
 
-    | Test trials | Frames | Static (#344) | Run 1 (bug) | Run 2 (whole-frame guard) | Run 3 (region guard, test-informed) | Run 4 (this code, test-informed) | Labels |
-    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-    | 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 59.6 % |
-    | 6 long (walking, capped at 6,000) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 38.2 % | 82.1 % |
-    | all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 39.0 % | 80.8 % |
+    | Test trials | Frames | Static (#344) | Run 1 (bug) | Run 2 (whole-frame guard) | Run 3 (region guard, test-informed) | Run 4 (test-informed) | Run 5 (this code, test-informed) | Labels |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+    | 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 59.6 % |
+    | 6 long (walking, capped at 6,000) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 38.2 % | 38.2 % | 82.1 % |
+    | all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 39.0 % | 39.0 % | 80.8 % |
 
     The short trials get one contact event per labelled touch in every time-local
     run (29 / 29). On the long trials the region guard recovers most of run 2's loss,
     but 20220512_201754 stays stuck (9 % idle, 13 events for 32 touches) in runs 3
-    and 4 alike, so the light-residual case that run 4 fixes is not what holds it;
+    to 5 alike, so the light-residual case that run 4 fixes is not what holds it;
     the long trials also carry most of the 74 events outside the labels.
 - **How the defaults were tuned (dev split only).** Time-local baseline without the
   high-pass (`gelsight_mini` settings with `baseline.mode: time_local`): about 26 %
