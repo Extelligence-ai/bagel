@@ -1068,3 +1068,103 @@ def recover_conflict(state: dict) -> Step:
     resumed = {**state, **known, "state": WAITING, "recovering": True, "failures": 0}
     del resumed["last_request"]
     return Step(resumed, "poll")
+
+
+# --------------------------------------------------------------------------
+# Read-only show command
+# --------------------------------------------------------------------------
+
+# Exit codes for ``--show`` (a published contract for display scripts).
+EXIT_CODE_SHOWN = 0  # a current code is shown: pending and not stale
+EXIT_ERROR = 1  # any other case, including an invalid status file
+EXIT_ENROLLED = 2
+EXIT_NONE = 3  # no status file, or pairing disabled
+EXIT_STALE = 4  # status file older than STALE_AFTER_S
+EXIT_DENIED = 5  # only a local ``pair --new`` clears it
+EXIT_CONFLICT = 6  # explicit local recovery or replacement needed
+
+SHOW_KEYS = (
+    "state",
+    "user_code",
+    "fingerprint_display",
+    "public_key_sha256",
+    "verification_uri",
+    "expires_at",
+    "updated_at",
+    "stale",
+)
+_NONE_SHAPE = {key: None for key in SHOW_KEYS} | {"state": "none", "stale": False}
+
+
+def show(directory: pathlib.Path, now: float) -> tuple[dict, int]:
+    """Project the public status file for display; never writes or locks anything.
+
+    Reads only ``STATUS_FILE``: never ``STATE_FILE`` (the only file holding the
+    device_code and key), never discovery, never the network. A missing file
+    gives the ``none`` shape (exit 3); an invalid one gives it with exit 1.
+    """
+    path = directory / STATUS_FILE
+    if not path.is_file():
+        return dict(_NONE_SHAPE), EXIT_NONE
+    status = read_status(directory)
+    if status is None:
+        return dict(_NONE_SHAPE), EXIT_ERROR
+    stale = is_stale(status, now)
+    shown = {key: status[key] for key in SHOW_KEYS if key != "stale"} | {"stale": stale}
+    state = status["state"]
+    code = {
+        "disabled": EXIT_NONE,
+        ENROLLED: EXIT_ENROLLED,
+        STOPPED_DENIED: EXIT_DENIED,
+        STOPPED_CONFLICT: EXIT_CONFLICT,
+    }.get(state)
+    if code is None:
+        if stale:
+            code = EXIT_STALE
+        elif state == WAITING:
+            code = EXIT_CODE_SHOWN
+        else:
+            code = EXIT_ERROR
+    return shown, code
+
+
+def _show_lines(shown: dict) -> list[str]:
+    labels = (
+        ("state", "State"),
+        ("user_code", "Code"),
+        ("fingerprint_display", "Fingerprint"),
+        ("verification_uri", "Enter it at"),
+        ("expires_at", "Expires"),
+        ("updated_at", "Updated"),
+    )
+    lines = [f"{label}: {shown[key]}" for key, label in labels if shown[key] is not None]
+    if shown["stale"]:
+        lines.append("Stale: is Bagel running with device pairing enabled?")
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``python -m bagel_mcp.sink.publish.pairing_device --show [--json]``."""
+    import argparse
+    import sys
+    import time
+
+    parser = argparse.ArgumentParser(
+        prog="python -m bagel_mcp.sink.publish.pairing_device",
+        description="Show this robot's device-pairing code (read-only).",
+    )
+    parser.add_argument("--show", action="store_true", required=True)
+    parser.add_argument("--json", action="store_true", help="print one JSON object")
+    args = parser.parse_args(argv)
+    from bagel_mcp.settings import settings
+
+    shown, code = show(pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY), time.time())
+    if args.json:
+        sys.stdout.write(json.dumps(shown) + "\n")
+    else:
+        sys.stdout.write("\n".join(_show_lines(shown)) + "\n")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
