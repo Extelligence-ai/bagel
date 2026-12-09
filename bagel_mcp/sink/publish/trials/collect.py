@@ -30,6 +30,7 @@ class Collection:
     rejected_entries: int = 0
     truncated: bool = False
     copied_bytes: int = 0
+    directories: int = 0
 
     def manifest(self) -> dict:
         """Return a JSON-serializable summary."""
@@ -39,6 +40,16 @@ class Collection:
             "truncated": self.truncated,
             "copied_bytes": self.copied_bytes,
         }
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte: os.write may write less than asked (for example near ENOSPC)."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("Short write while copying an output.")
+        view = view[written:]
 
 
 def _copy(source_fd: int, target: Path, budget: int) -> tuple[str, int, bool]:
@@ -53,7 +64,7 @@ def _copy(source_fd: int, target: Path, budget: int) -> tuple[str, int, bool]:
                 break
             if copied + len(chunk) > budget:
                 return digest.hexdigest(), copied, False
-            os.write(fd, chunk)
+            _write_all(fd, chunk)
             digest.update(chunk)
             copied += len(chunk)
         os.fsync(fd)
@@ -97,6 +108,14 @@ def collect(source: Path, destination: Path, limits: dict) -> Collection:  # noq
                     continue
                 info = os.fstat(fd)
                 if stat.S_ISDIR(info.st_mode) and depth + 1 < MAX_DEPTH:
+                    # Directories count against the entry limit too: nothing is recreated
+                    # on the state filesystem without bound.
+                    if len(result.files) + result.directories >= limits["output_files"]:
+                        os.close(fd)
+                        result.rejected_entries += 1
+                        result.truncated = True
+                        continue
+                    result.directories += 1
                     (destination / relative).mkdir(exist_ok=True)
                     stack.append((fd, relative + "/", depth + 1))
                     continue
@@ -104,7 +123,7 @@ def collect(source: Path, destination: Path, limits: dict) -> Collection:  # noq
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         result.rejected_entries += 1
                         continue
-                    if len(result.files) >= limits["output_files"]:
+                    if len(result.files) + result.directories >= limits["output_files"]:
                         result.rejected_entries += 1
                         result.truncated = True
                         continue

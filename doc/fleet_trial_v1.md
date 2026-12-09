@@ -68,8 +68,9 @@ bound, so one envelope approval covers many trials. A mismatch means re-approval
 required. The digest proves the obligation is exactly what the binding describes, not
 that a person approved it; authenticity comes from the robot's verified mTLS channel
 and the fleet service creating obligations only from stored human approvals. `tenant_id` comes from the robot's **own enrolled identity**, never from the
-obligation: the `tenant` of `identity.load_identity(FLEET_IDENTITY_DIRECTORY)`, which is
-the tenant in the client certificate's `{tenant}/{robot}` CN.
+obligation: the `tenant` of the identity directory the worker was given (`--identity`,
+mounted at `/identity` in the shipped worker), cross-checked against the client
+certificate's `{tenant}/{robot}` CN; a mismatch is refused.
 
 Canonical numbers are integers within ±(2^53 − 1) or non-integral decimals written
 without an exponent, so every implementation produces the same bytes.
@@ -197,8 +198,9 @@ certificate CN tenant) and applies the local params policy (`check_local_params`
 
 Collection begins only after every container of the attempt has been removed. It
 opens files with `O_NOFOLLOW` relative to a directory descriptor, accepts only
-regular, single-link files with plain names, copies and hashes each one, and counts the
-bytes actually copied against the limits. It collects into a fresh directory that is
+regular, single-link files with plain names, copies and hashes each one (completing
+short writes), and counts the bytes actually copied against the limits. Recreated
+directories count against `output_files` together with files. It collects into a fresh directory that is
 renamed into place, so a retry or a restart never trips over a half-collected attempt.
 After three failed collections the attempt ends `interrupted` with its scratch
 retained; a collection that finishes after its attempt ended is discarded (fenced), so

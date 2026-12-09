@@ -20,6 +20,7 @@ already-authorized obligation; wiring it to the fleet claim is a later change.
 
 from __future__ import annotations
 
+import functools
 import io
 import logging
 import os
@@ -72,6 +73,7 @@ class Executor:
         clock: Callable[[], float] = time.monotonic,
         verify_scratch: Callable[..., None] = scratch.verify,
         protected: tuple[Path, ...] = (),
+        identity_directory: Path | None = None,
     ) -> None:
         """Load the journal; call ``recover()`` before the first tick."""
         self.root = Path(root)
@@ -79,8 +81,9 @@ class Executor:
         self.path = self.root / "journal.json"
         self.profile = profile
         self.engine = engine or Engine()
-        self._owner = owner or _current_owner
-        self._tenant = tenant or _enrolled_tenant
+        # The identity the worker was actually given (its --identity), never a default.
+        self._owner = owner or functools.partial(_current_owner, identity_directory)
+        self._tenant = tenant or functools.partial(_enrolled_tenant, identity_directory)
         self._stamp = stamp or _stamp_outputs
         self._chown = chown
         self._clock = clock
@@ -744,13 +747,32 @@ def _capture_mount_ok(directory: Path, engine: Engine | None) -> bool:
     return len(mounts) == 1 and mounts[0].get("RW") is False
 
 
-def _current_owner() -> dict | None:
-    from bagel_mcp.sink.publish import capture_metadata
+def _identity_directory(directory: Path | None) -> Path:
+    from bagel_mcp.settings import settings
 
-    return capture_metadata.current_owner()
+    return Path(directory) if directory is not None else Path(settings.FLEET_IDENTITY_DIRECTORY)
 
 
-def _enrolled_tenant() -> str | None:
+def _current_owner(directory: Path | None = None) -> dict | None:
+    """Return the installation that owns new outputs, from the given identity directory."""
+    from bagel_mcp.sink.publish import FleetNotEnrolledError
+    from bagel_mcp.sink.publish.identity import load_identity
+
+    try:
+        identity = load_identity(_identity_directory(directory))
+    except (OSError, ValueError, FleetNotEnrolledError):
+        return None
+    installation = getattr(identity, "installation_id", None)
+    if not installation:
+        return None
+    return {
+        "tenant_id": identity.tenant,
+        "robot_id": identity.robot_id,
+        "installation_id": installation,
+    }
+
+
+def _enrolled_tenant(directory: Path | None = None) -> str | None:
     """Return the tenant of this robot's enrolled identity, cross-checked with its certificate.
 
     The tenant in identity.yaml must match the client certificate's CN, which is
@@ -760,12 +782,11 @@ def _enrolled_tenant() -> str | None:
     from cryptography import x509
     from cryptography.x509.oid import NameOID
 
-    from bagel_mcp.settings import settings
     from bagel_mcp.sink.publish import FleetNotEnrolledError
     from bagel_mcp.sink.publish.identity import load_identity
 
     try:
-        identity = load_identity(Path(settings.FLEET_IDENTITY_DIRECTORY))
+        identity = load_identity(_identity_directory(directory))
         certificate = x509.load_pem_x509_certificate(identity.cert_path.read_bytes())
     except (OSError, ValueError, FleetNotEnrolledError):
         return None

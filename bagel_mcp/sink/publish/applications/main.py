@@ -329,8 +329,9 @@ def start_trials(root: Path, profile: object, identity: Path | None = None) -> o
     if not settings.CAPTURE_OWNERSHIP_DIRECTORY:
         # The worker's delivery directory is not a persistent volume; keep stamps on state.
         settings.CAPTURE_OWNERSHIP_DIRECTORY = str(root / "capture-ownership")
-    protected = (identity.parent,) if identity is not None else ()
-    executor = Executor(root / "trials", profile, protected=protected)
+    directory = identity.parent if identity is not None else None
+    protected = (directory,) if directory is not None else ()
+    executor = Executor(root / "trials", profile, protected=protected, identity_directory=directory)
     executor.recover()
     return executor
 

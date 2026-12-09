@@ -264,7 +264,13 @@ def test_worker_recovers_trials_before_any_request(
     order = []
 
     class Recording:
-        def __init__(self, root: Path, profile: object, protected: tuple = ()) -> None:
+        def __init__(
+            self,
+            root: Path,
+            profile: object,
+            protected: tuple = (),
+            identity_directory: Path | None = None,
+        ) -> None:
             order.append("init")
 
         def recover(self) -> None:
@@ -302,3 +308,89 @@ def test_application_activation_preempts_the_trial_first(tmp_path: Path) -> None
     assert "PREEMPT" in order
     assert order.index("PREEMPT") < order.index("create")
     assert [r["status"] for r in channel.reports][-1] == "healthy"
+
+
+def test_worker_identity_argument_reaches_the_trial_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shipped worker mounts identity at /identity and passes --identity; the CN
+    check and ownership must read that directory, not FLEET_IDENTITY_DIRECTORY."""
+    import importlib
+    from types import SimpleNamespace
+
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish.trials.profile import TrialProfile
+    from test.sink.publish.trials.test_trial_executor import _identity_with_cert, trials_config
+
+    identity_module = importlib.import_module("bagel_mcp.sink.publish.identity")
+    seen = []
+    cert = _identity_with_cert(tmp_path, "acme/robot1", "acme", "robot1")
+
+    def load(directory: Path) -> object:
+        seen.append(Path(directory))
+        return SimpleNamespace(
+            tenant="acme", robot_id="robot1", installation_id="ins_1", cert_path=cert.cert_path
+        )
+
+    monkeypatch.setattr(identity_module, "load_identity", load)
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(tmp_path / "wrong"))
+    monkeypatch.setattr(settings, "CAPTURE_OWNERSHIP_DIRECTORY", str(tmp_path / "owners"))
+    (tmp_path / "scratch").mkdir()
+    profile = TrialProfile.from_config(trials_config(tmp_path))
+    executor = worker.start_trials(
+        tmp_path / "state", profile, tmp_path / "identity" / "identity.yaml"
+    )
+    assert executor._tenant() == "acme"
+    assert executor._owner() == {
+        "tenant_id": "acme",
+        "robot_id": "robot1",
+        "installation_id": "ins_1",
+    }
+    assert seen and set(seen) == {tmp_path / "identity"}
+
+
+def test_short_writes_are_completed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bagel_mcp.sink.publish.trials import collect as module
+
+    real_write = os.write
+    calls = []
+
+    def one_byte(fd: int, data: object) -> int:
+        calls.append(1)
+        return real_write(fd, bytes(data)[:1])
+
+    out, dest = tmp_path / "out", tmp_path / "dest"
+    out.mkdir()
+    payload = b"0123456789" * 7
+    (out / "f").write_bytes(payload)
+    monkeypatch.setattr(module.os, "write", one_byte)
+    result = collect(out, dest, LIMITS)
+    assert (dest / "f").read_bytes() == payload
+    assert result.files[0]["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert result.files[0]["size_bytes"] == len(payload)
+    assert len(calls) == len(payload)
+
+
+def test_a_write_that_makes_no_progress_fails_the_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.sink.publish.trials import collect as module
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "f").write_bytes(b"data")
+    monkeypatch.setattr(module.os, "write", lambda fd, data: 0)
+    with pytest.raises(OSError, match="Short write"):
+        collect(out, tmp_path / "dest", LIMITS)
+
+
+def test_directories_count_against_the_entry_limit(tmp_path: Path) -> None:
+    out, dest = tmp_path / "out", tmp_path / "dest"
+    out.mkdir()
+    for n in range(25):
+        (out / f"d{n:02}").mkdir()
+    result = collect(out, dest, LIMITS)
+    assert result.directories == LIMITS["output_files"]
+    assert result.truncated
+    assert result.rejected_entries == 25 - LIMITS["output_files"]
+    assert len([p for p in dest.iterdir() if p.is_dir()]) == LIMITS["output_files"]
