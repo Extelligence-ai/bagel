@@ -2006,7 +2006,10 @@ def test_a_commit_hung_on_storage_ends_commit_timeout(
     assert not (base / "manifest.json").exists()
     assert not (base / "artifacts").exists()
     assert (tmp / "scratch" / EXE / "a.txt").exists()  # retained, as the result says
-    assert stamped == []  # a late commit leaves no uploadable stamp behind
+    # Stamped before the commit decision, then invalidated by the rollback: nothing
+    # uploadable remains (the last stamp of each path carries no owner).
+    assert stamped and stamped[-1][1] is None
+    assert sorted(p.name for p in stamped[-1][0]) == ["a.txt"]
 
 
 def test_a_removing_step_without_an_engine_call_is_not_engine_evidence(
@@ -2082,8 +2085,17 @@ def test_the_timer_never_pairs_with_a_stale_container_state(
     assert attempt["result"]["exit_class"] == "driver_error"  # never a stale 0
 
 
-def test_the_timer_is_disarmed_when_an_attempt_ends(setup: tuple) -> None:
-    """Round 3 P3: removal_failed with a live survivor ends with the timer disarmed."""
+def test_the_timer_is_disarmed_on_a_normal_end(setup: tuple) -> None:
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    finish(executor)
+    assert EXE not in executor._timers
+
+
+def test_a_live_removal_failed_survivor_keeps_its_deadline_kill(setup: tuple) -> None:
+    """Round 4 P3: the timer stays armed for a container that could not be removed."""
     executor, engine, *_ = setup
     submit(executor, engine)
     run_to(executor, "running")
@@ -2091,7 +2103,11 @@ def test_the_timer_is_disarmed_when_an_attempt_ends(setup: tuple) -> None:
     engine.finish_driver(0)  # the SUT keeps running and cannot be removed
     attempt = finish(executor)
     assert attempt["result"]["reason"] == "removal_failed"
-    assert EXE not in executor._timers
+    assert EXE in executor._timers  # still armed
+    names = [n for n in engine.containers if n.endswith(("-sut", "-driver"))]
+    executor._deadline_kill(EXE, names)  # the deadline comes: the survivor is killed
+    assert any(a[0] == "kill" for a in engine.calls)
+    assert EXE not in executor._deadline_fired  # nothing recorded for an ended attempt
 
 
 def test_the_fleet_reviewers_stale_snapshot_repro_ends_sut_exited(
@@ -2189,6 +2205,145 @@ def test_recovery_stamps_a_commit_whose_stamping_never_ran(setup: tuple) -> None
     restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
     finish(restarted)
     assert [p.name for p in stamped[-1][0]] == ["a.txt"]
+
+
+def test_the_timer_record_is_read_once_per_tick(setup: tuple) -> None:
+    """Fleet round 4 repro: the timer fires between two checks of the same tick.
+
+    Both containers are still running when it fires, so it records an empty set. A
+    chain that reads the record more than once classifies from the stale (running)
+    snapshot and reports ok; reading it once leaves the decision to the next tick.
+    """
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    names = [n for n in engine.containers if n.endswith(("-sut", "-driver"))]
+
+    class FiresAfterFirstRead(dict):
+        armed = True
+
+        def _fire(self) -> None:
+            if FiresAfterFirstRead.armed:
+                FiresAfterFirstRead.armed = False
+                executor._deadline_kill(EXE, names)  # records set(): both were running
+
+        def __contains__(self, key: object) -> bool:
+            value = dict.__contains__(self, key)
+            self._fire()
+            return value
+
+        def get(self, key: object, default: object = None) -> object:
+            value = dict.get(self, key, default)
+            self._fire()
+            return value
+
+    executor._deadline_fired = FiresAfterFirstRead()
+    executor.tick()  # the timer fires right after this tick's first read
+    assert finish(executor)["result"]["exit_class"] == "timeout"  # never a stale ok
+
+
+def test_a_container_removed_from_outside_is_deferred_only_once(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 4 P3: the step-based deadline check is still reached."""
+    executor, engine, clock, *_ = setup
+    submit(executor, engine)
+    executor.attempt(EXE)["run_seconds"] = 60
+    run_to(executor, "running")
+    executor._deadline_fired[EXE] = {"driver"}  # the timer saw the driver exited ...
+    driver = next(n for n in engine.containers if n.endswith("-driver"))
+    engine.run(["rm", "--force", "--volumes", driver])  # ... then removed from outside
+    executor.tick()  # deferred once
+    assert executor.attempt(EXE)["phase"] == "running"
+    clock.now += 61
+    executor.tick()  # not deferred again: the step-based deadline check decides
+    assert executor.attempt(EXE)["phase"] == "stopping"
+    assert executor.attempt(EXE)["exit_class"] == "timeout"
+
+
+def test_the_published_collection_path_goes_through_the_commit_decision(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 4 P2-A: a fenced re-collection of a published manifest stamps nothing."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    attempt = executor.attempt(EXE)
+    # The crash-after-commit, before-stamping state of an older executor: artifacts and
+    # manifest on disk, nothing stamped, scratch still present.
+    from bagel_mcp.sink.publish.trials.journal import atomic
+
+    base = executor.root / "executions" / EXE
+    (base / "artifacts").mkdir(parents=True)
+    (base / "artifacts" / "a.txt").write_text("a")
+    atomic(base / "manifest.json", {"files": [{"path": "a.txt"}], "partial": False})
+    stamped.clear()
+    fence = threading.Event()
+    fence.set()  # the attempt was already given up
+    with pytest.raises(TimeoutError):
+        executor._collect(EXE, attempt, partial=True, fence=fence, lock=threading.Lock())
+    assert stamped == []  # nothing stamped
+    assert (tmp / "scratch" / EXE / "a.txt").exists()  # nothing deleted
+
+
+def test_a_failed_stamp_is_a_failed_collection(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 4 P2-B: never executed with unstamped outputs."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+
+    def broken_stamp(paths: list, owner: object) -> None:
+        if owner is not None:
+            raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(executor, "_stamp", broken_stamp)
+    engine.finish_driver(0)
+    attempt = finish(executor, 20)
+    assert attempt["phase"] == "interrupted"
+    assert attempt["result"]["reason"] == "collect_failed"
+    assert not (executor.root / "executions" / EXE / "manifest.json").exists()
+
+
+def test_the_cap_path_stamps_a_published_collection(setup: tuple) -> None:
+    """Round 4 P2-C: a journal from an older executor committed before stamping."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    from bagel_mcp.sink.publish.trials.journal import atomic
+
+    base = executor.root / "executions" / EXE
+    (base / "artifacts").mkdir(parents=True)
+    (base / "artifacts" / "a.txt").write_text("a")
+    atomic(base / "manifest.json", {"files": [{"path": "a.txt"}], "partial": False})
+    executor.attempt(EXE)["collect_attempts"] = executor_module.COLLECT_ATTEMPTS
+    stamped.clear()
+    executor.tick()
+    assert executor.attempt(EXE)["phase"] == "executed"
+    assert [p.name for p in stamped[-1][0]] == ["a.txt"] and stamped[-1][1] is not None
+
+
+def test_recovery_discards_a_late_commit_left_by_a_crash(setup: tuple) -> None:
+    """Round 4 P3: commit_timeout journaled, then the worker died before the rollback."""
+    executor, engine, clock, stamped, tmp = setup
+    from bagel_mcp.sink.publish.trials.journal import atomic
+
+    other = "exe_" + "c" * 32
+    executor.state["attempts"][other] = {"phase": "seen", "cancel": None}
+    executor._end(executor.attempt(other), "interrupted", {"reason": "commit_timeout"})
+    base = executor.root / "executions" / other
+    (base / "artifacts").mkdir(parents=True)
+    (base / "artifacts" / "a.txt").write_text("a")
+    atomic(base / "manifest.json", {"files": [{"path": "a.txt"}], "partial": False})
+    stamped.clear()
+    make_executor(tmp, engine, executor.profile, stamped, clock)  # recovers
+    assert not (base / "artifacts").exists() and not (base / "manifest.json").exists()
+    assert stamped and stamped[-1][1] is None  # stamps invalidated
 
 
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:

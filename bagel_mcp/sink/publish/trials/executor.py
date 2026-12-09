@@ -111,6 +111,7 @@ class Executor:
         self._timers: dict[str, threading.Timer] = {}
         # execution id -> roles that had already exited when the deadline timer fired
         self._deadline_fired: dict[str, set[str]] = {}
+        self._deferred: set[str] = set()  # attempts whose decision was deferred once
         self._watches: dict[str, dict[str, pids.PidsWatch]] = {}
         self._backoff: dict[str, tuple[float, float]] = {}  # id -> (delay, next try)
         self.engine_unavailable: dict | None = None  # since when, and why
@@ -342,8 +343,12 @@ class Executor:
         execution_id = next(i for i, a in self.state["attempts"].items() if a is attempt)
         # The deadline timer stays armed through stopping and removing; it may have
         # fired after the attempt left running. Nothing reads the flag after this.
-        self._cancel_timer(execution_id)  # e.g. after removal_failed with a live survivor
+        if result.get("reason") != "removal_failed":
+            self._cancel_timer(execution_id)  # a normal end: nothing left to kill
+        # After removal_failed a live survivor keeps its deadline kill (the timer stays
+        # armed; _deadline_kill records nothing for an attempt that already ended).
         self._deadline_fired.pop(execution_id, None)
+        self._deferred.discard(execution_id)
         if result.get("scratch_retained") and "retained_scratch_bytes" not in attempt:
             # Measured once, here; admission only sums the recorded sizes.
             attempt["retained_scratch_bytes"] = _tree_bytes(self._scratch(execution_id))
@@ -642,7 +647,9 @@ class Executor:
                 state = {}
             if state.get("Status") in ("exited", "dead"):
                 exited.add("sut" if name.endswith("-sut") else "driver")
-        self._deadline_fired[execution_id] = exited
+        attempt = self.state["attempts"].get(execution_id) or {}
+        if attempt.get("phase") not in TERMINAL:
+            self._deadline_fired[execution_id] = exited
         self.engine.run(["kill", *names], check=False)
 
     def _watch(self, execution_id: str, attempt: dict, role: str, name: str) -> None:
@@ -694,22 +701,31 @@ class Executor:
         done = {r for r, s in states.items() if s.get("Status") in ("exited", "dead")}
         if not attempt.get("cancel") and self._capture_conflict(attempt):
             attempt["cancel"] = "capture_active"  # capture started under the trial: stop it
+        # Read the timer's record once: it may fire at any point of this tick, and every
+        # branch below must decide from the same value.
+        fired = self._deadline_fired.get(execution_id)
+        if fired is not None and not fired <= done:
+            if execution_id not in self._deferred:
+                # The timer saw an exit that this tick's (earlier) inspect did not:
+                # decide on the next tick, from fresh state, never a stale ExitCode.
+                self._deferred.add(execution_id)
+                return
+            # Still unseen a tick later (e.g. removed from outside): decide from the
+            # steps below, never wait forever.
+            self._deadline_fired.pop(execution_id, None)
+            fired = None
+        if fired is not None:
+            self._deadline_fired.pop(execution_id, None)
         if attempt.get("cancel"):
             reason = attempt["cancel"]
             self._stop(attempt, reason if reason in DECIDED else "cancelled")
-        elif execution_id in self._deadline_fired and not self._deadline_fired[execution_id]:
-            self._deadline_fired.pop(execution_id, None)
+        elif fired is not None and not fired:
             self._stop(attempt, "timeout")  # the deadline timer killed the containers
-        elif not self._deadline_fired.get(execution_id, set()) <= done:
-            # The timer saw a container exit that this tick's (earlier) inspect did not:
-            # decide on the next tick, from fresh state, never from a stale ExitCode.
-            return
-        elif execution_id in self._deadline_fired or done:
+        elif fired is not None or done:
             # Either a container exited by itself, or it had already exited when the
             # timer fired: that exit ended the trial; the exit-order logic classifies it.
-            exited_at_fire = self._deadline_fired.pop(execution_id, set())
             # Exited before the timer killed the other: that one was first.
-            first = next(iter(exited_at_fire)) if len(exited_at_fire) == 1 else None
+            first = next(iter(fired)) if fired and len(fired) == 1 else None
             self._classify_exit(attempt, states, done, first)
         elif self._clock() > self._deadlines.get(execution_id, 0.0):
             self._stop(attempt, "timeout")
@@ -777,7 +793,8 @@ class Executor:
             self.state["recovery_blocked"] = True
             attempt["removal_failed"] = True
             if self._live(execution_id):
-                # The timer may still kill it at the deadline; leave it armed.
+                # The timer may still kill it at the deadline: it stays armed (_end
+                # does not disarm it for a removal_failed end).
                 # It may still write its output: collecting now could record evidence
                 # that changes afterwards. Keep the scratch, collect nothing.
                 self._end(
@@ -798,7 +815,13 @@ class Executor:
         if attempt.get("collect_attempts", 0) >= COLLECT_ATTEMPTS:
             published = self._published_manifest(execution_id)
             if published is not None:
-                # The last collection committed before the worker died: finish with it.
+                # The last collection committed before the worker died: finish with it,
+                # stamping idempotently (a journal from an older executor may have
+                # committed before stamping). No collector thread runs here, so no fence.
+                base = self.root / "executions" / execution_id / "artifacts"
+                self._stamp(
+                    [base / f["path"] for f in published.get("files", [])], attempt.get("owner")
+                )
                 shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
                 self._finish(attempt, published)
                 return
@@ -859,7 +882,10 @@ class Executor:
             # storage cannot stall the worker loop or application delivery.
             if not self._fence(execution_id, attempt, thread, holder, deadline):
                 return
-        if "manifest" not in holder:
+        if "manifest" not in holder or "error" in holder:
+            # No commit, or the collection raised (a failed stamp included): never
+            # finish with a manifest whose outputs were not all stamped.
+            holder.pop("manifest", None)
             reason = "collect_timeout" if thread.is_alive() else "collect_failed"
             log.warning("Trial %s %s: %s", execution_id, reason, holder.get("error", ""))
             if attempt["collect_attempts"] < COLLECT_ATTEMPTS and not thread.is_alive():
@@ -987,11 +1013,17 @@ class Executor:
         manifest_path = base / "manifest.json"
         if final.exists() and manifest_path.exists():
             # Already collected before a restart, maybe before its outputs were stamped
-            # or scratch was removed: finish both (idempotent), so neither is stranded.
+            # or scratch was removed. Finish both, through the same lock and commit
+            # decision as a fresh collection: a fenced attempt stamps and deletes nothing.
             published = load(manifest_path)
-            self._stamp(
-                [final / f["path"] for f in published.get("files", [])], attempt.get("owner")
-            )
+            paths = [final / f["path"] for f in published.get("files", [])]
+            with lock or contextlib.nullcontext():
+                if fence is not None and fence.is_set():
+                    raise TimeoutError("Collection finished after its attempt ended; discarded.")
+                self._stamp(paths, attempt.get("owner"))  # idempotent
+                if commit is not None and not commit(published):
+                    self._stamp(paths, None)  # invalidate what was just stamped
+                    raise TimeoutError("Collection finished after its attempt ended.")
             shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
             return published
         base.mkdir(parents=True, exist_ok=True)
@@ -1001,24 +1033,50 @@ class Executor:
         staging = base / f"artifacts.partial-{os.getpid()}-{time.monotonic_ns()}"
         result = collect(self._scratch(execution_id), staging, attempt["obligation"]["limits"])
         manifest = {**result.manifest(), "partial": partial}
-        # The fence check and every write that makes evidence visible (rename, manifest)
-        # happen under one lock, and the commit is decided against the fence under
-        # ``decide`` right after them. Outputs are stamped (made uploadable) only once
-        # the commit is recorded, so a fenced late commit leaves no stamp behind.
+        paths = [final / f["path"] for f in result.files]
+        # Every write that makes evidence visible (rename, stamps, manifest) happens under
+        # one lock, and the commit is decided against the fence under ``decide`` (never
+        # held across I/O) only after them: a commit is recorded only once its outputs
+        # are stamped. A fenced commit invalidates its stamps and rolls its writes back.
         with lock or contextlib.nullcontext():
             if fence is not None and fence.is_set():
                 shutil.rmtree(staging, ignore_errors=True)
                 raise TimeoutError("Collection finished after its attempt ended; discarded.")
             os.replace(staging, final)
-            atomic(manifest_path, manifest)
-            if commit is not None and not commit(manifest):
+            try:
+                self._stamp(paths, attempt.get("owner"))
+                atomic(manifest_path, manifest)
+                committed = commit is None or commit(manifest)
+            except Exception:
+                self._rollback(paths, final, manifest_path)  # a failed stamp: no commit
+                raise
+            if not committed:
                 # Fenced while the writes ran (commit_timeout): undo them, keep scratch.
-                manifest_path.unlink(missing_ok=True)
-                shutil.rmtree(final, ignore_errors=True)
+                self._rollback(paths, final, manifest_path)
                 raise TimeoutError("Collection finished after its attempt ended; rolled back.")
-        self._stamp([final / f["path"] for f in result.files], attempt.get("owner"))
         shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
         return manifest
+
+    def _rollback(self, paths: list[Path], final: Path, manifest_path: Path) -> None:
+        """Undo an uncommitted collection: stamps invalidated, manifest and copies gone."""
+        try:
+            self._stamp(paths, None)  # unknown ownership invalidates any stamp just written
+        finally:
+            manifest_path.unlink(missing_ok=True)
+            shutil.rmtree(final, ignore_errors=True)
+
+    def _discard_late_commit(self, execution_id: str) -> None:
+        """Remove what a commit_timeout attempt's collector wrote before a crash.
+
+        The worker may have died after journaling commit_timeout and before the
+        collector rolled back; its stamped copies and manifest must not stay behind.
+        """
+        base = self.root / "executions" / execution_id
+        if not (base / "artifacts").exists() and not (base / "manifest.json").exists():
+            return
+        published = self._published_manifest(execution_id) or {}
+        paths = [base / "artifacts" / f["path"] for f in published.get("files", [])]
+        self._rollback(paths, base / "artifacts", base / "manifest.json")
 
     def _published_manifest(self, execution_id: str) -> dict | None:
         base = self.root / "executions" / execution_id
@@ -1076,6 +1134,9 @@ class Executor:
         huge recovery never delays application reconciliation (installs and rollbacks).
         They then end as interrupted, with partial evidence or the collection error.
         """
+        for execution_id, attempt in self.state["attempts"].items():
+            if (attempt.get("result") or {}).get("reason") == "commit_timeout":
+                self._discard_late_commit(execution_id)
         # Journal first, engine second: an unreachable engine must not leave an attempt
         # in a phase whose in-memory state (pulls, watches, deadlines) is gone.
         for execution_id, attempt in self.state["attempts"].items():
