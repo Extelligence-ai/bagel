@@ -74,11 +74,13 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
   a held press; a pressed reference inverts contact (touches read as releases).
   Windows within 50 % of the stillest window's variance count as still
   (`STILL_WINDOW_TOLERANCE`). The stillest window is kept unless it reads as
-  contact against the earliest still window (more than `on_thresh` of the pixels
-  differ by more than `k_sigma` times that window's noise, comparing 30-frame
-  means, so noise alone does not cross it); then it is a press held after a still
-  start, and the earliest still window is taken. No new threshold: the unit's own
-  `k_sigma`, `on_thresh` and `sigma_floor` decide. When both read the same, the
+  contact against the earliest still window (more than 1 % of the pixels differ by
+  more than 4 times that window's noise, clamped up to `sigma_floor`, comparing
+  30-frame means, so noise alone does not cross it); then it is a press held after
+  a still start, and the earliest still window is taken. The 4 and 1 % are the
+  camera blocks' contact defaults, fixed in the rule rather than read from a unit's
+  `contact` thresholds, so tuning `on_thresh` or `k_sigma` neither changes the
+  window nor invalidates a stored calibration; they are named in `window_rule`. When both read the same, the
   window is the one earlier releases took, so a run whose stillest window was
   already idle calibrates exactly as before. On the benchmark logs the window moved
   in 3 of 14:
@@ -319,9 +321,10 @@ per-frame table is `tactile_taxel_frames`. Recipe: `compose/tactile_taxels_reduc
     lowest mean `|z|`) among the windows within 100 % of the least variance
     (`LOAD_WINDOW_TOLERANCE`, so an idle stretch up to twice as noisy as a hold
     still competes) is found, and the earliest still window is kept unless its
-    normal axis reads as contact against it (more than `on_thresh` of the taxels
-    differ by more than `k_sigma` times its noise, on window means); then the
-    least-loaded window is taken. A normal run, whose earliest still window is idle,
+    normal axis reads as contact against it (at least 5 % of the taxels differ by
+    more than 5 times its noise, clamped up to `sigma_floor`, on window means; fixed
+    values, named in `window_rule`, so tuning `contact` keeps the calibration); then
+    the least-loaded window is taken. A normal run, whose earliest still window is idle,
     calibrates exactly as in 2.5.13 to 2.5.17. `|z|` is zero at rest for tared
     signals (PapillArray force and displacement, XELA forces); for raw XELA counts
     the rule assumes z rises under a press, as in the synthetic model.

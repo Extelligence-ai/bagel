@@ -25,7 +25,6 @@ from bagel_mcp.tactile.calibration import (
     TAXEL_WINDOW_RULE,
     Calibration,
     CalibrationStore,
-    ContactTest,
     calibrate,
     taxel_window,
 )
@@ -208,14 +207,6 @@ def _outdated_window_rule(unit: _Unit, calibration: Calibration) -> bool:
 WINDOW_RULE = TAXEL_WINDOW_RULE
 
 
-def _contact_test(config: TaxelModelConfig) -> ContactTest:
-    return ContactTest(
-        k_sigma=config.contact.k_sigma,
-        on_thresh=config.contact.on_thresh,
-        sigma_floor=config.calibration.sigma_floor,
-    )
-
-
 def _calibration_ready(unit: _Unit) -> bool:
     cal = unit.config.calibration
     if cal.method == "median_first_n":
@@ -283,7 +274,7 @@ def _start_detector(
             method=cal.method,
             n_reference_frames=cal.n_reference_frames,
             sigma_floor=cal.sigma_floor,
-            window=lambda frames, n: taxel_window(frames, n, _contact_test(unit.config)),
+            window=lambda frames, n: taxel_window(frames, n, cal.sigma_floor),
         )
         calibration.settings = _settings(unit.config, int(calibration.reference.shape[0]))
         calibration = store.save(calibration)

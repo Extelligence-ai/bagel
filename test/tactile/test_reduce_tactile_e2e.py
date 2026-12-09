@@ -626,3 +626,11 @@ def test_a_camera_median_first_n_calibration_from_2_5_17_is_reused(
         reused = _calibration_rows(_run(model_overrides=first_n))
     assert "recalibrating" not in caplog.text
     assert reused["DIGIT-D20001"]["created_at_ns"] == created["DIGIT-D20001"]["created_at_ns"]
+
+
+def test_tuning_contact_thresholds_keeps_the_stored_calibration() -> None:
+    """The window rule uses fixed values, so a tuned ``on_thresh`` reuses the reference."""
+    created = _calibration_rows(_run())
+    tuned = {"DIGIT-D20001": {"contact": {"on_thresh": 0.02, "off_thresh": 0.01, "k_sigma": 5.0}}}
+    reused = _calibration_rows(_run(overrides=tuned))
+    assert reused["DIGIT-D20001"]["created_at_ns"] == created["DIGIT-D20001"]["created_at_ns"]

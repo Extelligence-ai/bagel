@@ -20,7 +20,6 @@ from bagel_mcp.tactile.calibration import (
     VISION_WINDOW_RULE,
     Calibration,
     CalibrationStore,
-    ContactTest,
     calibrate,
     vision_window,
 )
@@ -108,14 +107,6 @@ def _outdated_window_rule(unit: _Unit, calibration: Calibration) -> bool:
     return {k for k in expected if stored.get(k) != expected[k]} == {"window_rule"}
 
 
-def _contact_test(config: ModelConfig) -> ContactTest:
-    return ContactTest(
-        k_sigma=config.contact.k_sigma,
-        on_thresh=config.contact.on_thresh,
-        sigma_floor=config.calibration.sigma_floor,
-    )
-
-
 def _start_detector(
     unit: _Unit,
     store: CalibrationStore,
@@ -158,7 +149,7 @@ def _start_detector(
             method=cal.method,
             n_reference_frames=cal.n_reference_frames,
             sigma_floor=cal.sigma_floor,
-            window=lambda frames, n: vision_window(frames, n, _contact_test(unit.config)),
+            window=lambda frames, n: vision_window(frames, n, cal.sigma_floor),
         )
         calibration.settings = _calibration_settings(unit.config)
         calibration = store.save(calibration)

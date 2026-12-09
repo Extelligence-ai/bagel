@@ -120,13 +120,18 @@ def lowest_variance_window(frames: np.ndarray, n: int, tolerance: float = 0.0) -
 
 @dataclass(frozen=True)
 class ContactTest:
-    """When one window "reads as contact" against another: the detector's own rule.
+    """When one window "reads as contact" against another: the detector's rule, on means.
 
     A window reads as contact against a reference window when at least ``on_thresh``
     of its elements differ from the reference's mean by more than ``k_sigma`` times
     the reference's per-element std (clamped up to ``sigma_floor``). Window means
     are compared, so sensor noise (std / sqrt(N) on a mean) almost never crosses it,
     while a press that the detector would see as contact does.
+
+    The window rules use fixed values (the shipped defaults), not a unit's tunable
+    ``contact`` thresholds: a stored reference must depend only on settings recorded
+    with it, and tuning ``on_thresh`` must not invalidate the calibration it was
+    tuned against. The values are part of ``window_rule``.
     """
 
     k_sigma: float
@@ -147,16 +152,25 @@ STILL_WINDOW_TOLERANCE = 0.5
 # so an idle stretch up to twice as noisy (in variance) as a hold still competes.
 LOAD_WINDOW_TOLERANCE = 1.0
 
+# "Reads as contact" for the window rules: the camera blocks' and the taxel blocks'
+# shipped contact defaults (camera k 4, 1 % of pixels; taxel k 5 to 6, 5 % of taxels).
+VISION_WINDOW_K_SIGMA, VISION_WINDOW_ON_THRESH = 4.0, 0.01
+TAXEL_WINDOW_K_SIGMA, TAXEL_WINDOW_ON_THRESH = 5.0, 0.05
+
 # Recorded in a calibration's settings: a stored calibration made by another rule is
 # recomputed once (with a WARNING), since older rules could baseline on a held press.
-VISION_WINDOW_RULE = f"stillest_unless_it_differs_from_earliest_within_{STILL_WINDOW_TOLERANCE:g}"
+VISION_WINDOW_RULE = (
+    f"stillest_unless_it_differs_from_earliest_within_{STILL_WINDOW_TOLERANCE:g}"
+    f"_k{VISION_WINDOW_K_SIGMA:g}_on{VISION_WINDOW_ON_THRESH:g}"
+)
 TAXEL_WINDOW_RULE = (
     f"earliest_within_{STILL_WINDOW_TOLERANCE:g}"
     f"_unless_it_differs_from_least_load_within_{LOAD_WINDOW_TOLERANCE:g}"
+    f"_k{TAXEL_WINDOW_K_SIGMA:g}_on{TAXEL_WINDOW_ON_THRESH:g}"
 )
 
 
-def vision_window(frames: np.ndarray, n: int, contact: ContactTest) -> int:
+def vision_window(frames: np.ndarray, n: int, sigma_floor: float) -> int:
     """Camera calibration window: the stillest, unless it is a press after an idle start.
 
     The stillest window is kept when it reads the same as the earliest still window
@@ -168,6 +182,7 @@ def vision_window(frames: np.ndarray, n: int, contact: ContactTest) -> int:
     """
     if frames.shape[0] <= n:
         return 0
+    contact = ContactTest(VISION_WINDOW_K_SIGMA, VISION_WINDOW_ON_THRESH, sigma_floor)
     scores, means, variances = _window_moments(frames, n)
     stillest, earliest = int(np.argmin(scores)), int(_still(scores, STILL_WINDOW_TOLERANCE)[0])
     if stillest != earliest and contact.differs(
@@ -177,7 +192,7 @@ def vision_window(frames: np.ndarray, n: int, contact: ContactTest) -> int:
     return stillest
 
 
-def taxel_window(frames: np.ndarray, n: int, contact: ContactTest) -> int:
+def taxel_window(frames: np.ndarray, n: int, sigma_floor: float) -> int:
     """Taxel calibration window: the earliest still one, unless it is under load.
 
     ``frames`` is ``(T, n_taxels, 3)`` with the normal axis last. The earliest window
@@ -191,6 +206,7 @@ def taxel_window(frames: np.ndarray, n: int, contact: ContactTest) -> int:
     """
     if frames.shape[0] <= n:
         return 0
+    contact = ContactTest(TAXEL_WINDOW_K_SIGMA, TAXEL_WINDOW_ON_THRESH, sigma_floor)
     scores, _, _ = _window_moments(frames, n)
     earliest = int(_still(scores, STILL_WINDOW_TOLERANCE)[0])
     _, normal_means, normal_vars = _window_moments(frames[..., 2], n)
