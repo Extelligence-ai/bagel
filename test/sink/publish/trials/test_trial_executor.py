@@ -2662,6 +2662,33 @@ def test_a_crash_during_finishing_published_leaves_no_valid_stamp(
     assert _invalidated(stamped, base / "artifacts", ["a.txt"])
 
 
+def test_a_sequential_timer_look_never_overrides_the_exit_order(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2: the SUT exits between the timer's look at it and its look at the driver."""
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    names = [n for n in engine.containers if n.endswith(("-sut", "-driver"))]
+    sut = next(n for n in names if n.endswith("-sut"))
+    real_inspect = engine.inspect
+    looked = []
+
+    def racing(kind: str, name: str, timeout: float = 60) -> dict | None:
+        value = real_inspect(kind, name, timeout)
+        if name == sut and not looked:  # seen running; then both exit, SUT first
+            looked.append(1)
+            engine.finish("sut", 1, finished_at="2026-12-09T10:00:00Z")
+            engine.finish("driver", 0, finished_at="2026-12-09T10:00:05Z")
+        return value
+
+    monkeypatch.setattr(engine, "inspect", racing)
+    executor._deadline_kill(EXE, sorted(names, key=lambda n: not n.endswith("-sut")))
+    monkeypatch.setattr(engine, "inspect", real_inspect)
+    assert executor._deadline_fired[EXE] == {"sut", "driver"}  # order not decided here
+    assert finish(executor)["result"]["exit_class"] == "sut_exited"
+
+
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     """P3: Path.exists() raises PermissionError on 3.10 and 3.11."""
     executor, engine, clock, stamped, tmp = setup

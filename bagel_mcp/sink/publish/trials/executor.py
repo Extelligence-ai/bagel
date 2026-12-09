@@ -652,15 +652,23 @@ class Executor:
         timer's own observation, not a wall-clock comparison with FinishedAt, decides
         whether the deadline ended the trial (an NTP step cannot change the class).
         """
-        exited = set()
-        for name in names:
+
+        def look(name: str) -> bool:
             try:
                 inspected = self.engine.inspect("container", name, timeout=DEADLINE_INSPECT_SECONDS)
                 state = (inspected or {}).get("State") or {}
             except Exception:  # unknown (or slow) means still running: the timer decides
-                state = {}
-            if state.get("Status") in ("exited", "dead"):
-                exited.add("sut" if name.endswith("-sut") else "driver")
+                return False
+            return state.get("Status") in ("exited", "dead")
+
+        role = {name: "sut" if name.endswith("-sut") else "driver" for name in names}
+        exited = {role[name] for name in names if look(name)}
+        # The looks are sequential: a container seen running may have exited before
+        # a later look saw the other one exited. Look again at those seen running; any
+        # that exited in between leaves the order unknown here, so both are recorded
+        # and the exit-order logic (FinishedAt) decides instead of the singleton.
+        if exited and len(exited) < len(names):
+            exited |= {role[n] for n in names if role[n] not in exited and look(n)}
         attempt = self.state["attempts"].get(execution_id) or {}
         if attempt.get("phase") not in TERMINAL:
             self._deadline_fired[execution_id] = exited
