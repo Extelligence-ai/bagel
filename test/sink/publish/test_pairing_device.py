@@ -1514,17 +1514,44 @@ def test_load_state_rejects_non_finite_numbers(
         pd.load_state(tmp_path)
 
 
-def test_409_on_poll_enters_recovery_and_never_auto_starts(waiting: dict) -> None:
-    first = pd.after_poll(waiting, pd.classify(409, {"error": "pairing_conflict"}), half)
-    assert (first.action, first.state["recovering"]) == ("poll", True)
-    assert first.diagnostic == "unexpected HTTP 409"
-    # Past the pending deadline, recovery keeps polling (bounded by 24 h)...
-    past = at(waiting["deadline_wall"] + 60)
-    assert pd.resume(first.state, past, enrolled=False).action == "poll"
-    # ...and a second 409 stops automatic starts for explicit local recovery.
-    second = pd.after_poll(first.state, pd.classify(409, {"error": "pairing_conflict"}), half)
-    assert (second.action, second.state["state"]) == ("stop", pd.STOPPED_CONFLICT)
-    assert second.state["last_request"]["pairing_id"] == waiting["pairing_id"]
+def test_409_on_poll_is_a_retryable_protocol_error_on_the_same_request(waiting: dict) -> None:
+    for _ in range(3):  # however many arrive, never a stop or an automatic start
+        step = pd.after_poll(waiting, pd.classify(409, {"error": "pairing_conflict"}), half)
+        assert (step.action, step.diagnostic) == ("poll", "unexpected HTTP 409")
+        assert step.state["pairing_id"] == waiting["pairing_id"]
+        assert step.state["deadline_wall"] == waiting["deadline_wall"]
+        assert "recovering" not in step.state
+        waiting = step.state
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pd.Outcome(pd.PENDING, interval=5),
+        pd.Outcome(pd.SLOW_DOWN, interval=10),
+    ],
+)
+def test_409_on_poll_never_extends_the_pending_deadline(waiting: dict, reply: pd.Outcome) -> None:
+    seen = pd.after_poll(waiting, pd.classify(409, {"error": "pairing_conflict"}), half)
+    assert pd.resume(seen.state, at(waiting["deadline_wall"]), enrolled=False).action == "start"
+    after = pd.after_poll(seen.state, reply, half)
+    assert "recovering" not in after.state
+    # After "still pending", the deadline refreshes: never a 24 h poll.
+    step = pd.resume(after.state, at(waiting["deadline_wall"] + 1), enrolled=False)
+    assert step.action == "start"
+    assert step.state["public_key_sha256"] == waiting["public_key_sha256"]
+    # The Retry-After lifetime clamp still applies.
+    limited = pd.classify(429, {"error": "rate_limited"}, {"Retry-After": "600"})
+    now = at(waiting["deadline_wall"] - 50)
+    clamped = pd.after_poll(seen.state, limited, lambda: 0.0, now=now)
+    assert clamped.delay_s == 50.0
+
+
+def test_409_during_start_conflict_recovery_keeps_recovering(waiting: dict) -> None:
+    refreshed = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
+    recovery = pd.after_start(refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half)
+    step = pd.after_poll(recovery.state, pd.classify(409, {"error": "pairing_conflict"}), half)
+    assert (step.action, step.state["recovering"]) == ("poll", True)
 
 
 def test_status_file_holds_no_secret_after_any_transition(tmp_path: Path, waiting: dict) -> None:
@@ -1535,3 +1562,45 @@ def test_status_file_holds_no_secret_after_any_transition(tmp_path: Path, waitin
         assert DEVICE_CODE not in raw
         assert "PRIVATE KEY" not in raw
         assert NONCE not in raw
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "9" * 400,  # float(int()) would overflow
+        "9" * 5000,  # int() would hit the 4300-digit limit
+        "12345678901",  # 11 digits: over the bound
+        "\u0663\u0660",  # Arabic-Indic digits
+        "\uff13\uff10",  # fullwidth digits
+    ],
+)
+def test_retry_after_rejects_huge_and_non_ascii_numbers(value: str) -> None:
+    outcome = pd.classify(429, {"error": "rate_limited"}, {"Retry-After": value})
+    assert outcome.retry_after is None
+    assert outcome.kind == pd.RATE_LIMITED
+
+
+def test_ten_digit_retry_after_is_clamped() -> None:
+    outcome = pd.classify(429, {"error": "rate_limited"}, {"Retry-After": "9999999999"})
+    assert outcome.retry_after == pd.RETRY_AFTER_CAP_S
+
+
+def test_http_date_retry_after_on_a_start_429_is_honoured(keyed: dict) -> None:
+    import datetime
+
+    sent_wall = datetime.datetime(2026, 12, 9, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+    headers = {"Retry-After": "Wed, 09 Dec 2026 12:05:00 GMT"}
+    step = pd.after_start(
+        keyed, 429, {"error": "rate_limited"}, headers, at(sent_wall), lambda: 0.0
+    )
+    assert step.delay_s == 300.0
+
+
+def test_http_date_retry_after_on_a_nonce_429_is_honoured() -> None:
+    import datetime
+
+    now = datetime.datetime(2026, 12, 9, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+    headers = {"Retry-After": "Wed, 09 Dec 2026 12:02:00 GMT"}
+    nonce, outcome = pd.parse_nonce_response(429, {"error": "rate_limited"}, headers, now)
+    assert nonce is None
+    assert (outcome.kind, outcome.retry_after) == (pd.RATE_LIMITED, 120.0)

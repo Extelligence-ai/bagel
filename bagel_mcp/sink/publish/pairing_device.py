@@ -585,7 +585,10 @@ def valid_nonce(value: object) -> bool:
 
 
 def parse_nonce_response(
-    http_status: int, body: object, headers: Mapping[str, str] | None = None
+    http_status: int,
+    body: object,
+    headers: Mapping[str, str] | None = None,
+    now_wall: float | None = None,
 ) -> tuple[str | None, Outcome | None]:
     """Return ``(nonce, None)`` for a valid 200, else ``(None, Outcome)`` for after_start.
 
@@ -603,7 +606,7 @@ def parse_nonce_response(
         ):
             return body["nonce"], None
         return None, Outcome(PROTOCOL_ERROR, diagnostic="malformed nonce response")
-    outcome = classify(http_status, body, headers)
+    outcome = classify(http_status, body, headers, now_wall)
     if outcome.kind not in (RATE_LIMITED, UNAVAILABLE, TRANSIENT):
         outcome = Outcome(
             PROTOCOL_ERROR,
@@ -742,7 +745,7 @@ def _retry_after(headers: Mapping[str, str], now_wall: float | None = None) -> f
         if key.lower() != "retry-after":
             continue
         text = value.strip()
-        if re.fullmatch(r"\d+", text):
+        if re.fullmatch(r"[0-9]{1,10}", text):  # ASCII digits, bounded: no overflow
             seconds = float(int(text))
         elif now_wall is None:
             return None
@@ -945,7 +948,7 @@ def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter sourc
             malformed = Outcome(PROTOCOL_ERROR, diagnostic="malformed start response")
             return start_failed(state, malformed, rng)
         return Step(waiting, "poll", float(waiting["interval"]))
-    outcome = classify(http_status, body, headers)
+    outcome = classify(http_status, body, headers, now_wall=sent.wall)
     if outcome.kind == CONFLICT:
         # The key already has an approved or issued identity. Keep the key and
         # state and stop automatic starts. With a known earlier request, make
@@ -1001,14 +1004,10 @@ def after_poll(  # noqa: C901, PLR0911 -- one branch per O5 outcome
             installed = {key: value for key, value in state.items() if key != "recovering"}
             return Step({**installed, "failures": 0}, "install", issued=outcome.issued)
     if outcome.kind == CONFLICT:
-        # O5 has no 409 for poll. Never let it lead to an automatic start: the
-        # first one turns this request into the one automatic recovery poll;
-        # during recovery it ends recovery like any terminal answer.
-        if not state.get("recovering"):
-            recovering = {**state, "recovering": True, "failures": state.get("failures", 0) + 1}
-            delay = max(float(state["interval"]), BACKOFF_BASE_S)
-            return Step(recovering, "poll", delay, diagnostic="unexpected HTTP 409")
-        outcome = Outcome(DENIED)
+        # O5 has no 409 for poll: a retryable protocol error on the same
+        # request, deadline untouched. Only a documented 409 on START leads to
+        # the one automatic recovery poll.
+        outcome = Outcome(PROTOCOL_ERROR, diagnostic="unexpected HTTP 409")
     if state.get("recovering") and outcome.kind in (DENIED, EXPIRED, INVALID):
         # Recovery found no deliverable identity: stop, keep the evidence, and
         # wait for explicit local recovery. Never start a replacement here.
