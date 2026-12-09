@@ -92,3 +92,30 @@ def test_in_windows_bounds_are_inclusive() -> None:
     assert [ev.in_windows(t, windows) for t in (9, 10, 20, 21, 40, 50, 51)] == [
         False, True, True, False, True, True, False,
     ]  # fmt: skip
+
+
+def test_find_stall_ignores_what_stays_inside_the_tolerance() -> None:
+    from bagel_mcp.tactile.events import find_stall
+
+    ms = 1_000_000
+    log = [i * 33 * ms for i in range(30)]
+    assert find_stall([], []) is None
+    assert find_stall(log, log) is None
+    one_dup = [*log[:10], log[9], *log[11:]]  # one repeated stamp: 33 ms
+    assert find_stall(one_dup, log) is None
+    small_back = [*log[:10], log[10] - 60 * ms, *log[11:]]  # 27 ms behind the newest
+    assert find_stall(small_back, log) is None
+
+
+def test_find_stall_reports_a_long_repeat_and_a_regression() -> None:
+    from bagel_mcp.tactile.events import find_stall
+
+    ms = 1_000_000
+    log = [i * 33 * ms for i in range(30)]
+    frozen = [*log[:10], *[log[9]] * 10, *log[20:]]  # 10 frames on one stamp: 330 ms
+    stall = find_stall(frozen, log)
+    assert stall is not None and stall.kind == "repeat" and stall.frames == 10
+    assert abs(stall.seconds - 0.33) < 1e-9
+    back = [*log[:10], *[t - 500 * ms for t in log[10:]]]  # stamps jump back 0.5 s
+    stall = find_stall(back, log)
+    assert stall is not None and stall.kind == "regression" and stall.seconds > 0.4

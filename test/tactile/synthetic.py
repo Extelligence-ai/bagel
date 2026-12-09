@@ -16,6 +16,7 @@ Two sensors, each idle -> press -> hold -> slide (slip) -> release -> idle:
 from __future__ import annotations
 
 import pathlib
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -89,8 +90,14 @@ def render(t: float, phase: Phase, width: int, height: int, rng: np.random.Gener
     return np.clip(np.rint(frame), 0, 255).astype(np.uint8)
 
 
-def build(path: pathlib.Path = FIXTURE) -> pathlib.Path:
-    """Write the fixture deterministically."""
+def build(
+    path: pathlib.Path = FIXTURE, digit_stamp: Callable[[int], int] | None = None
+) -> pathlib.Path:
+    """Write the fixture deterministically.
+
+    ``digit_stamp`` maps the DIGIT's log time to its header stamp (a stalled driver
+    clock); the default stamps it with the log time, like the other topics.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(20261206)
     messages: list[tuple[int, str, str, dict]] = []
@@ -98,7 +105,8 @@ def build(path: pathlib.Path = FIXTURE) -> pathlib.Path:
         t = i / 30
         ts = START_NS + round(t * 1e9)
         rgb = render(t, DIGIT_PHASE, 48, 36, rng)
-        messages.append((ts, "/digit/image_raw", "image", images.ros2_image(ts, "digit", rgb)))
+        stamp = digit_stamp(ts) if digit_stamp else ts
+        messages.append((ts, "/digit/image_raw", "image", images.ros2_image(stamp, "digit", rgb)))
     for i in range(int(DURATION_S * 25)):
         t = i / 25 + 0.013
         ts = START_NS + round(t * 1e9)

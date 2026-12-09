@@ -87,6 +87,9 @@ TACTILE_EVENTS = pa.schema(
         # Taxel events only (null for vision): peak active taxels, peak shear rate.
         pa.field("peak_contact_taxels", pa.int32()),
         pa.field("peak_shear_rate", pa.float32()),
+        # What t_start_ns / t_end_ns are on: "header" (the frames' timestamp_ns) or
+        # "log_time" (MCAP log time; the run's header stamps stalled).
+        pa.field("clock", pa.string()),
     ]
 )
 
@@ -104,6 +107,8 @@ TACTILE_CALIBRATION = pa.schema(
         pa.field("noise_sigma_path", pa.string(), nullable=False),
         pa.field("global_noise_sigma", pa.float32(), nullable=False),
         pa.field("method", pa.string(), nullable=False),
+        # The clock the run that used this calibration detected on (see tactile_events).
+        pa.field("clock", pa.string()),
     ]
 )
 
