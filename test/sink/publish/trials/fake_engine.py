@@ -337,7 +337,14 @@ class FakeEngine:
     def finish_driver(self, exit_code: int = 0, oom: bool = False, error: str = "") -> None:
         self.finish("driver", exit_code, oom, error)
 
-    def finish(self, role: str, exit_code: int = 0, oom: bool = False, error: str = "") -> None:
+    def finish(
+        self,
+        role: str,
+        exit_code: int = 0,
+        oom: bool = False,
+        error: str = "",
+        finished_at: str | None = None,
+    ) -> None:
         for container in self.containers.values():
             if container["Config"]["Labels"].get("bagel.trial.role") == role:
                 container["State"] = {
@@ -346,6 +353,8 @@ class FakeEngine:
                     "OOMKilled": oom,
                     "Error": error,
                 }
+                if finished_at is not None:
+                    container["State"]["FinishedAt"] = finished_at
                 network = self.networks.get(container["HostConfig"]["NetworkMode"])
                 if network:
                     network["Containers"].pop(container["Id"], None)

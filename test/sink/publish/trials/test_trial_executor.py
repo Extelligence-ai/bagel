@@ -619,6 +619,40 @@ def test_both_sides_capture_compatible_skips_the_check(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("sut_at", "driver_at", "driver_code", "exit_class", "ambiguous"),
+    [
+        # Both exited before the tick: the earlier FinishedAt decides.
+        ("2026-12-09T10:00:02.000000002Z", "2026-12-09T10:00:02.000000001Z", 0, "ok", False),
+        ("2026-12-09T10:00:02.000000002Z", "2026-12-09T10:00:01Z", 3, "driver_error", False),
+        ("2026-12-09T10:00:01.5Z", "2026-12-09T10:00:02.000000001Z", 0, "sut_exited", False),
+        # Offsets are honoured: 11:00:01+01:00 is before 10:00:02Z.
+        ("2026-12-09T11:00:01+01:00", "2026-12-09T10:00:02Z", 0, "sut_exited", False),
+        # A tie, or a missing, zero or unparseable FinishedAt: current behaviour, recorded.
+        ("2026-12-09T10:00:02.5Z", "2026-12-09T10:00:02.500000000Z", 0, "sut_exited", True),
+        (None, "2026-12-09T10:00:01Z", 0, "sut_exited", True),
+        ("0001-01-01T00:00:00Z", "2026-12-09T10:00:01Z", 0, "sut_exited", True),
+        ("yesterday", "2026-12-09T10:00:01Z", 0, "sut_exited", True),
+    ],
+)
+def test_both_exited_before_the_tick_classifies_by_finish_order(  # noqa: PLR0913
+    setup: tuple,
+    sut_at: str | None,
+    driver_at: str,
+    driver_code: int,
+    exit_class: str,
+    ambiguous: bool,
+) -> None:
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish("sut", 1, finished_at=sut_at)
+    engine.finish("driver", driver_code, finished_at=driver_at)
+    attempt = finish(executor)
+    assert attempt["result"]["exit_class"] == exit_class
+    assert attempt["result"].get("exit_order_ambiguous", False) is ambiguous
+
+
+@pytest.mark.parametrize(
     ("event", "exit_class", "status"),
     [
         ("deadline", "timeout", "executed"),

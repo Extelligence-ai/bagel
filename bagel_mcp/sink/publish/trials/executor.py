@@ -30,6 +30,7 @@ import tarfile
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from bagel_mcp.sink.publish.trials import contract, isolation, pids, scratch
@@ -475,7 +476,11 @@ class Executor:
         if attempt.get("cancel"):
             reason = attempt["cancel"]
             self._stop(attempt, reason if reason in DECIDED else "cancelled")
+        elif done == {"sut", "driver"} and _first_exit(states) == "driver":
+            self._stop(attempt, "ok" if states["driver"].get("ExitCode") == 0 else "driver_error")
         elif "sut" in done:
+            if "driver" in done and _first_exit(states) is None:
+                attempt["exit_order_ambiguous"] = True  # tie or unreadable FinishedAt
             self._stop(attempt, "sut_exited")
         elif "driver" in done:
             self._stop(attempt, "ok" if states["driver"].get("ExitCode") == 0 else "driver_error")
@@ -587,6 +592,7 @@ class Executor:
             "isolation_profile_digest": attempt.get("isolation_profile_digest"),
             "obligation_digest": attempt.get("obligation_digest"),
             "removal_failed": attempt.get("removal_failed", False),
+            **({"exit_order_ambiguous": True} if attempt.get("exit_order_ambiguous") else {}),
             **manifest,
         }
         self.save()
@@ -684,6 +690,34 @@ class Executor:
             blocked = True
         self.state["recovery_blocked"] = blocked
         self.save()
+
+
+FINISHED_AT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)")
+
+
+def _finished_ns(state: dict) -> int | None:
+    """Parse the engine's ``State.FinishedAt`` (RFC 3339, nanoseconds); None if unusable."""
+    value = state.get("FinishedAt")
+    match = FINISHED_AT.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return None
+    base, fraction, zone = match.groups()
+    try:
+        moment = datetime.fromisoformat(base + ("+00:00" if zone == "Z" else zone))
+    except ValueError:
+        return None
+    if moment.year <= 1:  # the engine's zero time: never finished
+        return None
+    seconds = int(moment.timestamp())
+    return seconds * 1_000_000_000 + int((fraction or "").ljust(9, "0"))
+
+
+def _first_exit(states: dict) -> str | None:
+    """Which of driver and SUT finished first; None on a tie or unusable timestamps."""
+    sut, driver = _finished_ns(states["sut"]), _finished_ns(states["driver"])
+    if sut is None or driver is None or sut == driver:
+        return None
+    return "sut" if sut < driver else "driver"
 
 
 def classify(attempt: dict) -> str:

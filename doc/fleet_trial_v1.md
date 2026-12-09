@@ -178,7 +178,7 @@ The executor reads **both** containers and the cgroup `pids.events` and
 |---|---|
 | `ok` | The driver exited 0. |
 | `driver_error` | The driver exited non-zero. |
-| `sut_exited` | The software under test exited first. |
+| `sut_exited` | The software under test exited first. When both containers have exited by the time the worker looks, the earlier `State.FinishedAt` decides (a driver that finished first gives `ok` or `driver_error`); on a tie or an unusable timestamp the result is `sut_exited` with `exit_order_ambiguous: true`. |
 | `pids_exceeded` | A container hit its host PID ceiling (cgroup `pids.events`). A fork refused inside the guest budget is the program's own business: it sees `EAGAIN` and carries on. |
 | `oom` | A container was OOM-killed (cgroup `memory.events` or the engine's flag). |
 | `timeout` | The wall-clock limit was reached. |
