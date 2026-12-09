@@ -285,7 +285,7 @@ def frame_time(frame: object, clock: str) -> int:
 
 
 def clock_times(rows: Sequence[dict], clock: str) -> list[int]:
-    """Return each row's time on ``clock`` (see ``selection_clock``)."""
+    """Return each row's time on ``clock`` (``"header"`` or ``"log_time"``)."""
     key = "_log_time_ns" if clock == "log_time" else "timestamp_ns"
     return [int(r[key]) for r in rows]
 
