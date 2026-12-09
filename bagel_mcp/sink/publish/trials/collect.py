@@ -74,76 +74,92 @@ def _copy(source_fd: int, target: Path, budget: int) -> tuple[str, int, bool]:
     return digest.hexdigest(), copied, True
 
 
-def collect(source: Path, destination: Path, limits: dict) -> Collection:  # noqa: C901, PLR0912, PLR0915 -- one bounded walk
-    """Copy accepted outputs from ``source`` into ``destination`` within ``limits``."""
+def collect(source: Path, destination: Path, limits: dict) -> Collection:
+    """Copy accepted outputs from ``source`` into ``destination`` within ``limits``.
+
+    The walk is depth-first and closes each directory descriptor as soon as its
+    entries are processed, so open descriptors are bounded by ``MAX_DEPTH`` rather
+    than by how many siblings a driver creates (the collector shares the
+    application worker's descriptor limit).
+    """
     result = Collection()
     destination.mkdir(parents=True, exist_ok=True)
     try:
         root = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return result
-    stack: list[tuple[int, str, int]] = [(root, "", 0)]
-    try:
-        while stack:
-            dir_fd, prefix, depth = stack.pop()
-            try:
-                entries = sorted(os.listdir(dir_fd))
-            except OSError:
-                result.rejected_entries += 1
-                os.close(dir_fd)
-                continue
-            for name in entries:
-                relative = prefix + name
-                if not NAME.fullmatch(name) or name in (".", ".."):
-                    result.rejected_entries += 1
-                    continue
-                try:
-                    fd = os.open(
-                        name,
-                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY,
-                        dir_fd=dir_fd,
-                    )
-                except OSError:  # symlinks (ELOOP), vanished or unreadable entries
-                    result.rejected_entries += 1
-                    continue
-                info = os.fstat(fd)
-                if stat.S_ISDIR(info.st_mode) and depth + 1 < MAX_DEPTH:
-                    # Directories count against the entry limit too: nothing is recreated
-                    # on the state filesystem without bound.
-                    if len(result.files) + result.directories >= limits["output_files"]:
-                        os.close(fd)
-                        result.rejected_entries += 1
-                        result.truncated = True
-                        continue
-                    result.directories += 1
-                    (destination / relative).mkdir(exist_ok=True)
-                    stack.append((fd, relative + "/", depth + 1))
-                    continue
-                try:
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                        result.rejected_entries += 1
-                        continue
-                    if len(result.files) + result.directories >= limits["output_files"]:
-                        result.rejected_entries += 1
-                        result.truncated = True
-                        continue
-                    budget = min(
-                        limits["output_file_bytes"],
-                        limits["output_total_bytes"] - result.copied_bytes,
-                    )
-                    target = destination / relative
-                    sha, copied, complete = _copy(fd, target, budget)
-                    if not complete:
-                        target.unlink(missing_ok=True)
-                        result.rejected_entries += 1
-                        result.truncated = True
-                        continue
-                    result.copied_bytes += copied
-                    result.files.append({"path": relative, "sha256": sha, "size_bytes": copied})
-                finally:
-                    os.close(fd)
-            os.close(dir_fd)
-    finally:
-        for dir_fd, _, _ in stack:
-            os.close(dir_fd)
+    _walk(root, "", 0, destination, limits, result)
     return result
+
+
+def _walk(  # noqa: PLR0913 -- one bounded walk step
+    dir_fd: int, prefix: str, depth: int, destination: Path, limits: dict, result: Collection
+) -> None:
+    """Process one directory (taking ownership of ``dir_fd``), recursing into subdirectories."""
+    try:
+        try:
+            entries = sorted(os.listdir(dir_fd))
+        except OSError:
+            result.rejected_entries += 1
+            return
+        for name in entries:
+            _entry(dir_fd, name, prefix, depth, destination, limits, result)
+    finally:
+        os.close(dir_fd)
+
+
+def _entry(  # noqa: PLR0913, PLR0911 -- one bounded walk step
+    dir_fd: int,
+    name: str,
+    prefix: str,
+    depth: int,
+    destination: Path,
+    limits: dict,
+    result: Collection,
+) -> None:
+    """Accept, refuse or descend into one directory entry."""
+    relative = prefix + name
+    if not NAME.fullmatch(name) or name in (".", ".."):
+        result.rejected_entries += 1
+        return
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=dir_fd)
+    except OSError:  # symlinks (ELOOP), vanished or unreadable entries
+        result.rejected_entries += 1
+        return
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and depth + 1 < MAX_DEPTH:
+            # Directories count against the entry limit too: nothing is recreated
+            # on the state filesystem without bound.
+            if len(result.files) + result.directories >= limits["output_files"]:
+                result.rejected_entries += 1
+                result.truncated = True
+                return
+            result.directories += 1
+            (destination / relative).mkdir(exist_ok=True)
+            child, fd = fd, -1  # _walk owns and closes it
+            _walk(child, relative + "/", depth + 1, destination, limits, result)
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            result.rejected_entries += 1
+            return
+        if len(result.files) + result.directories >= limits["output_files"]:
+            result.rejected_entries += 1
+            result.truncated = True
+            return
+        budget = min(
+            limits["output_file_bytes"], limits["output_total_bytes"] - result.copied_bytes
+        )
+        target = destination / relative
+        sha, copied, complete = _copy(fd, target, budget)
+        if not complete:
+            target.unlink(missing_ok=True)
+            result.rejected_entries += 1
+            result.truncated = True
+            return
+        result.copied_bytes += copied
+        result.files.append({"path": relative, "sha256": sha, "size_bytes": copied})
+    finally:
+        if fd >= 0:
+            os.close(fd)

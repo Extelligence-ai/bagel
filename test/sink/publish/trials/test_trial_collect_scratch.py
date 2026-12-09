@@ -394,3 +394,30 @@ def test_directories_count_against_the_entry_limit(tmp_path: Path) -> None:
     assert result.truncated
     assert result.rejected_entries == 25 - LIMITS["output_files"]
     assert len([p for p in dest.iterdir() if p.is_dir()]) == LIMITS["output_files"]
+
+
+def test_open_descriptors_are_bounded_by_depth_not_siblings(tmp_path: Path) -> None:
+    """More sibling directories than the soft fd limit must still collect fully.
+
+    The collector runs inside the application worker; exhausting descriptors there
+    would also break installs and rollbacks.
+    """
+    resource = pytest.importorskip("resource")
+    out, dest = tmp_path / "out", tmp_path / "dest"
+    siblings = 400
+    for i in range(siblings):
+        (out / f"d{i:04d}").mkdir(parents=True)
+        (out / f"d{i:04d}" / "f").write_bytes(b"x")
+    limits = {"output_files": 2000, "output_file_bytes": 10, "output_total_bytes": 10_000}
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    in_use = len(os.listdir("/dev/fd"))
+    low = in_use + 64
+    assert low < siblings
+    resource.setrlimit(resource.RLIMIT_NOFILE, (low, hard))
+    try:
+        result = collect(out, dest, limits)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert len(result.files) == siblings and result.directories == siblings
+    assert not result.truncated and result.rejected_entries == 0
+    assert len(os.listdir("/dev/fd")) <= in_use + 1

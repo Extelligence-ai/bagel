@@ -200,7 +200,10 @@ Collection begins only after every container of the attempt has been removed. It
 opens files with `O_NOFOLLOW` relative to a directory descriptor, accepts only
 regular, single-link files with plain names, copies and hashes each one (completing
 short writes), and counts the bytes actually copied against the limits. Recreated
-directories count against `output_files` together with files. It collects into a fresh directory that is
+directories count against `output_files` together with files. The walk is
+depth-first and closes each directory descriptor once its entries are processed, so
+open descriptors are bounded by the depth limit, not by how many siblings a driver
+creates (the collector shares the application worker's descriptor limit). It collects into a fresh directory that is
 renamed into place, so a retry or a restart never trips over a half-collected attempt.
 After three failed collections the attempt ends `interrupted` with its scratch
 retained; a collection that finishes after its attempt ended is discarded (fenced), so
@@ -208,7 +211,10 @@ evidence never changes after a terminal state. Only the copies are stamped, in `
 state volume.
 
 On restart, recovery runs before any request. It removes every labelled trial container
-and network, collects partial output as evidence, and marks the attempt interrupted.
+and network and returns at once: a started attempt goes back to `stopped`, and the
+normal detached collection, bounded by the collection deadline, gathers its partial
+output as evidence on later ticks before the attempt ends `interrupted`. A slow or huge
+recovery therefore never delays application reconciliation (installs and rollbacks).
 
 ## Hard gate: real robot compute before any hardware lane
 

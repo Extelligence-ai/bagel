@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from bagel_mcp.sink.publish.trials import contract, isolation
+from bagel_mcp.sink.publish.trials import executor as executor_module
 from bagel_mcp.sink.publish.trials.executor import Executor, capture_idle, classify
 from bagel_mcp.sink.publish.trials.profile import TrialProfile
 from test.sink.publish.trials.fake_engine import DRIVER, SOFTWARE, FakeEngine
@@ -826,8 +829,11 @@ def test_recovery_stops_survivors_and_keeps_partial_evidence(setup: tuple) -> No
     run_to(executor, "running")
     (tmp / "scratch" / EXE / "partial.txt").write_text("half")
     restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
-    attempt = restarted.attempt(EXE)
+    assert not engine.containers and not engine.networks
+    assert restarted.attempt(EXE)["phase"] == "stopped"  # collected on later ticks
+    attempt = finish(restarted)
     assert attempt["phase"] == "interrupted"
+    assert attempt["result"]["started"] is True
     assert attempt["result"]["partial"] is True
     assert [f["path"] for f in attempt["result"]["files"]] == ["partial.txt"]
     assert not engine.containers and not engine.networks
@@ -843,7 +849,44 @@ def test_recovery_is_idempotent_after_collection(setup: tuple) -> None:
     executor._collect(EXE, executor.attempt(EXE), partial=False)
     executor.save()
     restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
-    assert [f["path"] for f in restarted.attempt(EXE)["result"]["files"]] == ["f.txt"]
+    assert [f["path"] for f in finish(restarted)["result"]["files"]] == ["f.txt"]
+
+
+def test_slow_recovery_collection_never_delays_application_delivery(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Startup recovery returns at once; a hung collection is bounded by its deadline.
+
+    Installs and rollbacks run after recover() and between ticks (preempt included),
+    so neither may wait on collecting a huge or slow scratch directory.
+    """
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    release = threading.Event()
+    started = threading.Event()
+
+    def hung(*args: object, **kwargs: object) -> dict:
+        started.set()
+        release.wait(3)
+        raise OSError("released")
+
+    monkeypatch.setattr(Executor, "_collect", hung)
+    began = time.monotonic()
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    restarted.tick()  # starts the detached collection
+    assert started.wait(5)
+    restarted.tick()  # still collecting: returns without waiting
+    restarted.preempt("rollback")  # application delivery proceeds
+    assert time.monotonic() - began < 2
+    assert restarted.attempt(EXE)["phase"] == "collecting"
+    clock.now += executor_module.COLLECT_TIMEOUT_SECONDS + 1
+    restarted.tick()
+    attempt = restarted.attempt(EXE)
+    assert attempt["phase"] == "interrupted"
+    assert attempt["result"]["reason"] == "collect_timeout"
+    assert attempt["result"]["started"] is True
+    release.set()
 
 
 def test_recovery_blocks_when_containers_survive(setup: tuple) -> None:
@@ -853,6 +896,7 @@ def test_recovery_blocks_when_containers_survive(setup: tuple) -> None:
     engine.sticky = True
     executor.recover()
     assert executor.state["recovery_blocked"] is True
+    assert finish(executor)["phase"] == "interrupted"
     assert not executor.in_flight()
     with pytest.raises(ValueError, match="recovery is blocked"):
         executor.submit(obligation(engine, executor.profile), "exe_" + "f" * 32)

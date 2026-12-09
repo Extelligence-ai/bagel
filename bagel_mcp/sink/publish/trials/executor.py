@@ -529,7 +529,9 @@ class Executor:
     def _step_stopped(self, execution_id: str, attempt: dict) -> None:
         holder: dict = {"fence": threading.Event()}
         thread = threading.Thread(
-            target=self._collect_into, args=(execution_id, attempt, holder), daemon=True
+            target=self._collect_into,
+            args=(execution_id, attempt, holder, bool(attempt.get("recovered"))),
+            daemon=True,
         )
         attempt["phase"] = "collecting"
         attempt["collect_attempts"] = attempt.get("collect_attempts", 0) + 1
@@ -560,11 +562,18 @@ class Executor:
                     "exit_class": attempt.get("exit_class"),
                     "scratch_retained": True,
                 }
+                if attempt.get("recovered"):
+                    attempt["result"]["started"] = True
             self.save()
             return
         self._finish(attempt, holder["manifest"])
 
     def _finish(self, attempt: dict, manifest: dict) -> None:
+        if attempt.get("recovered"):  # the worker restarted mid-attempt: partial evidence only
+            attempt["phase"] = "interrupted"
+            attempt["result"] = {"status": "interrupted", "started": True, **manifest}
+            self.save()
+            return
         cancelled = attempt["exit_class"] in CANCELLED_CLASSES
         attempt["phase"] = "cancelled" if cancelled else "executed"
         attempt["result"] = {
@@ -642,24 +651,24 @@ class Executor:
     def recover(self) -> None:
         """At process start, before any request: remove everything left behind, keep evidence.
 
-        Only surviving containers or networks block, and only new trials. A failed
-        collection ends that attempt as interrupted with the error recorded.
+        Only surviving containers or networks block, and only new trials. Started
+        attempts are not collected here: they go back to ``stopped`` and the normal
+        detached, deadline-bounded collection finishes them on later ticks, so a slow or
+        huge recovery never delays application reconciliation (installs and rollbacks).
+        They then end as interrupted, with partial evidence or the collection error.
         """
         try:
             for execution_id, attempt in self.state["attempts"].items():
                 if attempt["phase"] in TERMINAL:
                     continue
-                started = attempt["phase"] in STARTED
                 self._force_remove(execution_id)
-                result: dict = {"status": "interrupted", "started": started}
-                if started:
-                    holder: dict = {}
-                    self._collect_into(execution_id, attempt, holder, partial=True)
-                    result.update(holder.get("manifest") or {"collect_error": holder.get("error")})
+                if attempt["phase"] in STARTED:
+                    attempt["recovered"] = True
+                    attempt["phase"] = "stopped"  # collected on later ticks, off this path
                 else:
                     shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
-                attempt["phase"] = "interrupted"
-                attempt["result"] = result
+                    attempt["phase"] = "interrupted"
+                    attempt["result"] = {"status": "interrupted", "started": False}
                 self.save()
             for kind in ("container", "network"):
                 for orphan in self.engine.labelled(kind, isolation.LABEL):
