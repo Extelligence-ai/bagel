@@ -372,7 +372,9 @@ def test_a_stalled_run_on_log_time_matches_the_same_run_with_good_stamps(
     overrides = {m: {"baseline": {"mode": mode}} for m in ("digit", "gelsight_mini")}
     fixture = synthetic.build(tmp_path / "stalled.mcap", digit_stamp=lambda _: synthetic.START_NS)
     stalled = _analyze_fixture(fixture, tmp_path / "s", overrides)
-    normal = _analyze_fixture(FIXTURE, tmp_path / "n", overrides)
+    # Built here, like the stalled copy (see the taxel test of a repeated stamp).
+    reference = synthetic.build(tmp_path / "normal.mcap")
+    normal = _analyze_fixture(reference, tmp_path / "n", overrides)
     assert (stalled.clock, normal.clock) == ("log_time", "header")
     assert stalled.events.drop(["clock"]).equals(normal.events.drop(["clock"]))
     assert stalled.kept_frames == normal.kept_frames
@@ -391,7 +393,8 @@ def test_one_repeated_stamp_keeps_header_time(
     )
     with caplog.at_level("WARNING"):
         result = _analyze_fixture(fixture, tmp_path / "c")
-    normal = _analyze_fixture(FIXTURE, tmp_path / "n")
+    reference = synthetic.build(tmp_path / "normal.mcap")  # same CPU math as the copy
+    normal = _analyze_fixture(reference, tmp_path / "n")
     assert "header stamps" not in caplog.text
     assert result.clock == "header"
     assert result.events.equals(normal.events)

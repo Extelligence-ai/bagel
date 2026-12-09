@@ -357,7 +357,11 @@ def test_one_repeated_stamp_keeps_header_time(
     )
     with caplog.at_level("WARNING"):
         result = _analyze_papillarray(fixture, tmp_path / "c")
-    normal = _analyze_papillarray(synth.PAPILLARRAY_ROS2_FIXTURE, tmp_path / "n")
+    # The reference is built here too, not read from the committed fixture: float
+    # math (np.exp, noise) can differ in the last bit between CPUs, which would make
+    # the two inputs differ for a reason that has nothing to do with the stamp.
+    reference = synth.build_papillarray_ros2(tmp_path / "normal.mcap")
+    normal = _analyze_papillarray(reference, tmp_path / "n")
     assert "header stamps" not in caplog.text
     assert result.clock == "header"
     assert result.events.equals(normal.events)
