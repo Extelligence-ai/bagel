@@ -276,6 +276,9 @@ class BagelRuntime:
         """Apply recorder.level (None restores normal) without restarting the capture."""
         from bagel_mcp.sink.publish.delivery import recorder_levels as recorder
 
+        if value is None:
+            self._reset("level", "level normal")
+            return
         self._recorder_configured()
         name = recorder.level_name(value)
         if self.digest:
@@ -286,11 +289,28 @@ class BagelRuntime:
         """Apply recorder.max_bytes (None removes the cap) to the running capture."""
         from bagel_mcp.sink.publish.delivery import recorder_levels as recorder
 
+        if value is None:
+            self._reset("max_bytes", "max_bytes 0")
+            return
         self._recorder_configured()
         limit = recorder.cap(value)
         if self.digest:
             self.worker.command(f"max_bytes {limit or 0}")
         self.recorder["max_bytes"] = limit  # cached only once the capture has it
+
+    def _reset(self, key: str, line: str) -> None:
+        """Undo a recorder setting, even if the operator has since removed levels.
+
+        The running capture was built with its levels, so it can always go back
+        to normal. A reset is sent whenever that capture may hold a setting: the
+        cache says so, or a command was sent to it (one that timed out may still
+        have taken effect).
+        """
+        if self.digest and (
+            self.recorder[key] not in (None, "normal") or getattr(self.worker, "commands_sent", 0)
+        ):
+            self.worker.command(line)
+        self.recorder[key] = None
 
     def _initial_recorder(self) -> tuple[str, ...]:
         """Commands that give a new worker the desired settings before it subscribes."""

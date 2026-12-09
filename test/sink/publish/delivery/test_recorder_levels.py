@@ -145,6 +145,7 @@ class FakeWorker:
         self.activated_with: tuple[str, ...] = ()
 
     def command(self, line: str) -> None:
+        self.commands_sent = getattr(self, "commands_sent", 0) + 1  # as Worker.command
         if self.fail_commands:
             raise RuntimeFailureError("Bagel did not acknowledge recorder")
         self.commands.append(line)
@@ -373,7 +374,7 @@ def test_a_failed_revert_is_reported_and_retried(tmp_path: Path) -> None:
     assert sum(len(r["gaps"]) for r in channel.reports) == 1
     running.fail_commands = False
     state.tick()  # the same document; the pending revert is retried
-    assert value.recorder["level"] == "normal"
+    assert value.recorder["level"] is None  # reset: back to normal
     assert channel.reports[-1]["keys"] == {}
     assert state.state["pending_resets"] == []
 
@@ -442,7 +443,7 @@ def test_failed_reset_after_an_invalid_value_is_retried(tmp_path: Path) -> None:
     assert value.recorder["level"] == "detailed" and state.state["pending_resets"]
     running.fail_commands = False
     state.tick()  # unchanged document: the pending reset is retried
-    assert value.recorder["level"] == "normal"
+    assert value.recorder["level"] is None  # reset: back to normal
     assert state.state["pending_resets"] == []
     status = channel.reports[-1]["keys"]["recorder.level"]
     assert status["status"] == "failed" and "not reverted" not in status["detail"]
@@ -463,7 +464,9 @@ def test_a_pending_reset_survives_another_document_change(tmp_path: Path) -> Non
     assert state.state["pending_resets"].count("recorder.level") == 1
     running.fail_commands = False
     state.tick()
-    assert value.recorder["level"] == "normal" and state.state["pending_resets"] == []
+    assert (
+        value.recorder["level"] is None
+    )  # reset: back to normal and state.state["pending_resets"] == []
 
 
 @pytest.mark.parametrize(
@@ -518,3 +521,31 @@ def test_a_timed_out_attempt_is_reverted_when_its_replacement_is_invalid(
     state.tick()
     assert running.commands == ["level normal"]  # the attempt is reverted, not ignored
     assert state.state["pending_resets"] == []
+
+
+def test_resets_go_through_after_the_operator_removes_levels(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    Path(value.sources).write_text(json.dumps(config(None)))  # recorder section removed
+    channel.response = fetched({})
+    state.tick()
+    assert running.commands[-2:] == ["level normal", "max_bytes 0"]  # the capture is reset
+    assert value.recorder == {"level": None, "max_bytes": None}
+    assert state.state["pending_resets"] == []
+
+
+def test_a_reset_reaches_a_capture_that_took_a_timed_out_command(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    running.commands_sent = 1  # an earlier command timed out; it may have taken effect
+    value.set_level(None)
+    assert running.commands == ["level normal"]
+
+
+def test_no_reset_is_sent_to_an_untouched_capture(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path, levels=None)
+    value.set_level(None)  # nothing to undo, and no operator levels: a no-op
+    value.set_max_bytes(None)
+    assert running.commands == []
