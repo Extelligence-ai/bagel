@@ -121,6 +121,10 @@ jobs:
           # body-only finding ignored and the PR greened. Quoting prior review text
           # happens naturally when the thing under review is this gate.
           body_names_head() {
+            # local: body_findings' read loop also uses `stamp` (the review's
+            # timestamp); a global here overwrote it with the commit sha, so every
+            # review of one head tied and a later clean review never superseded.
+            local stamp
             for stamp in $(printf '%s\n' "$1" \
               | grep -oE 'Reviewed commit:[^a-f0-9]*[a-f0-9]{7,40}' \
               | grep -oE '[a-f0-9]{7,40}$' || true); do
