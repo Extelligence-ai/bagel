@@ -6,6 +6,17 @@ deterministic model, so the fixtures carry ground truth and no third-party data.
 are small on purpose and are NOT a stand-in for real sensor statistics: no reduction
 or accuracy number measured on them is a claim about real sensors.
 
+A rebuild reproduces the committed files on the locked ``mcap``, ``zstandard`` and
+``numpy`` versions; a different version of any of them can change the bytes.
+``_blob``'s ``exp`` runs in float64 and is then cast to float32: float32 ``np.exp``
+takes CPU-specific SIMD paths (x86_64 AVX2/AVX-512 differs from arm64 by 1-2 ulp),
+and with float64 the x86_64 and arm64 rebuilds agree. One difference remains below
+the stored values: ``rng.normal`` differs by 1 ulp between macOS and Linux on a few
+draws, so the float64 PapillArray forces differ there. The float32 pack absorbs it
+today, but that is not guaranteed, nor is the XELA integer rounding of a 1-ulp change.
+Tests that need a variant build their reference with the same builder in the same
+run; they never compare a rebuild with the committed file.
+
 - ``synthetic_xela_ros2.mcap``: ``/xServTopic``, ``xela_server_ros2/msg/SensStream``
   (ROS 2 CDR) at 100 Hz, two 4x4 uSkin-like sensors (``sensor_pos`` 1 and 2) with raw
   uint16 x, y, z and an empty ``forces`` list, as the XELA server publishes them.
@@ -87,7 +98,9 @@ def _blob(side: int) -> np.ndarray:
     """Contact footprint over a side x side grid, peak 1 at the centre."""
     y, x = np.mgrid[0:side, 0:side].astype(np.float32)
     c = (side - 1) / 2
-    return np.exp(-((x - c) ** 2 + (y - c) ** 2) / (2 * (0.45 * side) ** 2)).ravel()
+    arg = -((x - c) ** 2 + (y - c) ** 2) / (2 * (0.45 * side) ** 2)
+    # exp in float64, then float32: float32 np.exp takes CPU-specific SIMD paths.
+    return np.exp(arg.astype(np.float64)).astype(np.float32).ravel()
 
 
 # ---- XELA (ROS 2) --------------------------------------------------------------

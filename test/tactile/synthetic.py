@@ -6,6 +6,14 @@ from a deterministic model so the fixture carries ground truth and no third-part
 data (no dataset license applies). It is small on purpose and is not a stand-in for
 real sensor statistics; real numbers come from the benchmark.
 
+A rebuild reproduces the committed file on the locked ``mcap``, ``zstandard`` and
+``numpy`` versions and the same OpenCV build (the GelSight topic is JPEG-encoded); a
+different version of any of them can change the bytes. The contact blob's ``exp`` runs
+in float64 and is then cast to float32: float32 ``np.exp`` takes CPU-specific SIMD
+paths (x86_64 AVX2/AVX-512 differs from arm64 by 1-2 ulp), and with float64 the x86_64
+and arm64 rebuilds agree. Tests that need a variant build their reference with the
+same builder in the same run; they never compare a rebuild with the committed file.
+
 Two sensors, each idle -> press -> hold -> slide (slip) -> release -> idle:
 - ``/digit/image_raw``: DIGIT-like, ``sensor_msgs/msg/Image`` rgb8, 48x36 @ 30 fps.
 - ``/gelsight/image/compressed``: GelSight-Mini-like, ``CompressedImage`` JPEG,
@@ -82,7 +90,9 @@ def render(t: float, phase: Phase, width: int, height: int, rng: np.random.Gener
         cx, cy = _center(t, phase, width, height)
         y, x = np.mgrid[0:height, 0:width].astype(np.float32)
         radius = 0.18 * width
-        blob = np.exp(-((x - cx) ** 2 + (y - cy) ** 2) / (2 * radius**2))
+        arg = -((x - cx) ** 2 + (y - cy) ** 2) / (2 * radius**2)
+        # exp in float64, then float32: float32 np.exp takes CPU-specific SIMD paths.
+        blob = np.exp(arg.astype(np.float64)).astype(np.float32)
         # Object texture moves with the contact, so sliding produces optical flow.
         texture = 0.5 + 0.5 * np.sin((x - cx) * 1.3) * np.sin((y - cy) * 1.1)
         frame = frame - (depth * blob * (35 + 25 * texture))[..., None]
