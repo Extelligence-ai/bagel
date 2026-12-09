@@ -1,0 +1,258 @@
+{
+  "question_id": "headline-never-contact",
+  "prompt_sha256": "e2efd19a8b353ac80e1cf8b042878666a19d6bad7ce8c307c5c5fbccb51aaa60",
+  "agent": {
+    "kind": "claude-code",
+    "model": "claude-opus-5-5",
+    "claude_code_version": "2.1.332",
+    "mcp_servers": [
+      {
+        "name": "bagel",
+        "status": "connected",
+        "source": "dynamic"
+      }
+    ],
+    "num_turns": 18,
+    "is_error": false
+  },
+  "tool_calls": [
+    {
+      "name": "mcp__bagel__describe_data_source",
+      "input": {
+        "path": "test/tactile/fixtures/synthetic_xela_ros2.mcap"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section that describes the overall purpose of the data source. Under 200 words.\\n2. Create a \\\"Metadata\\\" section. Group related metadata fields together by their semantic meaning (e.g., time-related fields, setting parameters, etc.), and list each group with its fields and values.\\n3. Create a \\\"Topics\\\" section. Group the available topics by their semantic meaning (e.g., control, sensor, camera, etc.), list each group with its topics.\"},{\"speaker\":\"human\",\"content\":\"# Metadata in the Data Source\\n\\n```json\\n{\\n  \\\"total_message_count\\\": 660,\\n  \\\"start_seconds\\\": 1700000000,\\n  \\\"end_seconds\\\": 1700000005.99,\\n  \\\"duration_seconds\\\": 5.990000009536743,\\n  \\\"path\\\": \\\"test/tactile/fixtures/synthetic_xela_ros2.mcap\\\",\\n  \\\"size_bytes\\\": 75472,\\n  \\\"profiles\\\": [\\n    \\\"ros2\\\"\\n  ],\\n  \\\"relative_file_paths\\\": [\\n    \\\"synthetic_xela_ros2.mcap\\\"\\n  ],\\n  \\\"topic_information\\\": [\\n    {\\n      \\\"name\\\": \\\"/robot/status\\\",\\n      \\\"type\\\": \\\"std_msgs/msg/String\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 60\\n    },\\n    {\\n      \\\"name\\\": \\\"/xServTopic\\\",\\n      \\\"type\\\": \\\"xela_server_ros2/msg/SensStream\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 600\\n    }\\n  ]\\n}\\n```\\n\\n# Available Topics in t... [254 chars cut]"
+    },
+    {
+      "name": "mcp__bagel__describe_data_source",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_b_ros2.mcap"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section that describes the overall purpose of the data source. Under 200 words.\\n2. Create a \\\"Metadata\\\" section. Group related metadata fields together by their semantic meaning (e.g., time-related fields, setting parameters, etc.), and list each group with its fields and values.\\n3. Create a \\\"Topics\\\" section. Group the available topics by their semantic meaning (e.g., control, sensor, camera, etc.), list each group with its topics.\"},{\"speaker\":\"human\",\"content\":\"# Metadata in the Data Source\\n\\n```json\\n{\\n  \\\"total_message_count\\\": 660,\\n  \\\"start_seconds\\\": 1700000000,\\n  \\\"end_seconds\\\": 1700000005.99,\\n  \\\"duration_seconds\\\": 5.990000009536743,\\n  \\\"path\\\": \\\"evals/nl/fixtures/synthetic_xela_b_ros2.mcap\\\",\\n  \\\"size_bytes\\\": 64625,\\n  \\\"profiles\\\": [\\n    \\\"ros2\\\"\\n  ],\\n  \\\"relative_file_paths\\\": [\\n    \\\"synthetic_xela_b_ros2.mcap\\\"\\n  ],\\n  \\\"topic_information\\\": [\\n    {\\n      \\\"name\\\": \\\"/robot/status\\\",\\n      \\\"type\\\": \\\"std_msgs/msg/String\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 60\\n    },\\n    {\\n      \\\"name\\\": \\\"/xServTopic\\\",\\n      \\\"type\\\": \\\"xela_server_ros2/msg/SensStream\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 600\\n    }\\n  ]\\n}\\n```\\n\\n# Available Topics in t... [254 chars cut]"
+    },
+    {
+      "name": "mcp__bagel__describe_data_source",
+      "input": {
+        "path": "test/tactile/fixtures/synthetic_papillarray_ros2.mcap"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section that describes the overall purpose of the data source. Under 200 words.\\n2. Create a \\\"Metadata\\\" section. Group related metadata fields together by their semantic meaning (e.g., time-related fields, setting parameters, etc.), and list each group with its fields and values.\\n3. Create a \\\"Topics\\\" section. Group the available topics by their semantic meaning (e.g., control, sensor, camera, etc.), list each group with its topics.\"},{\"speaker\":\"human\",\"content\":\"# Metadata in the Data Source\\n\\n```json\\n{\\n  \\\"total_message_count\\\": 1560,\\n  \\\"start_seconds\\\": 1700000000,\\n  \\\"end_seconds\\\": 1700000005.996,\\n  \\\"duration_seconds\\\": 5.996000051498413,\\n  \\\"path\\\": \\\"test/tactile/fixtures/synthetic_papillarray_ros2.mcap\\\",\\n  \\\"size_bytes\\\": 388079,\\n  \\\"profiles\\\": [\\n    \\\"ros2\\\"\\n  ],\\n  \\\"relative_file_paths\\\": [\\n    \\\"synthetic_papillarray_ros2.mcap\\\"\\n  ],\\n  \\\"topic_information\\\": [\\n    {\\n      \\\"name\\\": \\\"/hub_0/sensor_0\\\",\\n      \\\"type\\\": \\\"papillarray_interfaces/msg/SensorState\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 1500\\n    },\\n    {\\n      \\\"name\\\": \\\"/robot/status\\\",\\n      \\\"type\\\": \\\"std_msgs/msg/String\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 60\\n    }\\n  ]\\n}\\n`... [287 chars cut]"
+    },
+    {
+      "name": "mcp__bagel__describe_data_source",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_papillarray_b_ros2.mcap"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section that describes the overall purpose of the data source. Under 200 words.\\n2. Create a \\\"Metadata\\\" section. Group related metadata fields together by their semantic meaning (e.g., time-related fields, setting parameters, etc.), and list each group with its fields and values.\\n3. Create a \\\"Topics\\\" section. Group the available topics by their semantic meaning (e.g., control, sensor, camera, etc.), list each group with its topics.\"},{\"speaker\":\"human\",\"content\":\"# Metadata in the Data Source\\n\\n```json\\n{\\n  \\\"total_message_count\\\": 1560,\\n  \\\"start_seconds\\\": 1700000000,\\n  \\\"end_seconds\\\": 1700000005.996,\\n  \\\"duration_seconds\\\": 5.996000051498413,\\n  \\\"path\\\": \\\"evals/nl/fixtures/synthetic_papillarray_b_ros2.mcap\\\",\\n  \\\"size_bytes\\\": 391852,\\n  \\\"profiles\\\": [\\n    \\\"ros2\\\"\\n  ],\\n  \\\"relative_file_paths\\\": [\\n    \\\"synthetic_papillarray_b_ros2.mcap\\\"\\n  ],\\n  \\\"topic_information\\\": [\\n    {\\n      \\\"name\\\": \\\"/hub_0/sensor_0\\\",\\n      \\\"type\\\": \\\"papillarray_interfaces/msg/SensorState\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 1500\\n    },\\n    {\\n      \\\"name\\\": \\\"/robot/status\\\",\\n      \\\"type\\\": \\\"std_msgs/msg/String\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 60\\n    }\\n  ]\\n}\\n`... [287 chars cut]"
+    },
+    {
+      "name": "mcp__bagel__list_pipeline_capabilities",
+      "input": {},
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"module\":\"bagel_mcp.pipeline.gates.anomaly\",\"kind\":\"gate\",\"class\":\"Anomaly\",\"summary\":\"Detect anomalies on the robot and ask Jev to label them. BETA.\",\"parameters\":[{\"name\":\"anomalies\",\"required\":true,\"default\":null,\"type\":\"dict\"},{\"name\":\"topics\",\"required\":false,\"default\":null,\"type\":\"list[str] | None\"},{\"name\":\"signals\",\"required\":false,\"default\":null,\"type\":\"list[str] | None\"},{\"name\":\"max_signals\",\"required\":false,\"default\":64,\"type\":\"int\"},{\"name\":\"mode\",\"required\":false,\"default\":\"screen\",\"type\":\"str\"},{\"name\":\"z_threshold\",\"required\":false,\"default\":3,\"type\":\"float\"},{\"name\":\"dropout_seconds\",\"required\":false,\"default\":2,\"type\":\"float\"},{\"name\":\"baseline_window_minutes\",\"required\":false,\"default\":30,\"type\":\"float\"},{\"name\":\"warmup_minutes\",\"required\":false,\"default\":5,\"type\":\"float\"},{\"name\":\"min_probability\",\"required\":false,\"default\":0.6,\"type\":\"float\"},{\"name\":\"question\",\"required\":false,\"default\":\"Compared with this robot's baseline, does this window of sensor data show one of these anomalies, something else unusual, or normal operation?\",\"type\":\"str\"},{\"name\":\"backend\",\"required\":false,\"default\":\"jev\",\"type\":\"str\"},{\"name\":\"model\",\"required\":false,\"default\":null,\"type\":\"str | None\"},{\"name\":\"url\",\"required\":false,\"default\":null,\"type\":\"str | None\"},{\"name\":\"api_key_env\",\"required\":false,\"default\":null,\"type\":\"str | None\"},{\"name\":\"timeout_seconds\",\"required\":false,\"default\":10,\"type\":\"float\"}],\"available\":true},{\"module\":\"bagel_mcp.pipeline.gates.deci... [11720 chars cut]"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "test/tactile/fixtures/synthetic_xela_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: 'sensor_model'"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "test/tactile/fixtures/synthetic_xela_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_model": "xela"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: Unknown sensor_model 'xela'; configured: ['digit', 'gelsight_markers', 'gelsight_mini', 'papillarray', 'xela_uskin']"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "test/tactile/fixtures/synthetic_xela_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: 1 validation error for SensorMapping\nsensor_id\n  Field required [type=missing, input_value={'topic': '/xServTopic', ...or_model': 'xela_uskin'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.11/v/missing"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_b_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: 1 validation error for SensorMapping\nsensor_id\n  Field required [type=missing, input_value={'topic': '/xServTopic', ...or_model': 'xela_uskin'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.11/v/missing"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "test/tactile/fixtures/synthetic_papillarray_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/hub_0/sensor_0",
+              "sensor_model": "papillarray"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: 1 validation error for SensorMapping\nsensor_id\n  Field required [type=missing, input_value={'topic': '/hub_0/sensor_...r_model': 'papillarray'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.11/v/missing"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_papillarray_b_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/hub_0/sensor_0",
+              "sensor_model": "papillarray"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: 1 validation error for SensorMapping\nsensor_id\n  Field required [type=missing, input_value={'topic': '/hub_0/sensor_...r_model': 'papillarray'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.11/v/missing"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "test/tactile/fixtures/synthetic_xela_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin",
+              "sensor_id": "xela0"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: sensor_id 'xela0' is mapped to both ('/xServTopic', 1) and ('/xServTopic', 2) (topic, sensor_pos); give each unit its own id, e.g. with {sensor_pos}"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_b_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin",
+              "sensor_id": "xela0"
+            }
+          ]
+        }
+      },
+      "is_error": true,
+      "result_excerpt": "Error executing tool preview_pipeline: sensor_id 'xela0' is mapped to both ('/xServTopic', 1) and ('/xServTopic', 2) (topic, sensor_pos); give each unit its own id, e.g. with {sensor_pos}"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "test/tactile/fixtures/synthetic_papillarray_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/hub_0/sensor_0",
+              "sensor_model": "papillarray",
+              "sensor_id": "pa0"
+            }
+          ]
+        }
+      },
+      "is_error": false,
+      "result_excerpt": "{\"kept_seconds\":2.384,\"total_seconds\":5.996,\"sensors\":[{\"sensor_id\":\"pa0\",\"sensor_model\":\"papillarray\",\"topic\":\"/hub_0/sensor_0\",\"frames_total\":1500,\"frames_kept\":597,\"frames_dropped\":903,\"kept_fraction\":0.398,\"idle_fraction\":0.6687,\"events\":{\"contact\":1,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000002.02,\"end_seconds\":1700000004.004},{\"type\":\"slip\",\"start_seconds\":1700000002.836,\"end_seconds\":1700000003.416},{\"type\":\"release\",\"start_seconds\":1700000003.992,\"end_seconds\":1700000004.008}],\"event_window_seconds\":2.384,\"calibration\":\"would_create\"}],\"frames_total\":1500,\"frames_kept\":597,\"kept_fraction\":0.398,\"output_format\":\"mcap\",\"clock\":\"header\",\"drop_other_topics\":false,\"written\":[]}"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_papillarray_b_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/hub_0/sensor_0",
+              "sensor_model": "papillarray",
+              "sensor_id": "pa0"
+            }
+          ]
+        }
+      },
+      "is_error": false,
+      "result_excerpt": "{\"kept_seconds\":0,\"total_seconds\":5.996,\"sensors\":[{\"sensor_id\":\"pa0\",\"sensor_model\":\"papillarray\",\"topic\":\"/hub_0/sensor_0\",\"frames_total\":1500,\"frames_kept\":0,\"frames_dropped\":1500,\"kept_fraction\":0,\"idle_fraction\":1,\"events\":{\"contact\":0,\"slip\":0,\"release\":0},\"detected_events\":[],\"event_window_seconds\":0,\"calibration\":\"would_create\"}],\"frames_total\":1500,\"frames_kept\":0,\"kept_fraction\":0,\"output_format\":\"mcap\",\"clock\":\"header\",\"drop_other_topics\":false,\"written\":[]}"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "test/tactile/fixtures/synthetic_xela_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin",
+              "sensor_id": "xela_{sensor_pos}"
+            }
+          ]
+        }
+      },
+      "is_error": false,
+      "result_excerpt": "{\"kept_seconds\":4.37,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"xela_1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":438,\"frames_dropped\":162,\"kept_fraction\":0.73,\"idle_fraction\":0.6367,\"events\":{\"contact\":1,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000001.53,\"end_seconds\":1700000003.7},{\"type\":\"slip\",\"start_seconds\":1700000002.43,\"end_seconds\":1700000003.03},{\"type\":\"release\",\"start_seconds\":1700000003.69,\"end_seconds\":1700000003.71}],\"event_window_seconds\":2.57,\"calibration\":\"would_create\"},{\"sensor_id\":\"xela_2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":438,\"frames_dropped\":162,\"kept_fraction\":0.73,\"idle_fraction\":0.7367,\"events\":{\"contact\":1,\"slip\":1,\"release\":1},\"detected_events\":[{\"type\":\"contact\",\"start_seconds\":1700000003.93,\"end_seconds\":1700000005.5},{\"type\":\"slip\",\"start_seconds\":1700000004.62,\"end_seconds\":1700000005.04},{\"type\":\"release\",\"start_seconds\":1700000005.49,\"end_seconds\":1700000005.51}],\"event_window_seconds\":1.97,\"calibration\":\"would_create\"}],\"frames_total\":1200,\"frames_kept\":876,\"kept_fraction\":0.73,\"output_format\":\"mcap\",\"clock\":\"header\",\"drop_other_topics\":false,\"written\":[]}"
+    },
+    {
+      "name": "mcp__bagel__preview_pipeline",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_b_ros2.mcap",
+        "tactile": {
+          "sensors": [
+            {
+              "topic": "/xServTopic",
+              "sensor_model": "xela_uskin",
+              "sensor_id": "xela_{sensor_pos}"
+            }
+          ]
+        }
+      },
+      "is_error": false,
+      "result_excerpt": "{\"kept_seconds\":0,\"total_seconds\":5.99,\"sensors\":[{\"sensor_id\":\"xela_1\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":0,\"frames_dropped\":600,\"kept_fraction\":0,\"idle_fraction\":1,\"events\":{\"contact\":0,\"slip\":0,\"release\":0},\"detected_events\":[],\"event_window_seconds\":0,\"calibration\":\"would_create\"},{\"sensor_id\":\"xela_2\",\"sensor_model\":\"xela_uskin\",\"topic\":\"/xServTopic\",\"frames_total\":600,\"frames_kept\":0,\"frames_dropped\":600,\"kept_fraction\":0,\"idle_fraction\":1,\"events\":{\"contact\":0,\"slip\":0,\"release\":0},\"detected_events\":[],\"event_window_seconds\":0,\"calibration\":\"would_create\"}],\"frames_total\":1200,\"frames_kept\":0,\"kept_fraction\":0,\"output_format\":\"mcap\",\"clock\":\"header\",\"drop_other_topics\":false,\"written\":[]}"
+    }
+  ],
+  "final_text": "Two runs never made contact: **synthetic_xela_b_ros2** and **synthetic_papillarray_b_ros2**.\n\nI ran Bagel's tactile contact detector (`preview_pipeline`) on each recording with the default thresholds. It's a dry run, so nothing was written. Times below are seconds from the first message.\n\n| Recording | Sensor | Contact | Slip | Release |\n|---|---|---|---|---|\n| synthetic_xela_ros2 | xela_1 | 1 (1.53\u20133.70 s) | 1 | 1 |\n| | xela_2 | 1 (3.93\u20135.50 s) | 1 | 1 |\n| **synthetic_xela_b_ros2** | xela_1 / xela_2 | **0** | 0 | 0 |\n| synthetic_papillarray_ros2 | pa0 | 1 (2.02\u20134.00 s) | 1 | 1 |\n| **synthetic_papillarray_b_ros2** | pa0 | **0** | 0 | 0 |\n\nIn both \"_b\" recordings, every tactile frame was classed as idle (idle fraction 1.0 across all 600 XELA and 1,500 PapillArray frames). None of their sensors detected contact, slip or release.\n\nNone of the recordings had a stored calibration, so the detector built a new baseline for each run. I didn't separately check the raw signals for a sensor that was already pressed when recording started.\n\n{\"answer\": [\"synthetic_xela_b_ros2\", \"synthetic_papillarray_b_ros2\"]}",
+  "error": null,
+  "elapsed_s": 28.4
+}
