@@ -730,3 +730,54 @@ def test_an_unavailable_engine_fails_fast_with_a_clear_error(
     with pytest.raises(EngineError, match="engine is unavailable"):
         local_backend.run(trial())  # default timeout: an hour plus grace
     assert time.monotonic() - began < 5
+
+
+class Hanging(FakeEngine):
+    """After the driver starts, every engine call hangs for its whole timeout."""
+
+    hung = False
+
+    def run(self, args: list[str], timeout: float = 20, check: bool = True) -> bytes:
+        if self.hung:
+            import time
+
+            time.sleep(timeout)
+            from bagel_mcp.sink.publish.trials.engine import EngineError
+
+            raise EngineError("Docker operation timed out: " + args[0])
+        out = super().run(args, timeout, check)
+        if args[0] == "start" and args[1].endswith("-driver"):
+            self.hung = True
+        return out
+
+    def inspect(self, kind: str, name: str, timeout: float = 20) -> dict | None:
+        if self.hung:
+            self.run([kind, "inspect", name], timeout=timeout)
+        return super().inspect(kind, name, timeout)
+
+    def labelled(self, kind: str, label: str) -> list[str]:
+        if self.hung:  # like the real engine: a docker ls through run()
+            self.run([kind, "ls", "--filter", "label=" + label])
+        return super().labelled(kind, label)
+
+
+def test_run_returns_within_its_hard_bound_with_a_hanging_engine(
+    tmp_path: Path, no_network: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2: blocking engine calls are clamped to the remaining hard budget."""
+    import time
+
+    monkeypatch.setattr(local, "MIN_ENGINE_CALL_SECONDS", 0.05)
+    engine = Hanging(SCHEMA_TEXT)
+    local_backend = backend(tmp_path, engine)
+    timeout, hard_grace = 0.5, 0.5
+    began = time.monotonic()
+    result = local_backend.run(trial(), timeout=timeout, hard_grace=hard_grace)
+    elapsed = time.monotonic() - began
+    assert result.status in ("timed_out", "cancelled", "interrupted")
+    # The margin covers the executor's own bounded cgroup-attach wait (2 s), not engine calls.
+    from bagel_mcp.sink.publish.trials import executor as executor_module
+
+    attach = executor_module.CGROUP_ATTACH_SECONDS
+    assert elapsed < timeout + hard_grace + attach + 1.0, elapsed
+    assert local_backend._until is None  # unclamped outside run()

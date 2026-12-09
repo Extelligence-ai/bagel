@@ -75,6 +75,9 @@ HARD_GRACE_SECONDS = 120.0
 # A recovery sweep owed from an unreachable engine (nothing in flight) waits this long
 # for the engine, then run() fails fast with "engine unavailable".
 OWED_SWEEP_SECONDS = 30.0
+# While run()'s hard bound is active, every engine call gets at most the remaining
+# budget, and never less than this (so cleanup after the bound still gets a try).
+MIN_ENGINE_CALL_SECONDS = 1.0
 
 
 class LocalRefusedError(RuntimeError):
@@ -216,12 +219,14 @@ class LocalBackend:
         _refuse_fleet_host(profile, identity_directory)
         self.root = Path(root)
         self.engine = engine or Engine()
+        self._until: float | None = None  # run()'s hard bound (monotonic), when active
+        self._clamp_engine()
         self.scorer = scorer
         self._sleep = sleep
         self.executor = executor_factory(
             self.root / "executor",
             profile,
-            self.engine,
+            self.engine,  # its calls inside run() respect the hard bound (_clamp_engine)
             owner=lambda: None,  # no enrollment is consulted, and none is claimed
             tenant=lambda: None,  # local-dev obligations are not tenant-bound
             stamp=lambda paths, owner: None,  # unstamped outputs can never be uploaded
@@ -229,6 +234,31 @@ class LocalBackend:
             **executor_options,
         )
         self.executor.recover()
+
+    def _clamp_engine(self) -> None:
+        """Clamp this backend's engine calls to run()'s remaining hard budget.
+
+        Every engine operation goes through the instance's ``run`` (inspect, json and
+        labelled included) or ``run_limited``; both are wrapped on this instance only,
+        so blocking work inside run() (preflight, inspects, the schema read, each tick,
+        the final preempt) cannot hold the caller past ``timeout + hard_grace`` by
+        whole engine timeouts. Outside run() nothing is clamped.
+        """
+        run, run_limited = self.engine.run, self.engine.run_limited
+
+        def clamp(timeout: float) -> float:
+            if self._until is None:
+                return timeout
+            return max(MIN_ENGINE_CALL_SECONDS, min(timeout, self._until - time.monotonic()))
+
+        def clamped_run(args: list[str], timeout: float = 20, check: bool = True) -> bytes:
+            return run(args, timeout=clamp(timeout), check=check)
+
+        def clamped_run_limited(args: list[str], limit: int, timeout: float = 20) -> bytes:
+            return run_limited(args, limit=limit, timeout=clamp(timeout))
+
+        self.engine.run = clamped_run
+        self.engine.run_limited = clamped_run_limited
 
     def obligation(self, trial: LocalTrial, deadline: float | None = None) -> dict:
         """Build the synthetic obligation the executor validates like any other."""
@@ -295,6 +325,7 @@ class LocalBackend:
         hard = deadline + hard_grace
         execution_id = "exe_" + uuid.uuid4().hex
         timed_out = False
+        self._until = hard  # clamp every engine call, the final preempt included
         try:
             # A previous session may have left a recovered attempt to finish first, or a
             # recovery sweep owed from an unreachable engine (even with an empty journal).
@@ -327,6 +358,7 @@ class LocalBackend:
                 # Whatever is in flight, the new trial or one recovered from an earlier
                 # session: never leave a sandbox running (Ctrl-C, timeouts, errors).
                 self.executor.preempt("cancelled")
+            self._until = None
         attempt = self.executor.attempt(execution_id)
         result = attempt.get("result") or {}
         artifacts = self.executor.root / "executions" / execution_id / "artifacts"
