@@ -17,15 +17,17 @@ request or response bodies.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import datetime
 import hashlib
 import json
+import math
 import pathlib
 import random
 import re
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 
 # --------------------------------------------------------------------------
 # Contract constants (wire pins v1)
@@ -128,6 +130,8 @@ LOCK_FILE = ".pairing-device.lock"
 BACKOFF_BASE_S = 10.0
 BACKOFF_CAP_S = 300.0
 TRANSPORT_BACKOFF_CAP_S = 60.0
+# Ceiling on a server's Retry-After. Within a pending request the delay is
+# also clamped to the remaining lifetime; ``resume`` then refreshes it.
 RETRY_AFTER_CAP_S = 600.0
 # The bounded recovery path for an approved/issued request (not a grace
 # period for pending requests, which have none).
@@ -233,8 +237,9 @@ def canonical_json(value: Mapping) -> bytes:
 def _envelope(fields: tuple[str, ...], values: Mapping) -> bytes:
     if set(values) != set(fields):
         raise ValueError("envelope fields do not match the contract")
-    if type(values["protocol_version"]) is not int:
-        raise ValueError("protocol_version must be an integer")
+    version = values["protocol_version"]
+    if type(version) is not int or version != PROTOCOL_VERSION:
+        raise ValueError("protocol_version must be the integer 1")
     return canonical_json(values)
 
 
@@ -303,7 +308,7 @@ def valid_user_code(value: object) -> bool:
 
 def rfc3339(epoch_s: float) -> str:
     """Format as UTC with second precision and a ``Z`` suffix."""
-    moment = datetime.datetime.fromtimestamp(int(epoch_s), tz=datetime.UTC)
+    moment = datetime.datetime.fromtimestamp(int(epoch_s), tz=datetime.timezone.utc)
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -323,22 +328,77 @@ def new_attempt(directory: pathlib.Path, enroll_url: str, previous: dict | None 
     """
     from bagel_mcp.sink.publish import identity, pairing
 
+    enroll_url = normalize_enroll_url(enroll_url)
     identity._validate_enroll_url(enroll_url)
-    if previous is not None and previous.get("enroll_url") == enroll_url:
-        keep = {key: previous[key] for key in _KEY_FIELDS}
-    else:
-        from cryptography.hazmat.primitives import serialization
+    if previous is not None:
+        if previous.get("state") == STOPPED_CONFLICT:
+            # Never drop the only pointer to an approved identity.
+            raise ValueError("conflicted pairing: use recover_conflict or explicit replacement")
+        if previous.get("state") == STOPPED_DENIED:
+            raise ValueError("denied pairing: use deny_cleared, an explicit local retry")
+        same_service = normalize_enroll_url(previous.get("enroll_url", "")) == enroll_url
+        if same_service:
+            # Same key; keeps last_request and the clock marks for recovery.
+            return _refresh({**previous, "enroll_url": enroll_url}, 0.0).state
+        if previous.get("pairing_id") or previous.get("last_request"):
+            raise ValueError("pairing in progress for another service: replace it explicitly")
+    from cryptography.hazmat.primitives import serialization
 
-        key_pem, csr_pem = identity.generate_key_and_csr()
-        key = serialization.load_pem_private_key(key_pem, password=None)
-        keep = {
-            "enroll_url": enroll_url,
-            "private_key_pem": key_pem.decode(),
-            "csr_pem": csr_pem.decode(),
-            "discovery": pairing.discover(directory),
-            "public_key_sha256": public_key_sha256(key.public_key()),
-        }
+    key_pem, csr_pem = identity.generate_key_and_csr()
+    key = serialization.load_pem_private_key(key_pem, password=None)
+    keep = {
+        "enroll_url": enroll_url,
+        "private_key_pem": key_pem.decode(),
+        "csr_pem": csr_pem.decode(),
+        "discovery": pairing.discover(directory),
+        "public_key_sha256": public_key_sha256(key.public_key()),
+    }
     return {**keep, "state": KEYED, "request_id": secrets.token_hex(16), "failures": 0}
+
+
+@contextlib.contextmanager
+def transaction(directory: pathlib.Path) -> Iterator[list]:
+    """Hold the device-pairing lock across one read-transition-save.
+
+    Yields a one-item list holding the loaded state (or None); whatever the
+    caller leaves in it is saved before the lock is released. Raises
+    ``filelock.Timeout`` at once if another process holds the lock, so two
+    writers can never both act on the same state.
+    """
+    lock = acquire_lock(directory)
+    try:
+        box = [load_state(directory)]
+        yield box
+        if box[0] is not None:
+            save_state(directory, box[0])
+    finally:
+        lock.release()
+
+
+def acquire_lock(directory: pathlib.Path) -> object:
+    """Take the per-identity-directory device-pairing lock without waiting.
+
+    Only the holder may drive these transitions, so two local processes can
+    never supersede each other's requests. Raises ``filelock.Timeout`` when
+    another holder has it; the caller releases the returned lock.
+    """
+    from filelock import FileLock
+
+    lock = FileLock(str(directory / LOCK_FILE), thread_local=False)
+    lock.acquire(timeout=0)
+    return lock
+
+
+def normalize_enroll_url(url: str) -> str:
+    """Normalise scheme/host case and trailing slashes so cosmetic changes never rekey."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return url
+    path = parts.path.rstrip("/")
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, parts.query, ""))
 
 
 def save_state(directory: pathlib.Path, state: dict) -> None:
@@ -348,33 +408,59 @@ def save_state(directory: pathlib.Path, state: dict) -> None:
     pairing._durable_write(directory / STATE_FILE, json.dumps(state).encode(), mode=0o600)
 
 
+def _reject_constant(name: str) -> None:
+    raise ValueError(name)
+
+
 def load_state(directory: pathlib.Path) -> dict | None:
-    """Load the state file; ``None`` if absent. Raises ValueError if malformed."""
+    """Load the state file; ``None`` if absent. Raises ValueError if malformed.
+
+    Every field the transitions use is type-checked here, so a damaged file
+    fails at load with one fixed message rather than as a TypeError later.
+    """
     path = directory / STATE_FILE
     if not path.exists():
         return None
     try:
-        state = json.loads(path.read_text())
+        state = json.loads(path.read_text(), parse_constant=_reject_constant)
     except (OSError, ValueError) as exc:
         raise ValueError("unreadable device pairing state") from exc
-    required = (
-        "state",
-        "enroll_url",
-        "request_id",
-        "private_key_pem",
-        "csr_pem",
-        "public_key_sha256",
-    )
-    if (
-        not isinstance(state, dict)
-        or state.get("state") not in STATES
-        or not all(isinstance(state.get(key), str) for key in required)
-        or not REQUEST_ID_RE.fullmatch(state["request_id"])
-        or (state["state"] == WAITING and not _valid_pending(state))
-        or ("last_request" in state and not _valid_pending(state["last_request"]))
-    ):
+    if not _valid_state(state):
         raise ValueError("unreadable device pairing state")
     return state
+
+
+def _valid_state(state: object) -> bool:  # noqa: PLR0911 -- one check per field group
+    if not isinstance(state, dict) or state.get("state") not in STATES:
+        return False
+    text = ("enroll_url", "request_id", "private_key_pem", "csr_pem", "public_key_sha256")
+    if not all(isinstance(state.get(key), str) for key in text):
+        return False
+    if not REQUEST_ID_RE.fullmatch(state["request_id"]) or not FINGERPRINT_RE.fullmatch(
+        state["public_key_sha256"]
+    ):
+        return False
+    if not _valid_discovery(state.get("discovery")):
+        return False
+    if type(state.get("failures")) is not int or state["failures"] < 0:
+        return False
+    if "recovering" in state and state["recovering"] is not True:
+        return False
+    if any(
+        key in state and not _is_number(state[key])
+        for key in ("wall_high_water", "mono_high_water")
+    ):
+        return False
+    if state["state"] == WAITING and not _valid_pending(state):
+        return False
+    return "last_request" not in state or _valid_pending(state["last_request"])
+
+
+def _valid_discovery(value: object) -> bool:
+    return isinstance(value, dict) and all(
+        isinstance(key, str) and (item is None or type(item) in (str, bool))
+        for key, item in value.items()
+    )
 
 
 def _valid_pending(state: dict) -> bool:
@@ -384,7 +470,7 @@ def _valid_pending(state: dict) -> bool:
         and isinstance(state.get("device_code"), str)
         and DEVICE_CODE_RE.fullmatch(state["device_code"]) is not None
         and valid_user_code(state.get("user_code"))
-        and type(state.get("interval")) is int
+        and _bounded_int(state.get("interval"), MAX_INTERVAL_S)
         and all(_is_number(state.get(key)) for key in ("deadline_wall", "deadline_mono"))
         and (state.get("boot_id") is None or isinstance(state["boot_id"], str))
         and isinstance(state.get("process"), str)
@@ -392,7 +478,7 @@ def _valid_pending(state: dict) -> bool:
 
 
 def _is_number(value: object) -> bool:
-    return type(value) in (int, float)
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def status_fields(
@@ -437,7 +523,7 @@ def _parse_rfc3339(value: object) -> datetime.datetime | None:
         parsed = datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
         return None
-    return parsed.replace(tzinfo=datetime.UTC)
+    return parsed.replace(tzinfo=datetime.timezone.utc)
 
 
 def read_status(directory: pathlib.Path) -> dict | None:
@@ -559,14 +645,22 @@ def _bounded_int(value: object, maximum: int) -> bool:
 
 
 def _valid_uri(value: object) -> bool:
-    from bagel_mcp.sink.publish import identity
+    """HTTPS only, printable, bounded, with a plain ASCII host and no userinfo."""
+    from urllib.parse import urlsplit
 
+    if not isinstance(value, str) or len(value) > MAX_URI_LENGTH or not value.isprintable():
+        return False
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+    except ValueError:
+        return False
     return (
-        isinstance(value, str)
-        and len(value) <= MAX_URI_LENGTH
-        and value.isprintable()
-        and value.startswith(("https://", "http://"))
-        and identity._url_passes_scheme_gate(value)
+        parts.scheme == "https"
+        and value.startswith("https://")
+        and host is not None
+        and host.isascii()
+        and "@" not in parts.netloc
     )
 
 
@@ -630,18 +724,37 @@ class Outcome:
     kind: str  # an O5 discriminator, TRANSIENT or PROTOCOL_ERROR
     interval: int | None = None
     retry_after: float | None = None
-    issued: dict | None = None
+    issued: dict | None = dataclasses.field(default=None, repr=False)
     # Sanitised, fixed text for PROTOCOL_ERROR; never a body or server-chosen value.
     diagnostic: str | None = None
 
 
-def _retry_after(headers: Mapping[str, str]) -> float | None:
+def _retry_after(headers: Mapping[str, str], now_wall: float | None = None) -> float | None:
+    """Parse delta-seconds or an HTTP-date, clamped to [0, ``RETRY_AFTER_CAP_S``].
+
+    An HTTP-date needs ``now_wall``; without it, or for any other form
+    (``nan``, ``inf``, ``1_0``, ``-5``), the header is ignored and our own
+    backoff applies.
+    """
+    import email.utils
+
     for key, value in headers.items():
-        if key.lower() == "retry-after":
+        if key.lower() != "retry-after":
+            continue
+        text = value.strip()
+        if re.fullmatch(r"\d+", text):
+            seconds = float(int(text))
+        elif now_wall is None:
+            return None
+        else:
             try:
-                return min(max(float(value), 0.0), RETRY_AFTER_CAP_S)
-            except ValueError:
+                when = email.utils.parsedate_to_datetime(text)
+            except (TypeError, ValueError, IndexError):
                 return None
+            if when is None or when.tzinfo is None:
+                return None
+            seconds = when.timestamp() - now_wall
+        return min(max(seconds, 0.0), RETRY_AFTER_CAP_S)
     return None
 
 
@@ -654,25 +767,30 @@ _ERRORS_BY_STATUS = {
 
 
 def classify(  # noqa: PLR0911 -- one return per O5 table row
-    http_status: int, body: object, headers: Mapping[str, str] | None = None
+    http_status: int,
+    body: object,
+    headers: Mapping[str, str] | None = None,
+    now_wall: float | None = None,
 ) -> Outcome:
     """Map an HTTP result to an O5 outcome (``http_status`` 0 = transport failure)."""
-    retry_after = _retry_after(headers or {})
+    retry_after = _retry_after(headers or {}, now_wall)
     body = body if isinstance(body, dict) else {}
     interval = body.get("interval") if _bounded_int(body.get("interval"), MAX_INTERVAL_S) else None
     if http_status == 200:  # noqa: PLR2004 -- protocol status code
         if body.get("status") == PENDING:
+            if interval is None:  # required, and a strict bounded integer
+                return Outcome(PROTOCOL_ERROR, diagnostic="invalid pending interval")
             return Outcome(PENDING, interval=interval)
         if body.get("status") == ISSUED:
             return Outcome(ISSUED, issued={k: v for k, v in body.items() if k != "status"})
         return Outcome(PROTOCOL_ERROR, diagnostic="unexpected status in a 200 response")
     error = body.get("error")
+    if error == SLOW_DOWN and "interval" in body and interval is None:
+        return Outcome(PROTOCOL_ERROR, retry_after=retry_after, diagnostic="invalid interval")
     if error in _ERRORS_BY_STATUS.get(http_status, ()):
         return Outcome(error, interval=interval, retry_after=retry_after)
     if http_status == 429:  # noqa: PLR2004 -- unlabelled 429: still never sooner than Retry-After
         return Outcome(RATE_LIMITED, retry_after=retry_after)
-    if http_status == 400:  # noqa: PLR2004 -- unlabelled 400 is the generic error
-        return Outcome(INVALID)
     if http_status == 0:
         return Outcome(TRANSIENT)
     if not 100 <= http_status <= 599:  # noqa: PLR2004 -- HTTP status range
@@ -695,11 +813,27 @@ class Step:
     replaces the key: replacement is an explicit owner-authorised command.
     """
 
-    state: dict
-    action: str
+    state: dict = dataclasses.field(repr=False)
+    action: str = "stop"
     delay_s: float = 0.0
-    issued: dict | None = None
+    issued: dict | None = dataclasses.field(default=None, repr=False)
     diagnostic: str | None = None
+
+    def __repr__(self) -> str:
+        """Show public fields only: the state holds the key and device_code."""
+        public = {key: self.state.get(key) for key in ("state", "request_id", "public_key_sha256")}
+        return (
+            f"Step(action={self.action!r}, delay_s={self.delay_s!r}, "
+            f"diagnostic={self.diagnostic!r}, state={public!r})"
+        )
+
+    __str__ = __repr__
+
+
+def redacted(state: dict) -> dict:
+    """Return a loggable copy of a state: no key, device_code or other secret."""
+    secret = {"private_key_pem", "device_code", "last_request", "nonce"}
+    return {key: value for key, value in state.items() if key not in secret}
 
 
 def _backoff(failures: int, cap: float, rng: Callable[[], float]) -> float:
@@ -805,13 +939,22 @@ def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter sourc
     ``sent`` is the clock reading taken immediately before the request went out.
     """
     if http_status == 201:  # noqa: PLR2004 -- protocol status code
-        waiting = parse_start_response(state, body, sent)
+        try:
+            waiting = parse_start_response(state, body, sent)
+        except PairingProtocolError:
+            malformed = Outcome(PROTOCOL_ERROR, diagnostic="malformed start response")
+            return start_failed(state, malformed, rng)
         return Step(waiting, "poll", float(waiting["interval"]))
     outcome = classify(http_status, body, headers)
     if outcome.kind == CONFLICT:
         # The key already has an approved or issued identity. Keep the key and
-        # state, stop automatic starts; see ``recover_conflict``.
-        return Step({**state, "state": STOPPED_CONFLICT}, "stop")
+        # state and stop automatic starts. With a known earlier request, make
+        # exactly one automatic recovery attempt: poll that request (same key,
+        # same device_code). A terminal answer there stops for local recovery.
+        conflicted = {**state, "state": STOPPED_CONFLICT}
+        if conflicted.get("last_request"):
+            return recover_conflict(conflicted)
+        return Step(conflicted, "stop")
     return start_failed(state, outcome, rng)
 
 
@@ -834,10 +977,11 @@ def start_failed(state: dict, outcome: Outcome, rng: Callable[[], float] = rando
 _RETRYABLE = (RATE_LIMITED, UNAVAILABLE, TRANSIENT, PROTOCOL_ERROR)
 
 
-def after_poll(  # noqa: PLR0911 -- one return per O5 outcome
+def after_poll(  # noqa: C901, PLR0911 -- one branch per O5 outcome
     state: dict,
     outcome: Outcome,
     rng: Callable[[], float] = random.random,
+    now: Clock | None = None,
 ) -> Step:
     """Transition after a poll of a ``WAITING`` state.
 
@@ -847,13 +991,30 @@ def after_poll(  # noqa: PLR0911 -- one return per O5 outcome
     to a poll already in flight is handled here even past the deadline: only
     a fully validated ``issued`` response installs, and nothing extends it.
     """
-    if outcome.kind not in _RETRYABLE:
-        # A definitive server answer ends a conflict recovery; a retryable
-        # failure keeps it, so an issued identity can still be fetched.
-        state = {key: value for key, value in state.items() if key != "recovering"}
     if outcome.kind == ISSUED:
-        validate_issued(outcome.issued or {})
-        return Step({**state, "failures": 0}, "install", issued=outcome.issued)
+        try:
+            validate_issued(outcome.issued or {})
+        except PairingProtocolError:
+            # Never install a partial response: retry the same request.
+            outcome = Outcome(PROTOCOL_ERROR, diagnostic="incomplete issued response")
+        else:
+            installed = {key: value for key, value in state.items() if key != "recovering"}
+            return Step({**installed, "failures": 0}, "install", issued=outcome.issued)
+    if outcome.kind == CONFLICT:
+        # O5 has no 409 for poll. Never let it lead to an automatic start: the
+        # first one turns this request into the one automatic recovery poll;
+        # during recovery it ends recovery like any terminal answer.
+        if not state.get("recovering"):
+            recovering = {**state, "recovering": True, "failures": state.get("failures", 0) + 1}
+            delay = max(float(state["interval"]), BACKOFF_BASE_S)
+            return Step(recovering, "poll", delay, diagnostic="unexpected HTTP 409")
+        outcome = Outcome(DENIED)
+    if state.get("recovering") and outcome.kind in (DENIED, EXPIRED, INVALID):
+        # Recovery found no deliverable identity: stop, keep the evidence, and
+        # wait for explicit local recovery. Never start a replacement here.
+        known = {key: state[key] for key in _REQUEST_FIELDS}
+        stopped = {k: v for k, v in state.items() if k not in ("recovering", *_REQUEST_FIELDS)}
+        return Step({**stopped, "state": STOPPED_CONFLICT, "last_request": known}, "stop")
     if outcome.kind == DENIED:
         return Step({**state, "state": STOPPED_DENIED}, "stop")
     if outcome.kind == EXPIRED:
@@ -877,7 +1038,11 @@ def after_poll(  # noqa: PLR0911 -- one return per O5 outcome
     cap = BACKOFF_CAP_S if outcome.kind == RATE_LIMITED else TRANSPORT_BACKOFF_CAP_S
     # Never sooner than Retry-After; jitter on top so robots sharing one
     # ceiling do not all retry at the instant the window reopens.
-    earliest = max(float(state["interval"]), outcome.retry_after or 0.0)
+    retry_after = outcome.retry_after or 0.0
+    if now is not None and not state.get("recovering") and monotonic_continuous(state, now):
+        # Never wait past the pending lifetime; ``resume`` refreshes it then.
+        retry_after = min(retry_after, max(state["deadline_mono"] - now.mono, 0.0))
+    earliest = max(float(state["interval"]), retry_after)
     delay = earliest + _backoff(failures, cap, rng)
     return Step({**state, "failures": failures}, "poll", delay, diagnostic=outcome.diagnostic)
 

@@ -46,6 +46,11 @@ FIXTURE = Path(__file__).parent / "_fixtures" / "device_pairing_v1.json"
 FIXTURE_SHA256 = "9bfaa82db0dd75a6dc8f37da69e6f567fe5044ba1d5cefd8788ed0d00314a899"
 SCHEMA = FIXTURE.with_name("device_pairing_v1.schema.json")
 SCHEMA_SHA256 = "dae9cb10d91b51123e455b5dbb56cd05a871bddbc1c17dc10a250b29cbe7ad2b"
+# O11 fixture and schema: copied byte for byte from the private Extelligence-ai
+# fleet-service extension repository (not named here: boundary rule), branch
+# arunvenkatadri/device-pairing-o11-fixture-pin, commit
+# a0dec34351512fadaf48af474ef22fbc6f058e4d (that commit contains only these
+# two files). SHA-256: fixture bdf8a9c9...952a, schema aff6ee63...f364.
 O11_FIXTURE = FIXTURE.with_name("device_pairing_o11.json")
 O11_FIXTURE_SHA256 = "bdf8a9c9137a5269483b5c85d48817bbe161bfdf6e4418fbbe8dd91d977d952a"
 O11_SCHEMA = FIXTURE.with_name("device_pairing_o11.schema.json")
@@ -439,11 +444,15 @@ def test_issued_certificate_installs_through_existing_pairing_install(
 
 
 @pytest.mark.parametrize("missing", pd.ISSUED_REQUIRED_FIELDS)
-def test_incomplete_issued_response_is_refused(waiting: dict, missing: str) -> None:
+def test_incomplete_issued_response_retries_the_same_request(waiting: dict, missing: str) -> None:
     issued = issued_fields(waiting)
     del issued[missing]
-    with pytest.raises(pd.PairingProtocolError):
-        pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=issued), half)
+    step = pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=issued), half)
+    assert step.action == "poll"
+    assert step.issued is None
+    assert step.diagnostic == "incomplete issued response"
+    assert step.state["pairing_id"] == waiting["pairing_id"]
+    assert step.state["deadline_wall"] == waiting["deadline_wall"]
 
 
 # -- responses ----------------------------------------------------------------
@@ -485,7 +494,8 @@ def test_bad_start_response_is_refused_without_echoing_it(keyed: dict, override:
         (400, {"error": "invalid_request"}, {}, pd.INVALID, None),
         (400, {"error": "expired_token"}, {}, pd.EXPIRED, None),
         (400, {"error": "access_denied"}, {}, pd.DENIED, None),
-        (400, None, {}, pd.INVALID, None),
+        (400, None, {}, pd.PROTOCOL_ERROR, None),
+        (400, {"error": "weird"}, {}, pd.PROTOCOL_ERROR, None),
         (409, {"error": "pairing_conflict"}, {}, pd.CONFLICT, None),
         (429, {"error": "slow_down", "interval": 10}, {"Retry-After": "10"}, pd.SLOW_DOWN, 10.0),
         (429, {"error": "rate_limited"}, {"Retry-After": "30"}, pd.RATE_LIMITED, 30.0),
@@ -563,10 +573,8 @@ def test_conflict_without_a_known_request_stays_stopped(keyed: dict) -> None:
 def test_conflict_recovery_resumes_the_known_request_and_installs(waiting: dict) -> None:
     # The pending request was approved, but the robot refreshed before seeing it.
     refreshed = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
-    conflict = pd.after_start(
-        refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half
-    ).state
-    step = pd.recover_conflict(conflict)
+    # A 409 with a known request triggers exactly one automatic recovery poll.
+    step = pd.after_start(refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half)
     assert step.action == "poll"
     resumed = step.state
     assert resumed["state"] == pd.WAITING
@@ -581,17 +589,21 @@ def test_conflict_recovery_resumes_the_known_request_and_installs(waiting: dict)
     assert "recovering" not in done.state
 
 
-def test_conflict_recovery_that_finds_the_request_expired_does_not_loop(waiting: dict) -> None:
+@pytest.mark.parametrize("terminal", [pd.EXPIRED, pd.DENIED, pd.INVALID])
+def test_one_automatic_recovery_then_stop_for_local_recovery(waiting: dict, terminal: str) -> None:
     refreshed = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
-    conflict = pd.after_start(
-        refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half
-    ).state
-    resumed = pd.recover_conflict(conflict).state
-    restart = pd.after_poll(resumed, pd.Outcome(pd.EXPIRED), half)
-    again = pd.after_start(restart.state, 409, {"error": "pairing_conflict"}, {}, at(NOW), half)
-    assert again.state["state"] == pd.STOPPED_CONFLICT
-    assert again.state["public_key_sha256"] == waiting["public_key_sha256"]
-    assert pd.recover_conflict(again.state).state["pairing_id"] == waiting["pairing_id"]
+    auto = pd.after_start(refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half)
+    assert (auto.action, auto.state["recovering"]) == ("poll", True)
+    assert auto.state["device_code"] == waiting["device_code"]
+    stopped = pd.after_poll(auto.state, pd.Outcome(terminal), half)
+    # No start, no rekey: stop and keep the evidence for explicit local recovery.
+    assert (stopped.action, stopped.state["state"]) == ("stop", pd.STOPPED_CONFLICT)
+    assert stopped.state["public_key_sha256"] == waiting["public_key_sha256"]
+    assert stopped.state["last_request"]["pairing_id"] == waiting["pairing_id"]
+    assert "recovering" not in stopped.state
+    assert pd.resume(stopped.state, at(NOW + 10), enrolled=False).action == "stop"
+    manual = pd.recover_conflict(stopped.state)
+    assert manual.state["pairing_id"] == waiting["pairing_id"]
 
 
 def test_saved_last_request_round_trips_and_is_never_shown(tmp_path: Path, waiting: dict) -> None:
@@ -628,12 +640,9 @@ def test_credential_generation_is_a_strict_int32(waiting: dict, value: object, o
             pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=issued), half).action == "install"
         )
     else:
-        with pytest.raises(pd.PairingProtocolError) as error:
-            pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=issued), half)
-        assert str(error.value) in (
-            "Issued pairing response is incomplete.",
-            "Issued pairing response has an invalid credential generation.",
-        )
+        step = pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=issued), half)
+        assert (step.action, step.issued) == ("poll", None)
+        assert step.diagnostic == "incomplete issued response"
 
 
 def test_protocol_error_retries_same_request_and_reports_sanitised_diagnostic(
@@ -917,8 +926,11 @@ def test_in_flight_issued_after_the_deadline_installs_only_when_valid(waiting: d
     assert (step.action, step.issued) == ("install", issued)
     assert step.state["deadline_wall"] == waiting["deadline_wall"]
     partial = {k: v for k, v in issued.items() if k != "ca_pem"}
-    with pytest.raises(pd.PairingProtocolError):
-        pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=partial), half)
+    refused = pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=partial), half)
+    assert (refused.action, refused.issued) == ("poll", None)
+    assert (
+        pd.resume(refused.state, at(waiting["deadline_wall"] + 5), enrolled=False).action == "start"
+    )
     pending = pd.after_poll(waiting, pd.Outcome(pd.PENDING, interval=5), half)
     assert pending.state["deadline_wall"] == waiting["deadline_wall"]
     assert (
@@ -928,8 +940,7 @@ def test_in_flight_issued_after_the_deadline_installs_only_when_valid(waiting: d
 
 def test_conflict_recovery_is_bounded_by_the_recovery_window(waiting: dict) -> None:
     refreshed = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
-    conflict = pd.after_start(refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half)
-    resumed = pd.recover_conflict(conflict.state).state
+    resumed = pd.after_start(refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half).state
     inside = waiting["deadline_wall"] + pd.RECOVERY_WINDOW_S - 1
     assert pd.resume(resumed, at(inside), enrolled=False).action == "poll"
     outside = pd.resume(
@@ -951,8 +962,7 @@ def test_a_new_code_after_a_reboot_with_the_clock_set_back_is_usable(waiting: di
 @pytest.mark.parametrize("kind", [pd.RATE_LIMITED, pd.UNAVAILABLE, pd.TRANSIENT, pd.PROTOCOL_ERROR])
 def test_conflict_recovery_survives_retryable_poll_failures(waiting: dict, kind: str) -> None:
     refreshed = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
-    conflict = pd.after_start(refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half)
-    resumed = pd.recover_conflict(conflict.state).state
+    resumed = pd.after_start(refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half).state
     past_pending = at(waiting["deadline_wall"] + 3600)
     retry = pd.after_poll(resumed, pd.Outcome(kind, retry_after=30), half)
     assert retry.state["recovering"] is True
@@ -1007,11 +1017,8 @@ def test_reboot_refresh_answered_by_409_recovers_instead_of_looping(waiting: dic
     refresh = pd.resume(waiting, rebooted, enrolled=False)
     assert refresh.action == "start"
     # Confirmation already won on the server: the start is answered 409.
-    step = pd.after_start(refresh.state, 409, {"error": "pairing_conflict"}, {}, rebooted, half)
-    assert (step.action, step.state["state"]) == ("stop", pd.STOPPED_CONFLICT)
-    assert pd.resume(step.state, rebooted, enrolled=False).action == "stop"
-    recovery = pd.recover_conflict(step.state)
-    assert recovery.action == "poll"
+    recovery = pd.after_start(refresh.state, 409, {"error": "pairing_conflict"}, {}, rebooted, half)
+    assert (recovery.action, recovery.state["recovering"]) == ("poll", True)
     assert recovery.state["pairing_id"] == waiting["pairing_id"]
     # The recovery poll survives the reboot (wall-bounded), then installs.
     assert pd.resume(recovery.state, rebooted, enrolled=False).action == "poll"
@@ -1242,3 +1249,289 @@ def test_o11_strict_integer_negatives_are_rejected_at_runtime(o11: dict, keyed: 
         )
     for value in o11["credential_generation_negative_values"]:
         assert not pd.valid_credential_generation(value)
+
+
+# -- round-5 review fixes ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [{"interval": "5"}, {"device_code": "short"}, {}])
+def test_malformed_201_is_a_retryable_protocol_error(keyed: dict, bad: dict) -> None:
+    body = start_body(keyed, **bad) if bad else "not json"
+    step = pd.after_start(keyed, 201, body, {}, at(NOW), half)
+    assert step.action == "start"
+    assert step.diagnostic == "malformed start response"
+    assert step.delay_s >= pd.BACKOFF_BASE_S
+    assert step.state["public_key_sha256"] == keyed["public_key_sha256"]
+
+
+@pytest.mark.parametrize("body", [None, {"error": "weird"}, "<html>bad gateway</html>"])
+def test_unlabelled_400_on_poll_keeps_the_live_request(waiting: dict, body: object) -> None:
+    step = pd.after_poll(waiting, pd.classify(400, body), half)
+    assert step.action == "poll"
+    assert step.state["pairing_id"] == waiting["pairing_id"]
+    assert step.state["deadline_wall"] == waiting["deadline_wall"]
+    assert step.delay_s >= waiting["interval"]
+
+
+def test_labelled_invalid_request_on_poll_still_starts_over(waiting: dict) -> None:
+    step = pd.after_poll(waiting, pd.classify(400, {"error": "invalid_request"}), half)
+    assert step.action == "start"
+
+
+def test_409_on_poll_is_a_protocol_error(waiting: dict) -> None:
+    step = pd.after_poll(waiting, pd.classify(409, {"error": "pairing_conflict"}), half)
+    assert (step.action, step.diagnostic) == ("poll", "unexpected HTTP 409")
+
+
+def test_409_without_a_known_request_stops_without_polling(keyed: dict) -> None:
+    step = pd.after_start(keyed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half)
+    assert (step.action, step.state["state"]) == ("stop", pd.STOPPED_CONFLICT)
+
+
+def test_new_attempt_keeps_recovery_evidence_and_ignores_a_trailing_slash(
+    tmp_path: Path, waiting: dict
+) -> None:
+    again = pd.new_attempt(tmp_path, URL + "/", previous=waiting)
+    assert again["public_key_sha256"] == waiting["public_key_sha256"]
+    assert again["last_request"]["pairing_id"] == waiting["pairing_id"]
+    assert again["wall_high_water"] == waiting["wall_high_water"]
+    assert again["enroll_url"] == URL
+    upper = pd.new_attempt(tmp_path, "HTTPS://Fleet.Example//", previous=waiting)
+    assert upper["public_key_sha256"] == waiting["public_key_sha256"]
+
+
+def test_new_attempt_refuses_a_conflict_or_a_silent_service_change(
+    tmp_path: Path, waiting: dict, keyed: dict
+) -> None:
+    conflict = pd.after_start(keyed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half).state
+    with pytest.raises(ValueError, match="recover_conflict"):
+        pd.new_attempt(tmp_path, URL, previous=conflict)
+    denied = pd.after_poll(waiting, pd.Outcome(pd.DENIED), half).state
+    with pytest.raises(ValueError, match="deny_cleared"):
+        pd.new_attempt(tmp_path, URL, previous=denied)
+    with pytest.raises(ValueError, match="another service"):
+        pd.new_attempt(tmp_path, "https://other.example", previous=waiting)
+
+
+def test_no_secret_in_repr_str_or_logs(waiting: dict, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    issued = issued_fields(waiting)
+    steps = [
+        pd.Step(waiting, "poll", 5.0),
+        pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=issued), half),
+        pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half),
+    ]
+    outcome = pd.Outcome(pd.ISSUED, issued=issued)
+    with caplog.at_level(logging.DEBUG):
+        for step in steps:
+            logging.getLogger("pairing-test").debug("step %s %r", step, step)
+        logging.getLogger("pairing-test").debug("outcome %r", outcome)
+        logging.getLogger("pairing-test").debug("state %s", pd.redacted(waiting))
+    texts = [repr(s) for s in steps] + [str(s) for s in steps] + [repr(outcome), caplog.text]
+    for text in texts:
+        assert DEVICE_CODE not in text
+        assert "PRIVATE KEY" not in text
+        assert NONCE not in text
+
+
+def test_device_pairing_lock_admits_one_holder(tmp_path: Path) -> None:
+    from filelock import Timeout
+
+    first = pd.acquire_lock(tmp_path)
+    try:
+        with pytest.raises(Timeout):
+            pd.acquire_lock(tmp_path)
+    finally:
+        first.release()
+    pd.acquire_lock(tmp_path).release()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("30", 30.0),
+        (" 45 ", 45.0),
+        ("1200", pd.RETRY_AFTER_CAP_S),
+        ("0", 0.0),
+        ("nan", None),
+        ("inf", None),
+        ("1_0", None),
+        ("1.5", None),
+        ("-5", None),
+        ("", None),
+        ("Wed, 09 Dec 2026 12:00:30 GMT", 30.0),  # HTTP-date, 30 s after now
+        ("Wed, 09 Dec 2026 11:59:00 GMT", 0.0),  # in the past
+        ("Wed, 09 Dec 2026 13:00:00 GMT", pd.RETRY_AFTER_CAP_S),
+        ("not a date", None),
+    ],
+)
+def test_retry_after_parsing(value: str, expected: float | None) -> None:
+    import datetime
+
+    now = datetime.datetime(2026, 12, 9, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+    outcome = pd.classify(429, {"error": "rate_limited"}, {"Retry-After": value}, now_wall=now)
+    assert outcome.retry_after == expected
+
+
+def test_http_date_retry_after_needs_a_clock() -> None:
+    headers = {"Retry-After": "Wed, 09 Dec 2026 12:00:30 GMT"}
+    assert pd.classify(429, {"error": "rate_limited"}, headers).retry_after is None
+
+
+def test_retry_after_is_clamped_to_the_remaining_lifetime(waiting: dict) -> None:
+    outcome = pd.classify(429, {"error": "rate_limited"}, {"Retry-After": "600"})
+    now = at(waiting["deadline_wall"] - 100)
+    step = pd.after_poll(waiting, outcome, lambda: 0.0, now=now)
+    assert step.delay_s == 100.0
+    assert pd.resume(step.state, at(waiting["deadline_wall"]), enrolled=False).action == "start"
+    unclamped = pd.after_poll(waiting, outcome, lambda: 0.0)
+    assert unclamped.delay_s == pd.RETRY_AFTER_CAP_S
+
+
+def test_device_pairing_transaction_admits_one_writer(tmp_path: Path, keyed: dict) -> None:
+    from filelock import Timeout
+
+    pd.save_state(tmp_path, keyed)
+    actions = []
+    with pd.transaction(tmp_path) as box:
+        # A second writer cannot even read-modify-write the same state.
+        with pytest.raises(Timeout), pd.transaction(tmp_path):
+            actions.append("second")
+        step = pd.resume(box[0], at(NOW), enrolled=False)
+        actions.append(step.action)
+        box[0] = step.state
+    assert actions == ["start"]
+    assert pd.load_state(tmp_path) == keyed
+
+
+def test_concurrent_writers_never_lose_last_request(tmp_path: Path, waiting: dict) -> None:
+    import threading
+
+    from filelock import Timeout
+
+    keyed_again = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
+    pd.save_state(tmp_path, keyed_again)
+    barrier = threading.Barrier(4)
+    results: list[str] = []
+
+    def writer() -> None:
+        barrier.wait()
+        try:
+            with pd.transaction(tmp_path) as box:
+                step = pd.after_start(box[0], 0, None, {}, at(NOW), half)
+                box[0] = step.state
+                results.append("wrote")
+        except Timeout:
+            results.append("locked out")
+
+    threads = [threading.Thread(target=writer) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert "wrote" in results
+    saved = pd.load_state(tmp_path)
+    assert saved["last_request"]["pairing_id"] == waiting["pairing_id"]
+    assert saved["public_key_sha256"] == waiting["public_key_sha256"]
+
+
+@pytest.mark.parametrize("interval", ["5", 5.0, True, None, 0, 301])
+def test_pending_with_a_non_integer_interval_is_a_protocol_error(
+    waiting: dict, interval: object
+) -> None:
+    body = {"status": "authorization_pending", "interval": interval}
+    if interval is None:
+        del body["interval"]
+    outcome = pd.classify(200, body)
+    assert outcome.kind == pd.PROTOCOL_ERROR
+    step = pd.after_poll(waiting, outcome, half)
+    assert (step.action, step.state["pairing_id"]) == ("poll", waiting["pairing_id"])
+
+
+def test_slow_down_with_a_non_integer_interval_is_a_protocol_error() -> None:
+    outcome = pd.classify(429, {"error": "slow_down", "interval": "10"})
+    assert outcome.kind == pd.PROTOCOL_ERROR
+
+
+@pytest.mark.parametrize("version", [0, 2, -1])
+def test_protocol_version_must_be_exactly_one(version: int) -> None:
+    body = {
+        "protocol_version": version,
+        "request_id": "0" * 32,
+        "nonce": NONCE,
+        "csr_pem": "x",
+        "discovery": {},
+    }
+    with pytest.raises(ValueError, match="integer 1"):
+        pd.start_envelope(body)
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "http://fleet.example/robots",
+        "http://10.0.0.5/robots",
+        "https://fl\u00e9et.example/robots",
+        "https://user@fleet.example/robots",
+        "https:///robots",
+        "ftp://fleet.example/robots",
+    ],
+)
+def test_verification_uri_must_be_https_with_an_ascii_host(keyed: dict, uri: str) -> None:
+    step = pd.after_start(keyed, 201, start_body(keyed, verification_uri=uri), {}, at(NOW), half)
+    assert step.action == "start"
+    assert step.diagnostic == "malformed start response"
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"failures": "x"},
+        {"failures": -1},
+        {"wall_high_water": "y"},
+        {"mono_high_water": None},
+        {"recovering": "yes"},
+        {"discovery": ["not", "a", "dict"]},
+        {"discovery": {"hostname": 5}},
+        {"interval": 0},
+        {"public_key_sha256": "short"},
+    ],
+)
+def test_load_state_type_checks_every_field(tmp_path: Path, waiting: dict, damage: dict) -> None:
+    (tmp_path / pd.STATE_FILE).write_text(json.dumps({**waiting, **damage}))
+    with pytest.raises(ValueError, match="unreadable"):
+        pd.load_state(tmp_path)
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_load_state_rejects_non_finite_numbers(
+    tmp_path: Path, waiting: dict, constant: str
+) -> None:
+    raw = json.dumps({**waiting, "wall_high_water": 1.5}).replace("1.5", constant)
+    (tmp_path / pd.STATE_FILE).write_text(raw)
+    with pytest.raises(ValueError, match="unreadable"):
+        pd.load_state(tmp_path)
+
+
+def test_409_on_poll_enters_recovery_and_never_auto_starts(waiting: dict) -> None:
+    first = pd.after_poll(waiting, pd.classify(409, {"error": "pairing_conflict"}), half)
+    assert (first.action, first.state["recovering"]) == ("poll", True)
+    assert first.diagnostic == "unexpected HTTP 409"
+    # Past the pending deadline, recovery keeps polling (bounded by 24 h)...
+    past = at(waiting["deadline_wall"] + 60)
+    assert pd.resume(first.state, past, enrolled=False).action == "poll"
+    # ...and a second 409 stops automatic starts for explicit local recovery.
+    second = pd.after_poll(first.state, pd.classify(409, {"error": "pairing_conflict"}), half)
+    assert (second.action, second.state["state"]) == ("stop", pd.STOPPED_CONFLICT)
+    assert second.state["last_request"]["pairing_id"] == waiting["pairing_id"]
+
+
+def test_status_file_holds_no_secret_after_any_transition(tmp_path: Path, waiting: dict) -> None:
+    for outcome in (pd.Outcome(pd.PENDING, interval=5), pd.Outcome(pd.EXPIRED)):
+        step = pd.after_poll(waiting, outcome, half)
+        pd.write_status(tmp_path, step.state, now=NOW)
+        raw = (tmp_path / pd.STATUS_FILE).read_text()
+        assert DEVICE_CODE not in raw
+        assert "PRIVATE KEY" not in raw
+        assert NONCE not in raw
