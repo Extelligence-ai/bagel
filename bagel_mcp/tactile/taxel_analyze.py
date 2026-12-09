@@ -21,7 +21,14 @@ import pyarrow as pa
 
 from bagel_mcp.tactile import events as ev
 from bagel_mcp.tactile import schema
-from bagel_mcp.tactile.calibration import Calibration, CalibrationStore, calibrate
+from bagel_mcp.tactile.calibration import (
+    TAXEL_WINDOW_RULE,
+    Calibration,
+    CalibrationStore,
+    ContactTest,
+    calibrate,
+    taxel_window,
+)
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, TaxelModelConfig
 from bagel_mcp.tactile.logs import TactileLog
 from bagel_mcp.tactile.taxel_detect import TaxelDetector, release_windows
@@ -173,10 +180,11 @@ def _settings(config: TaxelModelConfig, n_taxels: int) -> dict:
         "n_taxels": n_taxels,
     }
     if cal.method == "lowest_variance_window":
-        # Which still window the baseline came from. Calibrations stored before the
-        # key existed (2.5.12 and earlier picked the least-variance window, which can
-        # be a held press) count as a mismatch and are recomputed. Only this method
-        # has the key, so a stored median_first_n calibration still matches.
+        # Which still window the baseline came from. Calibrations stored by another
+        # rule (none: 2.5.12 and earlier, the stillest window; 2.5.13 to 2.5.17, the
+        # earliest still window, which is a hold when the run starts in contact)
+        # count as a mismatch and are recomputed. Only this method has the key, so a
+        # stored median_first_n calibration still matches.
         settings["window_rule"] = WINDOW_RULE
     return settings
 
@@ -194,11 +202,18 @@ def _outdated_window_rule(unit: _Unit, calibration: Calibration) -> bool:
 # moves either. Picking the stillest window by a hair would make the baseline a
 # coin toss between the idle start and the first hold, and a hold baseline inverts
 # contact (idle reads as contact, the grasp as idle), so the real slide is missed
-# and the release unloading reads as slip. Any window within this relative margin of
-# the stillest counts as still, and the earliest wins. A window that straddles a
-# press or a slide scores far above it.
-STILL_WINDOW_TOLERANCE = 0.5
-WINDOW_RULE = f"earliest_within_{STILL_WINDOW_TOLERANCE:g}"
+# and the release unloading reads as slip. The earliest still window wins, unless it
+# reads as contact against the least-loaded still window (a run that starts in
+# contact, or idles for less than N frames); see ``calibration.taxel_window``.
+WINDOW_RULE = TAXEL_WINDOW_RULE
+
+
+def _contact_test(config: TaxelModelConfig) -> ContactTest:
+    return ContactTest(
+        k_sigma=config.contact.k_sigma,
+        on_thresh=config.contact.on_thresh,
+        sigma_floor=config.calibration.sigma_floor,
+    )
 
 
 def _calibration_ready(unit: _Unit) -> bool:
@@ -268,7 +283,7 @@ def _start_detector(
             method=cal.method,
             n_reference_frames=cal.n_reference_frames,
             sigma_floor=cal.sigma_floor,
-            window_tolerance=STILL_WINDOW_TOLERANCE,
+            window=lambda frames, n: taxel_window(frames, n, _contact_test(unit.config)),
         )
         calibration.settings = _settings(unit.config, int(calibration.reference.shape[0]))
         calibration = store.save(calibration)
@@ -413,9 +428,11 @@ def _detect(  # noqa: PLR0913
             stored = _lookup(store, sensor_id, recalibrate, calibrations)
             if stored is not None and _outdated_window_rule(unit, stored):
                 logging.warning(
-                    "Stored tactile calibration for %s was made before 2.5.13 by a window "
-                    "rule that can baseline on a held press; recalibrating it",
+                    "Stored tactile calibration for %s was made by an older window rule "
+                    "(%s, now %s) that can baseline on a held press; recalibrating it",
                     sensor_id,
+                    stored.settings.get("window_rule", "stillest"),
+                    WINDOW_RULE,
                 )
                 unit.recalibrate, stored = True, None
             if stored is not None:

@@ -25,9 +25,9 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
 
 | Key | Default | How chosen |
 | --- | --- | --- |
-| `calibration.method` | `lowest_variance_window` | A recording is not guaranteed to start untouched. `median_first_n` is the spec's simpler method; use it when the start is known idle. |
+| `calibration.method` | `lowest_variance_window` | A recording is not guaranteed to start untouched. `median_first_n` is the spec's simpler method; use it when the start is known idle. Which still window is taken: see "Calibration window" below. |
 | `calibration.n_reference_frames` | 30 | Spec default (0.5 s at 60 fps, 1 s at 30 fps). The median of 30 frames suppresses sensor noise; more frames only help if the gel is idle for longer. |
-| `calibration.search_seconds` | 5.0 | Spec default (T = 5 s). The stillest 30 consecutive frames inside the first 5 s become the reference. |
+| `calibration.search_seconds` | 5.0 | Spec default (T = 5 s). 30 consecutive still frames inside the first 5 s become the reference (the stillest, unless that is a press; see "Calibration window"). |
 | `calibration.max_search_frames` | 1000 | Not in the spec. A memory bound on the search window (5 s at 200 fps), for streams whose clocks stall. |
 | `calibration.sigma_floor` | 2.0 gray levels | Not in the spec. Per-pixel std is clamped up to this. Without it a pixel that never moved in the reference window (std 0, common after JPEG and blur) turns a one-level flicker into contact. 2.0 is a conservative guess, not a measurement; provisional until checked on real units. |
 | `preprocess.highpass_sigma` | 0 (`gelsight_markers`: 5.0 px) | Frame minus a Gaussian of this sigma, after the blur: removes the slow brightness gradients that ambient light through the gel adds, keeps marker displacement and local deformation. Tuned on the Touch and Go dev split, where it raises detector idle from 26 % to 53 % at the final code (labels: 75 %). It erases the smooth imprint of markerless gels (on YCB-Slide's DIGIT it left 99.9 % of frames idle; it also blanks the synthetic fixture), so it is off for `digit` and `gelsight_mini`. Changing it invalidates a stored calibration; calibrations stored before it existed count as 0. |
@@ -69,6 +69,42 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
   calibration method, N, T, `max_search_frames`, `sigma_floor`, `blur_ksize` or
   `highpass_sigma` differ
   from what the stored reference was made with, or when the frame size differs.
+- Calibration window (`lowest_variance_window`, since 2.5.18). An idle gel and a
+  gel held still under a press are equally still, so the stillest window could be
+  a held press; a pressed reference inverts contact (touches read as releases).
+  Windows within 50 % of the stillest window's variance count as still
+  (`STILL_WINDOW_TOLERANCE`). The stillest window is kept unless it reads as
+  contact against the earliest still window (more than `on_thresh` of the pixels
+  differ by more than `k_sigma` times that window's noise, comparing 30-frame
+  means, so noise alone does not cross it); then it is a press held after a still
+  start, and the earliest still window is taken. No new threshold: the unit's own
+  `k_sigma`, `on_thresh` and `sigma_floor` decide. When both read the same, the
+  window is the one earlier releases took, so a run whose stillest window was
+  already idle calibrates exactly as before. On the benchmark logs the window moved
+  in 3 of 14:
+  - Touch and Go dev 20220517_184150 (frame 78 to 0): both windows are idle by the
+    labels; between them the markers shifted across the whole gel (the handheld
+    gel's drift, not a press), which is over `on_thresh`. Dev contact frames there
+    went from 2,624 to 2,615; events unchanged.
+  - YCB-Slide `006_mustard_bottle/dataset_1` (60 to 0) and `dataset_4` (100 to 5):
+    these logs start mid-slide and no window is idle, so both rules baseline on a
+    touched gel; in `dataset_4` the stillest window holds the stronger imprint.
+    YCB-Slide detector idle went from 3.8 % to 3.6 % (37 and 17 more frames in
+    contact, one fewer contact event and one more slip event). The rule is recorded in the stored settings
+  (`window_rule`), so a camera calibration stored by 2.5.17 or earlier (the
+  stillest window) is recomputed once on its next run, with a WARNING naming the old
+  and new rule; `median_first_n` calibrations have no window rule and are reused.
+  - Evaluated on the Touch and Go dev split, YCB-Slide and the synthetic fixture
+    only. The earliest still window alone (the taxel rule) also never picked a
+    labelled touch there, but it moved the window on 12 of the 14 real logs. A
+    window close to the global median of the search frames, or the window with the
+    fewest pixels away from that median (the nearest a camera has to "least load"),
+    was worse: in dev trial 20220410_032149 the gel drifts after the first
+    release, so the global median sits 5 % of the pixels away from the idle start.
+    In that trial the stillest window (frames 0-29) holds 20 frames of a labelled
+    touch, yet its median scores 0.008 % against the idle frames 0-9 (the touch
+    ramps in slowly), so it is the idle reference, and the new rule keeps it. That
+    trial is the "touched reference in 1 of 4" of the dev diagnostic.
 - Each run also copies the units' reference files next to its output; the paths in
   `tactile_calibration` are those file names, relative to the output.
 - The calibration search ends at `search_seconds` by header stamp or by log time,
@@ -164,9 +200,14 @@ timestamp (`VisionDetector.update(gray, timestamp_ns)`).
 ## Known failure modes
 
 - **Touched during calibration.** If the gel is pressed and held still for the
-  whole search window, the stillest window is a contact and becomes the reference;
-  touches then read as releases. Calibrate on an idle stretch (`median_first_n` on a
-  known-idle start, or `recalibrate: true` on a clean recording).
+  whole search window, or the recording starts pressed and is released later, the
+  reference is a contact; touches then read as releases. A camera has no sign for
+  "more load" (a press can brighten or darken, and the high-pass removes the mean),
+  so unlike the taxel rule the camera rule cannot tell a pressed start from an idle
+  one. It also keeps a held press whose variance is more than 50 % below the idle
+  start's (then the idle start does not count as still). Calibrate on an idle stretch
+  (`median_first_n` on a known-idle start, or `recalibrate: true` on a clean
+  recording).
 - **Lighting drift.** Gel LEDs warm up and room light leaks through thin gels, so
   the reference drifts over minutes and idle frames creep toward `on_thresh`.
   `gelsight_markers` handles this with the time-local baseline; for the static
@@ -262,12 +303,26 @@ per-frame table is `tactile_taxel_frames`. Recipe: `compose/tactile_taxels_reduc
   `sigma_floor`. Stored as `n_taxels x 3` `.npy`; no PNG.
 - Calibration window (`lowest_variance_window`): the earliest still stretch, i.e.
   the earliest window whose variance is within 50 % of the least
-  (`STILL_WINDOW_TOLERANCE`), not the single stillest one. A taxel at rest and one
-  under a steady press are equally still (only noise moves either), so the stillest
-  window was a coin toss between the idle start and the first hold; a hold baseline
-  inverts contact, misses the slide and reads the release as slip. Since 2.5.13 the
-  rule is part of the stored settings (`window_rule`), so a taxel calibration stored
-  by 2.5.12 or earlier is a settings mismatch and is recomputed on the next run.
+  (`STILL_WINDOW_TOLERANCE`), not the single stillest one, unless that window is
+  under load. A taxel at rest and one under a steady press are equally still (only
+  noise moves either), so the stillest window was a coin toss between the idle start
+  and the first hold; a hold baseline inverts contact, misses the slide and reads
+  the release as slip.
+  - Load (since 2.5.18): the earliest still window is a hold when the run starts in
+    contact or idles for less than N frames first. So the least-loaded window (the
+    lowest mean `|z|`) among the windows within 100 % of the least variance
+    (`LOAD_WINDOW_TOLERANCE`, so an idle stretch up to twice as noisy as a hold
+    still competes) is found, and the earliest still window is kept unless its
+    normal axis reads as contact against it (more than `on_thresh` of the taxels
+    differ by more than `k_sigma` times its noise, on window means); then the
+    least-loaded window is taken. A normal run, whose earliest still window is idle,
+    calibrates exactly as in 2.5.13 to 2.5.17. `|z|` is zero at rest for tared
+    signals (PapillArray force and displacement, XELA forces); for raw XELA counts
+    the rule assumes z rises under a press, as in the synthetic model.
+  - The rule is part of the stored settings (`window_rule`), so a taxel calibration
+    stored by 2.5.12 or earlier (no rule: the stillest window) or by 2.5.13 to
+    2.5.17 (`earliest_within_0.5`) is a settings mismatch and is recomputed once on
+    its next run, with a WARNING naming the old and new rule.
 - Active taxel: `|z - baseline_z| > k_sigma * sigma_z` (z is the normal axis).
   `contact_score` = active taxels / taxels, through the same hysteresis.
 - `normal_force_sum` / `normal_force_max`: sum and max of `|z - baseline_z|` over all
@@ -329,10 +384,11 @@ only. No public XELA or Contactile recording has been run through them yet.
   the server's force calibration is optional; the per-unit `overrides` exist for this.
 - **Magnetic interference (XELA).** uSkin is magnetic (Hall effect): nearby magnets or
   motors shift the baseline; recalibrate in the working pose.
-- **Touched during calibration.** Same as the camera path: a held press during the
-  whole search window becomes the baseline. So does a run whose idle start is
-  shorter than `n_reference_frames` (0.5 s on XELA): no idle window exists for the
-  earliest-still rule to pick.
+- **Touched during calibration.** A held press during the whole search window (no
+  idle window in the first `search_seconds`) becomes the baseline. Runs that start
+  in contact, or idle for less than `n_reference_frames` (0.5 s on XELA), are covered
+  by the load preference since 2.5.18 as long as an idle stretch follows inside the
+  search window; on raw XELA counts this relies on z rising under a press.
 
 ## Tuning on your own data (beta)
 

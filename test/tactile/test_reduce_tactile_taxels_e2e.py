@@ -142,29 +142,66 @@ def test_baseline_is_the_idle_start_not_an_equally_still_hold(tmp_path: pathlib.
     assert other == ["contact", "release"]
 
 
-def test_a_calibration_stored_before_the_window_rule_is_recomputed(
-    caplog: pytest.LogCaptureFixture,
+# Bagelistan Review's repro: runs with no idle window before the first hold. Sensor 1
+# starts pressed and slides before letting go; sensor 2 idles 0.3 s (30 messages,
+# under the 50-frame window) before its grasp. The earliest-still rule of 2.5.13 to
+# 2.5.17 baselined both on the hold and inverted contact.
+STARTS_PRESSED = synth.Phase(
+    press=-1.0, hold=-0.5, slide=0.4, slide_end=1.0, release=1.4, lifted=1.7
+)
+BRIEF_IDLE = synth.Phase(press=0.3, hold=0.6, slide=1.3, slide_end=1.9, release=2.3, lifted=2.6)
+
+
+def test_runs_that_start_in_contact_or_idle_briefly_baseline_on_the_idle_stretch(
+    tmp_path: pathlib.Path,
 ) -> None:
-    """A 2.5.12 calibration (no ``window_rule`` setting) may be a hold: recompute it."""
+    fixture = synth.build_xela(
+        tmp_path / "pressed.mcap", {1: STARTS_PRESSED, 2: BRIEF_IDLE}, seed=20261209
+    )
+    out = _run(fixture, XELA_SENSORS)
+    events = pq.read_table(out["tactile_events"], partitioning=None).to_pylist()
+    _check_events(events, "XELA-L-2", BRIEF_IDLE)
+    first = [e for e in events if e["sensor_id"] == "XELA-L-1"]
+    assert [e["event_type"] for e in first if e["event_type"] != "slip"] == ["contact", "release"]
+    (contact,) = [e for e in first if e["event_type"] == "contact"]
+    assert contact["t_start_ns"] <= _at(0.05)  # pressed from the first message
+    assert _at(STARTS_PRESSED.release) <= contact["t_end_ns"] <= _at(STARTS_PRESSED.lifted + 0.1)
+    (slip,) = [e for e in first if e["event_type"] == "slip"]
+    assert _at(STARTS_PRESSED.slide) <= slip["t_start_ns"] <= _at(STARTS_PRESSED.slide + 0.1)
+
+
+@pytest.mark.parametrize("stored_rule", [None, "earliest_within_0.5"], ids=["2.5.12", "2.5.13"])
+def test_a_calibration_stored_by_an_older_window_rule_is_recomputed(
+    caplog: pytest.LogCaptureFixture, stored_rule: str | None
+) -> None:
+    """2.5.12 (no ``window_rule``) and 2.5.13-2.5.17 calibrations may be a hold: recompute."""
     import json
 
     from bagel_mcp.settings import settings
+    from bagel_mcp.tactile.taxel_analyze import WINDOW_RULE
 
     first = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
     created = pq.read_table(first["tactile_calibration"], partitioning=None).to_pylist()[0]
     root = pathlib.Path(settings.ARTIFACT_DIRECTORY) / "tactile_calibration"
     (meta_path,) = root.glob("PTS-0042-*/calibration.json")
     meta = json.loads(meta_path.read_text())
-    assert meta["settings"]["window_rule"] == "earliest_within_0.5"
-    del meta["settings"]["window_rule"]  # as 2.5.12 stored it
+    assert meta["settings"]["window_rule"] == WINDOW_RULE
+    window = meta["window_start_index"]
+    if stored_rule is None:
+        del meta["settings"]["window_rule"]  # as 2.5.12 stored it
+    else:
+        meta["settings"]["window_rule"] = stored_rule  # as 2.5.13 to 2.5.17 stored it
     meta_path.write_text(json.dumps(meta))
 
     with caplog.at_level("WARNING"):
         second = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
+    assert f"older window rule ({stored_rule or 'stillest'}, now {WINDOW_RULE})" in caplog.text
     assert "recalibrating it" in caplog.text
     redone = pq.read_table(second["tactile_calibration"], partitioning=None).to_pylist()[0]
     assert redone["created_at_ns"] > created["created_at_ns"]
-    assert json.loads(meta_path.read_text())["settings"]["window_rule"] == "earliest_within_0.5"
+    meta = json.loads(meta_path.read_text())
+    assert meta["settings"]["window_rule"] == WINDOW_RULE
+    assert meta["window_start_index"] == window  # this run starts idle: the same window
     # Recomputed once: the next run reuses it.
     third = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
     reused = pq.read_table(third["tactile_calibration"], partitioning=None).to_pylist()[0]

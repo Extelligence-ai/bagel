@@ -18,6 +18,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 
 import filelock
@@ -74,35 +75,133 @@ def baseline(frames: np.ndarray, sigma_floor: float) -> tuple[np.ndarray, np.nda
     return reference, np.maximum(std, np.float32(sigma_floor)), float(np.median(std))
 
 
-def lowest_variance_window(frames: np.ndarray, n: int, tolerance: float = 0.0) -> int:
-    """Start index of the ``n`` consecutive frames with the least temporal variance.
+def _window_moments(frames: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per window start: variance score, per-element mean and per-element variance.
 
-    Variance is the mean over elements of the per-element temporal variance, computed
-    with running sums so the search is O(len(frames)). With fewer than ``n`` frames the
-    whole stack (start 0) is the only window. The earliest window whose score is within
-    ``tolerance`` (relative) of the least wins, so ties go to the earliest window. The
-    score uses at most ``_SEARCH_ELEMENTS`` evenly strided elements per frame, which
-    ranks windows the same way at a fraction of the memory.
-
-    A ``tolerance`` above zero makes the choice robust to sensor noise when two still
-    stretches are equally still: an idle start and a steady press read the same, and
-    the earlier one (the stream's idle start) is the baseline.
+    Running sums make this O(len(frames)). At most ``_SEARCH_ELEMENTS`` evenly strided
+    elements per frame are used, which ranks and compares windows the same way at a
+    fraction of the memory. Needs more than ``n`` frames.
     """
     count = frames.shape[0]
-    if count <= n:
-        return 0
     flat = frames.reshape(count, -1)
     stride = max(1, flat.shape[1] // _SEARCH_ELEMENTS)
     flat = flat[:, ::stride].astype(np.float64)
     s1 = np.cumsum(np.vstack([np.zeros((1, flat.shape[1])), flat]), axis=0)
     s2 = np.cumsum(np.vstack([np.zeros((1, flat.shape[1])), flat * flat]), axis=0)
-    total = s1[n:] - s1[:-n]
-    total_sq = s2[n:] - s2[:-n]
+    means = (s1[n:] - s1[:-n]) / n
     # Running sums can leave a constant element's variance a hair below zero; clamped,
     # so a relative tolerance on the least score never falls below every score.
-    scores = np.maximum(np.mean(total_sq / n - (total / n) ** 2, axis=1), 0.0)
-    limit = float(scores.min()) * (1.0 + tolerance) + 1e-9
-    return int(np.flatnonzero(scores <= limit)[0])
+    variances = np.maximum((s2[n:] - s2[:-n]) / n - means**2, 0.0)
+    return variances.mean(axis=1), means, variances
+
+
+def _still(scores: np.ndarray, tolerance: float) -> np.ndarray:
+    """Window starts whose score is within ``tolerance`` (relative) of the least, in order."""
+    return np.flatnonzero(scores <= float(scores.min()) * (1.0 + tolerance) + 1e-9)
+
+
+def lowest_variance_window(frames: np.ndarray, n: int, tolerance: float = 0.0) -> int:
+    """Start index of the ``n`` consecutive frames with the least temporal variance.
+
+    Variance is the mean over elements of the per-element temporal variance. With
+    fewer than ``n`` frames the whole stack (start 0) is the only window. The earliest
+    window whose score is within ``tolerance`` (relative) of the least wins, so ties go
+    to the earliest window.
+
+    A ``tolerance`` above zero makes the choice robust to sensor noise when two still
+    stretches are equally still: an idle start and a steady press read the same, and
+    the earlier one (the stream's idle start) is the baseline.
+    """
+    if frames.shape[0] <= n:
+        return 0
+    scores, _, _ = _window_moments(frames, n)
+    return int(_still(scores, tolerance)[0])
+
+
+@dataclass(frozen=True)
+class ContactTest:
+    """When one window "reads as contact" against another: the detector's own rule.
+
+    A window reads as contact against a reference window when at least ``on_thresh``
+    of its elements differ from the reference's mean by more than ``k_sigma`` times
+    the reference's per-element std (clamped up to ``sigma_floor``). Window means
+    are compared, so sensor noise (std / sqrt(N) on a mean) almost never crosses it,
+    while a press that the detector would see as contact does.
+    """
+
+    k_sigma: float
+    on_thresh: float
+    sigma_floor: float
+
+    def differs(self, mean: np.ndarray, ref_mean: np.ndarray, ref_var: np.ndarray) -> bool:
+        """Say whether a window with ``mean`` reads as contact against the reference."""
+        sigma = np.maximum(np.sqrt(ref_var), self.sigma_floor)
+        return float(np.mean(np.abs(mean - ref_mean) > self.k_sigma * sigma)) >= self.on_thresh
+
+
+# Any window within this relative margin of the stillest counts as still: an idle gel
+# or taxel and one under a steady press are equally still (only noise moves either),
+# while a window that straddles a press or a slide scores far above it.
+STILL_WINDOW_TOLERANCE = 0.5
+# The taxel rule looks for its least-loaded window among windows within this margin,
+# so an idle stretch up to twice as noisy (in variance) as a hold still competes.
+LOAD_WINDOW_TOLERANCE = 1.0
+
+# Recorded in a calibration's settings: a stored calibration made by another rule is
+# recomputed once (with a WARNING), since older rules could baseline on a held press.
+VISION_WINDOW_RULE = f"stillest_unless_it_differs_from_earliest_within_{STILL_WINDOW_TOLERANCE:g}"
+TAXEL_WINDOW_RULE = (
+    f"earliest_within_{STILL_WINDOW_TOLERANCE:g}"
+    f"_unless_it_differs_from_least_load_within_{LOAD_WINDOW_TOLERANCE:g}"
+)
+
+
+def vision_window(frames: np.ndarray, n: int, contact: ContactTest) -> int:
+    """Camera calibration window: the stillest, unless it is a press after an idle start.
+
+    The stillest window is kept when it reads the same as the earliest still window
+    (within ``STILL_WINDOW_TOLERANCE``); then both are the idle gel and the choice is
+    what it always was. When the stillest reads as contact against the earliest still
+    window, it is a steady press that came after a still start, and the earliest still
+    window (the idle start) is taken instead. A camera has no sign for "more load", so
+    a run that starts pressed and releases later is not covered (see NOTES).
+    """
+    if frames.shape[0] <= n:
+        return 0
+    scores, means, variances = _window_moments(frames, n)
+    stillest, earliest = int(np.argmin(scores)), int(_still(scores, STILL_WINDOW_TOLERANCE)[0])
+    if stillest != earliest and contact.differs(
+        means[stillest], means[earliest], variances[earliest]
+    ):
+        return earliest
+    return stillest
+
+
+def taxel_window(frames: np.ndarray, n: int, contact: ContactTest) -> int:
+    """Taxel calibration window: the earliest still one, unless it is under load.
+
+    ``frames`` is ``(T, n_taxels, 3)`` with the normal axis last. The earliest window
+    within ``STILL_WINDOW_TOLERANCE`` of the stillest is kept unless its normal axis
+    reads as contact against the least-loaded window (lowest mean ``|z|`` among the
+    windows within ``LOAD_WINDOW_TOLERANCE``); then the least-loaded one is taken. That
+    covers runs that start in contact, an idle start shorter than N frames, and an
+    idle stretch noisier than the hold. Load is ``|z|``: zero at rest for tared signals
+    (PapillArray force and displacement, XELA forces); for raw XELA counts it assumes z
+    rises under a press.
+    """
+    if frames.shape[0] <= n:
+        return 0
+    scores, _, _ = _window_moments(frames, n)
+    earliest = int(_still(scores, STILL_WINDOW_TOLERANCE)[0])
+    _, normal_means, normal_vars = _window_moments(frames[..., 2], n)
+    candidates = _still(scores, LOAD_WINDOW_TOLERANCE)
+    loads = np.abs(normal_means[candidates]).mean(axis=1)
+    least = int(candidates[np.argmin(loads)])
+    if least != earliest and contact.differs(
+        normal_means[earliest], normal_means[least], normal_vars[least]
+    ):
+        return least
+    return earliest
 
 
 class CalibrationStore:
@@ -279,18 +378,19 @@ def calibrate(  # noqa: PLR0913
     method: str,
     n_reference_frames: int,
     sigma_floor: float,
-    window_tolerance: float = 0.0,
+    window: Callable[[np.ndarray, int], int] | None = None,
 ) -> Calibration:
     """Build a calibration from the frames of the search window.
 
     ``median_first_n`` uses the first N frames (the caller asserts the stream starts
-    idle); ``lowest_variance_window`` picks the earliest N consecutive frames whose
-    variance is within ``window_tolerance`` of the least (0: the least).
+    idle); ``lowest_variance_window`` picks N consecutive frames with ``window``
+    (``vision_window`` or ``taxel_window``; by default the stillest).
     """
     if method == "median_first_n":
         start = 0
     elif method == "lowest_variance_window":
-        start = lowest_variance_window(frames, n_reference_frames, window_tolerance)
+        pick = window or lowest_variance_window
+        start = pick(frames, n_reference_frames)
     else:
         raise ValueError(f"Unknown calibration method {method!r}")
     window = frames[start : start + n_reference_frames]

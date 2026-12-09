@@ -136,9 +136,12 @@ Next to the reduced log you get `tactile_frames`, `tactile_events` and
 ## 4. Check that calibration came out clean
 
 Each unit's no-contact reference is built the first time Bagel sees its
-`sensor_id`: from the stillest 30 consecutive frames in the first 5 s of the
-stream. Later runs reuse it. **The gel must be untouched for about a second near
-the start of the recording you calibrate from.**
+`sensor_id`: from 30 consecutive still frames in the first 5 s of the stream (the
+stillest, unless that is a press held after a still start; then the still start).
+Later runs reuse it. **The gel must be untouched for about a second near the start
+of the recording you calibrate from.** A calibration stored by Bagel 2.5.17 or
+earlier is recomputed once, with a WARNING, because the older rule could take a held
+press.
 
 How to spot a bad reference:
 

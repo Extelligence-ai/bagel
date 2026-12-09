@@ -222,3 +222,110 @@ def test_lowest_variance_window_constant_float_frames() -> None:
 
     frames = np.full((500, 16, 3), 1000.1, dtype=np.float32)
     assert lowest_variance_window(frames, 50, tolerance=0.5) == 0
+
+
+# ---- calibration window rules (camera and taxel) ---------------------------------
+
+
+def _camera_contact():  # noqa: ANN202 -- a ContactTest
+    from bagel_mcp.tactile.calibration import ContactTest
+
+    return ContactTest(k_sigma=4.0, on_thresh=0.01, sigma_floor=2.0)
+
+
+def _gel(n: int, rng: np.random.Generator, noise: float, press: float = 0.0) -> np.ndarray:
+    """``n`` 24x32 gel frames; ``press`` darkens a disc covering about a fifth of the gel."""
+    y, x = np.mgrid[0:24, 0:32]
+    frames = 120.0 + rng.normal(0.0, noise, size=(n, 24, 32))
+    frames[:, ((x - 16) ** 2 + (y - 12) ** 2) < 36] -= press
+    return frames
+
+
+def test_vision_window_skips_a_held_press_that_is_the_stillest_window() -> None:
+    from bagel_mcp.tactile.calibration import vision_window
+
+    rng = np.random.default_rng(3)
+    idle = _gel(40, rng, noise=1.2)  # idle start
+    ramp = np.stack([_gel(1, rng, 1.2, press=40.0 * i / 10)[0] for i in range(10)])
+    hold = _gel(100, rng, noise=1.0, press=40.0)  # a steady press, stiller than idle
+    frames = np.concatenate([idle, ramp, hold])
+    assert lowest_variance_window(frames, 30) >= 50  # the stillest window is the hold
+    assert vision_window(frames, 30, _camera_contact()) <= 10  # the idle start
+
+
+def test_vision_window_keeps_the_stillest_window_when_both_are_idle() -> None:
+    """Normal runs: an idle start and a later, stiller idle stretch read the same."""
+    from bagel_mcp.tactile.calibration import vision_window
+
+    rng = np.random.default_rng(4)
+    frames = np.concatenate(
+        [
+            _gel(40, rng, noise=1.2),
+            _gel(20, rng, noise=1.2, press=40.0),  # a touch and release
+            _gel(90, rng, noise=1.0),  # stiller idle
+        ]
+    )
+    stillest = lowest_variance_window(frames, 30)
+    assert stillest >= 60
+    assert vision_window(frames, 30, _camera_contact()) == stillest
+
+
+def test_vision_window_on_a_short_stream_uses_everything() -> None:
+    from bagel_mcp.tactile.calibration import vision_window
+
+    assert vision_window(np.zeros((10, 4, 4)), 30, _camera_contact()) == 0
+
+
+def _taxel_contact():  # noqa: ANN202 -- a ContactTest
+    from bagel_mcp.tactile.calibration import ContactTest
+
+    return ContactTest(k_sigma=6.0, on_thresh=0.05, sigma_floor=4.0)
+
+
+def _taxels(n: int, rng: np.random.Generator, noise: float, press: float = 0.0) -> np.ndarray:
+    """``n`` XELA-like 16 x 3 raw readings; ``press`` raises z on the four centre taxels."""
+    frames = np.tile([32000.0, 32000.0, 30000.0], (n, 16, 1))
+    frames[:, [5, 6, 9, 10], 2] += press
+    return frames + rng.normal(0.0, noise, frames.shape)
+
+
+def test_taxel_window_keeps_the_earliest_still_window_on_a_normal_run() -> None:
+    from bagel_mcp.tactile.calibration import taxel_window
+
+    rng = np.random.default_rng(5)
+    frames = np.concatenate(
+        [_taxels(100, rng, 2.0), _taxels(150, rng, 2.0, press=800.0), _taxels(100, rng, 2.0)]
+    )
+    assert taxel_window(frames, 50, _taxel_contact()) == lowest_variance_window(
+        frames, 50, tolerance=0.5
+    )
+    assert taxel_window(frames, 50, _taxel_contact()) <= 50
+
+
+@pytest.mark.parametrize(
+    ("idle_start", "idle_noise"),
+    [
+        pytest.param(0, 2.0, id="starts in contact"),
+        pytest.param(30, 2.0, id="idle start shorter than N"),
+        pytest.param(30, 2.6, id="idle noisier than the hold"),  # 1.3x std, 1.69x variance
+    ],
+)
+def test_taxel_window_prefers_the_least_loaded_still_window(
+    idle_start: int, idle_noise: float
+) -> None:
+    """Bagelistan Review's repro: runs with no idle window before the first hold."""
+    from bagel_mcp.tactile.calibration import taxel_window
+
+    rng = np.random.default_rng(6)
+    frames = np.concatenate(
+        [
+            _taxels(idle_start, rng, idle_noise),
+            _taxels(150, rng, 2.0, press=800.0),  # a hold
+            _taxels(150, rng, idle_noise),  # idle after the release
+        ]
+    )
+    hold_end = idle_start + 150
+    # The earliest still window alone (the 2.5.13 rule) baselines on the hold ...
+    assert lowest_variance_window(frames, 50, tolerance=0.5) <= hold_end - 50
+    # ... the load preference takes the idle stretch after it.
+    assert taxel_window(frames, 50, _taxel_contact()) >= hold_end
