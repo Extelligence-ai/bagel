@@ -114,14 +114,21 @@ def recorded_owner(path: Path, source: BinaryIO | None = None) -> dict | None:
         return None
 
 
-def stamp_outputs(paths: list[Path], owner: dict | None) -> None:
-    """Stamp completed output files; unknown ownership invalidates any prior stamp."""
+def stamp_outputs(paths: list[Path], owner: dict | None) -> list[Path]:
+    """Stamp completed output files; unknown ownership invalidates any prior stamp.
+
+    A file that fails is left unstamped (not uploadable) and the rest are still
+    stamped. Returns the paths that failed, for callers that must act on them.
+    """
+    failed = []
     for path in paths:
         try:
             if owner is not None or metadata_path(Path(path)).exists():
                 stamp(Path(path), owner)
         except (OSError, ValueError):
+            failed.append(path)
             logging.warning(
                 "Capture ownership metadata unavailable; "
                 "output retained locally for reconciliation."
             )
+    return failed
