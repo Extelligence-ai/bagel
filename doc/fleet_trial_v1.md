@@ -231,11 +231,12 @@ and only after them is the commit decided against the fence, under a second lock
 is never held across I/O: a commit is recorded only once its outputs are stamped.
 Either the commit is recorded and the attempt finishes with it, or the fence wins and
 the collector invalidates its stamps, rolls its writes back and leaves the scratch in
-place. A stamp hook that raises fails the collection (retried, then `interrupted`),
-never `executed` with unstamped outputs; the real stamper
-(`capture_metadata.stamp_outputs`) instead swallows and logs a per-file `OSError` or
-`ValueError`, leaving that output unstamped (not uploadable, fail-safe) while the
-collection commits. One invariant covers evidence that no result
+place. A failed stamp fails the collection (retried, then `interrupted`), never
+`executed` with unstamped outputs: the real stamper
+(`capture_metadata.stamp_outputs`) logs a per-file `OSError` or `ValueError`, leaves
+that output unstamped (not uploadable, fail-safe), stamps the rest and returns the
+failed paths, and the trials stamper raises on any, so the collection rolls back
+every stamp instead of committing. One invariant covers evidence that no result
 reports, enforced at the single exit point: when an attempt ends with a result that does
 not reference a published manifest as its outputs, `_end()` discards `artifacts/` and
 the manifest before journaling the end. The one exception is
