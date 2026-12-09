@@ -36,12 +36,9 @@ def build_xela_idle(path: pathlib.Path = XELA_B) -> pathlib.Path:
     """Two idle XELA sensors (``sensor_pos`` 1 and 2), as in the XELA fixture."""
     st = _taxels()
     idle = st.Phase(NEVER, NEVER, NEVER, NEVER, NEVER, NEVER)
-    saved = st.XELA_PHASES
-    st.XELA_PHASES = {1: idle, 2: idle}
-    try:
-        return st.build_xela(path)
-    finally:
-        st.XELA_PHASES = saved
+    # Passed, not patched: ``build_xela``'s ``phases`` default is bound when the
+    # module loads, so patching ``XELA_PHASES`` would rebuild the pressed fixture.
+    return st.build_xela(path, {1: idle, 2: idle})
 
 
 def build_papillarray_idle(path: pathlib.Path = PAPILLARRAY_B) -> pathlib.Path:

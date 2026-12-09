@@ -58,7 +58,7 @@ The agent sees the question, the recording paths, the question's `context` (what
 The holdout exists to catch a tuning loop that overfits dev. It only works while nothing the loop can read contains it. So the holdout is never committed:
 
 - **Store.** It lives in the evaluator principal's private store: `$BAGEL_NL_HOLDOUT_DIR`, default `~/.bagel-eval/holdout/`, outside any repository. That is `questions.yaml`, `recordings.yaml`, `recordings/`, and the generator with its private seeds. Only the evaluator reads it; a tuning loop and the agents it writes never get the path. This matches the experiment-runner design, where the evaluator, not the candidate, holds the test set.
-- **Commitment.** The repository holds only `holdout.commitment.json`: the sha256 of the question file, the question count, and one sha256 over the sorted hashes of `recordings.yaml` and every file under `recordings/`, which reveals no file names, kinds or count. The scorer refuses a holdout that does not match it, and refuses recording paths outside the store's `recordings/`. A changed holdout needs a new commitment, committed before it is scored.
+- **Commitment.** The repository holds only `holdout.commitment.json`: the sha256 of the question file, the question count, and one sha256 over the sorted hashes of `recordings.yaml` and every file under `recordings/`, which reveals no file names, kinds or count. The scorer refuses a holdout that does not match it, and refuses recording paths outside the store's `recordings/`. A changed holdout needs a new commitment, committed before it is scored. The commitment pins files, not the generator: rebuilding the holdout on another CPU can change float bytes, so keep the generated files and rebuild only with a new commitment.
 - **Output.** Holdout question ids are opaque (`ho-01` ...). A holdout run prints `{"id", "passed"}` per question and the aggregate `nl.accuracy_holdout`. It never prints answers, expected values, reasons or tags. Pass only the aggregate back to a loop.
 - **Saving.** `--save` refuses any directory inside a git checkout, so holdout transcripts cannot land in `evals/nl/transcripts`.
 - **Independence.** It uses independent recordings and facts, not shared with dev. Nothing public describes its content; keep it that way.
@@ -119,7 +119,7 @@ Another agent plugs in by implementing `Agent.run(question, prompt) -> Transcrip
 
 ## Fixtures
 
-`scripts/build_nl_eval_fixtures.py` builds these synthetic files byte-identically:
+`scripts/build_nl_eval_fixtures.py` builds these synthetic files byte-identically on every CPU checked (Linux x86_64 and arm64, macOS arm64 and x86_64). They round XELA counts to integers and the idle PapillArray carries noise only, so last-bit float differences between CPUs never reach the bytes; `test_eval_fixtures_rebuild_byte_identically` holds them to it:
 
 - **Two idle runs (`_b`):** XELA and PapillArray, never pressed.
 - **The grasp campaign (`synthetic_xela_campaign_run{1..4}_ros2.mcap`):** four XELA runs of a two-finger gripper, with sensor_pos 1 on the left finger and sensor_pos 2 on the right. Their grasps and slips are in `CAMPAIGN_GRASPS`. Run 3 drops 100 frames (3.5-4.5 s) and logs a USB disconnect on `/robot/status`.
@@ -136,7 +136,9 @@ args:
   recalibrate: true
 ```
 
-Those settings are the expected answers of the provenance questions. Its messages are byte-identical to run 4's.
+Those settings are the expected answers of the provenance questions. Its messages are byte-identical to run 4's: the reduce copies kept messages, it does not re-encode them.
+
+The `test/tactile/fixtures` recordings are not rebuilt here. Their PapillArray and camera builders feed float32 `np.exp` into stored floats, which rounds differently on x86 than on arm64, so a rebuild on x86 changes their bytes. Use the committed files.
 
 The tactile fixtures under `test/tactile/fixtures` come with Bagel's tactile modality.
 
