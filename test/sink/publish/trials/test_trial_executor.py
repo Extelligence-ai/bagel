@@ -8,6 +8,7 @@ CI job.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import threading
 import time
@@ -973,6 +974,51 @@ def test_unreachable_engine_blocks_recovery(tmp_path: Path) -> None:
 
 
 # --- isolation helpers -----------------------------------------------------------------------
+
+
+def test_network_plan_matches_the_enumerated_slots_for_a_small_pool() -> None:
+    """The direct computation gives exactly the addresses the old list() gave."""
+    import ipaddress
+
+    pool = ipaddress.ip_network("10.9.0.0/24")
+    slots = list(pool.subnets(new_prefix=isolation.SUBNET_PREFIX))
+    for n in range(64):
+        execution_id = "exe_" + f"{n:032x}"
+        for offset in range(isolation.NETWORK_ATTEMPTS):
+            plan = isolation.plan_network(execution_id, str(pool), offset)
+            index = (int(hashlib.sha256(execution_id.encode()).hexdigest(), 16) + offset) % len(
+                slots
+            )
+            hosts = list(slots[index].hosts())
+            assert plan.subnet == str(slots[index])
+            assert (plan.gateway, plan.sut_ip, plan.driver_ip, plan.dns_ip) == (
+                str(hosts[0]),
+                str(hosts[1]),
+                str(hosts[2]),
+                str(hosts[-1]),
+            )
+
+
+def test_network_plan_for_a_slash_8_pool_is_cheap() -> None:
+    """A /8 has about a million /28 slots; none may be materialized on the worker path."""
+    import ipaddress
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        plans = [
+            isolation.plan_network(EXE, "10.0.0.0/8", offset)
+            for offset in range(isolation.NETWORK_ATTEMPTS)
+        ]
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 1024 * 1024
+    pool = ipaddress.ip_network("10.0.0.0/8")
+    for plan in plans:
+        subnet = ipaddress.ip_network(plan.subnet)
+        assert subnet.prefixlen == isolation.SUBNET_PREFIX and subnet.subnet_of(pool)
+    assert len({p.subnet for p in plans}) == isolation.NETWORK_ATTEMPTS
 
 
 def test_network_plan_addresses() -> None:

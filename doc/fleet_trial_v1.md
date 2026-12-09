@@ -199,8 +199,11 @@ certificate CN tenant) and applies the local params policy (`check_local_params`
 Collection begins only after every container of the attempt has been removed. It
 opens files with `O_NOFOLLOW` relative to a directory descriptor, accepts only
 regular, single-link files with plain names, copies and hashes each one (completing
-short writes), and counts the bytes actually copied against the limits. Recreated
-directories count against `output_files` together with files. The walk is
+short writes), and counts the bytes actually copied against the limits. Its work is
+bounded too, not only what it keeps: every entry it visits (kept, refused or
+discarded, directories included) counts against `output_files`, every byte it writes
+(kept or discarded) counts against `output_total_bytes`, and directories are
+streamed rather than listed whole; once the budget is spent the walk stops. The walk is
 depth-first and closes each directory descriptor once its entries are processed, so
 open descriptors are bounded by the depth limit, not by how many siblings a driver
 creates (the collector shares the application worker's descriptor limit). It collects into a fresh directory that is

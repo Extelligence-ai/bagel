@@ -6,6 +6,11 @@ only regular, single-link files with plain names are accepted. Each accepted fil
 is **copied** and hashed as it is copied, and limits count the bytes actually
 copied, never ``st_size``. Only the copies are stamped; driver-chosen paths are
 never blessed in place.
+
+The collector runs inside the application worker, so its *work* is bounded too,
+not only what it keeps: every entry it visits (kept, refused or discarded) counts
+against ``output_files``, every byte it writes (kept or discarded) counts against
+``output_total_bytes``, and directories are streamed, never listed whole.
 """
 
 from __future__ import annotations
@@ -31,6 +36,8 @@ class Collection:
     truncated: bool = False
     copied_bytes: int = 0
     directories: int = 0
+    visited_entries: int = 0  # work: every entry looked at, kept or not
+    written_bytes: int = 0  # work: every byte written, kept or discarded
 
     def manifest(self) -> dict:
         """Return a JSON-serializable summary."""
@@ -98,17 +105,22 @@ def _walk(  # noqa: PLR0913 -- one bounded walk step
     """Process one directory (taking ownership of ``dir_fd``), recursing into subdirectories."""
     try:
         try:
-            entries = sorted(os.listdir(dir_fd))
+            entries = os.scandir(dir_fd)  # streamed: a flooded directory is never held whole
         except OSError:
             result.rejected_entries += 1
             return
-        for name in entries:
-            _entry(dir_fd, name, prefix, depth, destination, limits, result)
+        with entries:
+            for entry in entries:
+                if result.visited_entries >= limits["output_files"]:
+                    result.truncated = True  # the work budget is spent: stop walking
+                    return
+                result.visited_entries += 1
+                _entry(dir_fd, entry.name, prefix, depth, destination, limits, result)
     finally:
         os.close(dir_fd)
 
 
-def _entry(  # noqa: PLR0913, PLR0911 -- one bounded walk step
+def _entry(  # noqa: PLR0913 -- one bounded walk step
     dir_fd: int,
     name: str,
     prefix: str,
@@ -130,12 +142,7 @@ def _entry(  # noqa: PLR0913, PLR0911 -- one bounded walk step
     try:
         info = os.fstat(fd)
         if stat.S_ISDIR(info.st_mode) and depth + 1 < MAX_DEPTH:
-            # Directories count against the entry limit too: nothing is recreated
-            # on the state filesystem without bound.
-            if len(result.files) + result.directories >= limits["output_files"]:
-                result.rejected_entries += 1
-                result.truncated = True
-                return
+            # Directories count against the entry budget like every other entry.
             result.directories += 1
             (destination / relative).mkdir(exist_ok=True)
             child, fd = fd, -1  # _walk owns and closes it
@@ -144,15 +151,14 @@ def _entry(  # noqa: PLR0913, PLR0911 -- one bounded walk step
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             result.rejected_entries += 1
             return
-        if len(result.files) + result.directories >= limits["output_files"]:
-            result.rejected_entries += 1
-            result.truncated = True
-            return
+        # Bytes already written, kept or discarded, are spent: oversized outputs
+        # cannot each get a fresh budget.
         budget = min(
-            limits["output_file_bytes"], limits["output_total_bytes"] - result.copied_bytes
+            limits["output_file_bytes"], limits["output_total_bytes"] - result.written_bytes
         )
         target = destination / relative
         sha, copied, complete = _copy(fd, target, budget)
+        result.written_bytes += copied
         if not complete:
             target.unlink(missing_ok=True)
             result.rejected_entries += 1

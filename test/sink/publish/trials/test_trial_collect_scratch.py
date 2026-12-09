@@ -392,7 +392,8 @@ def test_directories_count_against_the_entry_limit(tmp_path: Path) -> None:
     result = collect(out, dest, LIMITS)
     assert result.directories == LIMITS["output_files"]
     assert result.truncated
-    assert result.rejected_entries == 25 - LIMITS["output_files"]
+    # The walk stops once its entry budget is spent; the rest are never visited.
+    assert result.visited_entries == LIMITS["output_files"]
     assert len([p for p in dest.iterdir() if p.is_dir()]) == LIMITS["output_files"]
 
 
@@ -421,3 +422,44 @@ def test_open_descriptors_are_bounded_by_depth_not_siblings(tmp_path: Path) -> N
     assert len(result.files) == siblings and result.directories == siblings
     assert not result.truncated and result.rejected_entries == 0
     assert len(os.listdir("/dev/fd")) <= in_use + 1
+
+
+MIB = 1024 * 1024
+
+
+@pytest.mark.parametrize("output_files", [1, 10])
+def test_discarded_copies_are_charged_to_the_work_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output_files: int
+) -> None:
+    """Codex case: four oversized outputs must not each get a fresh byte budget."""
+    from bagel_mcp.sink.publish.trials import collect as module
+
+    out, dest = tmp_path / "out", tmp_path / "dest"
+    out.mkdir()
+    for n in range(4):
+        (out / f"big{n}").write_bytes(b"x" * (3 * MIB))
+    written: list[int] = []
+    real = module._write_all
+    monkeypatch.setattr(
+        module, "_write_all", lambda fd, data: (written.append(len(data)), real(fd, data))
+    )
+    limits = {
+        "output_files": output_files,
+        "output_file_bytes": 4 * MIB,
+        "output_total_bytes": 2 * MIB,
+    }
+    result = collect(out, dest, limits)
+    assert sum(written) == result.written_bytes <= 2 * MIB
+    assert result.files == [] and result.copied_bytes == 0 and result.truncated
+    assert not any(dest.iterdir())
+
+
+def test_refused_entries_spend_the_work_budget_too(tmp_path: Path) -> None:
+    """A directory flooded with refused names is streamed and stops at the budget."""
+    out, dest = tmp_path / "out", tmp_path / "dest"
+    out.mkdir()
+    for n in range(500):
+        (out / f"bad name {n}").write_bytes(b"x")
+    result = collect(out, dest, LIMITS)
+    assert result.visited_entries == LIMITS["output_files"]
+    assert result.rejected_entries == LIMITS["output_files"] and result.truncated

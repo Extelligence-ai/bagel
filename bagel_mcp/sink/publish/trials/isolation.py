@@ -204,8 +204,10 @@ def plan_network(execution_id: str, pool: str, offset: int = 0) -> NetworkPlan:
     network = ipaddress.ip_network(pool)
     slots = 2 ** (SUBNET_PREFIX - network.prefixlen)
     index = (int(hashlib.sha256(execution_id.encode()).hexdigest(), 16) + offset) % slots
-    subnet = list(network.subnets(new_prefix=SUBNET_PREFIX))[index]
-    hosts = list(subnet.hosts())
+    # Computed directly: a broad pool (a /8 has ~1M slots) is never materialized.
+    size = 2 ** (network.max_prefixlen - SUBNET_PREFIX)
+    subnet = type(network)((int(network.network_address) + index * size, SUBNET_PREFIX))
+    hosts = list(subnet.hosts())  # a /28: 14 addresses
     return NetworkPlan(
         name="bagel-trial-" + execution_id[4:20],
         subnet=str(subnet),
