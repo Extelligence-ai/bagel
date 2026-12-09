@@ -664,3 +664,38 @@ def test_the_cli_refuses_an_identity_given_with_identity(
         local.main()
     assert exit_info.value.code == 2
     assert "enrolled fleet identity" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("form", ["file", "directory"])
+def test_identity_is_refused_as_the_workers_file_or_its_directory(
+    tmp_path: Path, form: str
+) -> None:
+    """Round 3 must-fix: the fleet worker's --identity names identity.yaml itself."""
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    enrolled = tmp_path / "robot-identity"
+    enrolled.mkdir()
+    (enrolled / "identity.yaml").write_text("tenant: t\n")
+    given = enrolled / "identity.yaml" if form == "file" else enrolled
+    with pytest.raises(local.LocalRefusedError, match="enrolled fleet identity"):
+        backend(tmp_path, engine, identity_directory=given)
+
+
+def test_a_recovery_owed_with_an_empty_journal_is_finished_before_submit(
+    tmp_path: Path, no_network: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2: Docker down at construction must not wedge an empty backend."""
+    from bagel_mcp.sink.publish.trials.engine import EngineError
+
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    real = engine.labelled
+
+    def down(kind: str, label: str) -> list[str]:
+        raise EngineError("Docker operation failed: container ls")
+
+    monkeypatch.setattr(engine, "labelled", down)
+    local_backend = backend(tmp_path, engine)  # recover() cannot reach the engine
+    assert local_backend.executor.state["recovery_blocked"] is True
+    assert not local_backend.executor.in_flight()
+    monkeypatch.setattr(engine, "labelled", real)  # Docker is back
+    result = local_backend.run(trial())
+    assert result.status == "executed"

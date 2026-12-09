@@ -293,8 +293,9 @@ class LocalBackend:
         execution_id = "exe_" + uuid.uuid4().hex
         timed_out = False
         try:
-            # A previous session may have left a recovered attempt to finish first.
-            while self.executor.in_flight():
+            # A previous session may have left a recovered attempt to finish first, or a
+            # recovery sweep owed from an unreachable engine (even with an empty journal).
+            while self.executor.in_flight() or self.executor.state.get("recovery_unswept"):
                 if time.monotonic() > hard:
                     raise TimeoutError("A recovered local trial did not finish in time.")
                 self.executor.tick()
@@ -382,7 +383,13 @@ def _refuse_fleet_host(profile: TrialProfile, identity_directory: Path | str | N
         from bagel_mcp.settings import settings
 
         identity_directory = settings.FLEET_IDENTITY_DIRECTORY
-    if (Path(identity_directory) / "identity.yaml").exists():
+    given = Path(identity_directory)
+    # The fleet worker's --identity names a file (identity.yaml); FLEET_IDENTITY_DIRECTORY
+    # names its directory. Accept either form.
+    enrolled = (
+        given if given.name == "identity.yaml" or given.is_file() else given / "identity.yaml"
+    )
+    if enrolled.exists():
         raise LocalRefusedError(
             f"This host has an enrolled fleet identity ({identity_directory}); "
             f"LocalBackend runs only on development machines that are not enrolled."
@@ -408,8 +415,8 @@ def main() -> None:
     parser.add_argument("--state", required=True, help="local state directory")
     parser.add_argument(
         "--identity",
-        help="a fleet identity directory to refuse (default: FLEET_IDENTITY_DIRECTORY); "
-        "pass the robot's --identity path if it was enrolled elsewhere",
+        help="a fleet identity to refuse: the robot worker's --identity file, or its "
+        "directory (default: FLEET_IDENTITY_DIRECTORY)",
     )
     args = parser.parse_args()
     profile = TrialProfile.from_config(json.loads(Path(args.config).read_text()))

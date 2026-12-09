@@ -364,7 +364,9 @@ containers and networks it creates with `bagel.trial.owner`, and recovery and su
 checks select their own by that label alone (never by inspecting, so a failed inspect
 can never make another executor's resource look like ours). The fleet executor's owner
 value is the constant `fleet`, so moving the worker's `--state` root strands nothing;
-it also removes trial resources with no owner label, left by older versions.
+it also removes trial resources with no owner label, left by older versions. Run one
+fleet trial worker per Docker daemon: fleet executors share the `fleet` owner value
+and would sweep each other's trials.
 LocalBackend's owner value is `local-` plus a digest of its state root, and it never
 touches unlabelled resources: if a developer moves or deletes a LocalBackend state
 directory while a trial's containers survive, those stay until removed by hand
@@ -372,7 +374,7 @@ directory while a trial's containers survive, those stay until removed by hand
 scratch mount with `.bagel-trials-owner.json`, and LocalBackend refuses to start on a
 claimed mount, or where an enrolled fleet identity (`identity.yaml`) exists in the
 identity directory: `FLEET_IDENTITY_DIRECTORY` by default, or the robot's own path via
-the CLI's `--identity`. On a Dockerised robot the host cannot see the worker's
+the CLI's `--identity` (the worker's identity file, or its directory). On a Dockerised robot the host cannot see the worker's
 identity volume, so there the scratch claim is the only guard.
 
 `run()` cancels the trial once at its timeout, and has a hard bound (timeout plus a
