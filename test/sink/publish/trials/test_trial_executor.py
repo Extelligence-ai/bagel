@@ -1220,7 +1220,10 @@ def test_collections_that_crash_the_worker_stop_at_the_cap(
         assert restarts <= executor_module.COLLECT_ATTEMPTS, "collection retried forever"
         current = make_executor(tmp, engine, executor.profile, stamped, clock)  # the crash
         restarts += 1
-        current.tick()
+        for _ in range(4):  # the removal re-check, then the collection starts (or the cap)
+            if current.attempt(EXE)["phase"] in ("collecting", "interrupted"):
+                break
+            current.tick()
     attempt = current.attempt(EXE)
     assert restarts == executor_module.COLLECT_ATTEMPTS + 1
     assert attempt["collect_attempts"] == executor_module.COLLECT_ATTEMPTS

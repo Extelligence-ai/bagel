@@ -588,16 +588,15 @@ class Executor:
             # crashes the worker every time still reaches the cap: no crash loop in the
             # shared application worker.
             log.warning("Trial %s collection attempts exhausted.", execution_id)
-            attempt["phase"] = "interrupted"
-            attempt["result"] = {
-                "status": "interrupted",
+            self._drop_staging(execution_id)
+            result = {
                 "reason": "collect_attempts_exhausted",
                 "exit_class": attempt.get("exit_class"),
                 "scratch_retained": True,
             }
             if attempt.get("recovered"):
-                attempt["result"]["started"] = True
-            self.save()
+                result["started"] = True
+            self._end(attempt, "interrupted", result)
             return
         holder: dict = {"fence": threading.Event(), "lock": threading.Lock()}
         thread = threading.Thread(
