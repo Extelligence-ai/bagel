@@ -2290,7 +2290,13 @@ def test_the_published_collection_path_goes_through_the_commit_decision(
 def test_a_failed_stamp_is_a_failed_collection(
     setup: tuple, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Round 4 P2-B: never executed with unstamped outputs."""
+    """Round 4 P2-B: never executed with unstamped outputs.
+
+    With the real stamper (capture_metadata.stamp_outputs), a per-file OSError or
+    ValueError is swallowed and logged: that file is left unstamped (not uploadable,
+    fail-safe) and the collection still commits. This test covers a stamp hook that
+    raises, which must be a failed collection.
+    """
     executor, engine, clock, stamped, tmp = setup
     submit(executor, engine)
     run_to(executor, "running")
@@ -2344,6 +2350,133 @@ def test_recovery_discards_a_late_commit_left_by_a_crash(setup: tuple) -> None:
     make_executor(tmp, engine, executor.profile, stamped, clock)  # recovers
     assert not (base / "artifacts").exists() and not (base / "manifest.json").exists()
     assert stamped and stamped[-1][1] is None  # stamps invalidated
+
+
+def _unpublished(executor: Executor, execution_id: str, names: list[str]) -> Path:
+    """artifacts/ with stamped files and no manifest, as a crash would leave it."""
+    final = executor.root / "executions" / execution_id / "artifacts"
+    final.mkdir(parents=True)
+    for name in names:
+        (final / name).write_text(name)
+    executor._stamp([final / n for n in names], {"tenant_id": "t"})
+    return final
+
+
+def _invalidated(stamped: list, final: Path, names: list[str]) -> bool:
+    """Every file's last stamp carries no owner."""
+    last = {}
+    for paths, owner in stamped:
+        for path in paths:
+            last[Path(path)] = owner
+    return all(Path(final / n) in last and last[Path(final / n)] is None for n in names)
+
+
+def test_the_fleet_reviewers_crash_between_stamp_and_manifest_repro(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 5 P2: the last allowed collection stamps, then the worker dies."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    attempt = executor.attempt(EXE)
+    attempt["collect_attempts"] = executor_module.COLLECT_ATTEMPTS  # the last one
+    attempt["phase"] = "collecting"
+    executor.save()
+    real_atomic = executor_module.atomic
+
+    def die_before_manifest(path: Path, data: object) -> None:
+        if Path(path).name == "manifest.json":
+            raise SystemExit("worker killed after stamping, before the manifest")
+        real_atomic(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(executor_module, "atomic", die_before_manifest)
+        with pytest.raises(SystemExit):
+            executor._collect(EXE, attempt, partial=False)
+    final = executor.root / "executions" / EXE / "artifacts"
+    assert (final / "a.txt").exists() and stamped[-1][1] is not None  # real stamps
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    attempt = finish(restarted)
+    assert attempt["result"]["reason"] == "collect_attempts_exhausted"
+    assert not final.exists()
+    assert _invalidated(stamped, final, ["a.txt"])
+
+
+def test_recovery_discards_unpublished_artifacts(setup: tuple) -> None:
+    """Round 5, call site 1: recover() on a terminal attempt left by an older executor."""
+    executor, engine, clock, stamped, tmp = setup
+    other = "exe_" + "c" * 32
+    executor.state["attempts"][other] = {"phase": "seen", "cancel": None}
+    executor._end(executor.attempt(other), "interrupted", {"reason": "collect_failed"})
+    final = _unpublished(executor, other, ["a.txt", "b.txt"])
+    make_executor(tmp, engine, executor.profile, stamped, clock)
+    assert not final.exists()
+    assert _invalidated(stamped, final, ["a.txt", "b.txt"])
+
+
+def test_the_cap_discards_unpublished_artifacts(setup: tuple) -> None:
+    """Round 5, call site 2: the cap path itself, with no restart in between."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    executor.attempt(EXE)["collect_attempts"] = executor_module.COLLECT_ATTEMPTS
+    final = _unpublished(executor, EXE, ["a.txt"])
+    executor.tick()
+    assert executor.attempt(EXE)["result"]["reason"] == "collect_attempts_exhausted"
+    assert not final.exists()
+    assert _invalidated(stamped, final, ["a.txt"])
+
+
+def test_a_late_commit_without_a_manifest_is_walked_and_discarded(setup: tuple) -> None:
+    """Round 5, call site 3: _discard_late_commit walks the files on disk."""
+    executor, engine, clock, stamped, tmp = setup
+    other = "exe_" + "c" * 32
+    executor.state["attempts"][other] = {"phase": "seen", "cancel": None}
+    executor._end(executor.attempt(other), "interrupted", {"reason": "commit_timeout"})
+    final = _unpublished(executor, other, ["a.txt", "nested-b.txt"])
+    make_executor(tmp, engine, executor.profile, stamped, clock)
+    assert not final.exists()
+    assert _invalidated(stamped, final, ["a.txt", "nested-b.txt"])
+
+
+def test_scratch_retained_is_false_when_the_scratch_is_gone(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 5 P3(b): commit, crash before journaling, slow re-stamp past the deadline."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    attempt = executor.attempt(EXE)
+    executor._collect(EXE, attempt, partial=False)  # committed, scratch removed
+    attempt["phase"] = "collecting"  # the worker died before journaling the finish
+    executor.save()
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    stamping, release = threading.Event(), threading.Event()
+
+    def slow_restamp(paths: list, owner: object) -> None:
+        if owner is not None:
+            stamping.set()
+            release.wait(10)
+
+    monkeypatch.setattr(restarted, "_stamp", slow_restamp)
+    run_to(restarted, "collecting")
+    assert stamping.wait(10)
+    thread = restarted._collections[EXE][0]
+    clock.now += executor_module.COLLECT_TIMEOUT_SECONDS + executor_module.COMMIT_GRACE_SECONDS + 2
+    restarted.tick()
+    attempt = restarted.attempt(EXE)
+    release.set()
+    thread.join(10)
+    assert attempt["result"]["reason"] == "commit_timeout"
+    assert attempt["result"]["scratch_retained"] is False  # it no longer existed
 
 
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:

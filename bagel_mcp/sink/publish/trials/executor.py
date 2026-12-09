@@ -349,6 +349,8 @@ class Executor:
         # armed; _deadline_kill records nothing for an attempt that already ended).
         self._deadline_fired.pop(execution_id, None)
         self._deferred.discard(execution_id)
+        if result.get("scratch_retained") and not _present(self._scratch(execution_id)):
+            result = {**result, "scratch_retained": False}  # e.g. removed after a commit
         if result.get("scratch_retained") and "retained_scratch_bytes" not in attempt:
             # Measured once, here; admission only sums the recorded sizes.
             attempt["retained_scratch_bytes"] = _tree_bytes(self._scratch(execution_id))
@@ -830,6 +832,7 @@ class Executor:
             # shared application worker.
             log.warning("Trial %s collection attempts exhausted.", execution_id)
             self._drop_staging(execution_id)
+            self._discard_unpublished(execution_id)  # e.g. stamped, then the worker died
             result = {
                 "reason": "collect_attempts_exhausted",
                 "exit_class": attempt.get("exit_class"),
@@ -1022,13 +1025,14 @@ class Executor:
                     raise TimeoutError("Collection finished after its attempt ended; discarded.")
                 self._stamp(paths, attempt.get("owner"))  # idempotent
                 if commit is not None and not commit(published):
-                    self._stamp(paths, None)  # invalidate what was just stamped
+                    self._rollback(paths, final, manifest_path)  # given up: never valid
                     raise TimeoutError("Collection finished after its attempt ended.")
             shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
             return published
         base.mkdir(parents=True, exist_ok=True)
         for stale in base.glob("artifacts.partial-*"):
             shutil.rmtree(stale, ignore_errors=True)
+        self._discard_unpublished(execution_id)  # stale, unpublished: invalidate first
         shutil.rmtree(final, ignore_errors=True)
         staging = base / f"artifacts.partial-{os.getpid()}-{time.monotonic_ns()}"
         result = collect(self._scratch(execution_id), staging, attempt["obligation"]["limits"])
@@ -1065,18 +1069,29 @@ class Executor:
             manifest_path.unlink(missing_ok=True)
             shutil.rmtree(final, ignore_errors=True)
 
-    def _discard_late_commit(self, execution_id: str) -> None:
-        """Remove what a commit_timeout attempt's collector wrote before a crash.
+    def _discard_artifacts(self, execution_id: str) -> None:
+        """Invalidate every stamp under artifacts/, then remove it and the manifest.
 
-        The worker may have died after journaling commit_timeout and before the
-        collector rolled back; its stamped copies and manifest must not stay behind.
+        The one rule for evidence that was never published (or whose attempt gave the
+        commit up): it is never valid. Every file actually on disk is walked, not the
+        manifest's list, so stamps written before a crash are invalidated too.
         """
         base = self.root / "executions" / execution_id
-        if not (base / "artifacts").exists() and not (base / "manifest.json").exists():
+        final, manifest_path = base / "artifacts", base / "manifest.json"
+        if not final.exists() and not manifest_path.exists():
             return
-        published = self._published_manifest(execution_id) or {}
-        paths = [base / "artifacts" / f["path"] for f in published.get("files", [])]
-        self._rollback(paths, base / "artifacts", base / "manifest.json")
+        files = [p for p in final.rglob("*") if p.is_file() and not p.is_symlink()]
+        self._rollback(files, final, manifest_path)
+
+    def _discard_unpublished(self, execution_id: str) -> None:
+        """Apply the rule to an artifacts/ without a (readable) published manifest."""
+        final = self.root / "executions" / execution_id / "artifacts"
+        if final.exists() and self._published_manifest(execution_id) is None:
+            self._discard_artifacts(execution_id)
+
+    def _discard_late_commit(self, execution_id: str) -> None:
+        """Remove what a commit_timeout attempt's collector wrote before a crash."""
+        self._discard_artifacts(execution_id)
 
     def _published_manifest(self, execution_id: str) -> dict | None:
         base = self.root / "executions" / execution_id
@@ -1136,7 +1151,9 @@ class Executor:
         """
         for execution_id, attempt in self.state["attempts"].items():
             if (attempt.get("result") or {}).get("reason") == "commit_timeout":
-                self._discard_late_commit(execution_id)
+                self._discard_late_commit(execution_id)  # the commit was given up
+            else:
+                self._discard_unpublished(execution_id)  # never published: never valid
         # Journal first, engine second: an unreachable engine must not leave an attempt
         # in a phase whose in-memory state (pulls, watches, deadlines) is gone.
         for execution_id, attempt in self.state["attempts"].items():

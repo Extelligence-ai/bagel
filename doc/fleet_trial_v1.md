@@ -231,11 +231,18 @@ and only after them is the commit decided against the fence, under a second lock
 is never held across I/O: a commit is recorded only once its outputs are stamped.
 Either the commit is recorded and the attempt finishes with it, or the fence wins and
 the collector invalidates its stamps, rolls its writes back and leaves the scratch in
-place. A failed stamp is a failed collection (retried, then `interrupted`), never
-`executed` with unstamped outputs. Re-collecting an already published collection goes
+place. A stamp hook that raises fails the collection (retried, then `interrupted`),
+never `executed` with unstamped outputs; the real stamper
+(`capture_metadata.stamp_outputs`) instead swallows and logs a per-file `OSError` or
+`ValueError`, leaving that output unstamped (not uploadable, fail-safe) while the
+collection commits. One rule covers evidence that was never published: an
+`artifacts/` without a readable published manifest is never valid. Recovery, the
+collection cap, a fresh collection and the late-commit cleanup all apply it the same
+way: every file on disk is walked, its stamp invalidated, then the directory removed. Re-collecting an already published collection goes
 through the same lock and decision; the collection cap stamps one idempotently (for
 journals written by older executors). If the worker dies after journaling
-`commit_timeout` but before the rollback, recovery discards those writes. The worker's tick never waits for that lock: while the
+`commit_timeout` but before the rollback, recovery discards those writes.
+`scratch_retained` is recorded only when the scratch directory actually exists. The worker's tick never waits for that lock: while the
 collector holds it, the tick looks again next time, so slow storage cannot stall the
 worker loop or application delivery. That wait is bounded: a commit still hung on
 storage 60 s after the collection deadline ends the attempt `interrupted`
