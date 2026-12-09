@@ -190,8 +190,9 @@ def describe_topic(
         "Answer quantitative questions with read-only DuckDB SQL over one topic: filtering, "
         "aggregates, downsampling, and event evidence. Call describe_data_source and "
         "describe_topic first; use the returned schema and show the SQL to the user. Returns "
-        f"rows as dictionaries; arrays over {settings.QUERY_MAX_ARRAY_ELEMENTS} elements and "
-        "binary blobs come back as a summary (length, dtype, head, truncated). Use "
+        f"rows as dictionaries; array cells over {settings.QUERY_MAX_ARRAY_ELEMENTS} elements "
+        "(nested lists counted together) and binary blobs come back as a summary (length, "
+        "dtype, head, truncated). Use "
         "read_loggings for textual diagnostics. Time bounds are inclusive source timestamps "
         "in seconds, not offsets from the first message."
     ),
@@ -228,8 +229,9 @@ def query_messages(  # noqa: PLR0913
 
     Returns:
         list[dict[str, Any]]: Query results as a list of dictionaries with column-value pairs.
-            Array cells are lists; an array longer than `QUERY_MAX_ARRAY_ELEMENTS`, and any
-            binary blob, is a summary dict with `length`, `dtype`, a short head and
+            Array cells are lists; a cell holding more than `QUERY_MAX_ARRAY_ELEMENTS`
+            elements in total (nested lists share one budget), and any binary blob, is a
+            summary dict with `length`, `dtype`, a short head and
             `truncated` (see `bagel_mcp.jsonable`).
 
     Examples:

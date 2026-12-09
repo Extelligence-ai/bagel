@@ -7,8 +7,10 @@ returns pandas records fails with "Unable to serialize unknown type:
 numpy.ndarray". `jsonable` rewrites such values into plain Python ones at the tool
 boundary.
 
-Arrays longer than `settings.QUERY_MAX_ARRAY_ELEMENTS`, and every binary blob, come
-back as a summary (`length`, `dtype`, a short head, `truncated`) rather than being
+An array or list whose cell holds more than `settings.QUERY_MAX_ARRAY_ELEMENTS`
+elements in total, counted through nested arrays, lists and struct values (a LIST of
+LISTs shares one budget), and every binary blob, come back as a summary (`length`,
+`dtype`, the first few flattened elements as `head`, `truncated`) rather than being
 dumped into the model's context. Non-finite floats stay floats, so NaN/Inf inside an
 array serialize exactly like a NaN/Inf scalar column.
 """
@@ -16,7 +18,8 @@ array serialize exactly like a NaN/Inf scalar column.
 from __future__ import annotations
 
 import datetime
-from collections.abc import Iterable
+import itertools
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 import numpy as np
@@ -36,16 +39,12 @@ def jsonable_records(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def jsonable(value: object) -> object:  # noqa: PLR0911 -- one return per value kind
     """Return `value` with numpy, pandas-null and binary values made JSON-safe."""
-    if isinstance(value, np.ndarray):
-        return _array(value)
+    if isinstance(value, np.ndarray | list | tuple):
+        return _sequence(value)
     if isinstance(value, bytes | bytearray | memoryview):
         return _blob(bytes(value))
     if isinstance(value, dict):
         return {key: jsonable(item) for key, item in value.items()}
-    if isinstance(value, list | tuple):
-        if len(value) > settings.QUERY_MAX_ARRAY_ELEMENTS:
-            return _summary(len(value), "object", value[:SUMMARY_HEAD_ELEMENTS])
-        return [jsonable(item) for item in value]
     if value is pd.NaT or value is pd.NA:
         return None
     if isinstance(value, np.datetime64 | np.timedelta64):
@@ -55,10 +54,50 @@ def jsonable(value: object) -> object:  # noqa: PLR0911 -- one return per value 
     return value
 
 
+def _sequence(value: np.ndarray | list | tuple) -> object:
+    elements = _elements(value)
+    if elements > settings.QUERY_MAX_ARRAY_ELEMENTS:
+        typed = isinstance(value, np.ndarray) and value.dtype.kind != "O"
+        return {
+            "truncated": True,
+            "length": elements,
+            "dtype": str(value.dtype) if typed else "object",
+            "head": [
+                jsonable(item) for item in itertools.islice(_leaves(value), SUMMARY_HEAD_ELEMENTS)
+            ],
+        }
+    if isinstance(value, np.ndarray):
+        return _array(value)
+    return [jsonable(item) for item in value]
+
+
+def _elements(value: object) -> int:
+    """Count the leaf elements in a cell, through nested arrays, lists and structs."""
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind != "O":
+            return int(value.size)
+        return sum(_elements(item) for item in value.flat)
+    if isinstance(value, list | tuple):
+        return sum(_elements(item) for item in value)
+    if isinstance(value, dict):
+        return max(1, sum(_elements(item) for item in value.values()))
+    return 1
+
+
+def _leaves(value: object) -> Iterator[object]:
+    """Yield a sequence's elements flattened through nested arrays and lists."""
+    if isinstance(value, np.ndarray) and value.dtype.kind != "O":
+        flat = value.ravel()[:SUMMARY_HEAD_ELEMENTS]
+        # tolist() maps a masked array's masked (NULL) elements to None.
+        yield from flat.tolist() if isinstance(flat, np.ma.MaskedArray) else flat
+    elif isinstance(value, np.ndarray | list | tuple):
+        for item in value.flat if isinstance(value, np.ndarray) else value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
 def _array(array: np.ndarray) -> object:
-    if array.size > settings.QUERY_MAX_ARRAY_ELEMENTS:
-        head = array.ravel()[:SUMMARY_HEAD_ELEMENTS]
-        return _summary(int(array.size), str(array.dtype), head)
     if isinstance(array, np.ma.MaskedArray):
         # tolist() maps masked (NULL) elements to None.
         return jsonable(array.tolist())
@@ -73,15 +112,6 @@ def _temporal(value: np.datetime64 | np.timedelta64) -> datetime.datetime | date
     if isinstance(value, np.datetime64):
         return pd.Timestamp(value)
     return pd.Timedelta(value)
-
-
-def _summary(length: int, dtype: str, head: Iterable[object]) -> dict[str, Any]:
-    return {
-        "truncated": True,
-        "length": length,
-        "dtype": dtype,
-        "head": [jsonable(item) for item in head],
-    }
 
 
 def _blob(data: bytes) -> dict[str, Any]:

@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from bagel_mcp.jsonable import jsonable, jsonable_records
+from bagel_mcp.jsonable import SUMMARY_HEAD_ELEMENTS, jsonable, jsonable_records
 from bagel_mcp.settings import settings
 
 
@@ -139,3 +139,36 @@ def test_records_from_duckdb_dump_as_json() -> None:
     assert row["f"] == [1.0, 2.0]
     assert row["g"]["head_hex"] == "aa"
     assert row["h"] == {"v": [1, 2]}
+
+
+def test_nested_lists_share_one_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A LIST of LISTs is capped by its total, not per level (1000 x 1000 is one cell)."""
+    monkeypatch.setattr(settings, "QUERY_MAX_ARRAY_ELEMENTS", 6)
+    assert jsonable([[1, 2, 3], [4, 5, 6]]) == [[1, 2, 3], [4, 5, 6]]
+    out = jsonable([[1, 2, 3], [4, 5, 6, 7]])
+    assert out == {"truncated": True, "length": 7, "dtype": "object", "head": [1, 2, 3, 4, 5, 6, 7]}
+
+
+def test_nested_object_ndarray_just_over_cap() -> None:
+    cap = settings.QUERY_MAX_ARRAY_ELEMENTS
+    rows = np.empty(2, dtype=object)
+    rows[0] = np.arange(cap // 2, dtype=np.float64)
+    rows[1] = np.arange(cap - cap // 2 + 1, dtype=np.float64)
+    out = jsonable(rows)
+    assert out["truncated"] is True
+    assert out["length"] == cap + 1
+    assert out["head"] == [float(i) for i in range(SUMMARY_HEAD_ELEMENTS)]
+    rows[1] = rows[1][:-1]
+    assert len(jsonable(rows)) == 2  # exactly at the cap: returned in full
+
+
+def test_list_of_structs_counts_struct_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "QUERY_MAX_ARRAY_ELEMENTS", 4)
+    assert jsonable([{"v": [1, 2]}, {"v": [3, 4]}]) == [{"v": [1, 2]}, {"v": [3, 4]}]
+    assert jsonable([{"v": [1, 2]}, {"v": [3, 4, 5]}])["length"] == 5
+
+
+def test_summarized_masked_array_head_maps_masked_to_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "QUERY_MAX_ARRAY_ELEMENTS", 2)
+    masked = np.ma.masked_array([0, 1, 2], mask=[True, False, True], dtype=np.int32)
+    assert jsonable(masked)["head"] == [None, 1, None]
