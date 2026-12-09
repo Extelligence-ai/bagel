@@ -425,3 +425,41 @@ def test_commands_carry_increasing_ids() -> None:
     running.command("max_bytes 5")
     running.command("level detailed")
     assert running.process.stdin.getvalue() == "#1 max_bytes 5\n#2 level detailed\n"
+
+
+def test_failed_reset_after_an_invalid_value_is_retried(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    assert value.recorder["level"] == "detailed"
+    running.fail_commands = True  # the capture cannot take the reset yet
+    channel.response = fetched({"recorder.level": "/camera/image_raw"})  # invalid value
+    state.tick()
+    status = channel.reports[-1]["keys"]["recorder.level"]
+    assert status["status"] == "failed" and "not reverted" in status["detail"]
+    assert value.recorder["level"] == "detailed" and state.state["pending_resets"]
+    running.fail_commands = False
+    state.tick()  # unchanged document: the pending reset is retried
+    assert value.recorder["level"] == "normal"
+    assert state.state["pending_resets"] == []
+    status = channel.reports[-1]["keys"]["recorder.level"]
+    assert status["status"] == "failed" and "not reverted" not in status["detail"]
+
+
+def test_a_pending_reset_survives_another_document_change(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.fail_commands = True
+    channel.response = fetched({"recorder.level": "/camera/image_raw"})
+    state.tick()
+    channel.response = fetched({"recorder.level": "/camera/depth", "labels": ["site-b"]})
+    state.tick()  # a new, still invalid document while the reset is pending
+    assert state.state["pending_resets"] == ["recorder.level"]
+    running.fail_commands = False
+    state.tick()
+    assert value.recorder["level"] == "normal" and state.state["pending_resets"] == []

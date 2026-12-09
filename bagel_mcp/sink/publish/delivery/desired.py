@@ -111,6 +111,9 @@ def _keep(value: object) -> None:
 APPLIERS: dict[str, Callable[[object], None]] = {"labels": _keep}
 
 
+NOT_REVERTED = "; not reverted: "
+
+
 def _apply_order(key: str) -> tuple:
     """Install a cap before the level it bounds, so detailed never runs uncapped."""
     return (key != "recorder.max_bytes", key)
@@ -352,23 +355,14 @@ class DesiredState:
     # Applying -----------------------------------------------------------
 
     def _apply(self, effective: dict, report: bool) -> None:
-        applied, keys, foreign, unreportable = {}, {}, {}, 0
-        # Keys that were applied or attempted (and may have half-applied) are
-        # reverted when they leave the document; the level goes back to normal
-        # before its cap is lifted. A revert that fails stays pending and is
-        # reported, so a withdrawn setting is never silently left running.
-        attempted = set(self.state["applied"]) | {k for k in self.state["keys"] if k in KEYS}
-        pending = []
-        for key in sorted(attempted - set(effective), key=_revert_order):
-            error = self._revert(key)
-            if error:
-                keys[key] = {"status": "failed", "detail": "not reverted: " + error}
-                pending.append(key)
-        self.state["pending_resets"] = pending
+        foreign, unreportable = {}, 0
+        applied, keys = {}, self._revert_withdrawn(effective)
         for key in sorted(effective, key=_apply_order):
             status = self._apply_key(key, effective[key])
             if status is None:
                 applied[key] = effective[key]
+                if key in self.state["pending_resets"]:
+                    self.state["pending_resets"].remove(key)  # superseded by the new value
             if key in KEYS:
                 keys[key] = status or {"status": "applied"}
             elif UNKNOWN_KEY.fullmatch(key):
@@ -395,6 +389,26 @@ class DesiredState:
             self.state["report_due"] = True
         self.save()
 
+    def _revert_withdrawn(self, effective: dict) -> dict:
+        """Revert keys that left the document; return report entries for failures.
+
+        Keys that were applied or attempted (and may have half-applied) are
+        reverted, the level back to normal before its cap is lifted. A revert
+        that fails stays pending and is reported, so a withdrawn setting is
+        never silently left running. A reset still pending for a key that stays
+        in the document is kept until that key is applied again.
+        """
+        keys = {}
+        attempted = set(self.state["applied"]) | {k for k in self.state["keys"] if k in KEYS}
+        pending = [k for k in self.state.get("pending_resets") or [] if k in effective]
+        for key in sorted(attempted - set(effective), key=_revert_order):
+            error = self._revert(key)
+            if error:
+                keys[key] = {"status": "failed", "detail": "not reverted: " + error}
+                pending.append(key)
+        self.state["pending_resets"] = pending
+        return keys
+
     def _revert(self, key: str, first: bool = True) -> str | None:
         """Revert a key that left the document; return the error, if any.
 
@@ -414,9 +428,14 @@ class DesiredState:
         if not pending:
             return
         still = []
+        effective = self.state.get("effective") or {}
         for key in pending:
             if self._revert(key, first=False):
                 still.append(key)
+            elif key in effective:  # an invalid value: still failed, now reverted
+                status = self.state["keys"].get(key) or {"status": "failed"}
+                status["detail"] = status.get("detail", "").split(NOT_REVERTED)[0]
+                self.state["keys"][key] = status
             else:
                 self.state["keys"].pop(key, None)
         self.state["pending_resets"] = still
@@ -432,9 +451,15 @@ class DesiredState:
         try:
             KEYS[key](value)
         except ValueError as exc:
+            detail = _printable(exc, MAX_DETAIL)
             if key in self.state["applied"]:
-                self._run(key, None)  # revert, so observed_digest matches what runs
-            return {"status": "failed", "detail": _printable(exc, MAX_DETAIL)}
+                # Revert, so observed_digest matches what runs. A revert that
+                # fails stays pending and is retried like any other.
+                error = self._revert(key)
+                if error:
+                    self.state.setdefault("pending_resets", []).append(key)
+                    detail = _printable(f"{detail}{NOT_REVERTED}{error}", MAX_DETAIL)
+            return {"status": "failed", "detail": detail}
         if key not in self.appliers:
             return {"status": "unsupported", "detail": "not supported by this agent"}
         try:
