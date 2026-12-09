@@ -1,0 +1,902 @@
+"""Detached, journaled trial executor for the application worker.
+
+The worker loop is synchronous, so a trial never runs inline: ``tick()`` advances
+each attempt by one bounded step and returns. Slow work (image pulls, the trial
+itself, container removal, output collection) runs detached and is observed on
+later ticks. Every phase change is journaled before its effect.
+
+Phases (v3 names in brackets; claim and admission arrive with the fleet claim)::
+
+    seen -> pulling -> pulled -> verified [isolation_verified] -> running
+         -> stopping -> removing -> stopped -> collecting
+    terminal: executed | cancelled | rejected | interrupted
+
+Application delivery always wins: ``preempt()`` stops any in-flight trial before
+an application install or rollback, and nothing here holds application jobs.
+
+This module has no server admission and makes no cloud calls. ``submit`` takes an
+already-authorized obligation; wiring it to the fleet claim is a later change.
+"""
+
+from __future__ import annotations
+
+import functools
+import io
+import logging
+import os
+import re
+import shutil
+import tarfile
+import threading
+import time
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+
+from bagel_mcp.sink.publish.trials import contract, isolation, pids, scratch
+from bagel_mcp.sink.publish.trials.collect import collect
+from bagel_mcp.sink.publish.trials.engine import Engine, EngineError
+from bagel_mcp.sink.publish.trials.isolation import IsolationError
+from bagel_mcp.sink.publish.trials.journal import atomic, load
+from bagel_mcp.sink.publish.trials.profile import TrialProfile
+
+log = logging.getLogger("fleet-trials")
+
+EXECUTION_ID = re.compile(r"exe_[0-9a-f]{32}")
+TERMINAL = ("executed", "cancelled", "rejected", "interrupted")
+STARTED = ("running", "stopping", "removing", "stopped", "collecting")
+SCHEMA_PATH = "/bagel/trial-params.schema.json"
+TAR_OVERHEAD = 4096
+PULL_TIMEOUT_SECONDS = 900
+REMOVE_TIMEOUT_SECONDS = 60
+COLLECT_TIMEOUT_SECONDS = 300
+COLLECT_ATTEMPTS = 3
+CGROUP_ATTACH_SECONDS = 2.0
+MIN_TMPFS_BYTES = 2**20  # tmpfs size 0 would mean "unbounded" to the engine
+# Our own decisions outrank what the containers did; resource limits outrank exits.
+DECIDED = ("isolation_violation", "pids_unmonitored", "preempted", "capture_active")
+CANCELLED_CLASSES = (*DECIDED, "cancelled")
+
+
+class Executor:
+    """Run at most one isolated trial at a time, one bounded step per tick."""
+
+    def __init__(  # noqa: PLR0913 -- collaborators are injected for tests
+        self,
+        root: Path | str,
+        profile: TrialProfile,
+        engine: Engine | None = None,
+        *,
+        owner: Callable[[], dict | None] | None = None,
+        tenant: Callable[[], str | None] | None = None,
+        stamp: Callable[[list[Path], dict | None], None] | None = None,
+        chown: Callable[[str, int, int], None] = os.chown,
+        clock: Callable[[], float] = time.monotonic,
+        verify_scratch: Callable[..., None] = scratch.verify,
+        protected: tuple[Path, ...] = (),
+        identity_directory: Path | None = None,
+    ) -> None:
+        """Load the journal; call ``recover()`` before the first tick."""
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.path = self.root / "journal.json"
+        self.profile = profile
+        self.engine = engine or Engine()
+        # The identity the worker was actually given (its --identity), never a default.
+        self._owner = owner or functools.partial(_current_owner, identity_directory)
+        self._tenant = tenant or functools.partial(_enrolled_tenant, identity_directory)
+        self._stamp = stamp or _stamp_outputs
+        self._chown = chown
+        self._clock = clock
+        self._verify_scratch = verify_scratch
+        self._protected = (self.root, *protected)
+        self._pulls: dict[str, tuple[list, float]] = {}
+        self._removals: dict[str, tuple[list, float]] = {}
+        self._collections: dict[str, tuple[threading.Thread, dict, float]] = {}
+        self._deadlines: dict[str, float] = {}
+        self._watches: dict[str, dict[str, pids.PidsWatch]] = {}
+        self.state = (
+            load(self.path) if self.path.exists() else {"attempts": {}, "recovery_blocked": False}
+        )
+
+    # --- journal ------------------------------------------------------------------------------
+
+    def save(self) -> None:
+        """Journal before every effect."""
+        atomic(self.path, self.state)
+
+    def attempt(self, execution_id: str) -> dict:
+        """Return one journaled attempt."""
+        return self.state["attempts"][execution_id]
+
+    def in_flight(self) -> bool:
+        """Whether any attempt has not reached a terminal phase."""
+        return any(a["phase"] not in TERMINAL for a in self.state["attempts"].values())
+
+    def accepting(self) -> bool:
+        """Whether a new trial may be accepted (recovery problems block only new trials)."""
+        return not self.state["recovery_blocked"] and not self.in_flight()
+
+    # --- admission (supplied by the caller in this release) ----------------------------------
+
+    def submit(self, obligation: dict, execution_id: str, run_seconds: int | None = None) -> None:
+        """Accept an already-authorized obligation for local execution."""
+        if not isinstance(execution_id, str) or not EXECUTION_ID.fullmatch(execution_id):
+            raise ValueError("execution_id must be exe_ followed by 32 lowercase hex.")
+        if not self.accepting():
+            raise ValueError("Another trial is in flight or recovery is blocked.")
+        if execution_id in self.state["attempts"]:
+            raise ValueError("This execution was already accepted; a retry is a new execution.")
+        tenant = self._tenant()  # from this robot's enrolled identity, never the obligation
+        if not tenant:
+            raise ValueError("This robot has no enrolled tenant; trials need an identity.")
+        obligation = contract.validate_bound(obligation, tenant)
+        contract.check_local_params(obligation["params"])
+        if obligation["cancel"]:
+            raise ValueError("The obligation is cancelled.")
+        self.state["attempts"][execution_id] = {
+            "phase": "seen",
+            "obligation": obligation,
+            "obligation_digest": contract.digest(obligation),
+            "run_seconds": run_seconds,
+            "cancel": None,
+        }
+        self.save()
+
+    def cancel(self, execution_id: str, reason: str = "cancelled") -> None:
+        """Request a stop; it takes effect on the next tick."""
+        attempt = self.attempt(execution_id)
+        if attempt["phase"] not in TERMINAL and not attempt.get("cancel"):
+            attempt["cancel"] = reason
+            self.save()
+
+    def preempt(self, reason: str = "preempted") -> None:
+        """Stop every in-flight trial now, for an application install or rollback.
+
+        Never raises: application delivery must proceed whatever happens here.
+        Containers are force-removed immediately; collection continues on later ticks.
+        """
+        for execution_id, attempt in list(self.state["attempts"].items()):
+            if attempt["phase"] in TERMINAL:
+                continue
+            try:
+                log.warning("Trial %s preempted by application delivery.", execution_id)
+                attempt["cancel"] = attempt.get("cancel") or reason
+                if attempt["phase"] not in STARTED:
+                    self._cancel_before_start(execution_id, attempt)
+                    continue
+                self._finish_watches(execution_id, attempt)
+                attempt.setdefault("exit_class", reason)
+                attempt["exit_class"] = classify(attempt)  # pids/oom events still count
+                for process in self._removals.pop(execution_id, ([], 0.0))[0]:
+                    process.kill()
+                self._force_remove(execution_id)
+                if attempt["phase"] in ("running", "stopping", "removing"):
+                    # Removed now; the removing step re-checks survivors before collection.
+                    attempt["phase"] = "removing"
+                self.save()
+            except Exception as exc:
+                log.warning("Trial preemption incomplete: %s", type(exc).__name__)
+
+    # --- the per-tick state machine ----------------------------------------------------------
+
+    def tick(self) -> None:
+        """Advance every in-flight attempt by one bounded step."""
+        for execution_id, attempt in list(self.state["attempts"].items()):
+            if attempt["phase"] in TERMINAL:
+                continue
+            step = getattr(self, "_step_" + attempt["phase"])
+            try:
+                step(execution_id, attempt)
+            except (IsolationError, ValueError, EngineError, OSError) as exc:
+                self._fail(execution_id, attempt, exc)
+
+    def _fail(self, execution_id: str, attempt: dict, exc: Exception) -> None:
+        reason = "isolation_unverified" if isinstance(exc, IsolationError) else "rejected"
+        log.warning("Trial %s %s: %s", execution_id, reason, exc)
+        if attempt["phase"] in STARTED:
+            # Never leave a started attempt behind: stop it and keep its evidence.
+            attempt["failure"] = {"reason": reason, "detail": str(exc)[:500]}
+            if attempt["phase"] == "running":
+                violation = reason == "isolation_unverified"
+                self._stop(attempt, "isolation_violation" if violation else "cancelled")
+            self.save()
+            return
+        self._cleanup_before_start(execution_id)
+        self._end(attempt, "rejected", {"reason": reason, "detail": str(exc)[:500]})
+
+    def _end(self, attempt: dict, status: str, result: dict) -> None:
+        """Record a terminal state. A recorded cancel request wins over any other ending."""
+        cancel = attempt.get("cancel")
+        if cancel and status != "cancelled":
+            result = {**result, "ended_as": status, "cancel_reason": cancel}
+            status = "cancelled"
+        attempt["phase"] = status
+        attempt["result"] = {"status": status, **result}
+        self.save()
+
+    def _cleanup_before_start(self, execution_id: str) -> None:
+        """Kill pulls, remove anything created, drop the scratch directory."""
+        for pull in self._pulls.pop(execution_id, ([], 0.0))[0]:
+            pull.kill()
+        try:
+            self._force_remove(execution_id)
+        except (EngineError, OSError):
+            self.state["recovery_blocked"] = True
+        shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
+
+    def _cancel_before_start(self, execution_id: str, attempt: dict) -> None:
+        """End a cancellation before any code ran as ``cancelled`` (never rejected), cleaned up."""
+        self._cleanup_before_start(execution_id)
+        self._end(attempt, "cancelled", {"reason": attempt["cancel"]})
+
+    def _scratch(self, execution_id: str) -> Path:
+        return Path(self.profile.scratch_mount) / execution_id
+
+    def _capture_conflict(self, attempt: dict) -> bool:
+        """Whether capture is (or may be) active and the trial must not run beside it."""
+        if attempt["obligation"]["capture_compatible"] and self.profile.capture_compatible:
+            return False
+        if not self.profile.capture_installed:
+            return False
+        return not capture_idle(
+            Path(self.profile.capture_state_directory), self.engine, self.profile
+        )
+
+    def _check_capture(self, attempt: dict) -> None:
+        """Fail closed unless capture is provably idle (or both sides declare compatibility)."""
+        if self._capture_conflict(attempt):
+            raise ValueError("Capture is active or its state cannot be verified; trial refused.")
+
+    def _step_seen(self, execution_id: str, attempt: dict) -> None:
+        if attempt.get("cancel"):
+            self._cancel_before_start(execution_id, attempt)
+            return
+        obligation = attempt["obligation"]
+        if self.profile.sim_only and obligation["origin"] != "sim":
+            raise ValueError("This robot runs sim trials only.")
+        self.profile.check_images(obligation)
+        self.profile.check_limits(obligation["limits"])
+        if obligation["limits"]["tmpfs_bytes"] < MIN_TMPFS_BYTES:
+            raise ValueError("tmpfs_bytes below 1 MiB is not supported.")
+        self._check_capture(attempt)
+        facts = isolation.preflight(self.engine)
+        sut_runtime = self.profile.sut_runtime_for(obligation["runtime_class"])
+        runtimes = {
+            "sut": isolation.verify_runtime(sut_runtime, facts, "SUT"),
+            "driver": isolation.verify_runtime(self.profile.driver_runtime, facts, "driver"),
+        }
+        for role in ("sut", "driver"):
+            pid, memory = isolation.overheads(
+                runtimes[role]["name"],
+                facts,
+                self.profile.pid_overhead,
+                self.profile.memory_overhead,
+            )
+            runtimes[role].update(pid_overhead=pid, memory_overhead=memory)
+        profile_digest = isolation.profile_digest(runtimes["sut"], runtimes["driver"])
+        if profile_digest != obligation["isolation_profile_digest"]:
+            raise IsolationError("The obligation names a different isolation profile.")
+        attempt["runtimes"] = runtimes
+        attempt["isolation_profile_digest"] = profile_digest
+        attempt["platform"] = facts.platform
+        attempt["ncpu"] = facts.ncpu
+        self._verify_scratch(
+            self.engine,
+            self.profile.scratch_host_path,
+            self.profile.scratch_mount,
+            self.profile.scratch_max_bytes,
+            self._protected,
+            facts.docker_root,
+        )
+        attempt["owner"] = self._owner()
+        attempt["phase"] = "pulling"
+        self.save()
+        pulls: list = []
+        self._pulls[execution_id] = (pulls, self._clock() + PULL_TIMEOUT_SECONDS)
+        for key in ("driver_image", "software_image"):
+            pulls.append(self.engine.pull(obligation[key], facts.platform))  # killed on failure
+
+    def _step_pulling(self, execution_id: str, attempt: dict) -> None:
+        pulls, deadline = self._pulls.get(execution_id, ([], 0.0))
+        if attempt.get("cancel"):
+            self._cancel_before_start(execution_id, attempt)
+            return
+        if not pulls:
+            raise ValueError("Image pull state was lost; a retry is a new execution.")
+        if self._clock() > deadline:
+            raise ValueError("Image pull timed out.")  # _fail kills the pulls
+        if any(pull.poll() is None for pull in pulls):
+            return
+        self._pulls.pop(execution_id, None)
+        if any(pull.poll() != 0 for pull in pulls):
+            raise ValueError("A pinned image could not be pulled.")
+        obligation = attempt["obligation"]
+        images = {}
+        for role, key in (("driver", "driver_image"), ("sut", "software_image")):
+            inspected = self.engine.inspect("image", obligation[key])
+            images[role] = {
+                "id": isolation.verify_image(inspected, obligation[key]),
+                "env": (inspected.get("Config") or {}).get("Env") or [],
+            }
+        schema = self.read_schema(execution_id, images["driver"]["id"])
+        contract.check_driver_schema(obligation, schema)
+        attempt["images"] = images
+        attempt["sut_port"] = schema["bagel"]["sut_port"]
+        attempt["phase"] = "pulled"
+        self.save()
+
+    def read_schema(self, execution_id: str, image_id: str) -> dict:
+        """Read the driver's parameter schema from a created, never-started container."""
+        name = f"bagel-trial-{execution_id[4:20]}-schema"
+        self.engine.run(
+            [
+                "create",
+                "--name",
+                name,
+                "--label",
+                f"{isolation.LABEL}={execution_id}",
+                "--network",
+                "none",
+                image_id,
+            ]
+        )
+        try:
+            data = self.engine.run_limited(
+                ["cp", f"{name}:{SCHEMA_PATH}", "-"],
+                limit=contract.MAX_PARAM_SCHEMA_BYTES + TAR_OVERHEAD,
+            )
+        finally:
+            self.engine.run(["rm", "--force", name], check=False)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+                members = archive.getmembers()
+                if len(members) != 1 or not members[0].isfile():
+                    raise ValueError("Driver parameter schema must be one regular file.")
+                if members[0].size > contract.MAX_PARAM_SCHEMA_BYTES:
+                    raise ValueError("Driver parameter schema is too large.")
+                raw = archive.extractfile(members[0]).read(contract.MAX_PARAM_SCHEMA_BYTES + 1)
+        except tarfile.TarError as exc:
+            raise ValueError("Driver parameter schema could not be read.") from exc
+        return contract.load_param_schema(raw)
+
+    def _plans(self, execution_id: str, attempt: dict) -> dict:
+        obligation = attempt["obligation"]
+        network = isolation.NetworkPlan(**attempt["network"])
+        out = str(Path(self.profile.scratch_host_path) / execution_id)
+        uids = {"sut": self.profile.sandbox_uid + 1, "driver": self.profile.sandbox_uid}
+        plans = {}
+        for role in ("sut", "driver"):
+            runtime = attempt["runtimes"][role]
+            plans[role] = isolation.ContainerPlan(
+                name=f"{network.name}-{role}",
+                role=role,
+                image_id=attempt["images"][role]["id"],
+                runtime=runtime["name"],
+                uid=uids[role],
+                limits=obligation["limits"],
+                tmpfs_bytes=obligation["limits"]["tmpfs_bytes"],
+                network=network,
+                env=(
+                    isolation.params_env(obligation["params"], attempt["sut_port"])
+                    if role == "driver"
+                    else {}
+                ),
+                mounts=(("bind", out, isolation.OUT, False),) if role == "driver" else (),
+                pid_overhead=isolation.pid_headroom(
+                    runtime["pid_overhead"], obligation["limits"]["pids"], attempt["ncpu"]
+                ),
+                memory_overhead=runtime["memory_overhead"],
+            )
+        return plans
+
+    def _verify_all(self, attempt: dict, plans: dict) -> None:
+        for role, plan in plans.items():
+            isolation.verify_container(
+                self.engine.inspect("container", plan.name), plan, attempt["images"][role]["env"]
+            )
+
+    def _step_pulled(self, execution_id: str, attempt: dict) -> None:
+        if attempt.get("cancel"):  # before anything is created
+            self._cancel_before_start(execution_id, attempt)
+            return
+        directory = self._scratch(execution_id)
+        directory.mkdir(mode=0o700)  # must be fresh: never reuse another attempt's output
+        self._chown(str(directory), self.profile.sandbox_uid, self.profile.sandbox_uid)
+        for offset in range(isolation.NETWORK_ATTEMPTS):
+            plan = isolation.plan_network(execution_id, self.profile.network_pool, offset)
+            try:
+                self.engine.run(isolation.network_args(plan, execution_id))
+                break
+            except EngineError:
+                continue
+        else:
+            raise IsolationError("No free trial subnet in network_pool.")
+        isolation.verify_network(self.engine.inspect("network", plan.name), plan, None)
+        attempt["network"] = plan.__dict__
+        self.save()
+        plans = self._plans(execution_id, attempt)
+        for plan_ in plans.values():
+            self.engine.run(isolation.create_args(plan_, execution_id))
+        self._verify_all(attempt, plans)
+        attempt["phase"] = "verified"
+        self.save()
+
+    def _step_verified(self, execution_id: str, attempt: dict) -> None:
+        if attempt.get("cancel"):  # created and verified, never started
+            self._cancel_before_start(execution_id, attempt)
+            return
+        self._check_capture(attempt)  # again, immediately before any code runs
+        plans = self._plans(execution_id, attempt)
+        self._verify_all(attempt, plans)
+        seconds = attempt["obligation"]["limits"]["wall_seconds"]
+        if attempt.get("run_seconds"):
+            seconds = min(seconds, attempt["run_seconds"])
+        attempt["phase"] = "running"
+        attempt["container_ids"] = {}
+        self.save()
+        self._deadlines[execution_id] = self._clock() + seconds
+        self._watches[execution_id] = {}
+        for role in ("sut", "driver"):
+            self.engine.run(["start", plans[role].name])
+            self._watch(execution_id, attempt, role, plans[role].name)
+        self.save()
+
+    def _watch(self, execution_id: str, attempt: dict, role: str, name: str) -> None:
+        """Attach the cgroup watcher (PID and memory events) to a just-started container."""
+        inspected = self.engine.inspect("container", name) or {}
+        container_id = inspected.get("Id") or ""
+        attempt["container_ids"][role] = container_id
+        root = Path(self.profile.host_cgroup_root)
+        deadline = time.monotonic() + CGROUP_ATTACH_SECONDS
+        state: dict = {}
+        while True:
+            cgroup = pids.find_cgroup(root, container_id)
+            if cgroup is not None:
+                self._watches[execution_id][role] = pids.PidsWatch(cgroup)
+                return
+            state = (self.engine.inspect("container", name) or {}).get("State") or {}
+            if state.get("Status") in ("exited", "dead") or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        if state.get("Status") not in ("exited", "dead"):
+            # Running but unclassifiable: stop it rather than run unmonitored.
+            attempt["cancel"] = attempt.get("cancel") or "pids_unmonitored"
+
+    def _step_running(self, execution_id: str, attempt: dict) -> None:
+        plans = self._plans(execution_id, attempt)
+        network = isolation.NetworkPlan(**attempt["network"])
+        seen = {role: self.engine.inspect("container", p.name) or {} for role, p in plans.items()}
+        states = {role: (c.get("State") or {}) for role, c in seen.items()}
+        attempt["roles"] = {
+            role: {
+                "status": state.get("Status"),
+                "exit_code": state.get("ExitCode"),
+                "oom_killed": bool(state.get("OOMKilled")),
+                "error": str(state.get("Error") or "")[:300],
+            }
+            for role, state in states.items()
+        }
+        attempt["image_verified"] = all(
+            seen[role].get("Image") == attempt["images"][role]["id"] for role in plans
+        )
+        running = {
+            c.get("Id") for role, c in seen.items() if states[role].get("Status") == "running"
+        }
+        try:
+            isolation.verify_network(self.engine.inspect("network", network.name), network, running)
+        except IsolationError:
+            self._stop(attempt, "isolation_violation")
+            return
+        done = {r for r, s in states.items() if s.get("Status") in ("exited", "dead")}
+        if not attempt.get("cancel") and self._capture_conflict(attempt):
+            attempt["cancel"] = "capture_active"  # capture started under the trial: stop it
+        if attempt.get("cancel"):
+            reason = attempt["cancel"]
+            self._stop(attempt, reason if reason in DECIDED else "cancelled")
+        elif done == {"sut", "driver"} and _first_exit(states) == "driver":
+            self._stop(attempt, "ok" if states["driver"].get("ExitCode") == 0 else "driver_error")
+        elif "sut" in done:
+            if "driver" in done and _first_exit(states) is None:
+                attempt["exit_order_ambiguous"] = True  # tie or unreadable FinishedAt
+            self._stop(attempt, "sut_exited")
+        elif "driver" in done:
+            self._stop(attempt, "ok" if states["driver"].get("ExitCode") == 0 else "driver_error")
+        elif self._clock() > self._deadlines.get(execution_id, 0.0):
+            self._stop(attempt, "timeout")
+
+    def _stop(self, attempt: dict, exit_class: str) -> None:
+        attempt["exit_class"] = exit_class
+        attempt["phase"] = "stopping"
+        self.save()
+
+    def _finish_watches(self, execution_id: str, attempt: dict) -> None:
+        watches = self._watches.pop(execution_id, {})
+        for watch in watches.values():
+            watch.stop()
+        pids_hit = {role: w.events for role, w in watches.items() if w.exceeded}
+        oom_hit = {role: w.oom_kills for role, w in watches.items() if w.oom_kills}
+        if pids_hit:
+            attempt["pids_events"] = pids_hit
+        if oom_hit:
+            attempt["oom_events"] = oom_hit
+
+    def _step_stopping(self, execution_id: str, attempt: dict) -> None:
+        self._finish_watches(execution_id, attempt)  # final reading before the cgroups go
+        attempt["exit_class"] = classify(attempt)
+        names = self.engine.labelled("container", f"{isolation.LABEL}={execution_id}")
+        spawned = [self.engine.spawn(["rm", "--force", "--volumes", *names])] if names else []
+        attempt["phase"] = "removing"
+        self.save()
+        self._removals[execution_id] = (spawned, self._clock() + REMOVE_TIMEOUT_SECONDS)
+
+    def _step_removing(self, execution_id: str, attempt: dict) -> None:
+        spawned, deadline = self._removals.get(execution_id, ([], self._clock()))
+        if any(p.poll() is None for p in spawned) and self._clock() < deadline:
+            return
+        for process in spawned:
+            if process.poll() is None:
+                process.kill()
+        self._removals.pop(execution_id, None)
+        for network in self.engine.labelled("network", f"{isolation.LABEL}={execution_id}"):
+            self.engine.run(["network", "rm", network], check=False)
+        if self._survivors(execution_id):
+            self._force_remove(execution_id)
+        if self._survivors(execution_id):
+            # Could not remove it: block new trials only, keep evidence, end the attempt.
+            self.state["recovery_blocked"] = True
+            attempt["removal_failed"] = True
+            if self._live(execution_id):
+                # It may still write its output: collecting now could record evidence
+                # that changes afterwards. Keep the scratch, collect nothing.
+                self._end(
+                    attempt,
+                    "interrupted",
+                    {
+                        "reason": "removal_failed",
+                        "exit_class": attempt.get("exit_class"),
+                        "scratch_retained": True,
+                    },
+                )
+                return
+        attempt["phase"] = "stopped"
+        self.save()
+
+    def _step_stopped(self, execution_id: str, attempt: dict) -> None:
+        holder: dict = {"fence": threading.Event()}
+        thread = threading.Thread(
+            target=self._collect_into,
+            args=(execution_id, attempt, holder, bool(attempt.get("recovered"))),
+            daemon=True,
+        )
+        attempt["phase"] = "collecting"
+        attempt["collect_attempts"] = attempt.get("collect_attempts", 0) + 1
+        self.save()
+        thread.start()
+        self._collections[execution_id] = (thread, holder, self._clock() + COLLECT_TIMEOUT_SECONDS)
+
+    def _step_collecting(self, execution_id: str, attempt: dict) -> None:
+        thread, holder, deadline = self._collections.get(execution_id, (None, {}, 0.0))
+        if thread is None:  # lost across a restart: start again (idempotent)
+            attempt["phase"] = "stopped"
+            self.save()
+            return
+        if thread.is_alive() and self._clock() < deadline:
+            return
+        self._collections.pop(execution_id, None)
+        if thread.is_alive() or "manifest" not in holder:
+            holder["fence"].set()  # a late thread must not change evidence after this
+            reason = "collect_timeout" if thread.is_alive() else "collect_failed"
+            log.warning("Trial %s %s: %s", execution_id, reason, holder.get("error", ""))
+            if attempt["collect_attempts"] < COLLECT_ATTEMPTS and not thread.is_alive():
+                attempt["phase"] = "stopped"  # retry into a fresh directory
+                self.save()
+                return
+            if not thread.is_alive():  # a live thread removes its own staging
+                self._drop_staging(execution_id)
+            result = {
+                "reason": reason,
+                "exit_class": attempt.get("exit_class"),
+                "scratch_retained": True,
+            }
+            if attempt.get("recovered"):
+                result["started"] = True
+            self._end(attempt, "interrupted", result)
+            return
+        self._finish(attempt, holder["manifest"])
+
+    def _finish(self, attempt: dict, manifest: dict) -> None:
+        if attempt.get("recovered"):  # the worker restarted mid-attempt: partial evidence only
+            self._end(attempt, "interrupted", {"started": True, **manifest})
+            return
+        cancelled = attempt["exit_class"] in CANCELLED_CLASSES
+        self._end(
+            attempt,
+            "cancelled" if cancelled else "executed",
+            self._summary(attempt, manifest),
+        )
+
+    def _summary(self, attempt: dict, manifest: dict) -> dict:
+        return {
+            "exit_class": attempt["exit_class"],
+            "roles": attempt.get("roles", {}),
+            "pids_events": attempt.get("pids_events"),
+            "oom_events": attempt.get("oom_events"),
+            "image_verified": attempt.get("image_verified", False),
+            "runtimes": attempt.get("runtimes"),
+            "isolation_profile_digest": attempt.get("isolation_profile_digest"),
+            "obligation_digest": attempt.get("obligation_digest"),
+            "removal_failed": attempt.get("removal_failed", False),
+            **({"exit_order_ambiguous": True} if attempt.get("exit_order_ambiguous") else {}),
+            **({"failure": attempt["failure"]} if attempt.get("failure") else {}),
+            **manifest,
+        }
+
+    # --- collection, cleanup, recovery -------------------------------------------------------
+
+    def _collect_into(
+        self, execution_id: str, attempt: dict, holder: dict, partial: bool = False
+    ) -> None:
+        try:
+            holder["manifest"] = self._collect(
+                execution_id, attempt, partial=partial, fence=holder.get("fence")
+            )
+        except Exception as exc:
+            holder["error"] = f"{type(exc).__name__}: {exc}"[:300]
+
+    def _collect(
+        self,
+        execution_id: str,
+        attempt: dict,
+        *,
+        partial: bool,
+        fence: threading.Event | None = None,
+    ) -> dict:
+        """Collect into a fresh directory, then rename it into place (idempotent)."""
+        base = self.root / "executions" / execution_id
+        final = base / "artifacts"
+        manifest_path = base / "manifest.json"
+        if final.exists() and manifest_path.exists():
+            # Already collected before a restart, maybe before scratch was removed:
+            # finish that cleanup (idempotent) so scratch is never stranded.
+            shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
+            return load(manifest_path)
+        base.mkdir(parents=True, exist_ok=True)
+        for stale in base.glob("artifacts.partial-*"):
+            shutil.rmtree(stale, ignore_errors=True)
+        shutil.rmtree(final, ignore_errors=True)
+        staging = base / f"artifacts.partial-{os.getpid()}-{time.monotonic_ns()}"
+        result = collect(self._scratch(execution_id), staging, attempt["obligation"]["limits"])
+        if fence is not None and fence.is_set():
+            shutil.rmtree(staging, ignore_errors=True)
+            raise TimeoutError("Collection finished after its attempt ended; discarded.")
+        os.replace(staging, final)
+        self._stamp([final / f["path"] for f in result.files], attempt.get("owner"))
+        manifest = {**result.manifest(), "partial": partial}
+        atomic(manifest_path, manifest)
+        shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
+        return manifest
+
+    def _drop_staging(self, execution_id: str) -> None:
+        for stale in (self.root / "executions" / execution_id).glob("artifacts.partial-*"):
+            shutil.rmtree(stale, ignore_errors=True)
+
+    def _live(self, execution_id: str) -> bool:
+        """Whether any surviving container of the attempt is (or may be) running."""
+        for name in self.engine.labelled("container", f"{isolation.LABEL}={execution_id}"):
+            state = (self.engine.inspect("container", name) or {}).get("State") or {}
+            if state.get("Status") not in ("exited", "dead"):
+                return True
+        return False
+
+    def _force_remove(self, execution_id: str) -> None:
+        """Remove an attempt's containers and network now (each call is engine-bounded)."""
+        label = f"{isolation.LABEL}={execution_id}"
+        containers = self.engine.labelled("container", label)
+        if containers:
+            self.engine.run(["rm", "--force", "--volumes", *containers], check=False)
+        for network in self.engine.labelled("network", label):
+            self.engine.run(["network", "rm", network], check=False)
+
+    def _survivors(self, execution_id: str | None = None) -> bool:
+        label = isolation.LABEL + (f"={execution_id}" if execution_id else "")
+        return bool(
+            self.engine.labelled("container", label) or self.engine.labelled("network", label)
+        )
+
+    def recover(self) -> None:
+        """At process start, before any request: remove everything left behind, keep evidence.
+
+        Only surviving containers or networks block, and only new trials. Started
+        attempts are not collected here: they go back to ``stopped`` and the normal
+        detached, deadline-bounded collection finishes them on later ticks, so a slow or
+        huge recovery never delays application reconciliation (installs and rollbacks).
+        They then end as interrupted, with partial evidence or the collection error.
+        """
+        # Journal first, engine second: an unreachable engine must not leave an attempt
+        # in a phase whose in-memory state (pulls, watches, deadlines) is gone.
+        for execution_id, attempt in self.state["attempts"].items():
+            if attempt["phase"] in TERMINAL:
+                continue
+            if attempt["phase"] in STARTED:
+                attempt["recovered"] = True
+                if attempt["phase"] in ("running", "stopping", "removing"):
+                    # Through the survivor-checked removal step before any collection.
+                    attempt["phase"] = "removing"
+                else:
+                    attempt["phase"] = "stopped"  # collected on later ticks, off this path
+                self.save()
+            else:
+                shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
+                self._end(attempt, "interrupted", {"started": False})
+        try:
+            for kind in ("container", "network"):
+                for orphan in self.engine.labelled(kind, isolation.LABEL):
+                    args = (
+                        ["rm", "--force", orphan]
+                        if kind == "container"
+                        else ["network", "rm", orphan]
+                    )
+                    self.engine.run(args, check=False)
+            blocked = self._survivors()
+        except (EngineError, OSError) as exc:
+            log.warning("Trial recovery could not reach the engine: %s", type(exc).__name__)
+            blocked = True
+        self.state["recovery_blocked"] = blocked
+        self.save()
+
+
+FINISHED_AT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)")
+
+
+def _finished_ns(state: dict) -> int | None:
+    """Parse the engine's ``State.FinishedAt`` (RFC 3339, nanoseconds); None if unusable."""
+    value = state.get("FinishedAt")
+    match = FINISHED_AT.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return None
+    base, fraction, zone = match.groups()
+    try:
+        moment = datetime.fromisoformat(base + ("+00:00" if zone == "Z" else zone))
+    except ValueError:
+        return None
+    if moment.year <= 1:  # the engine's zero time: never finished
+        return None
+    seconds = int(moment.timestamp())
+    return seconds * 1_000_000_000 + int((fraction or "").ljust(9, "0"))
+
+
+def _first_exit(states: dict) -> str | None:
+    """Which of driver and SUT finished first; None on a tie or unusable timestamps."""
+    sut, driver = _finished_ns(states["sut"]), _finished_ns(states["driver"])
+    if sut is None or driver is None or sut == driver:
+        return None
+    return "sut" if sut < driver else "driver"
+
+
+def classify(attempt: dict) -> str:
+    """Decide the exit class from both containers and the cgroup events.
+
+    Our own decisions first; then hard limits hit by either container; then how the
+    trial ended. (runsc does not report runtime errors through the engine, so there is
+    no separate sandbox-failure class: a crashed sandbox shows as its exit.)
+    """
+    provisional = attempt.get("exit_class") or "cancelled"
+    if provisional in DECIDED:
+        return provisional
+    if attempt.get("pids_events"):
+        return "pids_exceeded"
+    roles = attempt.get("roles", {})
+    if attempt.get("oom_events") or any(r.get("oom_killed") for r in roles.values()):
+        return "oom"
+    return provisional
+
+
+def capture_idle(directory: Path, engine: Engine | None = None, profile: object = None) -> bool:
+    """Read the capture supervisor's journal (mounted read-only). Unknown is never idle.
+
+    Busy when a capture is active, or when one is being activated: the supervisor
+    journals ``desired`` before preparing and sets ``active`` only after activation.
+    The journal must exist (the supervisor writes it on its first pass), so an empty
+    or mis-pointed directory fails closed. A containerized worker must also show,
+    by self-inspection, that the directory is a read-only mount.
+    """
+    if not directory.is_dir() or not _capture_mount_ok(directory, engine):
+        return False
+    journal = directory / "journal.json"
+    try:
+        state = load(journal)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(state, dict):
+        return False
+    active, desired = state.get("active"), state.get("desired")
+    if active is not None and not isinstance(active, dict):
+        return False
+    if desired is not None and not isinstance(desired, dict):
+        return False
+    running = bool(active) and active.get("operation", "activate") != "stop"
+    activating = (
+        bool(desired)
+        and desired.get("operation", "activate") != "stop"
+        and state.get("failed_target") != desired.get("target_id")
+        and (
+            not active
+            or active.get("operation", "activate") == "stop"
+            or active.get("target_id") != desired.get("target_id")
+        )
+    )
+    return not running and not activating
+
+
+def _capture_mount_ok(directory: Path, engine: Engine | None) -> bool:
+    """In a container, the capture state must be a read-only mount of the worker."""
+    if not scratch.containerized():
+        return True
+    if engine is None:
+        return False
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text()
+        own = engine.inspect("container", scratch.own_container_id(mountinfo)) or {}
+    except (OSError, EngineError, IsolationError):
+        return False
+    mounts = [m for m in own.get("Mounts") or [] if m.get("Destination") == str(directory)]
+    return len(mounts) == 1 and mounts[0].get("RW") is False
+
+
+def _identity_directory(directory: Path | None) -> Path:
+    from bagel_mcp.settings import settings
+
+    return Path(directory) if directory is not None else Path(settings.FLEET_IDENTITY_DIRECTORY)
+
+
+def _current_owner(directory: Path | None = None) -> dict | None:
+    """Return the installation that owns new outputs, from the given identity directory."""
+    from bagel_mcp.sink.publish import FleetNotEnrolledError
+    from bagel_mcp.sink.publish.identity import load_identity
+
+    try:
+        identity = load_identity(_identity_directory(directory))
+    except (OSError, ValueError, FleetNotEnrolledError):
+        return None
+    installation = getattr(identity, "installation_id", None)
+    if not installation:
+        return None
+    return {
+        "tenant_id": identity.tenant,
+        "robot_id": identity.robot_id,
+        "installation_id": installation,
+    }
+
+
+def _enrolled_tenant(directory: Path | None = None) -> str | None:
+    """Return the tenant of this robot's enrolled identity, cross-checked with its certificate.
+
+    The tenant in identity.yaml must match the client certificate's CN, which is
+    ``{tenant}/{robot}``; a mismatch is refused, never resolved in either's favour.
+    Returns None when the robot is not enrolled.
+    """
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+
+    from bagel_mcp.sink.publish import FleetNotEnrolledError
+    from bagel_mcp.sink.publish.identity import load_identity
+
+    try:
+        identity = load_identity(_identity_directory(directory))
+        certificate = x509.load_pem_x509_certificate(identity.cert_path.read_bytes())
+    except (OSError, ValueError, FleetNotEnrolledError):
+        return None
+    names = certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    if [n.value for n in names] != [identity.tenant + "/" + identity.robot_id]:
+        raise ValueError(
+            "Enrolled identity mismatch: identity.yaml tenant/robot does not match the"
+            " certificate CN; trials refused."
+        )
+    return identity.tenant
+
+
+def _stamp_outputs(paths: list[Path], owner: dict | None) -> None:
+    from bagel_mcp.sink.publish import capture_metadata
+
+    capture_metadata.stamp_outputs(paths, owner)

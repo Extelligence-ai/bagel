@@ -14,7 +14,10 @@ from bagel_mcp.sink.publish.identity import _atomic_write, load_identity
 
 def directory() -> Path:
     """Use persistent device metadata storage, independent of artifact selection."""
-    root = Path(settings.FLEET_DELIVERY_DIRECTORY).parent / "capture-ownership"
+    if settings.CAPTURE_OWNERSHIP_DIRECTORY:
+        root = Path(settings.CAPTURE_OWNERSHIP_DIRECTORY)
+    else:
+        root = Path(settings.FLEET_DELIVERY_DIRECTORY).parent / "capture-ownership"
     if root.resolve().is_relative_to(Path(settings.ARTIFACT_DIRECTORY).resolve()):
         raise ValueError("Capture metadata must remain outside the artifact directory.")
     return root

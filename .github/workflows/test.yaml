@@ -271,6 +271,73 @@ jobs:
           BAGEL_TEST_REGISTRY: localhost:5017
         run: uv run --no-sync pytest test/sink/publish/applications/test_docker_integration.py -q
 
+  trial-isolation:
+    # Real-engine proof of trial isolation under gVisor runsc on both architectures.
+    # runsc uses its default systrap platform, which needs no KVM (robot SoCs often
+    # have no hardware virtualization). There is no Kata or runc fallback: if runsc
+    # cannot run here, this job fails.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            runsc_sha512: ea82bb66ce61a80adb6edaa61e2f2b1cd6339c504a55dd6663555010ed7f96c6234ac787bd9ecdb29ed4058e806e829fa45f14093466913dafc44d56055a5acb
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            runsc_sha512: 5e7d6206bce4164c9109d37dfb0b169d1c59cc256910de42799a868c3f9ba5560ef5c05c0de3fad4f0856f906463588ff25c9bce3b25e0d3f20874521dffe767
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.8.0"
+          python-version: "3.12"
+      - run: uv sync --locked --extra fleet
+      - name: Install pinned gVisor runsc (systrap platform)
+        env:
+          RUNSC_URL: https://storage.googleapis.com/gvisor/releases/release/20251215/${{ matrix.arch }}/runsc
+          RUNSC_SHA512: ${{ matrix.runsc_sha512 }}
+        run: |
+          curl -fsSL -o runsc "$RUNSC_URL"
+          echo "$RUNSC_SHA512  runsc" | sha512sum -c -
+          sudo install -m 0755 runsc /usr/local/bin/runsc
+          sudo /usr/local/bin/runsc install -- --platform=systrap
+          sudo systemctl restart docker
+          runsc --version
+          docker version --format 'engine {{.Server.Version}} {{.Server.Arch}}'
+          docker info --format '{{json .Runtimes}}'
+          test -e /dev/kvm && echo "note: /dev/kvm present but unused (systrap)" || echo "no /dev/kvm"
+      - name: Loop-mounted fixed-size ext4 scratch
+        run: |
+          sudo truncate -s 256M /var/lib/bagel-trial-scratch.img
+          sudo mkfs.ext4 -q -F /var/lib/bagel-trial-scratch.img
+          sudo mkdir -p /mnt/bagel-trial-scratch
+          sudo mount -o loop /var/lib/bagel-trial-scratch.img /mnt/bagel-trial-scratch
+      - name: Disposable registry and a host service on 0.0.0.0
+        run: |
+          docker run -d --name trial-registry -p 127.0.0.1:5017:5000 registry:2
+          # Dual-stack: one listener on :: also serves 0.0.0.0.
+          nohup python3 -m http.server 18080 --bind :: >/dev/null 2>&1 &
+          sleep 2
+          curl -fsS -o /dev/null http://127.0.0.1:18080/
+      - name: Hostile driver and SUT under runsc (as root, like the worker)
+        run: |
+          DOCKER0=$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)
+          PRIMARY=$(hostname -I | awk '{print $1}')
+          LINK6=$(ip -6 -o addr show dev docker0 scope link | awk '{print $4}' | cut -d/ -f1 | head -1)
+          PRIMARY6=$(ip -6 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -1)
+          sudo --preserve-env=PATH env \
+            BAGEL_TEST_TRIAL_ENGINE=1 \
+            BAGEL_TEST_REGISTRY=localhost:5017 \
+            BAGEL_TEST_SCRATCH=/mnt/bagel-trial-scratch \
+            BAGEL_TEST_HOST_TARGETS="${DOCKER0}:18080,${PRIMARY}:18080" \
+            BAGEL_TEST_HOST6_TARGETS="$(echo "${LINK6},${PRIMARY6}" | sed 's/^,//;s/,$//')" \
+            BAGEL_REQUIRE_NO_SKIPS=1 \
+            "$PWD/.venv/bin/python" -m pytest test/sink/publish/trials/test_trial_isolation_engine.py \
+            -v -s -p no:cacheprovider
+
   coverage-gate:
     needs: [docker, host-tests]
     runs-on: ubuntu-latest
@@ -309,7 +376,7 @@ jobs:
 
   quality-gate:
     if: always()
-    needs: [docker, host-tests, pip-install, coverage-gate, database-tests, fleet-broker, application-installer]
+    needs: [docker, host-tests, pip-install, coverage-gate, database-tests, fleet-broker, application-installer, trial-isolation]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

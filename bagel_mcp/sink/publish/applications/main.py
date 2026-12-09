@@ -61,6 +61,9 @@ class Agent:
         self.runtimes = {}
         # This process alone knows that activation has not begun after a lost ack.
         self._awaiting_admission: set[str] = set()
+        # Application installs and rollbacks always take precedence over a trial: the
+        # trial executor stops any in-flight trial before an activation's effects.
+        self.before_activation: Callable[[], None] = lambda: None
 
     def save(self) -> None:
         """Persist attempt state before effects or reports."""
@@ -245,6 +248,8 @@ class Agent:
                 or runtime.platform not in job["spec"]["platforms"]
             ):
                 raise ValueError("Runtime or platform is incompatible.")
+            # A current, valid activation never waits on a trial: preempt it, then proceed.
+            self.before_activation()
             if not attempt.get("admitted"):
                 self.observe(job, "verifying", current)
             prepared = runtime.prepare(job["desired"], job["target_id"])
@@ -314,6 +319,23 @@ class Agent:
         )
 
 
+def start_trials(root: Path, profile: object, identity: Path | None = None) -> object:
+    """Construct the opt-in trial executor and recover it before any request is made."""
+    if profile is None:
+        return None
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish.trials.executor import Executor
+
+    if not settings.CAPTURE_OWNERSHIP_DIRECTORY:
+        # The worker's delivery directory is not a persistent volume; keep stamps on state.
+        settings.CAPTURE_OWNERSHIP_DIRECTORY = str(root / "capture-ownership")
+    directory = identity.parent if identity is not None else None
+    protected = (directory,) if directory is not None else ()
+    executor = Executor(root / "trials", profile, protected=protected, identity_directory=directory)
+    executor.recover()
+    return executor
+
+
 def main() -> None:
     """Run the optional worker; the existing telemetry/capture process is independent."""
     parser = argparse.ArgumentParser()
@@ -327,14 +349,27 @@ def main() -> None:
     if not settings.FLEET_ENABLED:
         return
     config = json.loads(Path(args.config).read_text())
-    if not isinstance(config.get("applications"), dict) or not config["applications"]:
+    from bagel_mcp.sink.publish.trials.profile import TrialProfile
+
+    profile = TrialProfile.from_config(config)  # None unless trials are explicitly enabled
+    if not isinstance(config.get("applications"), dict) or (
+        not config["applications"] and profile is None
+    ):
         raise ValueError("Configure at least one local application.")
     root = Path(args.state)
     root.mkdir(parents=True, exist_ok=True)
     with (root / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        trials = start_trials(root, profile, Path(args.identity))
         agent = Agent(root, Channel(args.identity, args.control_url), config)
+        if trials is not None:
+            agent.before_activation = trials.preempt
         while True:
+            if trials is not None:
+                try:
+                    trials.tick()
+                except Exception:  # a trial fault must not stop application reconciliation
+                    log.warning("Trial step failed; the attempt is retained for recovery.")
             try:
                 agent.tick()
             except (
