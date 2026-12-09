@@ -7,6 +7,7 @@ and timestamps, so a taxel adapter can feed the same code as the camera path.
 from __future__ import annotations
 
 import bisect
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -202,6 +203,91 @@ def assign_event_ids(
         for position in range(lo, hi):
             ids[order[position]] = event_id
     return ids
+
+
+# A stall shorter than this keeps frame selection within the default 0.2 s padding,
+# so an isolated repeated or late stamp leaves the run on header time.
+STALL_TOLERANCE_NS = 100_000_000
+
+
+@dataclass(frozen=True)
+class Stall:
+    """The worst stretch where one sensor's header stamps did not advance."""
+
+    kind: str  # "repeat" (stamps stood still) or "regression" (stamps went back)
+    seconds: float  # log time the stretch lasted, or how far the stamp went back
+    frames: int  # frames in the stretch
+
+
+def find_stall(stamps_ns: Sequence[int], log_times_ns: Sequence[int]) -> Stall | None:
+    """Return the worst header-stamp stall of one sensor, if it exceeds the tolerance.
+
+    A frame stalls when its stamp is not past every earlier stamp. A stretch of such
+    frames lasts, in log time, from the last frame that advanced to its last frame;
+    a regression also counts by how far the stamp went back. Either beyond
+    ``STALL_TOLERANCE_NS`` and frames in the stretch could be selected that far
+    off, so the analysis switches to log time (see ``analyze``).
+    """
+    worst: Stall | None = None
+    newest = None
+    run_start = run_frames = 0
+    run_regressed = False
+    for i, (stamp, log_ns) in enumerate(zip(stamps_ns, log_times_ns, strict=True)):
+        if newest is None or stamp > newest:
+            newest, run_frames, run_regressed = stamp, 0, False
+            continue
+        if run_frames == 0:
+            run_start = log_times_ns[i - 1]
+        run_frames += 1
+        back = newest - stamp
+        run_regressed = run_regressed or back > 0
+        span = max(log_ns - run_start, back)
+        if span > STALL_TOLERANCE_NS and (worst is None or span / 1e9 > worst.seconds):
+            kind = "regression" if run_regressed else "repeat"
+            worst = Stall(kind, span / 1e9, run_frames)
+    return worst
+
+
+def warn_on_stalls(rows_by_sensor: dict[str, Sequence[dict]]) -> bool:
+    """Log a warning per sensor whose stamps stall; return whether any does.
+
+    One stalled sensor moves the whole analysis to log time: kept windows of all
+    sensors are united, and events of different sensors must share one clock.
+    """
+    stalled = False
+    for sensor_id in sorted(rows_by_sensor):
+        rows = rows_by_sensor[sensor_id]
+        stall = find_stall([r["timestamp_ns"] for r in rows], [r["_log_time_ns"] for r in rows])
+        if stall is not None:
+            stalled = True
+            logging.warning(
+                "Tactile sensor %s: header stamps %s for %.3f s (%d frames); analyzing "
+                "every sensor of this run on log time (clock: log_time)",
+                sensor_id,
+                "stood still" if stall.kind == "repeat" else "went back",
+                stall.seconds,
+                stall.frames,
+            )
+    return stalled
+
+
+def clock_time(result: object, row: dict) -> int:
+    """Return a frame-table row's time on the clock its analysis used."""
+    if getattr(result, "clock", "header") == "log_time":
+        return int(result.log_times[(row["source_topic"], row["frame_index"])])  # type: ignore[attr-defined]
+    return int(row["timestamp_ns"])
+
+
+def frame_time(frame: object, clock: str) -> int:
+    """Return a decoded frame's time on ``clock`` (``"header"`` or ``"log_time"``)."""
+    attr = "log_time_ns" if clock == "log_time" else "timestamp_ns"
+    return int(getattr(frame, attr))
+
+
+def clock_times(rows: Sequence[dict], clock: str) -> list[int]:
+    """Return each row's time on ``clock`` (``"header"`` or ``"log_time"``)."""
+    key = "_log_time_ns" if clock == "log_time" else "timestamp_ns"
+    return [int(r[key]) for r in rows]
 
 
 def in_windows(timestamp_ns: int, windows: Sequence[tuple[int, int]]) -> bool:

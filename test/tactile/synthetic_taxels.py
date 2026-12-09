@@ -27,6 +27,7 @@ from __future__ import annotations
 import io
 import pathlib
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -346,8 +347,14 @@ def papillarray_ros2_message(ts: int, t: float, forces: np.ndarray) -> dict:
     }
 
 
-def build_papillarray_ros2(path: pathlib.Path = PAPILLARRAY_ROS2_FIXTURE) -> pathlib.Path:
-    """Write the ROS 2 PapillArray fixture deterministically (same values as ROS 1)."""
+def build_papillarray_ros2(
+    path: pathlib.Path = PAPILLARRAY_ROS2_FIXTURE, stamp: Callable[[int], int] | None = None
+) -> pathlib.Path:
+    """Write the ROS 2 PapillArray fixture deterministically (same values as ROS 1).
+
+    ``stamp`` maps each message's log time to its header stamp (a driver clock that
+    stalls or repeats); the default stamps it with the log time.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(20261207)
     with open(path, "wb") as stream:
@@ -361,7 +368,7 @@ def build_papillarray_ros2(path: pathlib.Path = PAPILLARRAY_ROS2_FIXTURE) -> pat
             t = i / PAPILLARRAY_HZ
             ts = START_NS + round(t * SECOND)
             forces = papillarray_forces(t, PAPILLARRAY_PHASE, rng)
-            msg = papillarray_ros2_message(ts, t, forces)
+            msg = papillarray_ros2_message(stamp(ts) if stamp else ts, t, forces)
             records.append((ts, 0, "/hub_0/sensor_0", state, msg))
         for i in range(int(DURATION_S * 10)):
             ts = START_NS + round(i / 10 * SECOND) + 3_000_000

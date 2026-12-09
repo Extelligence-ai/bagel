@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from bagel_mcp.tactile.calibration import Calibration, CalibrationStore
 from bagel_mcp.tactile.config import TactileConfig
-from bagel_mcp.tactile.events import merge_windows
+from bagel_mcp.tactile.events import clock_time, merge_windows
 from bagel_mcp.tactile.logs import BagLog, McapLog
 
 SECOND_NS = 1_000_000_000
@@ -115,7 +115,7 @@ def build_report(  # noqa: PLR0913
                     }
                 )
         windows = result.kept_windows.get(sensor_id, [])
-        own = [f["timestamp_ns"] for f in mine]
+        own = [clock_time(result, f) for f in mine]
         sensor_bounds = (min(own), max(own)) if own else (0, 0)
         total = len(mine)
         report.append(
@@ -136,7 +136,7 @@ def build_report(  # noqa: PLR0913
         )
     total = sum(r["frames_total"] for r in report)
     kept = sum(r["frames_kept"] for r in report)
-    stamps = [f["timestamp_ns"] for f in frames]
+    stamps = [clock_time(result, f) for f in frames]
     bounds = (min(stamps), max(stamps)) if stamps else (0, 0)
     span = (bounds[1] - bounds[0]) / SECOND_NS
     kept_seconds = clipped_seconds(merge_windows(*result.kept_windows.values()), bounds)
@@ -148,6 +148,8 @@ def build_report(  # noqa: PLR0913
         "frames_kept": kept,
         "kept_fraction": round(kept / total, 4) if total else 0.0,
         "output_format": output_format(log),
+        # "log_time" when header stamps stalled: event and kept seconds are on log time.
+        "clock": getattr(result, "clock", "header"),
         "drop_other_topics": drop_other_topics,
         "written": [],
     }

@@ -460,3 +460,23 @@ def test_cli_prints_config_errors_without_a_traceback(
     )
     with pytest.raises(SystemExit, match=r"(?s)^error: .*contact\.bogus"):
         cli.main()
+
+
+def test_stalled_stamps_pick_the_same_clips(pipeline: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    """On a stalled-stamp copy the events are on log time; clips must still find them."""
+    config = yaml.safe_load(pipeline.read_text())
+    # Both logs are built here, so they share this CPU's float math (see the taxel
+    # test of a repeated stamp); only the DIGIT's stamps differ.
+    for name, stamp in (("n", None), ("s", lambda _: synthetic.START_NS)):
+        log = synthetic.build(tmp_path / f"{name}.mcap", digit_stamp=stamp)
+        path = tmp_path / f"{name}.yaml"
+        path.write_text(yaml.safe_dump({**config, "path": str(log)}))
+        _pick(path, tmp_path / name)
+    picks = {
+        name: [
+            (c["sensor_id"], c["picked_as"], c["first_frame_index"], c["n_frames"], c["fps"])
+            for c in json.loads((tmp_path / name / "clips.json").read_text())["clips"]
+        ]
+        for name in ("n", "s")
+    }
+    assert picks["s"] == picks["n"]
