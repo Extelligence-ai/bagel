@@ -815,3 +815,25 @@ def test_the_clamp_is_cleared_even_if_preempt_raises(
     with pytest.raises(RuntimeError):
         local_backend.run(trial())
     assert local_backend._until is None
+
+
+def test_an_instance_level_run_on_the_callers_engine_is_still_clamped(
+    tmp_path: Path, no_network: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 7 P3: the clamp wins over a run() set on the caller's object."""
+    import time
+
+    engine = FakeEngine(SCHEMA_TEXT)
+    local_backend = backend(tmp_path, engine)
+    seen = []
+
+    def recording(args: list[str], timeout: float = 20, check: bool = True) -> bytes:
+        seen.append(timeout)
+        return b""
+
+    monkeypatch.setattr(engine, "run", recording)  # an instance attribute, shared __dict__
+    local_backend._until = time.monotonic() + 0.2  # inside run(): hard bound active
+    local_backend.engine.run(["version"], timeout=60)
+    local_backend.engine.labelled("container", "x")  # base method: inner run clamped too
+    local_backend._until = None
+    assert seen and max(seen) <= local.MIN_ENGINE_CALL_SECONDS

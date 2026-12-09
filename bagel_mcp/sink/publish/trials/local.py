@@ -251,12 +251,23 @@ class LocalBackend:
         """
         backend, base = self, type(engine)
 
-        class _Clamped(base):  # type: ignore[misc, valid-type]
-            def run(self, args: list[str], timeout: float = 20, check: bool = True) -> bytes:
-                return base.run(self, args, timeout=backend._clamp(timeout), check=check)
+        def clamped(name: str) -> property:
+            # A property is a data descriptor: it wins over an instance-level ``run`` in
+            # the shared __dict__ (for example a monkeypatch on the caller's object),
+            # whose call it then clamps too. Without one, the class method is used.
+            def get(self: Engine) -> Callable[..., bytes]:
+                inner = self.__dict__.get(name) or getattr(base, name).__get__(self, base)
 
-            def run_limited(self, args: list[str], limit: int, timeout: float = 20) -> bytes:
-                return base.run_limited(self, args, limit=limit, timeout=backend._clamp(timeout))
+                def call(*args: object, timeout: float = 20, **kwargs: object) -> bytes:
+                    return inner(*args, timeout=backend._clamp(timeout), **kwargs)
+
+                return call
+
+            return property(get)
+
+        class _Clamped(base):  # type: ignore[misc, valid-type]
+            run = clamped("run")
+            run_limited = clamped("run_limited")
 
         private = object.__new__(_Clamped)
         private.__dict__ = engine.__dict__  # shared state; the caller's object is unchanged
