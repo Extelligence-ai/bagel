@@ -468,36 +468,76 @@ def _evaluate_threads() -> set[int]:
     return {t.ident for t in threading.enumerate() if t.name == "edge-evaluate" and t.ident}
 
 
+SYNC_TIMEOUT = 10.0  # bounds every wait below, so a regression fails instead of hanging
+
+
 def test_cancel_between_statements_when_no_statement_is_running(
     robot: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The budget ends in the gap between two statements (here: a slow bind of the
+    """The budget ends in the gap between two statements (here: the bind of the
     count's relation). An interrupt alone is lost there; the cancel flag checked
-    right before the statement stops the slow count from running at all."""
+    right before the statement stops the slow count from running at all.
+
+    Explicit synchronization, not wall-clock timing: the budget expires exactly when
+    the worker has reached the second bind (the gap), and that bind returns only once
+    evaluate_bounded has set its cancel flag and returned, so its repeated interrupts
+    are over before the count could start (an interrupt cannot be what stops it).
+    Under load the first statement may be slow; that no longer decides which gap the
+    cancellation lands in.
+    """
     import threading
     import time as _time
+    import types
 
     root, sources = robot
     queries = {"slow": {**QUERIES["blueberry_pick"], "where": SLOW_WHERE}}
     real_relation = edge_query.Scan.relation
     calls = []
+    in_gap = threading.Event()  # the worker is between the span and the count
+    cancels: list[threading.Event] = []  # evaluate_bounded's own cancel flag
+    released_by_cancel = []
+    returned = threading.Event()  # evaluate_bounded is done interrupting
 
-    def slow_second_bind(self, columns=None, *, source=False):  # noqa: ANN001, ANN202
+    class RecordedEvent(threading.Event):
+        def __init__(self) -> None:
+            super().__init__()
+            cancels.append(self)
+
+    class GapThread(threading.Thread):
+        budget_spent = False
+
+        def join(self, timeout: float | None = None) -> None:
+            if not GapThread.budget_spent:  # the budget wait: it ends in the gap
+                GapThread.budget_spent = True
+                in_gap.wait(SYNC_TIMEOUT)
+                return
+            super().join(timeout)
+
+    def second_bind_waits_for_cancel(self, columns=None, *, source=False):  # noqa: ANN001, ANN202
         calls.append(columns)
         if len(calls) == 2:  # after the span ran, before the count starts
-            _time.sleep(1.0)
+            in_gap.set()
+            released_by_cancel.append(cancels[0].wait(SYNC_TIMEOUT))
+            returned.wait(SYNC_TIMEOUT)
         return real_relation(self, columns, source=source)
 
-    monkeypatch.setattr(edge_query.Scan, "relation", slow_second_bind)
+    shim = types.SimpleNamespace(Thread=GapThread, Event=RecordedEvent)
+    monkeypatch.setattr(edge_query, "threading", shim)
+    monkeypatch.setattr(edge_query.Scan, "relation", second_bind_waits_for_cancel)
     before = _evaluate_threads()
-    started = _time.monotonic()
     body = edge_query.evaluate_bounded(request("slow"), root, queries, budget=0.3)
-    assert body["errors"] == ["evaluation timed out"] and _time.monotonic() - started < 1.5
+    returned.set()
+    gap_reached = _time.monotonic()
+    assert in_gap.is_set()  # the budget really ended between the two statements
+    assert body["errors"] == ["evaluation timed out"]
     ours = [t for t in threading.enumerate() if t.ident in _evaluate_threads() - before]
     for thread in ours:
-        thread.join(3.0)  # the slow count never starts, so this worker ends promptly
+        thread.join(SYNC_TIMEOUT)  # the slow count never starts, so this worker ends
     assert not any(t.is_alive() for t in ours)
+    assert released_by_cancel == [True]  # the second bind ran, after the cancel flag
     assert len(calls) == 2  # the count statement was never issued
+    # Ending promptly once cancelled: no slow count ran in the gap's wake.
+    assert _time.monotonic() - gap_reached < SYNC_TIMEOUT
 
 
 def test_where_with_columns_selector_is_refused_clearly(robot: tuple[Path, Path]) -> None:
@@ -518,9 +558,17 @@ def test_where_with_columns_selector_is_refused_clearly(robot: tuple[Path, Path]
         "x'] -- .parquet",
     ],
 )
-def test_awkward_file_names_read_exactly_their_own_file(tmp_path: Path, name: str) -> None:
+def test_awkward_file_names_read_exactly_their_own_file(
+    tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import shutil
+    import tempfile
 
+    # Aliases go to a temp directory of this test's own (restored after the test):
+    # the machine-wide one is shared with every concurrent pytest process.
+    own_temp = tmp_path / "temp"
+    own_temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(own_temp))
     base = tmp_path / "base.parquet"
     _write(base, f"({T0}, 'blueberry', true)", "timestamp, fruit, success")
     (tmp_path / "rec").mkdir(exist_ok=True)
@@ -531,13 +579,7 @@ def test_awkward_file_names_read_exactly_their_own_file(tmp_path: Path, name: st
     body = edge_query.evaluate(request("b", aggregation="windows"), tmp_path, queries)
     assert body["status"] == "answered" and body["count"] == 11
     assert f"rec/{name}" in {w["source"] for w in body["windows"]}
-    assert not list(Path(tempfile_dir()).glob("bagel-edge-query-*"))  # aliases cleaned up
-
-
-def tempfile_dir() -> str:
-    import tempfile
-
-    return tempfile.gettempdir()
+    assert not list(own_temp.glob("bagel-edge-query-*"))  # aliases cleaned up
 
 
 def test_no_budget_left_means_no_evaluation(robot: tuple[Path, Path]) -> None:
