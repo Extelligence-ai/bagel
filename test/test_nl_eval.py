@@ -621,6 +621,20 @@ def test_holdout_ids_must_be_opaque(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         load_questions("holdout")
 
 
+def test_holdout_digest_binds_each_recording_to_its_path(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    (store / "recordings").mkdir(parents=True)
+    (store / "recordings.yaml").write_text("recordings: {}\n")
+    (store / "recordings" / "a.mcap").write_bytes(b"first")
+    (store / "recordings" / "b.mcap").write_bytes(b"second")
+    before = nl.holdout_files_sha256(store)
+    (store / "recordings" / "a.mcap").write_bytes(b"second")
+    (store / "recordings" / "b.mcap").write_bytes(b"first")
+    assert nl.holdout_files_sha256(store) != before  # same contents, swapped paths
+    (store / "recordings" / "b.mcap").rename(store / "recordings" / "c.mcap")
+    assert nl.holdout_files_sha256(store) != before
+
+
 def test_holdout_recordings_must_live_in_the_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

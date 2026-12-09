@@ -104,15 +104,18 @@ def prompt_sha256(prompt: str) -> str:
 def holdout_files_sha256(store: Path) -> str:
     """Return one digest over the store's recording index and recordings.
 
-    It is the sha256 of the sorted per-file hashes, so the commitment reveals neither
-    the files' names nor how many there are.
+    It is the sha256 of the sorted ``<relative path> NUL <content sha256>`` entries,
+    so a recording whose contents move to another path (a swap or a rename) changes
+    it. Being one digest, the commitment reveals neither names nor how many files.
     """
     files = [store / "recordings.yaml"]
     recordings = store / "recordings"
     if recordings.is_dir():
         files += [f for f in recordings.rglob("*") if f.is_file()]
-    hashes = sorted(file_sha256(f) for f in files if f.is_file())
-    return hashlib.sha256("\n".join(hashes).encode("ascii")).hexdigest()
+    entries = sorted(
+        f"{f.relative_to(store).as_posix()}\0{file_sha256(f)}" for f in files if f.is_file()
+    )
+    return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
 
 
 def verify_holdout_commitment(path: Path) -> None:
