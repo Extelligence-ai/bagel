@@ -174,13 +174,32 @@ def test_count(answer: object, ok: bool) -> None:
     assert check_answer({"type": "count", "expected": 600}, answer)[0] is ok
 
 
-@pytest.mark.parametrize("text", ['{"answer": 1e309}', '{"answer": -1e309}', '{"answer": NaN}'])
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"answer": 1e309}',
+        '{"answer": -1e309}',
+        '{"answer": NaN}',
+        '{"answer": 1' + "0" * 400 + "}",  # a valid int too large for a float
+        '{"answer": 1' + "0" * 5000 + "}",  # past Python's int digit limit
+    ],
+)
 def test_non_finite_count_scores_as_wrong_without_aborting(text: str) -> None:
     q = _question({"type": "count", "expected": 600})
     result = score_question(q, _transcript(text))
     assert not result["passed"]  # NaN != NaN, so it may read as "conflicting"; still wrong
     keyed = {"type": "keyed", "of": {"type": "count"}, "expected": {"left": 4}}
     assert not check_answer(keyed, {"left": float("inf")})[0]
+
+
+def test_huge_integers_are_numbers_that_are_simply_wrong() -> None:
+    huge = 10**400
+    assert not check_answer({"type": "count", "expected": 600}, huge)[0]
+    ok, why = check_answer({"type": "number", "expected": 1.0, "abs_tol": 0.1}, huge)
+    assert not ok and "too large" in why
+    windows = {"type": "windows", "tolerance_s": 0.1, "expected": [[1.0, 2.0]]}
+    assert not check_answer(windows, [[1.0, huge]])[0]
+    assert check_answer({"type": "count", "expected": 600}, 600)[0]
 
 
 @pytest.mark.parametrize(

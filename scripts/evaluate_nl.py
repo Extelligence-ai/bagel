@@ -252,11 +252,21 @@ def _normalize(item: object, match: str) -> str:
 
 
 def _is_number(value: object) -> bool:
-    return (
-        isinstance(value, int | float)
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
+    # An int is always a number, however large: float() of a 400-digit int raises
+    # OverflowError, so never convert one just to classify it.
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _as_float(value: int | float) -> float | None:
+    """Convert a number for arithmetic; None when an int is too large for a float."""
+    try:
+        return float(value)
+    except OverflowError:
+        return None
 
 
 def _check_count(check: dict, answer: object) -> tuple[bool, str]:
@@ -272,7 +282,10 @@ def _check_number(check: dict, answer: object) -> tuple[bool, str]:
         return False, f"expected a number, got {answer!r}"
     expected = float(check["expected"])
     tol = max(check.get("abs_tol", 0.0), abs(expected) * check.get("rel_tol", 0.0))
-    ok = abs(float(answer) - expected) <= tol
+    got = _as_float(answer)
+    if got is None:
+        return False, f"got a number too large to be right, expected {expected} +/- {tol:g}"
+    ok = abs(got - expected) <= tol
     return ok, "" if ok else f"got {answer}, expected {expected} +/- {tol:g}"
 
 
@@ -291,7 +304,9 @@ def _as_window(item: object) -> tuple[float, float] | None:
     if isinstance(item, dict):
         item = [item.get("start", item.get("start_s")), item.get("end", item.get("end_s"))]
     if isinstance(item, list | tuple) and len(item) == 2 and all(_is_number(v) for v in item):  # noqa: PLR2004
-        start, end = float(item[0]), float(item[1])
+        start, end = _as_float(item[0]), _as_float(item[1])
+        if start is None or end is None:
+            return None  # an int too large for any time in a recording
         return (start, end) if start <= end else None
     return None
 
@@ -449,7 +464,7 @@ def _answer_objects(text: str) -> list[object]:
     for match in _ANSWER_START.finditer(text):
         try:
             obj, _ = decoder.raw_decode(text, match.start())
-        except json.JSONDecodeError:
+        except ValueError:  # JSONDecodeError, or an int past Python's digit limit
             continue
         if isinstance(obj, dict) and set(obj) == {"answer"}:
             values.append(obj["answer"])
@@ -470,7 +485,7 @@ def extract_answer(text: str) -> tuple[bool, object, str]:
         return False, None, 'no {"answer": ...} line at the end of the reply'
     try:
         last = json.loads(lines[-1])
-    except json.JSONDecodeError:
+    except ValueError:  # JSONDecodeError, or an int past Python's digit limit
         last = None
     if not isinstance(last, dict) or set(last) != {"answer"}:
         return False, None, 'the reply does not end with a {"answer": ...} line'
