@@ -181,7 +181,7 @@ The executor reads **both** containers and the cgroup `pids.events` and
 | `sut_exited` | The software under test exited first. When both containers have exited by the time the worker looks, the earlier `State.FinishedAt` decides (a driver that finished first gives `ok` or `driver_error`); on a tie or an unusable timestamp the result is `sut_exited` with `exit_order_ambiguous: true`. |
 | `pids_exceeded` | A container hit its host PID ceiling (cgroup `pids.events`). A fork refused inside the guest budget is the program's own business: it sees `EAGAIN` and carries on. |
 | `oom` | A container was OOM-killed (cgroup `memory.events` or the engine's flag). |
-| `timeout` | The wall-clock limit was reached. A detached timer kills the containers at the deadline, independent of the worker's tick. It stays armed until removal of the containers is confirmed. If the driver's `FinishedAt` is before the deadline, the driver ended on its own and its exit decides the class, even when the timer fired before the next tick. |
+| `timeout` | The wall-clock limit was reached. A detached timer kills the containers at the deadline, independent of the worker's tick. It stays armed until removal of the containers is confirmed. When it fires it records which containers had already exited by themselves; if one had, that exit ended the trial and decides the class (even when the next tick comes later), otherwise the class is `timeout`. The timer's own observation decides, never a wall-clock comparison, so a clock step cannot change the class. |
 | `cancelled`, `preempted` | Stopped on request, or for an application install or rollback. |
 | `isolation_violation` | The network changed under the trial. |
 | `capture_active` | A capture started (or began activating) while the trial ran; the trial was stopped. |
@@ -223,7 +223,9 @@ The commit (rename, stamps, manifest) and the fence share one lock, and the comm
 recorded inside it, so removing scratch afterwards can never make a committed
 collection look unfinished. The worker's tick never waits for that lock: while the
 collector holds it, the tick looks again next time, so slow storage cannot stall the
-worker loop or application delivery. Failure classes (`engine_error`,
+worker loop or application delivery. That wait is bounded: a commit still hung on
+storage 60 s after the collection deadline ends the attempt `interrupted`
+(`commit_timeout`), and the result never references a commit that completes later. Failure classes (`engine_error`,
 `executor_error`) are never overwritten by resource-limit evidence such as a
 non-fatal PID event. Only the copies are stamped, in `CAPTURE_OWNERSHIP_DIRECTORY` on the worker's
 state volume.
@@ -279,10 +281,13 @@ It is logged once when the engine becomes unavailable and once when it comes bac
 not every tick. It blocks only new trials (`accepting()` is false), never application
 delivery, and `status()["engine_unavailable"]` says why, with when and the last error.
 It clears on the next successful engine call, never only at restart: a step that
-reaches the engine, or, when no attempt is retrying (for example the engine was down
-at startup), a probe on the same backoff. If recovery was blocked because the engine
-was unreachable and nothing is in flight, that probe also runs the orphan sweep
-recover() could not, and `recovery_blocked` is decided again from what survives.
+actually reached the engine (a removing step still waiting on `rm` does not count), or,
+when no attempt is retrying (for example the engine was down at startup), a probe on
+the same backoff. If recover() could not reach the engine, it journals
+`recovery_unswept`; once nothing is in flight, the tick runs the sweep it owed and
+decides `recovery_blocked` again from what survives, whichever engine call succeeded
+first. A host reboot with Docker coming up after the worker therefore never leaves new
+trials refused until a restart.
 
 **Retained scratch and `scratch_full`.** An `interrupted` attempt keeps its scratch as
 evidence until an operator removes the directory, which is the only way to free it.

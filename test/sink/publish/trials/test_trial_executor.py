@@ -1222,6 +1222,12 @@ def test_a_recovered_attempt_clears_engine_unavailable_when_its_step_succeeds(
     monkeypatch.setattr(engine, "labelled", real)
     restarted.tick()  # the removing step reaches the engine and succeeds
     assert restarted.status()["engine_unavailable"] is None
+    # The sweep recover() owed runs once the recovered attempt is done (host reboot,
+    # Docker up after the worker): new trials are not refused until a restart.
+    _tick_through(restarted, clock)
+    restarted.tick()
+    assert restarted.state["recovery_blocked"] is False
+    assert restarted.accepting()
 
 
 def _retain(executor: Executor, tmp: Path, execution_id: str, size: int) -> None:
@@ -1842,26 +1848,35 @@ def test_an_engine_error_after_a_pids_event_stays_an_engine_error(
 
 
 @pytest.mark.parametrize(
-    ("finished_offset_s", "exit_class"),
-    [(-5, "ok"), (5, "timeout")],
+    ("driver_done_first", "exit_class"),
+    [(True, "ok"), (False, "timeout")],
 )
 def test_the_deadline_flag_yields_to_an_exit_before_the_deadline(
-    setup: tuple, finished_offset_s: int, exit_class: str
+    setup: tuple, driver_done_first: bool, exit_class: str
 ) -> None:
-    """P3 (also Codex P2): a driver that finished before the deadline was not timed out."""
-    from datetime import datetime, timezone
-
+    """A driver that had exited when the timer fired was not timed out (Codex P2)."""
     executor, engine, *_ = setup
     submit(executor, engine)
     run_to(executor, "running")
-    attempt = executor.attempt(EXE)
-    deadline_ns = attempt["deadline_wall_ns"]
-    finished = datetime.fromtimestamp(deadline_ns / 1e9 + finished_offset_s, tz=timezone.utc)
-    engine.finish("driver", 0, finished_at=finished.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
-    executor._deadline_fired.add(EXE)  # the timer fired before the next tick
+    if driver_done_first:
+        engine.finish("driver", 0)
+    names = [n for n in engine.containers if n.endswith(("-sut", "-driver"))]
+    executor._deadline_kill(EXE, names)  # the timer fires before the next tick
     result = finish(executor)["result"]
     assert result["exit_class"] == exit_class
     assert EXE not in executor._deadline_fired  # cleared either way
+
+
+def test_a_clock_step_cannot_turn_a_timer_kill_into_a_driver_exit(setup: tuple) -> None:
+    """Fleet P3: an NTP step backwards must not reclassify a timer-killed driver."""
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    names = [n for n in engine.containers if n.endswith(("-sut", "-driver"))]
+    executor._deadline_kill(EXE, names)  # both were running: the timer ended it
+    # The engine's FinishedAt reads far in the past (the wall clock stepped back).
+    engine.finish("driver", 137, finished_at="2000-01-01T00:00:00Z")
+    assert finish(executor)["result"]["exit_class"] == "timeout"
 
 
 def test_the_deadline_timer_stays_armed_until_removal_is_confirmed(
@@ -1895,6 +1910,138 @@ def test_limits_are_checked_before_scratch_full(setup: tuple) -> None:
     assert attempt["phase"] == "rejected"
     assert attempt["result"]["reason"] == "rejected"  # the limit, not scratch_full
     assert "memory" in attempt["result"]["detail"]
+
+
+def test_tmpfs_below_one_mib_is_refused(setup: tuple) -> None:
+    """tmpfs size 0 would mean unbounded to the engine: below 1 MiB is refused."""
+    executor, engine, *_ = setup
+    body = obligation(engine, executor.profile)
+    body["limits"]["tmpfs_bytes"] = executor_module.MIN_TMPFS_BYTES - 1
+    body["approval_digest"] = contract.approval_digest(body, TENANT)
+    executor.submit(body, EXE)
+    attempt = finish(executor)
+    assert attempt["phase"] == "rejected"
+    assert attempt["result"]["detail"] == "tmpfs_bytes below 1 MiB is not supported."
+    assert not any(c[0] == "pull" for c in engine.calls)  # refused before any pull
+
+
+def test_a_corrupt_published_manifest_ends_at_the_cap(setup: tuple) -> None:
+    """Item 2: an unreadable manifest is not a published collection; no tick loop."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    base = executor.root / "executions" / EXE
+    (base / "artifacts").mkdir(parents=True)
+    (base / "manifest.json").write_text("{not json")
+    executor.attempt(EXE)["collect_attempts"] = executor_module.COLLECT_ATTEMPTS
+    executor.tick()
+    attempt = executor.attempt(EXE)
+    assert attempt["phase"] == "interrupted"
+    assert attempt["result"]["reason"] == "collect_attempts_exhausted"
+
+
+def test_the_deadline_flag_is_cleared_when_the_attempt_ends(setup: tuple) -> None:
+    """Item 5: the timer may fire after the attempt left running; no leaked flag."""
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    run_to(executor, "removing")
+    executor._deadline_fired[EXE] = set()  # fired while removing (still armed there)
+    attempt = finish(executor)
+    assert attempt["result"]["exit_class"] == "ok"  # classification unaffected
+    assert EXE not in executor._deadline_fired
+
+
+def test_a_sut_exit_before_the_deadline_is_not_a_timeout(setup: tuple) -> None:
+    """Codex P2: the SUT failed first, before the deadline; the timer killed the driver."""
+    executor, engine, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish("sut", 1, finished_at="2026-12-09T10:00:00Z")
+    names = [n for n in engine.containers if n.endswith(("-sut", "-driver"))]
+    executor._deadline_kill(EXE, names)  # kills the driver, which was still running
+    engine.finish("driver", 137, finished_at="2099-01-01T00:00:00Z")  # after any deadline
+    assert finish(executor)["result"]["exit_class"] == "sut_exited"
+
+
+def test_a_commit_hung_on_storage_ends_commit_timeout(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fleet P3: the non-blocking fence has a bound; no attempt collects forever."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    stamping, release = threading.Event(), threading.Event()
+
+    def hung_stamp(paths: list, owner: object) -> None:
+        stamping.set()
+        release.wait(10)
+
+    monkeypatch.setattr(executor, "_stamp", hung_stamp)
+    engine.finish_driver(0)
+    run_to(executor, "collecting")
+    assert stamping.wait(10)
+    clock.now += executor_module.COLLECT_TIMEOUT_SECONDS + 1
+    executor.tick()
+    assert executor.attempt(EXE)["phase"] == "collecting"  # within the grace: look again
+    clock.now += executor_module.COMMIT_GRACE_SECONDS + 1
+    executor.tick()
+    attempt = executor.attempt(EXE)
+    release.set()
+    assert attempt["phase"] == "interrupted"
+    assert attempt["result"]["reason"] == "commit_timeout"
+
+
+def test_a_removing_step_without_an_engine_call_is_not_engine_evidence(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fleet P3: only a real engine call clears engine_unavailable."""
+    executor, engine, clock, *_ = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    monkeypatch.setattr(engine, "spawn", lambda args: PendingPull())
+    engine.finish_driver(0)
+    run_to(executor, "removing")
+    executor.engine_unavailable = {"since": "t", "detail": "Docker operation failed"}
+    executor._backoff[EXE] = (1.0, 0.0)  # due now
+    executor.tick()  # rm still running: the step returns without touching the engine
+    assert executor.engine_unavailable is not None
+
+
+def test_the_owed_sweep_runs_after_a_recovered_collection(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fleet P2 repro, second path: the engine returns during a recovered collection."""
+    from bagel_mcp.sink.publish.trials.engine import EngineError
+
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    real = engine.labelled
+
+    def down(kind: str, label: str) -> list[str]:
+        raise EngineError("Docker operation failed: container ls")
+
+    monkeypatch.setattr(engine, "labelled", down)
+    restarted = make_executor(tmp, engine, executor.profile, stamped, clock)
+    assert restarted.state["recovery_blocked"] is True
+    monkeypatch.setattr(engine, "labelled", real)  # back during the collection
+    for _ in range(400):
+        restarted.tick()
+        clock.now += 1
+        thread = restarted._collections.get(EXE)
+        if thread:
+            thread[0].join(5)
+    assert restarted.attempt(EXE)["phase"] == "interrupted"
+    assert restarted.engine_unavailable is None
+    assert restarted.state["recovery_blocked"] is False
+    assert restarted.accepting()
 
 
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:

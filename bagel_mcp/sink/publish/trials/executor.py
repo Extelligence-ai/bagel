@@ -52,6 +52,9 @@ PULL_TIMEOUT_SECONDS = 900
 REMOVE_TIMEOUT_SECONDS = 60
 COLLECT_TIMEOUT_SECONDS = 300
 COLLECT_ATTEMPTS = 3
+# Past the collection deadline, a commit still holding its lock (rename, stamps,
+# manifest hung on storage) gets this long before the attempt ends commit_timeout.
+COMMIT_GRACE_SECONDS = 60
 CGROUP_ATTACH_SECONDS = 2.0
 MIN_TMPFS_BYTES = 2**20  # tmpfs size 0 would mean "unbounded" to the engine
 # Our own decisions outrank what the containers did; resource limits outrank exits.
@@ -62,12 +65,8 @@ CANCELLED_CLASSES = (*DECIDED, "cancelled")
 FAILED_CLASSES = ("engine_error", "executor_error")
 ENGINE_BACKOFF_START = 1.0  # seconds before the first retry once the engine fails
 ENGINE_BACKOFF_MAX = 60.0  # doubling stops here
-SIZE_WALK_ENTRIES = 200_000
-ENGINE_PHASES = (
-    "running",
-    "stopping",
-    "removing",
-)  # steps that call the engine  # bound on measuring a retained scratch directory once
+SIZE_WALK_ENTRIES = 200_000  # bound on measuring a retained scratch directory once
+ENGINE_PHASES = ("running", "stopping", "removing")  # steps that call the engine
 
 
 class Executor:
@@ -107,7 +106,8 @@ class Executor:
         self._collections: dict[str, tuple[threading.Thread, dict, float]] = {}
         self._deadlines: dict[str, float] = {}
         self._timers: dict[str, threading.Timer] = {}
-        self._deadline_fired: set[str] = set()
+        # execution id -> roles that had already exited when the deadline timer fired
+        self._deadline_fired: dict[str, set[str]] = {}
         self._watches: dict[str, dict[str, pids.PidsWatch]] = {}
         self._backoff: dict[str, tuple[float, float]] = {}  # id -> (delay, next try)
         self.engine_unavailable: dict | None = None  # since when, and why
@@ -246,7 +246,7 @@ class Executor:
             step = getattr(self, "_step_" + attempt["phase"])
             phase = attempt["phase"]
             try:
-                step(execution_id, attempt)
+                reached_engine = step(execution_id, attempt) is not False
             except EngineError as exc:
                 if phase in STARTED:
                     self._engine_down(execution_id, attempt, exc)
@@ -255,10 +255,13 @@ class Executor:
             except (IsolationError, ValueError, OSError) as exc:
                 self._fail(execution_id, attempt, exc)
             else:
-                if phase in ENGINE_PHASES:  # a step that reached the engine
+                if phase in ENGINE_PHASES and reached_engine:  # a real engine call succeeded
                     self._engine_up(execution_id)
-        if self.engine_unavailable is not None and not self._backoff:
-            self._probe_engine()  # nothing else will try the engine (e.g. down at startup)
+        unswept = self.state.get("recovery_unswept") and not self.in_flight()
+        if not self._backoff and (self.engine_unavailable is not None or unswept):
+            # Nothing else will try the engine (e.g. it was down at startup), or the
+            # sweep recover() could not run is still owed once nothing is in flight.
+            self._probe_engine()
 
     def _engine_down(self, execution_id: str, attempt: dict, exc: Exception) -> None:
         """Retry a started attempt's step with backoff; this blocks only new trials."""
@@ -285,22 +288,29 @@ class Executor:
         """Try the engine with the same backoff; on success, finish what recovery could not.
 
         Clears ``engine_unavailable`` on the first successful engine call, so it is never
-        restart-required. If recovery was blocked and nothing is in flight, the orphan
-        sweep recover() could not run is done now and decides ``recovery_blocked`` again.
+        restart-required. If recover() could not reach the engine (journaled as
+        ``recovery_unswept``) and nothing is in flight, the orphan sweep it owed runs now
+        and decides ``recovery_blocked`` again, whether or not ``engine_unavailable`` is
+        still set (a recovered attempt's own step may have cleared that first).
         """
         delay, next_try = self._probe
         if self._clock() < next_try:
             return
         try:
-            self.engine.labelled("container", isolation.LABEL)
-            if self.state["recovery_blocked"] and not self.in_flight():
+            if self.state.get("recovery_unswept") and not self.in_flight():
                 self.state["recovery_blocked"] = self._sweep()
+                self.state["recovery_unswept"] = False
                 self.save()
+            else:
+                self.engine.labelled("container", isolation.LABEL)
         except (EngineError, OSError):
             delay = min(delay * 2, ENGINE_BACKOFF_MAX)
             self._probe = (delay, self._clock() + delay)
             return
-        self._engine_available()
+        if self.engine_unavailable is not None:
+            self._engine_available()
+        else:
+            self._probe = (ENGINE_BACKOFF_START / 2, 0.0)
 
     def _fail(
         self, execution_id: str, attempt: dict, exc: Exception, *, quiet: bool = False
@@ -326,9 +336,12 @@ class Executor:
 
     def _end(self, attempt: dict, status: str, result: dict) -> None:
         """Record a terminal state. A recorded cancel request wins over any other ending."""
+        execution_id = next(i for i, a in self.state["attempts"].items() if a is attempt)
+        # The deadline timer stays armed through stopping and removing; it may have
+        # fired after the attempt left running. Nothing reads the flag after this.
+        self._deadline_fired.pop(execution_id, None)
         if result.get("scratch_retained") and "retained_scratch_bytes" not in attempt:
             # Measured once, here; admission only sums the recorded sizes.
-            execution_id = next(i for i, a in self.state["attempts"].items() if a is attempt)
             attempt["retained_scratch_bytes"] = _tree_bytes(self._scratch(execution_id))
         cancel = attempt.get("cancel")
         if cancel and status != "cancelled":
@@ -592,7 +605,6 @@ class Executor:
         attempt["container_ids"] = {}
         self.save()
         self._deadlines[execution_id] = self._clock() + seconds
-        attempt["deadline_wall_ns"] = time.time_ns() + int(seconds * 1_000_000_000)
         self._watches[execution_id] = {}
         for role in ("sut", "driver"):
             self.engine.run(["start", plans[role].name])
@@ -607,8 +619,21 @@ class Executor:
         self.save()
 
     def _deadline_kill(self, execution_id: str, names: list[str]) -> None:
-        """Kill an attempt's containers at its deadline (runs on the timer thread)."""
-        self._deadline_fired.add(execution_id)
+        """Kill an attempt's containers at its deadline (runs on the timer thread).
+
+        It first records which containers had already exited by themselves: the
+        timer's own observation, not a wall-clock comparison with FinishedAt, decides
+        whether the deadline ended the trial (an NTP step cannot change the class).
+        """
+        exited = set()
+        for name in names:
+            try:
+                state = (self.engine.inspect("container", name) or {}).get("State") or {}
+            except Exception:  # unknown means still running: the timer decides
+                state = {}
+            if state.get("Status") in ("exited", "dead"):
+                exited.add("sut" if name.endswith("-sut") else "driver")
+        self._deadline_fired[execution_id] = exited
         self.engine.run(["kill", *names], check=False)
 
     def _watch(self, execution_id: str, attempt: dict, role: str, name: str) -> None:
@@ -663,36 +688,32 @@ class Executor:
         if attempt.get("cancel"):
             reason = attempt["cancel"]
             self._stop(attempt, reason if reason in DECIDED else "cancelled")
-        elif execution_id in self._deadline_fired and not self._finished_before_deadline(
-            attempt, states
-        ):
-            self._deadline_fired.discard(execution_id)
+        elif execution_id in self._deadline_fired and not self._deadline_fired[execution_id]:
+            self._deadline_fired.pop(execution_id, None)
             self._stop(attempt, "timeout")  # the deadline timer killed the containers
-        elif done == {"sut", "driver"} and _first_exit(states) == "driver":
-            self._stop(attempt, "ok" if states["driver"].get("ExitCode") == 0 else "driver_error")
-        elif "sut" in done:
-            if "driver" in done and _first_exit(states) is None:
-                attempt["exit_order_ambiguous"] = True  # tie or unreadable FinishedAt
-            self._stop(attempt, "sut_exited")
-        elif "driver" in done:
-            self._stop(attempt, "ok" if states["driver"].get("ExitCode") == 0 else "driver_error")
+        elif execution_id in self._deadline_fired or done:
+            # Either a container exited by itself, or it had already exited when the
+            # timer fired: that exit ended the trial; the exit-order logic classifies it.
+            exited_at_fire = self._deadline_fired.pop(execution_id, set())
+            # Exited before the timer killed the other: that one was first.
+            first = next(iter(exited_at_fire)) if len(exited_at_fire) == 1 else None
+            self._classify_exit(attempt, states, done, first)
         elif self._clock() > self._deadlines.get(execution_id, 0.0):
             self._stop(attempt, "timeout")
 
-    def _finished_before_deadline(self, attempt: dict, states: dict) -> bool:
-        """Whether the driver had already exited on its own when the deadline fired.
-
-        The timer fires on its own thread; the next tick may come later. A driver whose
-        FinishedAt is before the deadline ended by itself: its exit decides the class,
-        not the timer. Missing or unreadable timestamps keep the timeout.
-        """
-        finished = _finished_ns(states.get("driver") or {})
-        deadline = attempt.get("deadline_wall_ns")
-        if finished is None or deadline is None or finished >= deadline:
-            return False
-        execution_id = next(i for i, a in self.state["attempts"].items() if a is attempt)
-        self._deadline_fired.discard(execution_id)  # honoured nowhere: clear it
-        return True
+    def _classify_exit(
+        self, attempt: dict, states: dict, done: set, first: str | None = None
+    ) -> None:
+        """Classify a trial that one of its containers ended by exiting."""
+        first = first or _first_exit(states)
+        if done == {"sut", "driver"} and first == "driver":
+            self._stop(attempt, "ok" if states["driver"].get("ExitCode") == 0 else "driver_error")
+        elif "sut" in done:
+            if "driver" in done and first is None:
+                attempt["exit_order_ambiguous"] = True  # tie or unreadable FinishedAt
+            self._stop(attempt, "sut_exited")
+        else:
+            self._stop(attempt, "ok" if states["driver"].get("ExitCode") == 0 else "driver_error")
 
     def _stop(self, attempt: dict, exit_class: str) -> None:
         attempt["exit_class"] = exit_class
@@ -726,10 +747,10 @@ class Executor:
         self.save()
         self._removals[execution_id] = (spawned, self._clock() + REMOVE_TIMEOUT_SECONDS)
 
-    def _step_removing(self, execution_id: str, attempt: dict) -> None:
+    def _step_removing(self, execution_id: str, attempt: dict) -> bool | None:
         spawned, deadline = self._removals.get(execution_id, ([], self._clock()))
         if any(p.poll() is None for p in spawned) and self._clock() < deadline:
-            return
+            return False  # still waiting on rm: no engine call made, so no engine evidence
         for process in spawned:
             if process.poll() is None:
                 process.kill()
@@ -810,14 +831,8 @@ class Executor:
             # tick never waits for the lock: while the collector holds it (renaming,
             # stamping, writing the manifest) we look again on the next tick, so slow
             # storage cannot stall the worker loop or application delivery.
-            if not holder["lock"].acquire(blocking=False):
-                self._collections[execution_id] = (thread, holder, deadline)
+            if not self._fence(execution_id, attempt, thread, holder, deadline):
                 return
-            try:
-                if "manifest" not in holder:
-                    holder["fence"].set()
-            finally:
-                holder["lock"].release()
         if "manifest" not in holder:
             reason = "collect_timeout" if thread.is_alive() else "collect_failed"
             log.warning("Trial %s %s: %s", execution_id, reason, holder.get("error", ""))
@@ -837,6 +852,36 @@ class Executor:
             self._end(attempt, "interrupted", result)
             return
         self._finish(attempt, holder["manifest"])
+
+    def _fence(
+        self, execution_id: str, attempt: dict, thread: object, holder: dict, deadline: float
+    ) -> bool:
+        """Fence a late collection without waiting; return False if the tick must stop."""
+        if not holder["lock"].acquire(blocking=False):
+            if self._clock() < deadline + COMMIT_GRACE_SECONDS:
+                self._collections[execution_id] = (thread, holder, deadline)  # look again
+            else:
+                self._commit_timeout(execution_id, attempt, holder)
+            return False
+        try:
+            if "manifest" not in holder:
+                holder["fence"].set()
+        finally:
+            holder["lock"].release()
+        return True
+
+    def _commit_timeout(self, execution_id: str, attempt: dict, holder: dict) -> None:
+        """Give up on a commit hung on storage; the result never references it."""
+        holder["fence"].set()
+        log.warning("Trial %s commit_timeout: storage did not finish.", execution_id)
+        result = {
+            "reason": "commit_timeout",
+            "exit_class": attempt.get("exit_class"),
+            "scratch_retained": True,
+        }
+        if attempt.get("recovered"):
+            result["started"] = True
+        self._end(attempt, "interrupted", result)
 
     def _finish(self, attempt: dict, manifest: dict) -> None:
         if attempt.get("recovered"):  # the worker restarted mid-attempt: partial evidence only
@@ -931,7 +976,11 @@ class Executor:
     def _published_manifest(self, execution_id: str) -> dict | None:
         base = self.root / "executions" / execution_id
         if (base / "artifacts").exists() and (base / "manifest.json").exists():
-            return load(base / "manifest.json")
+            try:
+                manifest = load(base / "manifest.json")
+            except (OSError, ValueError):
+                return None  # unreadable: not a published collection
+            return manifest if isinstance(manifest, dict) else None
         return None
 
     def _drop_staging(self, execution_id: str) -> None:
@@ -998,11 +1047,13 @@ class Executor:
                 self._end(attempt, "interrupted", {"started": False})
         try:
             blocked = self._sweep()
+            unswept = False
         except (EngineError, OSError) as exc:
             log.warning("Trial recovery could not reach the engine: %s", type(exc).__name__)
             self.engine_unavailable = {"since": _utcnow(), "detail": str(exc)[:300]}
-            blocked = True
+            blocked, unswept = True, True  # the sweep is owed; the tick runs it later
         self.state["recovery_blocked"] = blocked
+        self.state["recovery_unswept"] = unswept
         self.save()
 
 

@@ -314,7 +314,11 @@ class FakeEngine:
             network["Containers"][container["Id"]] = {}
         elif args[0] == "kill":
             for name in args[1:]:
-                if name in self.containers:
+                # Like the daemon: killing a container that is not running changes nothing.
+                if (
+                    name in self.containers
+                    and self.containers[name]["State"].get("Status") == "running"
+                ):
                     self.containers[name]["State"] = {
                         "Status": "exited",
                         "ExitCode": 137,
