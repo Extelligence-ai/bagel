@@ -62,6 +62,9 @@ DEADLINE_INSPECT_SECONDS = 2.0
 # Past the collection deadline, a commit still holding its lock (rename, stamps,
 # manifest hung on storage) gets this long before the attempt ends commit_timeout.
 COMMIT_GRACE_SECONDS = 60
+# A published collection's scratch may already be gone: a failed re-stamp rolls back
+# evidence that cannot be collected again, so it is retried after these pauses first.
+RESTAMP_BACKOFF_SECONDS = (0.5, 2.0)
 CGROUP_ATTACH_SECONDS = 2.0
 MIN_TMPFS_BYTES = 2**20  # tmpfs size 0 would mean "unbounded" to the engine
 # Our own decisions outrank what the containers did; resource limits outrank exits.
@@ -1085,7 +1088,7 @@ class Executor:
                 if fence is not None and fence.is_set():
                     raise TimeoutError("Collection finished after its attempt ended; discarded.")
                 try:
-                    self._stamp(paths, attempt.get("owner"))  # idempotent
+                    self._restamp(paths, attempt.get("owner"), fence)  # idempotent
                     committed = commit is None or commit(published)
                 except Exception:
                     self._rollback(paths, final, manifest_path)  # as the fresh path does
@@ -1126,6 +1129,20 @@ class Executor:
                 raise TimeoutError("Collection finished after its attempt ended; rolled back.")
         shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
         return manifest
+
+    def _restamp(
+        self, paths: list[Path], owner: dict | None, fence: threading.Event | None
+    ) -> None:
+        """Stamp a published collection, retrying a few times unless the attempt is fenced."""
+        for pause in (*RESTAMP_BACKOFF_SECONDS, None):
+            try:
+                self._stamp(paths, owner)
+                return
+            except Exception as exc:
+                if pause is None or (fence is not None and fence.is_set()):
+                    raise
+                log.warning("Trial output re-stamp failed (%s); retrying.", type(exc).__name__)
+                time.sleep(pause)
 
     def _rollback(self, paths: list[Path], final: Path, manifest_path: Path) -> None:
         """Undo an uncommitted collection: stamps invalidated, manifest and copies gone."""

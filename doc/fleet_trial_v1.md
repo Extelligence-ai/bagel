@@ -260,7 +260,9 @@ written after the end was journaled) and to `discard_pending` attempts; it never
 or touches any other terminal attempt, so a transient read error at startup cannot delete a finished trial's evidence. Re-collecting an already published collection goes
 through the same lock and decision; at the collection cap, a published collection gets
 one more detached, deadline-bounded collection to (re)stamp it (for journals written
-by older executors), never stamping on the worker's thread. If that collection is
+by older executors), never stamping on the worker's thread. A failed re-stamp there is
+retried twice after short pauses (unless the attempt is fenced) before the collection
+rolls back, since its scratch may already be gone and cannot be collected again. If that collection is
 fenced, a valid collection is rolled back and the attempt ends without evidence; this
 is accepted, like the `commit_timeout` case. If the worker dies after journaling
 `commit_timeout` but before the rollback, recovery discards those writes.
