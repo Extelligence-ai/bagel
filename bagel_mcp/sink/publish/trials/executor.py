@@ -1496,6 +1496,9 @@ def _unstamp_outputs(paths: list[Path]) -> None:
 
 
 def _stamp_outputs(paths: list[Path], owner: dict | None) -> None:
+    """Stamp every output, or raise: any unstamped output fails the collection."""
     from bagel_mcp.sink.publish import capture_metadata
 
-    capture_metadata.stamp_outputs(paths, owner)
+    failed = capture_metadata.stamp_outputs(paths, owner)
+    if failed:
+        raise OSError(f"Trial output stamp failed for {len(failed)} of {len(paths)} files.")

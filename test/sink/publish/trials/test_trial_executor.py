@@ -2291,28 +2291,64 @@ def test_the_published_collection_path_goes_through_the_commit_decision(
 def test_a_failed_stamp_is_a_failed_collection(
     setup: tuple, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Round 4 P2-B: never executed with unstamped outputs.
+    """Round 4 P2-B, EXT-105: never executed with unstamped outputs, via the real stamper.
 
-    With the real stamper (capture_metadata.stamp_outputs), a per-file OSError or
-    ValueError is swallowed and logged: that file is left unstamped (not uploadable,
-    fail-safe) and the collection still commits. This test covers a stamp hook that
-    raises, which must be a failed collection.
+    capture_metadata.stamp_outputs keeps going past a per-file OSError or ValueError
+    (that file stays unstamped: not uploadable, fail-safe) and reports the failures;
+    the trials stamper turns any into a failed collection, which rolls back every stamp.
     """
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish import capture_metadata
+
     executor, engine, clock, stamped, tmp = setup
+    monkeypatch.setattr(settings, "CAPTURE_OWNERSHIP_DIRECTORY", str(tmp / "owners"))
+    monkeypatch.setattr(executor, "_stamp", executor_module._stamp_outputs)
+    monkeypatch.setattr(executor, "_unstamp", executor_module._unstamp_outputs)
+    real_stamp = capture_metadata.stamp
+
+    def stamp(path: Path, owner: object) -> None:
+        if Path(path).name == "b.txt":
+            raise OSError(5, "Input/output error")
+        real_stamp(path, owner)
+
+    monkeypatch.setattr(capture_metadata, "stamp", stamp)
     submit(executor, engine)
     run_to(executor, "running")
     (tmp / "scratch" / EXE / "a.txt").write_text("a")
-
-    def broken_stamp(paths: list, owner: object) -> None:
-        if owner is not None:
-            raise OSError(5, "Input/output error")
-
-    monkeypatch.setattr(executor, "_stamp", broken_stamp)
+    (tmp / "scratch" / EXE / "b.txt").write_text("b")
     engine.finish_driver(0)
     attempt = finish(executor, 20)
     assert attempt["phase"] == "interrupted"
     assert attempt["result"]["reason"] == "collect_failed"
-    assert not (executor.root / "executions" / EXE / "manifest.json").exists()
+    base = executor.root / "executions" / EXE
+    assert not (base / "manifest.json").exists()
+    assert not capture_metadata.metadata_path(base / "artifacts" / "a.txt").exists()
+
+
+def test_stamp_outputs_reports_each_failed_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EXT-105: the batch is not aborted, and the failures are returned."""
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish import capture_metadata
+
+    monkeypatch.setattr(settings, "CAPTURE_OWNERSHIP_DIRECTORY", str(tmp_path / "owners"))
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    good.write_text("g")
+    bad.write_text("b")
+    real_stamp = capture_metadata.stamp
+
+    def stamp(path: Path, owner: object) -> None:
+        if Path(path) == bad:
+            raise ValueError("bad")
+        real_stamp(path, owner)
+
+    monkeypatch.setattr(capture_metadata, "stamp", stamp)
+    owner = {"tenant_id": "t", "robot_id": "r", "installation_id": "i"}
+    assert capture_metadata.stamp_outputs([bad, good], owner) == [bad]
+    assert capture_metadata.recorded_owner(good) == owner
+    with pytest.raises(OSError, match="1 of 2"):
+        executor_module._stamp_outputs([bad, good], owner)
 
 
 def test_the_cap_path_stamps_a_published_collection(setup: tuple) -> None:
