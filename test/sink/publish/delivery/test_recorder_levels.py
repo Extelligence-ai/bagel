@@ -463,3 +463,40 @@ def test_a_pending_reset_survives_another_document_change(tmp_path: Path) -> Non
     running.fail_commands = False
     state.tick()
     assert value.recorder["level"] == "normal" and state.state["pending_resets"] == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        # Back to normal while the cap is withdrawn: the level changes first.
+        (
+            {"recorder.level": "detailed", "recorder.max_bytes": 100},
+            {"recorder.level": "normal"},
+            ["level normal", "max_bytes 0"],
+        ),
+        # Back to normal with a new cap: still the level first.
+        (
+            {"recorder.level": "detailed", "recorder.max_bytes": 100},
+            {"recorder.level": "normal", "recorder.max_bytes": 500},
+            ["level normal", "max_bytes 500"],
+        ),
+        # Into detailed with a new cap: the cap first.
+        (
+            {"recorder.level": "normal", "recorder.max_bytes": 100},
+            {"recorder.level": "detailed", "recorder.max_bytes": 50},
+            ["max_bytes 50", "level detailed"],
+        ),
+    ],
+)
+def test_detailed_never_runs_without_its_cap_on_mixed_changes(
+    tmp_path: Path, before: dict, after: dict, expected: list
+) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched(before))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.commands.clear()
+    channel.response = fetched(after)
+    state.tick()
+    assert running.commands == expected

@@ -114,14 +114,18 @@ APPLIERS: dict[str, Callable[[object], None]] = {"labels": _keep}
 NOT_REVERTED = "; not reverted: "
 
 
-def _apply_order(key: str) -> tuple:
-    """Install a cap before the level it bounds, so detailed never runs uncapped."""
-    return (key != "recorder.max_bytes", key)
+def _recorder_order(effective: dict) -> Callable[[str], tuple]:
+    """Order recorder changes so a detailed capture never runs uncapped.
 
-
-def _revert_order(key: str) -> tuple:
-    """Return to the normal level before lifting the cap."""
-    return (key != "recorder.level", key)
+    Going to detailed, the cap is installed first. Going to normal (the level
+    set to normal, invalid, or withdrawn), the level changes first and only
+    then is the cap changed or lifted. This holds whether each key is updated
+    or withdrawn.
+    """
+    to_normal = effective.get("recorder.level") != "detailed"
+    first, second = ("recorder.level", "recorder.max_bytes")[:: 1 if to_normal else -1]
+    rank = {first: 0, second: 1}
+    return lambda key: (rank.get(key, 2), key)
 
 
 def _journal_shape(state: object) -> bool:
@@ -355,9 +359,18 @@ class DesiredState:
     # Applying -----------------------------------------------------------
 
     def _apply(self, effective: dict, report: bool) -> None:
-        foreign, unreportable = {}, 0
-        applied, keys = {}, self._revert_withdrawn(effective)
-        for key in sorted(effective, key=_apply_order):
+        foreign, unreportable, applied, keys = {}, 0, {}, {}
+        # Keys that were applied or attempted (and may have half-applied) are
+        # reverted when they leave the document. A reset still pending for a
+        # key that stays in the document is kept until that key is applied.
+        attempted = set(self.state["applied"]) | {k for k in self.state["keys"] if k in KEYS}
+        self.state["pending_resets"] = [
+            k for k in self.state.get("pending_resets") or [] if k in effective
+        ]
+        for key in sorted(set(effective) | attempted, key=_recorder_order(effective)):
+            if key not in effective:
+                self._withdraw(key, keys)
+                continue
             status = self._apply_key(key, effective[key])
             if status is None:
                 applied[key] = effective[key]
@@ -389,25 +402,16 @@ class DesiredState:
             self.state["report_due"] = True
         self.save()
 
-    def _revert_withdrawn(self, effective: dict) -> dict:
-        """Revert keys that left the document; return report entries for failures.
+    def _withdraw(self, key: str, keys: dict) -> None:
+        """Revert a key that left the document.
 
-        Keys that were applied or attempted (and may have half-applied) are
-        reverted, the level back to normal before its cap is lifted. A revert
-        that fails stays pending and is reported, so a withdrawn setting is
-        never silently left running. A reset still pending for a key that stays
-        in the document is kept until that key is applied again.
+        A revert that fails stays pending and is reported, so a withdrawn
+        setting is never silently left running.
         """
-        keys = {}
-        attempted = set(self.state["applied"]) | {k for k in self.state["keys"] if k in KEYS}
-        pending = [k for k in self.state.get("pending_resets") or [] if k in effective]
-        for key in sorted(attempted - set(effective), key=_revert_order):
-            error = self._revert(key)
-            if error:
-                keys[key] = {"status": "failed", "detail": "not reverted: " + error}
-                pending.append(key)
-        self.state["pending_resets"] = pending
-        return keys
+        error = self._revert(key)
+        if error:
+            keys[key] = {"status": "failed", "detail": "not reverted: " + error}
+            self.state["pending_resets"].append(key)
 
     def _revert(self, key: str, first: bool = True) -> str | None:
         """Revert a key that left the document; return the error, if any.
