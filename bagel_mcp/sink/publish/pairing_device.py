@@ -15,7 +15,11 @@ file), 2 enrolled, 3 no status file or disabled, 4 stale, 5 denied,
 6 conflict, 7 working with no code to show yet (keyed, backoff or
 installing, not stale). Enrolled, disabled, denied and conflict keep their
 own codes even when stale; stale (4) applies only to pending, keyed,
-backoff and installing.
+backoff and installing. A pending status whose ``expires_at`` has passed
+shows no code and exits 7. ``--json`` always prints all eight
+``SHOW_KEYS`` with null for absent values; the ``none`` shape (no or invalid
+status file) is state ``"none"`` with ``stale`` false. Usage errors and
+``--help`` exit 1, never a status code.
 
 Secrets: ``device_code`` and the private key are stored only in
 ``STATE_FILE`` (0600). ``status_fields`` is the only view meant for display
@@ -227,6 +231,7 @@ STATUS_KEYS = (
     "pid",
 )
 STALE_AFTER_S = 180
+STATUS_MAX_BYTES = 64 * 1024  # a larger status file is invalid
 
 
 class PairingProtocolError(ValueError):
@@ -538,7 +543,11 @@ def _parse_rfc3339(value: object) -> datetime.datetime | None:
 def read_status(directory: pathlib.Path) -> dict | None:
     """Read the status file as untrusted input; ``None`` if absent or invalid."""
     try:
-        status = json.loads((directory / STATUS_FILE).read_text())
+        with (directory / STATUS_FILE).open("rb") as handle:
+            raw = handle.read(STATUS_MAX_BYTES + 1)
+        if len(raw) > STATUS_MAX_BYTES:
+            return None
+        status = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(status, dict) or set(status) != set(STATUS_KEYS):
@@ -1130,6 +1139,10 @@ def show(directory: pathlib.Path, now: float) -> tuple[dict, int]:
     stale = is_stale(status, now)
     shown = {key: status[key] for key in SHOW_KEYS if key != "stale"} | {"stale": stale}
     state = status["state"]
+    expired = state == WAITING and _parse_rfc3339(status["expires_at"]).timestamp() <= now
+    if expired:
+        # Never show a code that can no longer be entered.
+        shown |= {"user_code": None, "verification_uri": None}
     code = {
         "disabled": EXIT_NONE,
         ENROLLED: EXIT_ENROLLED,
@@ -1139,13 +1152,18 @@ def show(directory: pathlib.Path, now: float) -> tuple[dict, int]:
     if code is None:
         if stale:
             code = EXIT_STALE
-        elif state == WAITING:
+        elif state == WAITING and not expired:
             code = EXIT_CODE_SHOWN
-        elif state in _WORKING_STATES:
+        elif state in _WORKING_STATES or expired:
             code = EXIT_WORKING
         else:
             code = EXIT_ERROR
     return shown, code
+
+
+def _printable(text: str) -> str:
+    """Escape control characters so a corrupted file cannot drive the terminal."""
+    return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in text)
 
 
 def _show_lines(shown: dict) -> list[str]:
@@ -1157,7 +1175,9 @@ def _show_lines(shown: dict) -> list[str]:
         ("expires_at", "Expires"),
         ("updated_at", "Updated"),
     )
-    lines = [f"{label}: {shown[key]}" for key, label in labels if shown[key] is not None]
+    lines = [
+        f"{label}: {_printable(str(shown[key]))}" for key, label in labels if shown[key] is not None
+    ]
     if shown["stale"]:
         lines.append("Stale: is Bagel running with device pairing enabled?")
     return lines
@@ -1187,7 +1207,15 @@ def main(argv: list[str] | None = None) -> int:
     import sys
     import time
 
-    parser = argparse.ArgumentParser(
+    class _Parser(argparse.ArgumentParser):
+        # argparse exits 2 on a usage error and 0 after --help; both are
+        # published status codes (enrolled, code shown). Always exit 1.
+        def exit(self, status: int = 0, message: str | None = None) -> None:
+            if message:
+                sys.stderr.write(message)
+            raise SystemExit(EXIT_ERROR)
+
+    parser = _Parser(
         prog="python -m bagel_mcp.sink.publish.pairing_device",
         description="Show this robot's device-pairing code (read-only).",
     )

@@ -326,3 +326,87 @@ def test_working_states_exit_7_not_the_error_code(
     assert shown["user_code"] is None
     _, stale_code = pd.show(tmp_path, NOW + pd.STALE_AFTER_S + 1)
     assert stale_code == pd.EXIT_STALE
+
+
+# -- round 1 -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("argv", [["--json"], ["--show", "--bogus"], ["--bogus"], []])
+def test_usage_errors_exit_1_never_a_status_code(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exit_:
+        pd.main(argv)
+    assert exit_.value.code == pd.EXIT_ERROR == 1
+
+
+def test_help_prints_usage_and_exits_1(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_:
+        pd.main(["--help"])
+    assert exit_.value.code == 1
+    assert "--show" in capsys.readouterr().out
+
+
+def test_module_usage_error_exits_1_not_2(tmp_path: Path) -> None:
+    env = {"PATH": os.environ.get("PATH", ""), "FLEET_IDENTITY_DIRECTORY": str(tmp_path)}
+    result = subprocess.run(  # noqa: S603 -- fixed interpreter and module
+        [sys.executable, "-m", "bagel_mcp.sink.publish.pairing_device", "--bogus"],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 1
+
+
+def test_expired_pending_shows_no_code_and_exits_7(tmp_path: Path, waiting: dict) -> None:
+    write(tmp_path, waiting, at=NOW + 600)  # fresh status, but expires_at == now
+    shown, code = pd.show(tmp_path, NOW + 600)
+    assert code == pd.EXIT_WORKING == 7
+    assert shown["state"] == "pending"
+    assert shown["user_code"] is None
+    assert shown["verification_uri"] is None
+    assert shown["stale"] is False
+    shown, code = pd.show(tmp_path, NOW + 599)  # one second before expiry
+    assert (code, shown["user_code"]) == (pd.EXIT_CODE_SHOWN, "BCDF-GH23")
+
+
+def test_status_file_over_64_kib_is_invalid(tmp_path: Path, waiting: dict) -> None:
+    write(tmp_path, waiting)
+    path = tmp_path / pd.STATUS_FILE
+    raw = path.read_text()
+    path.write_text(raw[:-1] + " " * (pd.STATUS_MAX_BYTES - len(raw) + 1) + "}")
+    assert path.stat().st_size == pd.STATUS_MAX_BYTES + 1
+    shown, code = pd.show(tmp_path, NOW)
+    assert (code, shown["state"]) == (pd.EXIT_ERROR, "none")
+    path.write_text(raw[:-1] + " " * (pd.STATUS_MAX_BYTES - len(raw)) + "}")
+    assert path.stat().st_size == pd.STATUS_MAX_BYTES
+    assert pd.show(tmp_path, NOW)[1] == pd.EXIT_CODE_SHOWN
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["verification_uri", "updated_at", "expires_at", "user_code", "state", "fingerprint_display"],
+)
+def test_ansi_escape_in_a_status_field_never_reaches_the_terminal(
+    tmp_path: Path, waiting: dict, field: str
+) -> None:
+    write(tmp_path, waiting)
+    status = json.loads((tmp_path / pd.STATUS_FILE).read_text())
+    status[field] = str(status[field]) + "\x1b]0;owned\x07\x1b[2J"
+    (tmp_path / pd.STATUS_FILE).write_text(json.dumps(status))
+    shown, code = pd.show(tmp_path, NOW)
+    assert (code, shown["state"]) == (pd.EXIT_ERROR, "none")
+
+
+def test_human_output_escapes_control_characters() -> None:
+    shown = {key: None for key in pd.SHOW_KEYS} | {
+        "state": "pending\x1b[2J",
+        "user_code": "BCDF-GH23\x07",
+        "stale": False,
+    }
+    text = "\n".join(pd._show_lines(shown))
+    assert "\x1b" not in text
+    assert "\x07" not in text
+    assert "\\x1b[2J" in text
+    assert "\\x07" in text
