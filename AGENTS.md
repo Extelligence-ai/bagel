@@ -14,13 +14,13 @@ Two paths. The data decides:
   clients: `{"command": "uvx", "args": ["bagel-mcp", "--transport", "stdio"]}`.
   Add format extras with `uvx --from "bagel-mcp[ros,px4]" bagel-mcp
   --transport stdio` (`ros`, `px4`, `ardupilot`, `betaflight`, `automotive`,
-  `iot`, `viz`, `upload`, `cloudini`; MCAP and CSV need none). Live rosbridge
+  `iot`, `viz`, `upload`, `cloudini`, `tactile`; MCAP and CSV need none). Live rosbridge
   or a fleet/edge deployment needs the Docker path; without the `ros` extra a
   `.db3` or `.bag` file gets an error naming the extra and the image.
 - **Docker** for everything else, and for every ROS distro-specific setup:
 
 1. Requires Docker. Pick the service matching their stack (see the table in
-   README Quickstart): `ros2-kilted`, `ros2-jazzy`, `ros2-jazzy-jev`, `ros2-iron`, `ros2-humble`,
+   README Quickstart): `ros2-kilted`, `ros2-jazzy`, `ros2-jazzy-jev`, `ros2-jazzy-tactile`, `ros2-iron`, `ros2-humble`,
    `ros1-noetic`, `ros1-noetic-cv`, `px4`, `ardupilot`, `betaflight`, or `iot`.
 2. Start it: `docker compose run --service-ports <service>` and wait for
    `Uvicorn running on http://0.0.0.0:8000`.

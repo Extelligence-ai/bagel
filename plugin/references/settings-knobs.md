@@ -1,12 +1,9 @@
-# Resource & behavior knobs (env vars on the server container)
+# Resource & behavior knobs (server environment variables)
 
-Defined in `bagel_mcp/settings.py`; set via the container environment or `.env`.
+Defined in `bagel_mcp/settings.py`; set in the server's environment or `.env`.
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `MCP_SERVER_PORT` | 8000 | MCP endpoint port (host mapping follows it in compose) |
-| `MCP_SERVER_HOST` | `0.0.0.0` | In-container listen address; host-side exposure is governed by the compose port mapping - see SECURITY.md before sharing the endpoint beyond the machine |
-| `MCP_TRANSPORT` | `sse` | MCP transport the server runs |
 | `JSONL_BUFFER_SIZE_PER_TOPIC_BYTES` | 1 GB | Rolling live buffer per subscribed topic |
 | `SINK_TOTAL_BUFFER_BYTES` | 0 (unbounded) | Total live-buffer budget per sink; when set, subscribe() refuses topics that would exceed it (`BufferCapacityExceededError` names both knobs to adjust) |
 | `CACHE_MAX_BYTES` | 20 GB | LRU cap on the arrow query cache; 0 disables eviction. Never touches sink buffers or artifacts |
@@ -19,7 +16,7 @@ Defined in `bagel_mcp/settings.py`; set via the container environment or `.env`.
 | `MIN_ARROW_RECORD_BATCH_SIZE_COUNT` | 500 | Minimum records per arrow batch |
 | `ROSBRIDGE_QUEUE_LENGTH` | 1000 | Messages buffered in rosbridge before sending |
 | `CLOUDINI_ENABLED` | true | Cloudini pointcloud decompression in pipelines |
-| `FLEET_ENABLED` | true | Kill switch for fleet streaming (beta). `0` makes the publish subsystem inert: nothing connects, nothing leaves the box |
+| `FLEET_ENABLED` | true | Kill switch for fleet streaming (beta). `0` makes the publish subsystem inert: no broker connection is opened and nothing is published |
 | `FLEET_SPOOL_MAX_BYTES` | 256 MB | Disk cap for the fleet spool's channels lane; oldest segments evicted first. Events/heartbeats are never dropped and are exempt |
 | `FLEET_QUEUE_MAX_SAMPLES` | 10000 | Max samples in the router's bounded queue between the buffer tap and the router thread; oldest sample dropped on overflow, queue never blocks the tap |
 | `FLEET_ARTIFACTS_MAX_BYTES` | 256 MB | Disk cap for the fleet event-artifact store (`CACHE_DIRECTORY/publish-artifacts/`); oldest MCAP files evicted first |
@@ -34,4 +31,4 @@ Defined in `bagel_mcp/settings.py`; set via the container environment or `.env`.
 | `FLEET_DEV_INSECURE` | false | Dev-only escape hatch: allows an unencrypted `mqtt://` fleet broker when the host resolves to loopback/private. Production stays `mqtts://` with an enrolled identity |
 | `FLEET_ENROLL_TOKEN` | unset | One-time enrollment token for first-boot fleet enrollment. Consumed at first boot, never persisted |
 | `FLEET_ENROLL_URL` | unset | Enrollment server base URL, paired with `FLEET_ENROLL_TOKEN`, used for first-boot enrollment and identity renewal |
-| `BAGEL_FLEET` (build arg) | true | Compose build arg; `false` omits the `fleet` extra. The ros2 images then have no MQTT client and the fleet gate refuses with `FleetNotInstalledError`; the iot image keeps its MQTT client (iot extra) and `cryptography` (upload extra), so fleet stays available there. Use `FLEET_ENABLED=0` to switch fleet off at runtime |
+| `BAGEL_FLEET` (image build option) | true | Whether the image includes fleet support. When it was built without it, fleet tools refuse with `FleetNotInstalledError`; `describe_stream_status` reports which applies. `FLEET_ENABLED=0` turns fleet off at runtime |

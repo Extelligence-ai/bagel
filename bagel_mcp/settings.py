@@ -95,8 +95,13 @@ class Settings(BaseSettings):
     # Whether to use cloudini for pointcloud compression/decompression by default
     CLOUDINI_ENABLED: bool = True
 
-    # Fleet streaming (beta). False makes the whole publish subsystem inert
-    # regardless of configuration: nothing connects, nothing leaves the box.
+    # Fleet streaming (beta). True (the default) lets an enrolled robot send
+    # streams, events, captures and status to its configured fleet broker and
+    # control endpoint. False makes the fleet publish subsystem (streaming,
+    # capture delivery, application control) inert regardless of other fleet
+    # settings: it opens no fleet connection and publishes nothing. It does not
+    # switch off Bagel's other outbound features (bucket uploads, notifications,
+    # hosted decision backends).
     FLEET_ENABLED: bool = True
 
     # Local operator settings; an empty sources path disables capture delivery.

@@ -50,6 +50,7 @@ COPY --chown=${USERNAME}:${USERNAME} uv.lock ./
 COPY --chown=${USERNAME}:${USERNAME} docker/sync-deps.sh ./sync-deps.sh
 ARG DEV_MODE
 ARG JEV_MODE=false
+ARG TACTILE_MODE=false
 # Fleet streaming (beta) is opt-in per image: BAGEL_FLEET=false drops the
 # fleet extra (MQTT client, signed identity) from the container entirely.
 ARG BAGEL_FLEET=true
@@ -98,6 +99,9 @@ COPY --chown=${USERNAME}:${USERNAME} test/e2e ./test/e2e
 # Fail the build if the server cannot even import -- catches missing-module
 # regressions (issue #151) at build time instead of at the user's terminal.
 RUN uv run python -c "import bagel_mcp.server" && uv run python -c "import demo" && \
+    if [ "_${TACTILE_MODE}" = "_true" ]; then \
+    uv run python -c "import bagel_mcp.pipeline.tasks.reduce.tactile"; \
+    fi && \
     if [ "_${DEV_MODE}" != "_true" ]; then \
     uv run python -c "import importlib.util; assert importlib.util.find_spec('pytest') is None; assert importlib.util.find_spec('jupyterlab') is None"; \
     fi
@@ -116,6 +120,12 @@ COPY --chown=${USERNAME}:${USERNAME} test/logging/ros2 ./test/logging/ros2
 # (issue #161) and only execute here. __init__.py completes the package chain.
 COPY --chown=${USERNAME}:${USERNAME} test/pipeline/__init__.py ./test/pipeline/__init__.py
 COPY --chown=${USERNAME}:${USERNAME} test/pipeline/integration ./test/pipeline/integration
+# Tactile suite incl. the end-to-end runs on the committed synthetic fixtures. All of
+# it executes in ros2-jazzy-tactile (TACTILE_MODE=true). In the other ROS 2 images
+# test/tactile/conftest.py leaves out the OpenCV-dependent modules before import (a
+# module-level skip would make ROS's launch_testing plugin skip the whole package),
+# so the sensor-agnostic and taxel tests run there too.
+COPY --chown=${USERNAME}:${USERNAME} test/tactile ./test/tactile
 
 RUN if [ "_$DEV_MODE" = "_false" ]; then rm -rf ./test; fi
 

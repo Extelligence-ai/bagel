@@ -47,6 +47,7 @@ jobs:
           # ROS
           - service: ros2-kilted
           - service: ros2-jazzy
+          - service: ros2-jazzy-tactile
           - service: ros2-iron
           - service: ros2-humble
           - service: ros1-noetic
@@ -122,7 +123,8 @@ jobs:
         # ros: the pure-Python bag backend, so the ROS 1/2 bag suites run here too
         # (the service images run them again on the native backend's parity tests).
         # fleet: the fleet streaming publisher, spool and identity suites.
-        run: uv sync --locked --extra iot --extra automotive --extra upload --extra viz --extra px4 --extra ros --extra fleet
+        # tactile: the tactile suite (headless OpenCV) runs here as well as in its image.
+        run: uv sync --locked --extra iot --extra automotive --extra upload --extra viz --extra px4 --extra ros --extra fleet --extra tactile
       - name: Start disposable application registry
         run: docker run -d --name application-registry -p 127.0.0.1:5017:5000 registry:2
       - name: Run host-side tests
@@ -137,6 +139,7 @@ jobs:
             test/plugin \
             test/pipeline \
             test/sink \
+            test/tactile \
             test/adversarial \
             test/_fixtures \
             test/message/automotive \

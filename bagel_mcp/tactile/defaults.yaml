@@ -1,0 +1,205 @@
+# Default thresholds for tactile sensors (vision and taxel), one block per sensor model
+# (beta: defaults may change between releases).
+# Every number the tactile detector uses lives here; nothing is hardcoded in code.
+# Resolution and frame rate are never configured: they are read from the data.
+# How each default was chosen, and where it fails: bagel_mcp/tactile/NOTES.md.
+#
+# Per-unit overrides go in the pipeline's `overrides:` argument, keyed by
+# sensor_id, with the same nested keys (e.g. {D20001: {contact: {k_sigma: 5}}}).
+models:
+  digit:
+    sensor_kind: vision
+    calibration:
+      method: lowest_variance_window # or median_first_n (stream start known idle)
+      n_reference_frames: 30
+      search_seconds: 5.0 # lowest_variance_window searches the first T seconds
+      max_search_frames: 1000 # and never buffers more frames than this
+      sigma_floor: 2.0 # gray levels; per-pixel noise below this is clamped up
+    preprocess:
+      blur_ksize: 5 # odd Gaussian kernel, 0 disables
+      highpass_sigma: 0.0 # minus a Gaussian of this sigma (px): removes light gradients; 0 disables
+    contact:
+      k_sigma: 4.0 # a pixel is active when |frame - reference| > k * sigma_pixel
+      open_ksize: 5 # morphological open (elliptical kernel), 0 disables
+      on_thresh: 0.01 # contact_score = active area / (width * height)
+      off_thresh: 0.005
+      m_on: 2
+      m_off: 3
+    slip:
+      slip_thresh: 0.5 # mean flow magnitude in the contact region, pixels/frame
+      m_slip: 2
+      farneback:
+        pyr_scale: 0.5
+        levels: 3
+        winsize: 15
+        iterations: 3
+        poly_n: 5
+        poly_sigma: 1.2
+    drift:
+      enabled: false
+      alpha: 0.01
+    motion: # temporal difference; motion_score = moved-pixel fraction of the gel area
+      k_sigma: 4.0 # a pixel moved when |frame_t - frame_(t-lag)| > k * sigma_pixel
+      lag_seconds: 0.1 # compare with the newest frame at least this old (slow presses)
+      max_lag_frames: 30 # never hold more frames than this for the lag (stalled stamps)
+      border_frac: 0.05 # gel area: the frame minus this margin on each side
+      onset_thresh: 0.005 # motion_score above this marks a press/release onset
+      quiet_thresh: 0.003 # motion_score below this: the gel is quiet
+    baseline:
+      mode: static # or time_local; time_local regressed YCB-Slide (slow slides, no onset)
+      quiet_seconds: 0.5 # quiet idle this long after motion -> fresh reference (median)
+      onset_seconds: 0.5 # contact may start only this soon after a motion onset
+      release_quiet_seconds: 0.0 # in contact: quiet this long and score < ratio * peak
+      release_ratio: 0.6 # ... ends the contact (drift keeps the score above off_thresh)
+      touch_guard_ratio: 0.4 # no re-reference or EMA while, inside the last contact's region,
+      # the active fraction exceeds the active fraction elsewhere by this much (still pressed)
+      guard_max_region_frac: 0.8 # a last-contact region wider than this frame fraction is not used
+  gelsight_mini:
+    sensor_kind: vision
+    calibration:
+      method: lowest_variance_window
+      n_reference_frames: 30
+      search_seconds: 5.0
+      max_search_frames: 1000
+      sigma_floor: 2.0
+    preprocess:
+      blur_ksize: 5
+      highpass_sigma: 0.0
+    contact:
+      k_sigma: 4.0
+      open_ksize: 5
+      on_thresh: 0.01
+      off_thresh: 0.005
+      m_on: 2
+      m_off: 3
+    slip:
+      slip_thresh: 0.5
+      m_slip: 2
+      farneback:
+        pyr_scale: 0.5
+        levels: 3
+        winsize: 15
+        iterations: 3
+        poly_n: 5
+        poly_sigma: 1.2
+    drift:
+      enabled: false
+      alpha: 0.01
+    motion:
+      k_sigma: 4.0
+      lag_seconds: 0.1
+      max_lag_frames: 30
+      border_frac: 0.05
+      onset_thresh: 0.005
+      quiet_thresh: 0.003
+    baseline:
+      mode: static # no GelSight Mini data to justify time_local; see NOTES.md
+      quiet_seconds: 0.5
+      onset_seconds: 0.5
+      release_quiet_seconds: 0.0
+      release_ratio: 0.6
+      touch_guard_ratio: 0.4
+      guard_max_region_frac: 0.8
+  # GelSight-type gels with printed markers used handheld or under ambient light
+  # (Touch and Go's sensor): gelsight_mini plus a high-pass that removes light
+  # gradients. Not for smooth gels (DIGIT, markerless Mini): it erases their imprint.
+  gelsight_markers:
+    sensor_kind: vision
+    calibration:
+      method: lowest_variance_window
+      n_reference_frames: 30
+      search_seconds: 5.0
+      max_search_frames: 1000
+      sigma_floor: 2.0
+    preprocess:
+      blur_ksize: 5
+      highpass_sigma: 5.0
+    contact:
+      k_sigma: 4.0
+      open_ksize: 5
+      on_thresh: 0.01
+      off_thresh: 0.005
+      m_on: 2
+      m_off: 3
+    slip:
+      slip_thresh: 0.5
+      m_slip: 2
+      farneback:
+        pyr_scale: 0.5
+        levels: 3
+        winsize: 15
+        iterations: 3
+        poly_n: 5
+        poly_sigma: 1.2
+    drift:
+      enabled: false
+      alpha: 0.01
+    motion:
+      k_sigma: 4.0
+      lag_seconds: 0.1
+      max_lag_frames: 30
+      border_frac: 0.05
+      onset_thresh: 0.005
+      quiet_thresh: 0.003
+    baseline:
+      mode: time_local
+      quiet_seconds: 0.5
+      onset_seconds: 0.5
+      release_quiet_seconds: 0.0
+      release_ratio: 0.6
+      touch_guard_ratio: 0.4
+      guard_max_region_frac: 0.8
+  # ---- taxel (non-camera) sensors -------------------------------------------------
+  # Taxel counts and layouts come from each message, never from here. Signal units
+  # are the sensor's own: raw counts for XELA `taxels`, N for PapillArray `force`.
+  # Every taxel number below is PROVISIONAL: chosen from the vendors' published
+  # specs and checked only on a synthetic fixture, not tuned on real recordings.
+  xela_uskin:
+    sensor_kind: taxel
+    source:
+      format: xela_sensstream # XELA ROS / ROS 2 server SensStream
+      signal: taxels # raw per-taxel x, y, z; `forces` if the server computes them
+    calibration:
+      method: lowest_variance_window
+      n_reference_frames: 50 # 0.5 s at the server's ~100 Hz
+      search_seconds: 5.0
+      max_search_frames: 1000
+      sigma_floor: 4.0 # raw counts
+    contact:
+      k_sigma: 6.0 # a taxel is active when |z - baseline_z| > k * sigma_z
+      on_thresh: 0.05 # contact_score = active taxels / taxels
+      off_thresh: 0.02
+      m_on: 2
+      m_off: 3
+    slip:
+      window_frames: 5 # shear change measured over m frames
+      rate_thresh: 400.0 # counts per second of mean shear change on contact taxels
+      m_slip: 2
+  papillarray:
+    sensor_kind: taxel
+    source:
+      format: papillarray_sensorstate # Contactile SensorState
+      signal: force # per-pillar fX, fY, fZ in N; `displacement` for dX, dY, dZ in mm
+    calibration:
+      method: lowest_variance_window
+      n_reference_frames: 100 # 0.1 to 0.4 s at 250 to 1000 Hz
+      search_seconds: 5.0
+      max_search_frames: 5000 # 5 s at 1000 Hz
+      sigma_floor: 0.02 # N
+    contact:
+      k_sigma: 5.0
+      on_thresh: 0.05
+      off_thresh: 0.02
+      m_on: 3
+      m_off: 5
+    slip:
+      window_frames: 10
+      rate_thresh: 1.0 # N per second of mean shear change on contact pillars
+      m_slip: 3
+runtime:
+  # Farneback output varies with OpenCV's thread count; pin it for determinism.
+  opencv_threads: 1
+reduction:
+  # Frames kept before / after every contact or slip event.
+  pre_seconds: 0.2
+  post_seconds: 0.2

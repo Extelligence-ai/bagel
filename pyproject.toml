@@ -2,7 +2,7 @@
 # Distribution name on PyPI (`bagel` is taken by an unrelated project, whose wheel
 # also installs a top-level `bagel/` package -- hence the `bagel_mcp` import name).
 name = "bagel-mcp"
-version = "2.5.8"
+version = "2.5.15"
 description = "Plain-English analysis of robotics, drone, and IoT data over MCP, with edge data reduction"
 readme = "README.md"
 license = "Apache-2.0"
@@ -95,6 +95,15 @@ cv = [
     "torch >=2.8.0,<3.0.0",
     "transformers >=4.57.0,<5.0.0",
 ]
+# Vision-based tactile sensors (GelSight Mini, DIGIT): contact/slip detection and
+# the tactile reduce task. OpenCV is pinned exactly because dense optical flow
+# (Farneback) output drifts between releases; see bagel_mcp/tactile/NOTES.md.
+# Headless build: no window is ever opened, and the GUI build needs libGL.
+# Conflicts with `cv` (two OpenCV builds, one `cv2`); see [tool.uv] conflicts.
+tactile = [
+    "opencv-python-headless ==4.10.0.84",
+    "numpy >=1.24.0,<3.0.0",
+]
 # On-robot decision model for the anomaly and decide gates' local backend. Only
 # images built with JEV_MODE=true include it; CPU-only robots use the hosted backend.
 jev = [
@@ -113,7 +122,11 @@ build-backend = "hatchling.build"
 [tool.uv]
 # Native ROS 1 needs NumPy 1.x; its image group carries the legacy MDF reader.
 # Pip users (including ROS bag readers) use the current automotive extra.
-conflicts = [[{ group = "ros1" }, { extra = "automotive" }]]
+# `cv` and `tactile` bring two OpenCV builds that both install `cv2`.
+conflicts = [
+    [{ group = "ros1" }, { extra = "automotive" }],
+    [{ extra = "cv" }, { extra = "tactile" }],
+]
 
 [tool.hatch.build.targets.wheel]
 # Everything under the package ships, including the files loaded at runtime:
