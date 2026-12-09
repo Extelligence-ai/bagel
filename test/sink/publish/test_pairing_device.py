@@ -418,7 +418,7 @@ def test_bad_start_response_is_refused_without_echoing_it(keyed: dict, override:
     ("status", "body", "headers", "kind", "retry_after"),
     [
         (200, {"status": "authorization_pending", "interval": 5}, {}, pd.PENDING, None),
-        (200, {"status": "weird"}, {}, pd.TRANSIENT, None),
+        (200, {"status": "weird"}, {}, pd.PROTOCOL_ERROR, None),
         (400, {"error": "invalid_request"}, {}, pd.INVALID, None),
         (400, {"error": "expired_token"}, {}, pd.EXPIRED, None),
         (400, {"error": "access_denied"}, {}, pd.DENIED, None),
@@ -428,7 +428,9 @@ def test_bad_start_response_is_refused_without_echoing_it(keyed: dict, override:
         (429, {"error": "rate_limited"}, {"Retry-After": "30"}, pd.RATE_LIMITED, 30.0),
         (429, None, {"retry-after": "99999"}, pd.RATE_LIMITED, pd.RETRY_AFTER_CAP_S),
         (503, {"error": "temporarily_unavailable"}, {}, pd.UNAVAILABLE, None),
-        (422, {"detail": "x"}, {}, pd.TRANSIENT, None),
+        (422, {"detail": "x"}, {}, pd.PROTOCOL_ERROR, None),
+        (502, None, {"Retry-After": "5"}, pd.PROTOCOL_ERROR, 5.0),
+        (409, {"error": "other"}, {}, pd.PROTOCOL_ERROR, None),
         (0, None, {}, pd.TRANSIENT, None),
     ],
 )
@@ -477,11 +479,135 @@ def test_rate_limited_start_obeys_retry_after(keyed: dict) -> None:
     assert step.delay_s >= 40
 
 
-def test_conflicting_start_stops_and_needs_a_new_key(keyed: dict) -> None:
+def test_conflict_keeps_key_and_stops_automatic_starts(keyed: dict) -> None:
     step = pd.after_start(keyed, 409, {"error": "pairing_conflict"}, {}, NOW, half)
-    assert (step.action, step.state["state"]) == ("stop", pd.STOPPED_DENIED)
-    assert pd.resume(step.state, NOW, enrolled=False).action == "stop"
-    assert pd.deny_cleared(step.state).action == "rekey"
+    assert (step.action, step.state["state"]) == ("stop", pd.STOPPED_CONFLICT)
+    assert step.state["private_key_pem"] == keyed["private_key_pem"]
+    assert step.state["request_id"] == keyed["request_id"]
+    assert pd.resume(step.state, NOW + 3600, enrolled=False).action == "stop"
+    with pytest.raises(ValueError, match="denied"):
+        pd.deny_cleared(step.state)
+
+
+def test_conflict_without_a_known_request_stays_stopped(keyed: dict) -> None:
+    conflict = pd.after_start(keyed, 409, {"error": "pairing_conflict"}, {}, NOW, half).state
+    step = pd.recover_conflict(conflict)
+    assert (step.action, step.state) == ("stop", conflict)
+
+
+def test_conflict_recovery_resumes_the_known_request_and_installs(waiting: dict) -> None:
+    # The pending request was approved, but the robot refreshed before seeing it.
+    refreshed = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
+    conflict = pd.after_start(refreshed, 409, {"error": "pairing_conflict"}, {}, NOW, half).state
+    step = pd.recover_conflict(conflict)
+    assert step.action == "poll"
+    resumed = step.state
+    assert resumed["state"] == pd.WAITING
+    assert resumed["pairing_id"] == waiting["pairing_id"]
+    assert resumed["device_code"] == waiting["device_code"]
+    assert resumed["public_key_sha256"] == waiting["public_key_sha256"]
+    # Past the pending lifetime the server decides (issued replay), not the clock.
+    assert pd.resume(resumed, NOW + 3600, enrolled=False).action == "poll"
+    issued = issued_fields(waiting)
+    done = pd.after_poll(resumed, pd.Outcome(pd.ISSUED, issued=issued), half)
+    assert (done.action, done.issued) == ("install", issued)
+    assert "recovering" not in done.state
+
+
+def test_conflict_recovery_that_finds_the_request_expired_does_not_loop(waiting: dict) -> None:
+    refreshed = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
+    conflict = pd.after_start(refreshed, 409, {"error": "pairing_conflict"}, {}, NOW, half).state
+    resumed = pd.recover_conflict(conflict).state
+    restart = pd.after_poll(resumed, pd.Outcome(pd.EXPIRED), half)
+    again = pd.after_start(restart.state, 409, {"error": "pairing_conflict"}, {}, NOW, half)
+    assert again.state["state"] == pd.STOPPED_CONFLICT
+    assert again.state["public_key_sha256"] == waiting["public_key_sha256"]
+    assert pd.recover_conflict(again.state).state["pairing_id"] == waiting["pairing_id"]
+
+
+def test_saved_last_request_round_trips_and_is_never_shown(tmp_path: Path, waiting: dict) -> None:
+    keyed_again = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
+    pd.save_state(tmp_path, keyed_again)
+    assert pd.load_state(tmp_path) == keyed_again
+    pd.write_status(tmp_path, keyed_again, now=NOW)
+    assert DEVICE_CODE not in (tmp_path / pd.STATUS_FILE).read_text()
+    broken = {**keyed_again, "last_request": {"pairing_id": "x"}}
+    (tmp_path / pd.STATE_FILE).write_text(json.dumps(broken))
+    with pytest.raises(ValueError, match="unreadable"):
+        pd.load_state(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("value", "ok"),
+    [
+        (1, True),
+        (2_147_483_647, True),
+        (0, False),
+        (2_147_483_648, False),
+        (-1, False),
+        (True, False),
+        (1.0, False),
+        ("1", False),
+        (None, False),
+    ],
+)
+def test_credential_generation_is_a_strict_int32(waiting: dict, value: object, ok: bool) -> None:
+    assert pd.valid_credential_generation(value) is ok
+    issued = {**issued_fields(waiting), "credential_generation": value}
+    if ok:
+        assert (
+            pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=issued), half).action == "install"
+        )
+    else:
+        with pytest.raises(pd.PairingProtocolError) as error:
+            pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=issued), half)
+        assert str(error.value) in (
+            "Issued pairing response is incomplete.",
+            "Issued pairing response has an invalid credential generation.",
+        )
+
+
+def test_protocol_error_retries_same_request_and_reports_sanitised_diagnostic(
+    waiting: dict,
+) -> None:
+    outcome = pd.classify(422, {"detail": [{"input": DEVICE_CODE}]})
+    step = pd.after_poll(waiting, outcome, half)
+    assert step.action == "poll"
+    assert step.diagnostic == "unexpected HTTP 422"
+    assert DEVICE_CODE not in repr(outcome)
+    assert step.state["pairing_id"] == waiting["pairing_id"]
+    assert step.state["request_id"] == waiting["request_id"]
+    assert step.state["expires_at"] == waiting["expires_at"]
+    assert step.state["public_key_sha256"] == waiting["public_key_sha256"]
+    unknown = pd.classify(200, {"status": "approved", "cert_pem": "partial"})
+    assert unknown.issued is None
+    assert pd.after_poll(waiting, unknown, half).action == "poll"
+
+
+def test_protocol_errors_stop_at_expiry_and_hand_over_to_the_expiry_path(waiting: dict) -> None:
+    state, now, polls = waiting, NOW + 5, 0
+    while True:
+        step = pd.resume(state, now, enrolled=False)
+        if step.action != "poll":
+            break
+        polls += 1
+        step = pd.after_poll(state, pd.classify(200, {"status": "weird"}), lambda: 1.0)
+        assert step.action == "poll"
+        assert step.state["expires_at"] == waiting["expires_at"]
+        assert step.state["pairing_id"] == waiting["pairing_id"]
+        state, now = step.state, now + step.delay_s
+    assert step.action == "start"
+    assert now <= waiting["expires_at"] + pd.EXPIRY_GRACE_S + pd.TRANSPORT_BACKOFF_CAP_S + 5
+    assert polls > 1
+    assert step.state["public_key_sha256"] == waiting["public_key_sha256"]
+    assert step.state["last_request"]["pairing_id"] == waiting["pairing_id"]
+
+
+def test_protocol_error_on_start_retries_with_the_same_key(keyed: dict) -> None:
+    step = pd.after_start(keyed, 200, {"status": "weird"}, {}, NOW, half)
+    assert step.action == "start"
+    assert step.diagnostic == "unexpected status in a 200 response"
+    assert step.state["public_key_sha256"] == keyed["public_key_sha256"]
 
 
 def test_pending_keeps_polling_at_the_server_interval(waiting: dict) -> None:
@@ -590,7 +716,8 @@ class FakeAdmission:
             return pd.Outcome(pd.RATE_LIMITED, retry_after=float((window + 1) * 60 - now))
         self.used += 1
         if approved:
-            return pd.Outcome(pd.ISSUED, issued=dict.fromkeys(pd.ISSUED_REQUIRED_FIELDS, "x"))
+            issued = {**dict.fromkeys(pd.ISSUED_REQUIRED_FIELDS, "x"), "credential_generation": 1}
+            return pd.Outcome(pd.ISSUED, issued=issued)
         return pd.Outcome(pd.PENDING, interval=5)
 
 

@@ -77,7 +77,8 @@ DENIED = "access_denied"  # 400: denied, cancelled, superseded, recovery ended
 INVALID = "invalid_request"  # 400
 CONFLICT = "pairing_conflict"  # 409 on start: key already approved/issued
 UNAVAILABLE = "temporarily_unavailable"  # 503
-TRANSIENT = "transient"  # robot-side: transport failure or unrecognised reply
+TRANSIENT = "transient"  # robot-side: transport failure (no HTTP response)
+PROTOCOL_ERROR = "protocol_error"  # robot-side: unknown 200 status or undocumented HTTP status
 SLOW_DOWN_INCREMENT_S = 5
 
 # O7: issued response; existing install fields plus asset_id,
@@ -93,6 +94,9 @@ ISSUED_REQUIRED_FIELDS = (
     "credential_generation",
     "expires_at",
 )
+
+# Integration clarification (a): strict JSON integer, informational only.
+CREDENTIAL_GENERATION_MAX = 2_147_483_647
 
 MAX_EXPIRES_IN_S = 3600
 MAX_INTERVAL_S = 300
@@ -116,10 +120,29 @@ EXPIRY_GRACE_S = 60.0
 KEYED = "keyed"  # key exists; a start is due
 WAITING = "pending"  # start accepted; polling
 STOPPED_DENIED = "denied"  # needs explicit local action
+STOPPED_CONFLICT = "conflict"  # start got 409: key kept, automatic starts stopped
 ENROLLED = "enrolled"  # terminal; caller deletes state
-STATES = (KEYED, WAITING, STOPPED_DENIED, ENROLLED)
+STATES = (KEYED, WAITING, STOPPED_DENIED, STOPPED_CONFLICT, ENROLLED)
 # States the status file may show (the worker adds the transient ones).
-DISPLAY_STATES = ("disabled", KEYED, WAITING, "installing", ENROLLED, STOPPED_DENIED, "backoff")
+DISPLAY_STATES = (
+    "disabled",
+    KEYED,
+    WAITING,
+    "installing",
+    ENROLLED,
+    STOPPED_DENIED,
+    STOPPED_CONFLICT,
+    "backoff",
+)
+# The last accepted request, kept across refreshes so a conflict can resume it.
+_REQUEST_FIELDS = (
+    "pairing_id",
+    "device_code",
+    "user_code",
+    "verification_uri",
+    "interval",
+    "expires_at",
+)
 
 STATUS_KEYS = (
     "state",
@@ -290,6 +313,7 @@ def load_state(directory: pathlib.Path) -> dict | None:
         or not all(isinstance(state.get(key), str) for key in required)
         or not REQUEST_ID_RE.fullmatch(state["request_id"])
         or (state["state"] == WAITING and not _valid_pending(state))
+        or ("last_request" in state and not _valid_pending(state["last_request"]))
     ):
         raise ValueError("unreadable device pairing state")
     return state
@@ -472,20 +496,29 @@ def parse_start_response(state: dict, body: object, now: float) -> dict:
     }
 
 
+def valid_credential_generation(value: object) -> bool:
+    """Strict integer in [1, 2**31 - 1]; never a bool, float, string or null."""
+    return type(value) is int and 1 <= value <= CREDENTIAL_GENERATION_MAX
+
+
 def validate_issued(issued: Mapping) -> None:
     """Check the O7 field set; ``pairing.install`` does the certificate checks."""
     if any(issued.get(key) is None for key in ISSUED_REQUIRED_FIELDS):
         raise PairingProtocolError("Issued pairing response is incomplete.")
+    if not valid_credential_generation(issued["credential_generation"]):
+        raise PairingProtocolError("Issued pairing response has an invalid credential generation.")
 
 
 @dataclasses.dataclass(frozen=True)
 class Outcome:
     """A classified start or poll HTTP result."""
 
-    kind: str  # an O5 discriminator, or TRANSIENT
+    kind: str  # an O5 discriminator, TRANSIENT or PROTOCOL_ERROR
     interval: int | None = None
     retry_after: float | None = None
     issued: dict | None = None
+    # Sanitised, fixed text for PROTOCOL_ERROR; never a body or server-chosen value.
+    diagnostic: str | None = None
 
 
 def _retry_after(headers: Mapping[str, str]) -> float | None:
@@ -518,7 +551,7 @@ def classify(  # noqa: PLR0911 -- one return per O5 table row
             return Outcome(PENDING, interval=interval)
         if body.get("status") == ISSUED:
             return Outcome(ISSUED, issued={k: v for k, v in body.items() if k != "status"})
-        return Outcome(TRANSIENT)
+        return Outcome(PROTOCOL_ERROR, diagnostic="unexpected status in a 200 response")
     error = body.get("error")
     if error in _ERRORS_BY_STATUS.get(http_status, ()):
         return Outcome(error, interval=interval, retry_after=retry_after)
@@ -526,7 +559,13 @@ def classify(  # noqa: PLR0911 -- one return per O5 table row
         return Outcome(RATE_LIMITED, retry_after=retry_after)
     if http_status == 400:  # noqa: PLR2004 -- unlabelled 400 is the generic error
         return Outcome(INVALID)
-    return Outcome(TRANSIENT, retry_after=retry_after)
+    if http_status == 0:
+        return Outcome(TRANSIENT)
+    if not 100 <= http_status <= 599:  # noqa: PLR2004 -- HTTP status range
+        return Outcome(PROTOCOL_ERROR, retry_after=retry_after, diagnostic="unexpected HTTP status")
+    return Outcome(
+        PROTOCOL_ERROR, retry_after=retry_after, diagnostic=f"unexpected HTTP {http_status}"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -538,14 +577,15 @@ def classify(  # noqa: PLR0911 -- one return per O5 table row
 class Step:
     """The next state and what the caller does next, after ``delay_s`` seconds.
 
-    ``action`` is ``start``, ``poll``, ``install``, ``stop`` or ``rekey``
-    (``new_attempt`` without ``previous``: the old key can never pair).
+    ``action`` is ``start``, ``poll``, ``install`` or ``stop``. No step ever
+    replaces the key: replacement is an explicit owner-authorised command.
     """
 
     state: dict
     action: str
     delay_s: float = 0.0
     issued: dict | None = None
+    diagnostic: str | None = None
 
 
 def _backoff(failures: int, cap: float, rng: Callable[[], float]) -> float:
@@ -556,6 +596,10 @@ def _backoff(failures: int, cap: float, rng: Callable[[], float]) -> float:
 def _refresh(state: dict, delay: float, failures: int = 0) -> Step:
     """Restart with the same key and a new request_id; the server supersedes the old one."""
     keep = {key: state[key] for key in _KEY_FIELDS}
+    if state.get("pairing_id"):
+        keep["last_request"] = {key: state[key] for key in _REQUEST_FIELDS}
+    elif "last_request" in state:
+        keep["last_request"] = state["last_request"]
     fresh = {**keep, "state": KEYED, "request_id": secrets.token_hex(16), "failures": failures}
     return Step(fresh, "start", delay)
 
@@ -568,11 +612,13 @@ def resume(state: dict, now: float, enrolled: bool) -> Step:
     """
     if enrolled or state["state"] == ENROLLED:
         return Step({**state, "state": ENROLLED}, "stop")
-    if state["state"] == STOPPED_DENIED:
+    if state["state"] in (STOPPED_DENIED, STOPPED_CONFLICT):
         return Step(state, "stop")
     if state["state"] == KEYED:
         return Step(state, "start")
-    if now > state["expires_at"] + EXPIRY_GRACE_S:
+    # A request resumed after a conflict may already be issued; the server
+    # decides (issued replay, or expired_token), not the local clock.
+    if not state.get("recovering") and now > state["expires_at"] + EXPIRY_GRACE_S:
         return _refresh(state, 0.0)
     return Step(state, "poll")
 
@@ -591,14 +637,17 @@ def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter sourc
         return Step(waiting, "poll", float(waiting["interval"]))
     outcome = classify(http_status, body, headers)
     if outcome.kind == CONFLICT:
-        # This key already has an approved identity; it can never start again.
-        return Step({**state, "state": STOPPED_DENIED, "conflict": True}, "stop")
+        # The key already has an approved or issued identity. Keep the key and
+        # state, stop automatic starts; see ``recover_conflict``.
+        return Step({**state, "state": STOPPED_CONFLICT}, "stop")
     failures = state.get("failures", 0) + 1
     cap = TRANSPORT_BACKOFF_CAP_S if outcome.kind in (TRANSIENT, UNAVAILABLE) else BACKOFF_CAP_S
     earliest = max(BACKOFF_BASE_S, outcome.retry_after or 0.0)
     delay = earliest + _backoff(failures, cap, rng)
-    # A new request_id per retry: a lost 201 is superseded, never duplicated.
-    return _refresh(state, delay, failures)
+    # A new request_id per retry with the same key: a lost 201 is superseded
+    # by the server, never duplicated.
+    step = _refresh(state, delay, failures)
+    return dataclasses.replace(step, diagnostic=outcome.diagnostic)
 
 
 def after_poll(  # noqa: PLR0911 -- one return per O5 outcome
@@ -612,6 +661,7 @@ def after_poll(  # noqa: PLR0911 -- one return per O5 outcome
     an invalid request, denial or issuance end it. The caller runs
     ``resume`` before each scheduled poll for local expiry.
     """
+    state = {key: value for key, value in state.items() if key != "recovering"}
     if outcome.kind == ISSUED:
         validate_issued(outcome.issued or {})
         return Step({**state, "failures": 0}, "install", issued=outcome.issued)
@@ -631,17 +681,37 @@ def after_poll(  # noqa: PLR0911 -- one return per O5 outcome
         interval = min(raised, MAX_INTERVAL_S)
         delay = max(float(interval), outcome.retry_after or 0.0)
         return Step({**state, "interval": interval, "failures": 0}, "poll", delay)
-    # rate_limited, temporarily_unavailable or a transport failure: same request.
+    # rate_limited, temporarily_unavailable, a transport failure or a protocol
+    # error: same key and request, expiry unchanged. ``resume`` before the
+    # next poll hands an expired request to the normal expiry path.
     failures = state.get("failures", 0) + 1
     cap = BACKOFF_CAP_S if outcome.kind == RATE_LIMITED else TRANSPORT_BACKOFF_CAP_S
     # Never sooner than Retry-After; jitter on top so robots sharing one
     # ceiling do not all retry at the instant the window reopens.
     earliest = max(float(state["interval"]), outcome.retry_after or 0.0)
-    return Step({**state, "failures": failures}, "poll", earliest + _backoff(failures, cap, rng))
+    delay = earliest + _backoff(failures, cap, rng)
+    return Step({**state, "failures": failures}, "poll", delay, diagnostic=outcome.diagnostic)
 
 
 def deny_cleared(state: dict) -> Step:
-    """Explicit local retry after a denial: same key, or a new key after a conflict."""
-    if state.get("conflict"):
-        return Step(state, "rekey")
+    """Explicit local retry after a denial: same key, fresh request."""
+    if state["state"] != STOPPED_DENIED:
+        raise ValueError("not a denied pairing")
     return _refresh(state, 0.0)
+
+
+def recover_conflict(state: dict) -> Step:
+    """Explicit local recovery after a conflict: resume the known request, never rekey.
+
+    With a known earlier request, poll it once more: an issued identity is
+    replayed and installed. Without one, stay stopped: only the explicit,
+    owner-authorised replacement workflow can continue.
+    """
+    if state["state"] != STOPPED_CONFLICT:
+        raise ValueError("not a conflicted pairing")
+    known = state.get("last_request")
+    if known is None:
+        return Step(state, "stop")
+    resumed = {**state, **known, "state": WAITING, "recovering": True, "failures": 0}
+    del resumed["last_request"]
+    return Step(resumed, "poll")
