@@ -113,6 +113,12 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
     off, inside the default 0.2 s padding, so an isolated duplicate stamp keeps the
     run on header time instead of moving every healthy sensor onto log time (which
     shifts their events by the header-to-log latency).
+  - Below the threshold the run stays on header time, but the taxel shear rate
+    does not trust the stamps across a stall: when a stamp in its window did not
+    advance (repeated or went back), dt is the log-time difference. Otherwise an
+    80 ms repeat shrinks or stretches dt and splits one slip into two.
+    Re-detection on log time logs "Re-detecting <sensor> on log time with the
+    calibration of this run's first pass", not "Reusing stored calibration".
   - `tactile_events.clock` and `tactile_calibration.clock` say which clock a run
     used (`header` or `log_time`), and so does the dry run's `clock`. The frame
     tables always record the header stamp in `timestamp_ns`; with `log_time`, join

@@ -229,6 +229,7 @@ def _start_detector(
     store: CalibrationStore,
     recalibrate: bool,
     stored: Calibration | None = None,
+    log_time_pass: bool = False,
 ) -> None:
     """Start the unit's detector on ``stored``, else one store lookup, else a new baseline.
 
@@ -242,7 +243,13 @@ def _start_detector(
         calibration = store.load(unit.sensor_id)
     if calibration is not None:
         _check_stored(unit, calibration, n_taxels or int(calibration.reference.shape[0]))
-        logging.info("Reusing stored tactile calibration for %s", unit.sensor_id)
+        if log_time_pass:
+            logging.info(
+                "Re-detecting %s on log time with the calibration of this run's first pass",
+                unit.sensor_id,
+            )
+        else:
+            logging.info("Reusing stored tactile calibration for %s", unit.sensor_id)
     elif not unit.buffer:
         raise RuntimeError(f"taxel sensor {unit.sensor_id!r}: no stored calibration and no frames")
     else:
@@ -281,7 +288,7 @@ _VENDOR_KEYS = (
 def _measure(unit: _Unit, frame: TaxelFrame, clock: str) -> None:
     if unit.detector is None:
         raise RuntimeError(f"taxel sensor {unit.sensor_id!r} measured before calibration")
-    m = unit.detector.update(frame.values, ev.frame_time(frame, clock))
+    m = unit.detector.update(frame.values, ev.frame_time(frame, clock), frame.log_time_ns)
     unit.rows.append(
         {
             "timestamp_ns": frame.timestamp_ns,
@@ -412,7 +419,13 @@ def _detect(  # noqa: PLR0913
                 )
                 unit.recalibrate, stored = True, None
             if stored is not None:
-                _start_detector(unit, store, recalibrate=False, stored=stored)
+                _start_detector(
+                    unit,
+                    store,
+                    recalibrate=False,
+                    stored=stored,
+                    log_time_pass=calibrations is not None,
+                )
         _feed(unit, frame, store, recalibrate or unit.recalibrate, clock)
     for unit in units.values():  # streams shorter than the search window
         if unit.detector is None and unit.buffer:

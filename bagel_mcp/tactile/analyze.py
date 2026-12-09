@@ -83,7 +83,12 @@ def _calibration_settings(config: ModelConfig) -> dict:
 _SETTINGS_BEFORE = {"highpass_sigma": 0.0}
 
 
-def _start_detector(unit: _Unit, store: CalibrationStore, calibration: Calibration | None) -> None:
+def _start_detector(
+    unit: _Unit,
+    store: CalibrationStore,
+    calibration: Calibration | None,
+    log_time_pass: bool = False,
+) -> None:
     """Start detection with a stored calibration, or calibrate from the buffered frames.
 
     The caller looks the stored calibration up once; looking it up again here could
@@ -104,7 +109,13 @@ def _start_detector(unit: _Unit, store: CalibrationStore, calibration: Calibrati
                 f"{', '.join(changed)} ({ {k: stored.get(k) for k in changed} } now "
                 f"{ {k: expected[k] for k in changed} }); rerun with recalibrate: true"
             )
-        logging.info("Reusing stored tactile calibration for %s", sensor.sensor_id)
+        if log_time_pass:
+            logging.info(
+                "Re-detecting %s on log time with the calibration of this run's first pass",
+                sensor.sensor_id,
+            )
+        else:
+            logging.info("Reusing stored tactile calibration for %s", sensor.sensor_id)
     else:
         if not unit.buffer:
             raise RuntimeError(f"no frames to calibrate {sensor.sensor_id!r} from")
@@ -214,7 +225,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
         else:
             stored = None if recalibrate else store.load(unit.sensor.sensor_id)
         if stored is not None:
-            _start_detector(unit, store, stored)
+            _start_detector(unit, store, stored, log_time_pass=calibrations is not None)
 
     detect_clock = clock or "header"
     for frame in log.iter_frames(sorted(units)):
