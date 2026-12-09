@@ -1,15 +1,20 @@
-"""Code identity of a run: Bagel version, commit, dirty state and output-shaping libs.
+"""Code identity of a run: Bagel version, commit, dirty state, CPU and output-shaping libs.
 
 Git is read per run (a long-lived server's checkout can change), only when a
 ``.git`` exists at the package source root, with a short timeout and
 ``GIT_OPTIONAL_LOCKS=0`` so it never takes the index lock. A timeout, failure or
 missing ``git`` means *unknown*, never clean.
+
+The CPU architecture (``platform.machine()``) is always part of the identity: float
+kernels (numpy's SIMD ``np.exp``, OpenCV's Farneback) give last-bit different
+outputs on x86_64 and arm64, so the same inputs on two architectures are two runs.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -22,8 +27,9 @@ UNTRACKED_FILE_CAP = 16 * 1024 * 1024
 UNTRACKED_TOTAL_CAP = 64 * 1024 * 1024
 UNTRACKED_TOO_LARGE = "untracked_too_large"
 # Libraries whose versions shape output bytes; recorded in the identity when no
-# immutable build id pins them.
-OUTPUT_LIBS = ("duckdb", "pyarrow", "opencv-python-headless")
+# immutable build id pins them (an image build pins them through its build id),
+# and in the detail always.
+OUTPUT_LIBS = ("duckdb", "pyarrow", "numpy", "opencv-python-headless")
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,16 @@ def bagel_version() -> str:
         return metadata.version("bagel-mcp")
     except metadata.PackageNotFoundError:
         return "unknown"
+
+
+def machine() -> str:
+    """Return the CPU architecture as the OS reports it (``x86_64``, ``arm64``, ...)."""
+    return platform.machine() or "unknown"
+
+
+def detail_of(libs: dict[str, str]) -> dict:
+    """Return the code detail every attempt records: architecture and lib versions."""
+    return {"machine": machine(), "libs": libs}
 
 
 def output_libs() -> dict[str, str]:
@@ -125,14 +141,23 @@ def unknown() -> CodeIdentity:
         version = bagel_version()
     except Exception:
         version = "unknown"
+    try:
+        arch = machine()
+    except Exception:
+        arch = "unknown"
+    try:
+        libs = output_libs()
+    except Exception:
+        libs = {}
     identity = {
         "bagel_version": version,
         "vcs_ref": None,
         "dirty": None,
         "dirty_digest": None,
         "libs": None,
+        "machine": arch,
     }
-    return CodeIdentity(identity=identity, detail={})
+    return CodeIdentity(identity=identity, detail={"machine": arch, "libs": libs})
 
 
 def safe_current(build: Callable[[], dict | None] | dict | None = None) -> CodeIdentity:
@@ -185,4 +210,6 @@ def current(build: dict | None = None, root: Path | None | bool = True) -> CodeI
         identity["dirty"] = False if build.get("build_id") else None
         identity["dirty_digest"] = None
     identity["libs"] = None if build.get("build_id") else libs
-    return CodeIdentity(identity=identity, detail={"libs": libs})
+    # Always identity, even for an immutable build: one image runs on several CPUs.
+    identity["machine"] = machine()
+    return CodeIdentity(identity=identity, detail=detail_of(libs))

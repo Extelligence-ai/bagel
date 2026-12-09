@@ -10,7 +10,7 @@ of the full key. The record separates three parts:
 Records never claim or replace ownership; capture stamps stay authoritative.
 Writes are idempotent: the same identity and the same result is a no-op apart
 from a ``reproduced`` count; a different result appends an attempt classified as
-``code_changed``, ``unknown_code`` or ``unexplained_same_code``. A different
+``code_changed``, ``arch_changed``, ``unknown_code`` or ``unexplained_same_code``. A different
 identity under the same file fails closed.
 """
 
@@ -33,7 +33,7 @@ from bagel_mcp.provenance.codes import RECORD_ERROR, ProvenanceError
 SCHEMA = "bagel.run.v1"
 MAX_RECORD_BYTES = 1024 * 1024
 LOCAL_KEEP_ATTEMPTS = 5
-Mismatch = Literal["code_changed", "unknown_code", "unexplained_same_code"]
+Mismatch = Literal["code_changed", "arch_changed", "unknown_code", "unexplained_same_code"]
 
 
 class RecordError(ProvenanceError):
@@ -90,6 +90,9 @@ class Code(_Model):
     dirty: bool | None
     dirty_digest: str | None = None
     libs: dict[str, str] | None = None
+    # CPU architecture (``platform.machine()``). None only in records written before
+    # it was recorded.
+    machine: str | None = None
 
 
 class Calibration(_Model):
@@ -208,8 +211,19 @@ def reproducible(identity: Identity) -> bool:
 
 
 def classify(previous: Attempt, detail: dict, identity: Identity) -> Mismatch:
-    """Classify a different result under the same identity."""
+    """Classify a different result under the same identity.
+
+    A detail that differs only in ``machine`` is ``arch_changed``: float outputs
+    legitimately differ in the last bits between CPU architectures. The identity
+    carries the machine too, so this is reached only when the identity cannot tell
+    the two runs apart; it keeps such a pair out of ``unexplained_same_code``.
+    """
     if previous.code_detail != detail:
+        before, after = previous.code_detail.get("machine"), detail.get("machine")
+        rest = {k: v for k, v in previous.code_detail.items() if k != "machine"}
+        same_rest = rest == {k: v for k, v in detail.items() if k != "machine"}
+        if before is not None and after is not None and same_rest:
+            return "arch_changed"
         return "code_changed"
     if not reproducible(identity):
         return "unknown_code"
