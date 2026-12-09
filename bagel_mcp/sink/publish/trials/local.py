@@ -18,9 +18,17 @@ not by the absence of an enrollment file:
 - the synthetic obligation carries the fixed ``LOCAL_APPROVAL_SENTINEL`` approval
   digest, which a fleet executor refuses outright.
 
-A ``Scorer`` runs in-process over outputs derived from the candidate (copies, mode
-0400, regular files only). It must treat them as **untrusted input**. It runs only on
-a clean run: executed, exit class ``ok``, images verified, nothing truncated.
+A ``Scorer`` runs in-process over a **private copy** of the collected outputs
+(regular files only), never the collected directory itself, so it cannot change the
+evidence its provenance digests. It must treat the outputs as **untrusted input**. It
+runs only on a clean run: executed, exit class ``ok``, images verified, nothing
+truncated. A scorer that raises or returns anything but named finite numbers is
+recorded as a scoring error; the provenance record is written either way.
+
+It refuses to start where it could interfere with a fleet worker: on a scratch mount
+claimed by a fleet executor, or where an enrolled fleet identity exists. Its executor
+labels every resource with its own owner label, so its recovery never touches another
+executor's containers or networks.
 
 Trial, attempt and candidate ids live only in the typed
 ``bagel.trial.provenance.v1`` record, never in a free-form context object.
@@ -30,7 +38,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -41,15 +52,29 @@ from typing import Protocol
 
 from bagel_mcp.sink.publish.trials import contract, isolation
 from bagel_mcp.sink.publish.trials.engine import Engine
-from bagel_mcp.sink.publish.trials.executor import LOCAL_APPROVAL_SENTINEL, TERMINAL, Executor
+from bagel_mcp.sink.publish.trials.executor import (
+    LOCAL_APPROVAL_SENTINEL,
+    SCRATCH_OWNER_FILE,
+    TERMINAL,
+    Executor,
+)
 from bagel_mcp.sink.publish.trials.journal import atomic
 from bagel_mcp.sink.publish.trials.profile import TrialProfile
 
 PROVENANCE_SCHEMA = "bagel.trial.provenance.v1"
+# A fixed local marker, not a real installation: the same value on every machine,
+# never issued by the fleet, so no fleet record can ever match a local run.
 LOCAL_INSTALLATION = "ins_" + contract.digest("bagel-local-dev")[:32]
 CANDIDATE_ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 SCORE_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 DEFAULT_TIMEOUT_SECONDS = 3600
+# After the soft timeout cancels the trial, this much longer is allowed for the
+# executor to stop, remove and collect; past it, run() preempts and returns timed_out.
+HARD_GRACE_SECONDS = 120.0
+
+
+class LocalRefusedError(RuntimeError):
+    """LocalBackend will not start here (it would interfere with a fleet worker)."""
 
 
 class Scorer(Protocol):
@@ -180,9 +205,11 @@ class LocalBackend:
         scorer: Scorer | None = None,
         sleep: Callable[[float], None] = time.sleep,
         executor_factory: Callable[..., Executor] = Executor,
+        identity_directory: Path | str | None = None,
         **executor_options: object,
     ) -> None:
-        """Build the executor with no owner and no stamping, and recover it."""
+        """Refuse a fleet host, then build the executor with no owner or stamping, and recover."""
+        _refuse_fleet_host(profile, identity_directory)
         self.root = Path(root)
         self.engine = engine or Engine()
         self.scorer = scorer
@@ -199,9 +226,9 @@ class LocalBackend:
         )
         self.executor.recover()
 
-    def obligation(self, trial: LocalTrial) -> dict:
+    def obligation(self, trial: LocalTrial, deadline: float | None = None) -> dict:
         """Build the synthetic obligation the executor validates like any other."""
-        schema_digest = self._driver_schema_digest(trial.driver_image)
+        schema_digest = self._driver_schema_digest(trial, deadline)
         now = datetime.now(timezone.utc)
         body = {
             "schema": contract.BODY_SCHEMA,
@@ -227,46 +254,136 @@ class LocalBackend:
         }
         return contract.validate_obligation(body)
 
-    def _driver_schema_digest(self, driver_image: str) -> str:
-        """Pull the pinned driver and read its parameter schema (the executor re-checks it)."""
-        self.engine.run(["pull", "--quiet", driver_image], timeout=900)
+    def _driver_schema_digest(self, trial: LocalTrial, deadline: float | None = None) -> str:
+        """Pull the pinned driver and read its parameter schema (the executor re-checks it).
+
+        The same registry policy and platform as the executor, inside the run's timeout.
+        """
+        self.executor.profile.check_images(
+            {"driver_image": trial.driver_image, "software_image": trial.software_image}
+        )
+        platform = isolation.preflight(self.engine).platform
+        remaining = 900.0 if deadline is None else max(1.0, deadline - time.monotonic())
+        driver_image = trial.driver_image
+        self.engine.run(
+            ["pull", "--quiet", "--platform", platform, driver_image],
+            timeout=min(900.0, remaining),
+        )
         image_id = isolation.verify_image(self.engine.inspect("image", driver_image), driver_image)
         probe = "exe_" + uuid.uuid4().hex
         schema = self.executor.read_schema(probe, image_id)
         return "sha256:" + contract.digest(schema)
 
-    def run(self, trial: LocalTrial, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> LocalResult:
-        """Run one trial to completion and return its result, provenance and scores."""
-        execution_id = "exe_" + uuid.uuid4().hex
-        self.executor.submit(self.obligation(trial), execution_id)
+    def run(
+        self,
+        trial: LocalTrial,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        hard_grace: float = HARD_GRACE_SECONDS,
+    ) -> LocalResult:
+        """Run one trial to completion and return its result, provenance and scores.
+
+        ``timeout`` cancels the trial once; ``timeout + hard_grace`` is a hard bound
+        (for example with the engine down): run() preempts and returns ``timed_out``.
+        Any exit before a terminal state (Ctrl-C included) preempts the attempt, so no
+        sandbox is left running.
+        """
         deadline = time.monotonic() + timeout
-        while self.executor.attempt(execution_id)["phase"] not in TERMINAL:
-            if time.monotonic() > deadline:
-                self.executor.cancel(execution_id, "cancelled")
-            self.executor.tick()
-            self._sleep(0.5)
+        hard = deadline + hard_grace
+        execution_id = "exe_" + uuid.uuid4().hex
+        timed_out = False
+        try:
+            # A previous session may have left a recovered attempt to finish first.
+            while self.executor.in_flight():
+                if time.monotonic() > hard:
+                    raise TimeoutError("A recovered local trial did not finish in time.")
+                self.executor.tick()
+                self._sleep(0.5)
+            self.executor.submit(self.obligation(trial, deadline), execution_id)
+            cancelled = False
+            while self.executor.attempt(execution_id)["phase"] not in TERMINAL:
+                now = time.monotonic()
+                if now > hard:
+                    timed_out = True
+                    break
+                if now > deadline and not cancelled:
+                    self.executor.cancel(execution_id, "cancelled")  # once
+                    cancelled = True
+                self.executor.tick()
+                self._sleep(0.5)
+        finally:
+            attempt = self.executor.state["attempts"].get(execution_id)
+            if attempt is not None and attempt["phase"] not in TERMINAL:
+                self.executor.preempt("cancelled")  # never leave a sandbox running
         attempt = self.executor.attempt(execution_id)
         result = attempt.get("result") or {}
         artifacts = self.executor.root / "executions" / execution_id / "artifacts"
         provenance = provenance_record(trial, execution_id, attempt)
         scores = None
-        if self.scorer is not None and _clean(result):
-            values = self.scorer.score(artifacts, result)
-            for name, value in values.items():
-                if not SCORE_NAME.fullmatch(name) or not contract._number(value):
-                    raise ValueError("Scores must be named finite numbers.")
-            scores = {"scorer": self.scorer.name, "values": values, "score_of_record": False}
+        if self.scorer is not None and _clean(result) and not timed_out:
+            scores = self._score(artifacts, result)
         records = self.root / "records"
         records.mkdir(parents=True, exist_ok=True)
         atomic(records / f"{execution_id}.json", {"provenance": provenance, "scores": scores})
         return LocalResult(
-            status=result.get("status") or attempt["phase"],
-            exit_class=result.get("exit_class"),
+            status="timed_out" if timed_out else (result.get("status") or attempt["phase"]),
+            exit_class=None if timed_out else result.get("exit_class"),
             execution_id=execution_id,
             artifacts=artifacts if artifacts.exists() else None,
             provenance=provenance,
             scores=scores,
-            detail=str(result.get("detail") or ""),
+            detail="hard timeout: preempted" if timed_out else str(result.get("detail") or ""),
+        )
+
+    def _score(self, artifacts: Path, result: dict) -> dict:
+        """Score a private copy; a failing scorer is recorded, never fatal to the record."""
+        name = getattr(self.scorer, "name", type(self.scorer).__name__)
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            copy = Path(scratch) / "artifacts"
+            shutil.copytree(artifacts, copy)
+            try:
+                values = self.scorer.score(copy, dict(result))
+                if not isinstance(values, dict):
+                    raise TypeError("A scorer returns a dict of named scores.")
+                for key, value in values.items():
+                    if not (isinstance(key, str) and SCORE_NAME.fullmatch(key)) or not _finite(
+                        value
+                    ):
+                        raise ValueError("Scores must be named finite numbers.")
+            except Exception as exc:  # the scorer is developer code; keep the record
+                return {
+                    "scorer": name,
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                    "score_of_record": False,
+                }
+        return {"scorer": name, "values": values, "score_of_record": False}
+
+
+def _finite(value: object) -> bool:
+    """Return whether ``value`` is a finite int or float (1.0 and 1e-8 included), not a bool."""
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _refuse_fleet_host(profile: TrialProfile, identity_directory: Path | str | None) -> None:
+    """Refuse a scratch mount a fleet executor claimed, or a host with an enrolled identity."""
+    marker = Path(profile.scratch_mount) / SCRATCH_OWNER_FILE
+    try:
+        claimed = json.loads(marker.read_text()).get("mode") == "fleet"
+    except (OSError, ValueError, AttributeError):
+        claimed = marker.exists()
+    if claimed:
+        raise LocalRefusedError(
+            f"The trial scratch mount {profile.scratch_mount} is used by the fleet trial "
+            f"worker; LocalBackend will not share it. Use a separate scratch mount, or "
+            f"remove {marker} if that worker is gone."
+        )
+    if identity_directory is None:
+        from bagel_mcp.settings import settings
+
+        identity_directory = settings.FLEET_IDENTITY_DIRECTORY
+    if (Path(identity_directory) / "identity.yaml").exists():
+        raise LocalRefusedError(
+            f"This host has an enrolled fleet identity ({identity_directory}); "
+            f"LocalBackend runs only on development machines that are not enrolled."
         )
 
 

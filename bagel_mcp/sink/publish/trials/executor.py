@@ -74,6 +74,9 @@ ENGINE_BACKOFF_START = 1.0  # seconds before the first retry once the engine fai
 ENGINE_BACKOFF_MAX = 60.0  # doubling stops here
 SIZE_WALK_ENTRIES = 200_000  # bound on measuring a retained scratch directory once
 ENGINE_PHASES = ("running", "stopping", "removing")  # steps that call the engine
+# A fleet executor claims its scratch mount with this file; LocalBackend refuses a
+# claimed mount rather than share it.
+SCRATCH_OWNER_FILE = ".bagel-trials-owner.json"
 
 
 class Executor:
@@ -113,6 +116,8 @@ class Executor:
         self._verify_scratch = verify_scratch
         self._protected = (self.root, *protected)
         self._local_dev = local_dev
+        # Labels every resource this executor creates; recovery touches only these.
+        self.namespace = contract.digest(str(self.root.resolve()))[:16]
         self._pulls: dict[str, tuple[list, float]] = {}
         self._removals: dict[str, tuple[list, float]] = {}
         self._collections: dict[str, tuple[threading.Thread, dict, float]] = {}
@@ -559,6 +564,8 @@ class Executor:
                 name,
                 "--label",
                 f"{isolation.LABEL}={execution_id}",
+                "--label",
+                f"{isolation.OWNER_LABEL}={self.namespace}",
                 "--network",
                 "none",
                 image_id,
@@ -629,7 +636,7 @@ class Executor:
         for offset in range(isolation.NETWORK_ATTEMPTS):
             plan = isolation.plan_network(execution_id, self.profile.network_pool, offset)
             try:
-                self.engine.run(isolation.network_args(plan, execution_id))
+                self.engine.run(isolation.network_args(plan, execution_id, self.namespace))
                 break
             except EngineError:
                 continue
@@ -640,7 +647,7 @@ class Executor:
         self.save()
         plans = self._plans(execution_id, attempt)
         for plan_ in plans.values():
-            self.engine.run(isolation.create_args(plan_, execution_id))
+            self.engine.run(isolation.create_args(plan_, execution_id, self.namespace))
         self._verify_all(attempt, plans)
         attempt["phase"] = "verified"
         self.save()
@@ -1202,10 +1209,29 @@ class Executor:
         for network in self.engine.labelled("network", label):
             self.engine.run(["network", "rm", network], check=False)
 
+    def _owned(self, kind: str) -> list[str]:
+        """Return the trial resources of ``kind`` that this executor owns.
+
+        Ours carry our owner label. The fleet executor also owns unlabelled ones, left
+        by versions before the label existed; LocalBackend never touches those.
+        """
+        owned = []
+        for name in self.engine.labelled(kind, isolation.LABEL):
+            inspected = self.engine.inspect(kind, name) or {}
+            labels = (
+                (inspected.get("Config") or {}).get("Labels")
+                if kind == "container"
+                else inspected.get("Labels")
+            ) or {}
+            owner = labels.get(isolation.OWNER_LABEL)
+            if owner == self.namespace or (owner is None and not self._local_dev):
+                owned.append(name)
+        return owned
+
     def _sweep(self) -> bool:
-        """Remove every labelled trial container and network; return whether any survive."""
+        """Remove this executor's trial containers and networks; return whether any survive."""
         for kind in ("container", "network"):
-            for orphan in self.engine.labelled(kind, isolation.LABEL):
+            for orphan in self._owned(kind):
                 args = (
                     ["rm", "--force", orphan] if kind == "container" else ["network", "rm", orphan]
                 )
@@ -1213,10 +1239,24 @@ class Executor:
         return self._survivors()
 
     def _survivors(self, execution_id: str | None = None) -> bool:
-        label = isolation.LABEL + (f"={execution_id}" if execution_id else "")
+        if execution_id is None:
+            return bool(self._owned("container") or self._owned("network"))
+        label = f"{isolation.LABEL}={execution_id}"
         return bool(
             self.engine.labelled("container", label) or self.engine.labelled("network", label)
         )
+
+    def _claim_scratch(self) -> None:
+        """Mark the scratch mount as the fleet executor's (best effort)."""
+        if self._local_dev:
+            return
+        try:
+            atomic(
+                Path(self.profile.scratch_mount) / SCRATCH_OWNER_FILE,
+                {"mode": "fleet", "root": str(self.root)},
+            )
+        except OSError as exc:
+            log.warning("Trial scratch ownership not recorded: %s", type(exc).__name__)
 
     def recover(self) -> None:
         """At process start, before any request: remove everything left behind, keep evidence.
@@ -1235,6 +1275,7 @@ class Executor:
                 self._discard_artifacts(execution_id)
             # Any other terminal attempt is left alone, its manifest not even re-read:
             # _end() already guaranteed that it holds no unreferenced evidence.
+        self._claim_scratch()
         # Journal first, engine second: an unreachable engine must not leave an attempt
         # in a phase whose in-memory state (pulls, watches, deadlines) is gone.
         for execution_id, attempt in self.state["attempts"].items():

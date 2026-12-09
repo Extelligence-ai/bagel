@@ -355,12 +355,32 @@ which a fleet executor refuses. Its outputs are not ownership-stamped,
 so fleet upload would quarantine them. The synthetic obligation is `origin: sim` with a
 local approval marker. Results carry a typed `bagel.trial.provenance.v1` record with a
 `local:` run id and `origin: local-dev`. Trial, attempt and candidate ids live only in
-that record's typed fields, never in a free-form context.
+that record's typed fields, never in a free-form context. Its `installation_id`
+(`LOCAL_INSTALLATION`) is a fixed local marker, the same on every machine and never
+issued by the fleet, not a real installation.
 
-An optional `Scorer` scores the collected outputs for the developer, only for a clean
-run (executed, `ok`, images verified, nothing truncated). Such a score is never a score
-of record. The outputs are derived from candidate code: a `Scorer` runs in-process and
-must treat them as **untrusted input**.
+**It does not share a host's trials with the fleet worker.** Every executor labels the
+containers and networks it creates with `bagel.trial.owner` (a digest of its state
+root), and recovery and survivor checks touch only its own; the fleet executor also
+removes unlabelled ones left by older versions, LocalBackend never does. A fleet
+executor claims its scratch mount with `.bagel-trials-owner.json`, and LocalBackend
+refuses to start on a claimed mount, or on a host with an enrolled fleet identity
+(`identity.yaml` in the identity directory), with an error that says which.
+
+`run()` cancels the trial once at its timeout, and has a hard bound (timeout plus a
+grace, 120 s by default): past it, for example with the engine down, it preempts and
+returns `timed_out`. Any exit before a terminal state, Ctrl-C included, preempts the
+attempt, so no sandbox is left running. Attempts recovered from a previous session are
+finished before a new trial is admitted. The driver's schema pull uses the profile's
+registry policy and the engine's platform, inside the run's timeout.
+
+An optional `Scorer` scores a **private copy** of the collected outputs for the
+developer, only for a clean run (executed, `ok`, images verified, nothing truncated),
+so it cannot change the evidence the provenance digests. Scores are named finite
+numbers (ints or floats, `1.0` and `1e-8` included). A scorer that raises or returns
+anything else is recorded as a scoring error, and the provenance record is written
+either way. Such a score is never a score of record. The outputs are derived from
+candidate code: a `Scorer` runs in-process and must treat them as **untrusted input**.
 
 ```sh
 python -m bagel_mcp.sink.publish.trials.local --config trials.json --trial trial.json --state ./local-trials

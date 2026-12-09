@@ -14,9 +14,19 @@ from bagel_mcp.sink.publish.trials.isolation import IsolationError
 from bagel_mcp.sink.publish.trials.local import LocalBackend, LocalTrial, validate_provenance
 from bagel_mcp.sink.publish.trials.profile import TrialProfile
 from test.sink.publish.trials.fake_engine import DRIVER, SOFTWARE, FakeEngine
-from test.sink.publish.trials.test_trial_executor import CEILING, SCHEMA_TEXT, trials_config
+from test.sink.publish.trials.test_trial_executor import (
+    CEILING,
+    SCHEMA_TEXT,
+    TENANT,
+    trials_config,
+)
 
-LIMITS = {**{k: v for k, v in CEILING.items() if k != "offline_grace_seconds"}, "wall_seconds": 600}
+# Outputs must fit in the configured scratch (1 GiB in trials_config): scratch_full.
+LIMITS = {
+    **{k: v for k, v in CEILING.items() if k != "offline_grace_seconds"},
+    "wall_seconds": 600,
+    "output_total_bytes": 2**29,
+}
 PACKAGE = Path(local.__file__).parent
 
 
@@ -65,9 +75,10 @@ def backend(tmp_path: Path, engine: FakeEngine, **kwargs: object) -> LocalBacken
         tmp_path / "local",
         TrialProfile.from_config(trials_config(tmp_path)),
         engine,
-        sleep=lambda seconds: None,
+        sleep=kwargs.pop("sleep", lambda seconds: None),
         chown=lambda *args: None,
         verify_scratch=lambda *args, **kwargs: None,
+        identity_directory=kwargs.pop("identity_directory", tmp_path / "no-identity"),
         **kwargs,
     )
 
@@ -259,3 +270,276 @@ def test_local_backend_replaces_every_identity_hook(tmp_path: Path) -> None:
     assert executor._owner() is None
     assert executor._tenant() is None
     assert executor._stamp([], None) is None
+
+
+# --- Bagelistan Review and fleet P2s/P3s on #362 ----------------------------------------------
+
+
+class Running(FakeEngine):
+    """The driver starts and never exits on its own."""
+
+
+def _fleet_executor(tmp_path: Path, engine: FakeEngine) -> object:
+    """A fleet executor on the same daemon, with its own scratch mount."""
+    import dataclasses
+
+    from bagel_mcp.sink.publish.trials.executor import Executor
+
+    (tmp_path / "fleet-scratch").mkdir(exist_ok=True)
+    profile = dataclasses.replace(
+        TrialProfile.from_config(trials_config(tmp_path)),
+        scratch_mount=str(tmp_path / "fleet-scratch"),
+        scratch_host_path=str(tmp_path / "fleet-scratch"),
+    )
+    fleet = Executor(
+        tmp_path / "fleet",
+        profile,
+        engine,
+        tenant=lambda: TENANT,
+        owner=lambda: None,
+        stamp=lambda paths, owner: None,
+        chown=lambda *a: None,
+        verify_scratch=lambda *a, **k: None,
+    )
+    fleet.recover()
+    return fleet
+
+
+def test_local_recovery_never_touches_the_fleet_executors_trial(
+    tmp_path: Path, no_network: None
+) -> None:
+    """P2: a second executor on one daemon must not sweep the other's resources."""
+    from test.sink.publish.trials import test_trial_executor as fleet_tests
+
+    engine = Running(SCHEMA_TEXT)
+    engine.cgroup_root = tmp_path / "cgroup"
+    (tmp_path / "capture").mkdir(exist_ok=True)
+    (tmp_path / "capture" / "journal.json").write_text('{"sequence": 0}')
+    fleet = _fleet_executor(tmp_path, engine)
+    fleet.submit(fleet_tests.obligation(engine, fleet.profile), "exe_" + "f" * 32)
+    for _ in range(6):
+        if fleet.attempt("exe_" + "f" * 32)["phase"] == "running":
+            break
+        fleet.tick()
+    assert fleet.attempt("exe_" + "f" * 32)["phase"] == "running"
+    fleet_resources = (set(engine.containers), set(engine.networks))
+    engine.run(
+        [
+            "network",
+            "create",
+            "--subnet",
+            "10.9.9.0/28",
+            "--label",
+            "bagel.trial.execution=legacy",
+            "legacy",
+        ]
+    )  # unlabelled: a pre-label orphan
+    local_backend = backend(tmp_path, engine)  # recovers here
+    assert fleet_resources[0] <= set(engine.containers)  # the fleet trial is untouched
+    assert fleet_resources[1] <= set(engine.networks)
+    assert "legacy" in engine.networks  # LocalBackend never sweeps unlabelled resources
+    assert local_backend.executor.state["recovery_blocked"] is False
+    fleet.recover()  # the fleet executor owns unlabelled legacy resources
+    assert "legacy" not in engine.networks
+
+
+def test_refuses_a_scratch_mount_claimed_by_a_fleet_executor(tmp_path: Path) -> None:
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "scratch" / local.SCRATCH_OWNER_FILE).write_text(
+        '{"mode": "fleet", "root": "/var/lib/bagel/trials"}'
+    )
+    with pytest.raises(local.LocalRefusedError, match="used by the fleet trial worker"):
+        backend(tmp_path, engine)
+
+
+def test_refuses_a_host_with_an_enrolled_identity(tmp_path: Path) -> None:
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    (tmp_path / "identity").mkdir()
+    (tmp_path / "identity" / "identity.yaml").write_text("tenant: t\n")
+    with pytest.raises(local.LocalRefusedError, match="enrolled fleet identity"):
+        backend(tmp_path, engine, identity_directory=tmp_path / "identity")
+
+
+def test_a_fleet_executor_claims_its_scratch_mount(tmp_path: Path) -> None:
+    engine = FakeEngine(SCHEMA_TEXT)
+    fleet = _fleet_executor(tmp_path, engine)
+    marker = Path(fleet.profile.scratch_mount) / local.SCRATCH_OWNER_FILE
+    assert json.loads(marker.read_text())["mode"] == "fleet"
+
+
+def test_run_has_a_hard_bound_with_the_engine_down(
+    tmp_path: Path, no_network: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: run() returns timed_out instead of looping forever."""
+    import time
+
+    from bagel_mcp.sink.publish.trials.engine import EngineError
+
+    engine = Running(SCHEMA_TEXT)
+    local_backend = backend(tmp_path, engine)
+    real_run = engine.run
+
+    def down_after_start(args: list[str], timeout: float = 60, check: bool = True) -> bytes:
+        out = real_run(args, timeout, check)
+        if args[0] == "start" and args[1].endswith("-driver"):
+
+            def broken(*a: object, **k: object) -> object:
+                raise EngineError("Docker operation failed: daemon gone")
+
+            monkeypatch.setattr(engine, "inspect", broken)
+            monkeypatch.setattr(engine, "labelled", broken)
+        return out
+
+    monkeypatch.setattr(engine, "run", down_after_start)
+    began = time.monotonic()
+    result = local_backend.run(trial(), timeout=0.05, hard_grace=0.3)
+    assert time.monotonic() - began < 5
+    assert result.status == "timed_out"
+    assert result.exit_class is None
+    record = json.loads(
+        (tmp_path / "local" / "records" / f"{result.execution_id}.json").read_text()
+    )
+    assert record["provenance"]["execution_id"] == result.execution_id
+
+
+def test_ctrl_c_never_leaves_a_sandbox_running(tmp_path: Path, no_network: None) -> None:
+    """P2: an exception out of run() preempts the attempt (try/finally)."""
+    engine = Running(SCHEMA_TEXT)
+    calls = []
+
+    def interrupt_once_started(seconds: float) -> None:
+        calls.append(seconds)
+        if any(a[0] == "start" for a in engine.calls):
+            raise KeyboardInterrupt
+
+    local_backend = backend(tmp_path, engine, sleep=interrupt_once_started)
+    with pytest.raises(KeyboardInterrupt):
+        local_backend.run(trial())
+    assert not [n for n in engine.containers if n.endswith(("-sut", "-driver"))]
+    assert not engine.networks
+
+
+def test_run_cancels_once_after_the_deadline(
+    tmp_path: Path, no_network: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = Running(SCHEMA_TEXT)
+    local_backend = backend(tmp_path, engine)
+    calls = []
+    real_cancel = local_backend.executor.cancel
+
+    def counted(*args: object, **kwargs: object) -> None:
+        calls.append(args)
+        real_cancel(*args, **kwargs)
+
+    monkeypatch.setattr(local_backend.executor, "cancel", counted)
+    result = local_backend.run(trial(), timeout=0.0, hard_grace=30)
+    assert result.status == "cancelled"
+    assert len(calls) == 1
+
+
+def test_recovered_attempts_are_finished_before_a_new_trial(
+    tmp_path: Path, no_network: None
+) -> None:
+    """Codex P2: reopening a state directory after a crash must not wedge it."""
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    first = backend(tmp_path, engine)
+    stale = "exe_" + "a" * 32
+    first.executor.submit(first.obligation(trial()), stale)
+    for _ in range(6):
+        first.executor.tick()
+    reopened = backend(tmp_path, engine)  # the process died; same state directory
+    assert reopened.executor.in_flight()
+    result = reopened.run(trial())
+    assert result.status == "executed"
+    assert reopened.executor.attempt(stale)["phase"] in ("interrupted", "cancelled", "executed")
+
+
+def test_the_schema_pull_uses_the_registry_policy_and_platform(
+    tmp_path: Path, no_network: None
+) -> None:
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    local_backend = backend(tmp_path, engine)
+    local_backend.obligation(trial())
+    pull = next(a for a in engine.calls if a[0] == "pull")
+    assert "--platform" in pull
+    with pytest.raises(ValueError, match="approved driver registry"):
+        local_backend.obligation(trial(driver_image="evil.example.com/x@sha256:" + "1" * 64))
+
+
+class Raising:
+    name = "broken"
+
+    def score(self, artifacts: Path, manifest: dict) -> dict[str, float]:
+        raise RuntimeError("scorer bug")
+
+
+class NotADict:
+    name = "weird"
+
+    def score(self, artifacts: Path, manifest: dict) -> object:
+        return [1, 2]
+
+
+class Floats:
+    name = "floats"
+
+    def score(self, artifacts: Path, manifest: dict) -> dict[str, float]:
+        return {"a": 0.0, "b": 1.0, "c": 1e-8}
+
+
+class Vandal:
+    name = "vandal"
+    seen: Path | None = None
+
+    def score(self, artifacts: Path, manifest: dict) -> dict[str, float]:
+        Vandal.seen = artifacts
+        for path in artifacts.iterdir():
+            path.chmod(0o600)
+            path.write_text("tampered")
+        return {"ok": 1}
+
+
+@pytest.mark.parametrize("scorer", [Raising(), NotADict()])
+def test_a_failing_scorer_keeps_the_provenance_record(
+    tmp_path: Path, no_network: None, scorer: object
+) -> None:
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    result = backend(tmp_path, engine, scorer=scorer).run(trial())
+    assert result.status == "executed"
+    assert "error" in result.scores and result.scores["score_of_record"] is False
+    record = json.loads(
+        (tmp_path / "local" / "records" / f"{result.execution_id}.json").read_text()
+    )
+    assert record["provenance"] == result.provenance and "error" in record["scores"]
+
+
+def test_finite_float_scores_are_accepted(tmp_path: Path, no_network: None) -> None:
+    """Codex P2: 0.0, 1.0 and 1e-8 are finite numbers."""
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    result = backend(tmp_path, engine, scorer=Floats()).run(trial())
+    assert result.scores["values"] == {"a": 0.0, "b": 1.0, "c": 1e-8}
+
+
+def test_the_scorer_gets_a_private_copy(tmp_path: Path, no_network: None) -> None:
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    result = backend(tmp_path, engine, scorer=Vandal()).run(trial())
+    assert Vandal.seen != result.artifacts
+    assert (result.artifacts / "result.json").read_text() == '{"pick_success": 1}'
+
+
+def test_a_fleet_bound_obligation_is_refused_locally(tmp_path: Path, no_network: None) -> None:
+    """Beyond the zero digest: a real tenant-bound approval digest is not local-dev."""
+    from bagel_mcp.sink.publish.trials import contract
+
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+    local_backend = backend(tmp_path, engine)
+    value = local_backend.obligation(trial())
+    value["approval_digest"] = "sha256:" + "0" * 64
+    value["approval_digest"] = contract.approval_digest(value, TENANT)
+    with pytest.raises(ValueError, match="only local-dev"):
+        local_backend.executor.submit(value, "exe_" + "3" * 32)
+
+
+def test_local_installation_is_a_fixed_marker() -> None:
+    assert local.LOCAL_INSTALLATION == "ins_" + local.contract.digest("bagel-local-dev")[:32]
