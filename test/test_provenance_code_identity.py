@@ -213,3 +213,31 @@ def test_numpy_and_opencv_shape_outputs() -> None:
     assert "numpy" in code_identity.current(build=None, root=None).identity["libs"]
     image = code_identity.current(build=BUILD, root=None)
     assert image.identity["libs"] is None and "numpy" in image.detail["libs"]
+
+
+@pytest.mark.parametrize("build", [BUILD, None])
+def test_the_system_is_always_identity_and_detail(
+    build: dict | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(code_identity.platform, "system", lambda: "Darwin")
+    code = code_identity.current(build=build, root=None)
+    assert code.identity["system"] == code.detail["system"] == "Darwin"
+
+
+def test_an_unknown_identity_still_records_the_system(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(code_identity.platform, "system", lambda: "Linux")
+    code = code_identity.unknown()
+    assert code.identity["system"] == code.detail["system"] == "Linux"
+
+
+def test_machine_names_are_not_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS arm64 and Linux aarch64 give different outputs: two platforms, two identities."""
+    monkeypatch.setattr(code_identity.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(code_identity.platform, "machine", lambda: "arm64")
+    mac = code_identity.current(build=BUILD, root=None)
+    monkeypatch.setattr(code_identity.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(code_identity.platform, "machine", lambda: "aarch64")
+    linux = code_identity.current(build=BUILD, root=None)
+    assert (mac.identity["system"], mac.identity["machine"]) == ("Darwin", "arm64")
+    assert (linux.identity["system"], linux.identity["machine"]) == ("Linux", "aarch64")
+    assert mac.identity != linux.identity

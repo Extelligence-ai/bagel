@@ -10,7 +10,8 @@ of the full key. The record separates three parts:
 Records never claim or replace ownership; capture stamps stay authoritative.
 Writes are idempotent: the same identity and the same result is a no-op apart
 from a ``reproduced`` count; a different result appends an attempt classified as
-``code_changed``, ``arch_changed``, ``unknown_code`` or ``unexplained_same_code``. A different
+``code_changed``, ``arch_changed``, ``platform_changed``, ``unknown_code`` or
+``unexplained_same_code``. A different
 identity under the same file fails closed.
 """
 
@@ -33,7 +34,9 @@ from bagel_mcp.provenance.codes import RECORD_ERROR, ProvenanceError
 SCHEMA = "bagel.run.v1"
 MAX_RECORD_BYTES = 1024 * 1024
 LOCAL_KEEP_ATTEMPTS = 5
-Mismatch = Literal["code_changed", "arch_changed", "unknown_code", "unexplained_same_code"]
+Mismatch = Literal[
+    "code_changed", "arch_changed", "platform_changed", "unknown_code", "unexplained_same_code"
+]
 
 
 class RecordError(ProvenanceError):
@@ -93,6 +96,8 @@ class Code(_Model):
     # CPU architecture (``platform.machine()``). None only in records written before
     # it was recorded.
     machine: str | None = None
+    # OS (``platform.system()``). None only in records written before it was recorded.
+    system: str | None = None
 
 
 class Calibration(_Model):
@@ -210,21 +215,37 @@ def reproducible(identity: Identity) -> bool:
     return identity.source is not None and identity.source.hash_kind != "none"
 
 
+PLATFORM_KEYS = ("machine", "system")
+
+
+def _platform_mismatch(before: dict, after: dict) -> Mismatch | None:
+    """``arch_changed`` or ``platform_changed`` if only the platform differs, else None."""
+    if any(side.get(key) is None for side in (before, after) for key in PLATFORM_KEYS):
+        return None
+
+    def rest(detail: dict) -> dict:
+        return {k: v for k, v in detail.items() if k not in PLATFORM_KEYS}
+
+    if rest(before) != rest(after):
+        return None
+    if before["system"] != after["system"]:
+        return "platform_changed"
+    return "arch_changed"
+
+
 def classify(previous: Attempt, detail: dict, identity: Identity) -> Mismatch:
     """Classify a different result under the same identity.
 
-    A detail that differs only in ``machine`` is ``arch_changed``: float outputs
-    legitimately differ in the last bits between CPU architectures. The identity
-    carries the machine too, so this is reached only when the identity cannot tell
-    the two runs apart; it keeps such a pair out of ``unexplained_same_code``.
+    Float outputs legitimately differ in the last bits between platforms. A detail that
+    differs only in ``machine`` is ``arch_changed``; one that differs in ``system``
+    (alone or with ``machine``) is ``platform_changed``. Both need ``machine`` and
+    ``system`` on both sides; a detail without them (an older record) is
+    ``code_changed``. The identity carries the platform too, so these are reached only
+    when the identity cannot tell the two runs apart; they keep such a pair out of
+    ``unexplained_same_code``.
     """
     if previous.code_detail != detail:
-        before, after = previous.code_detail.get("machine"), detail.get("machine")
-        rest = {k: v for k, v in previous.code_detail.items() if k != "machine"}
-        same_rest = rest == {k: v for k, v in detail.items() if k != "machine"}
-        if before is not None and after is not None and same_rest:
-            return "arch_changed"
-        return "code_changed"
+        return _platform_mismatch(previous.code_detail, detail) or "code_changed"
     if not reproducible(identity):
         return "unknown_code"
     return "unexplained_same_code"
