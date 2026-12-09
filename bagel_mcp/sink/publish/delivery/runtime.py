@@ -50,6 +50,7 @@ class Worker:
         self.events = queue.Queue(maxsize=100)
         self.last_execution = {}
         self.truncations: list[dict] = []
+        self.recorder_failed = False
         # Share the supervisor session so forced server shutdown also kills workers.
         try:
             self.process = subprocess.Popen(  # noqa: S603 -- fixed worker module and local paths
@@ -116,8 +117,18 @@ class Worker:
             "Bagel did not acknowledge " + kind + " within the activation deadline."
         )
 
-    def activate(self) -> None:
-        """Activate the prepared worker and preserve a recoverable previous release."""
+    def activate(self, recorder: tuple[str, ...] = ()) -> None:
+        """Install recorder settings, then start subscriptions.
+
+        A refused setting leaves the capture at the normal level with no cap
+        and is flagged for reconciliation; it never blocks the capture.
+        """
+        for line in recorder:
+            try:
+                self.command(line)
+            except RuntimeFailureError as exc:
+                logging.warning("Recorder setting not installed: %s", exc)
+                self.recorder_failed = True
         self.process.stdin.write("activate\n")
         self.process.stdin.flush()
         self.wait("active")
@@ -194,6 +205,7 @@ class BagelRuntime:
         self.worker = None
         # Desired recorder settings outlive workers: every activation gets them.
         self.recorder = {"level": None, "max_bytes": None}
+        self.recorder_stale = False
         self.reclaim_caches()
 
     @property
@@ -256,28 +268,46 @@ class BagelRuntime:
         from bagel_mcp.sink.publish.delivery import recorder_levels as recorder
 
         self._recorder_configured()
-        self.recorder["level"] = recorder.level_name(value)
+        name = recorder.level_name(value)
         if self.digest:
-            self.worker.command("level " + self.recorder["level"])
+            self.worker.command("level " + name)
+        self.recorder["level"] = name  # cached only once the capture has it
 
     def set_max_bytes(self, value: object) -> None:
         """Apply recorder.max_bytes (None removes the cap) to the running capture."""
         from bagel_mcp.sink.publish.delivery import recorder_levels as recorder
 
         self._recorder_configured()
-        self.recorder["max_bytes"] = recorder.cap(value)
+        limit = recorder.cap(value)
         if self.digest:
-            self.worker.command(f"max_bytes {self.recorder['max_bytes'] or 0}")
+            self.worker.command(f"max_bytes {limit or 0}")
+        self.recorder["max_bytes"] = limit  # cached only once the capture has it
 
-    def _push_recorder(self) -> None:
-        """Give a newly active worker the desired recorder settings."""
-        try:
-            if self.recorder["level"] not in (None, "normal"):
-                self.worker.command("level " + self.recorder["level"])
-            if self.recorder["max_bytes"]:
-                self.worker.command(f"max_bytes {self.recorder['max_bytes']}")
-        except Exception as exc:
-            log.warning("Recorder settings not applied to new capture: %s", type(exc).__name__)
+    def _initial_recorder(self) -> tuple[str, ...]:
+        """Commands that give a new worker the desired settings before it subscribes."""
+        lines = []
+        if self.recorder["max_bytes"]:  # the cap first, so detailed never runs uncapped
+            lines.append(f"max_bytes {self.recorder['max_bytes']}")
+        if self.recorder["level"] not in (None, "normal"):
+            lines.append("level " + self.recorder["level"])
+        return tuple(lines)
+
+    def _activate_worker(self, worker: Worker) -> None:
+        initial = self._initial_recorder()
+        if initial:
+            worker.activate(initial)
+        else:
+            worker.activate()
+        self.worker = worker
+        if getattr(worker, "recorder_failed", False):
+            # The capture runs at normal; the desired-state client re-applies.
+            self.recorder = {"level": None, "max_bytes": None}
+            self.recorder_stale = True
+
+    def take_recorder_stale(self) -> bool:
+        """Return True once after a new capture refused its recorder settings."""
+        stale, self.recorder_stale = self.recorder_stale, False
+        return stale
 
     def take_truncations(self) -> list[dict]:
         """Drain truncation events of the current worker for gap reports."""
@@ -340,9 +370,7 @@ class BagelRuntime:
         self.stop()
         try:
             self.check_storage(prepared.quota)
-            prepared.activate()
-            self.worker = prepared
-            self._push_recorder()
+            self._activate_worker(prepared)
         except Exception:
             prepared.discard_prepared()
             if old_job:
@@ -350,9 +378,7 @@ class BagelRuntime:
                 try:
                     previous = self.prepare(old_job)
                     self.check_storage(previous.quota)
-                    previous.activate()
-                    self.worker = previous
-                    self._push_recorder()
+                    self._activate_worker(previous)
                 except Exception:
                     if previous:
                         previous.discard_prepared()

@@ -243,6 +243,24 @@ def admit(state: recorder_levels.Recorder | None, digest: str) -> tuple[str, dic
     return state.level, ({"type": "skipped", "reason": skip} if skip else None)
 
 
+def sink_budget(buffer_bytes: int, topic_count: int) -> int:
+    """Return the sink's buffer budget: room for every level's subscriptions (at least 8)."""
+    return buffer_bytes * max(8, topic_count)
+
+
+def await_activation(levels: recorder_levels.Recorder | None, digest: str) -> bool:
+    """Apply recorder commands until `activate`; False when the supervisor went away.
+
+    The supervisor installs the desired recorder settings here, before any
+    subscription, so the very first capture already runs at that level.
+    """
+    for line in sys.stdin:
+        if line.strip() == "activate":
+            return True
+        emit(command(line, levels, digest))
+    return False
+
+
 def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation lifecycle
     """Run the opt-in fleet capture process."""
     parent = os.getppid()
@@ -280,7 +298,9 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
     settings.CACHE_DIRECTORY = str(directory / "cache")
     settings.ARTIFACT_DIRECTORY = str(directory / "artifacts")
     settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES, quota = storage_limits(config, len(every_topic))
-    settings.SINK_TOTAL_BUFFER_BYTES = settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES * 8
+    settings.SINK_TOTAL_BUFFER_BYTES = sink_budget(
+        settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES, len(every_topic)
+    )
     predecessor_arg = next(iter(sys.argv[4:]), "")
     predecessor = Path(predecessor_arg) if predecessor_arg else None
     if preparation_bytes(directory.parent, predecessor) >= quota:
@@ -344,7 +364,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
 
         pipeline.run_at = capture
         emit({"type": "ready", "digest": job["digest"], "quota_bytes": quota})
-        if sys.stdin.readline().strip() != "activate":
+        if not await_activation(levels, job["digest"]):
             return
         # Subscribe the cadence topic last so all capture buffers exist first.
         # Every level's topics are subscribed once, so a level switch only

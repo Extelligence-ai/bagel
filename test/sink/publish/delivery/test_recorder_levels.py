@@ -141,9 +141,17 @@ class FakeWorker:
         self.commands: list[str] = []
         self.truncations: list[dict] = []
         self.stopped = False
+        self.fail_commands = self.refuse = self.recorder_failed = False
+        self.activated_with: tuple[str, ...] = ()
 
     def command(self, line: str) -> None:
+        if self.fail_commands:
+            raise RuntimeFailureError("Bagel did not acknowledge recorder")
         self.commands.append(line)
+
+    def activate(self, recorder: tuple[str, ...] = ()) -> None:
+        self.activated_with = recorder
+        self.recorder_failed = self.refuse and bool(recorder)
 
     def stop(self) -> None:
         self.stopped = True
@@ -167,13 +175,56 @@ def test_runtime_switches_the_running_capture_without_restart(tmp_path: Path) ->
     assert value.worker is running and not running.stopped
 
 
-def test_new_capture_receives_the_desired_level(tmp_path: Path) -> None:
+def test_new_capture_gets_the_desired_settings_before_it_subscribes(tmp_path: Path) -> None:
     value, _ = runtime(tmp_path)
     value.set_level("detailed")
     value.set_max_bytes(2048)
-    value.worker = FakeWorker()  # a replacement capture activates
-    value._push_recorder()
-    assert value.worker.commands == ["level detailed", "max_bytes 2048"]
+    replacement = FakeWorker()
+    value._activate_worker(replacement)
+    # Installed by activate() before subscriptions start, cap before level.
+    assert replacement.activated_with == ("max_bytes 2048", "level detailed")
+    assert value.worker is replacement and not value.take_recorder_stale()
+
+
+def test_refused_settings_on_a_new_capture_are_flagged_for_reapply(tmp_path: Path) -> None:
+    value, _ = runtime(tmp_path)
+    value.set_level("detailed")
+    replacement = FakeWorker()
+    replacement.refuse = True
+    value._activate_worker(replacement)
+    assert value.worker is replacement  # the capture still runs, at normal
+    assert value.recorder == {"level": None, "max_bytes": None}
+    assert value.take_recorder_stale() and not value.take_recorder_stale()
+
+
+def test_settings_are_cached_only_after_the_capture_accepts_them(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    running.fail_commands = True
+    with pytest.raises(RuntimeFailureError):
+        value.set_level("detailed")
+    with pytest.raises(RuntimeFailureError):
+        value.set_max_bytes(100)
+    assert value.recorder == {"level": None, "max_bytes": None}
+    assert value._initial_recorder() == ()  # a replacement would not inherit them
+
+
+def test_worker_applies_settings_before_activation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
+    events = []
+    monkeypatch.setattr(worker, "emit", events.append)
+    monkeypatch.setattr("sys.stdin", io.StringIO("max_bytes 10\nlevel detailed\nactivate\n"))
+    state = recorder_levels.Recorder(LEVELS)
+    assert worker.await_activation(state, "d1") is True
+    assert (state.level, state.max_bytes) == ("detailed", 10)
+    assert [e["type"] for e in events] == ["recorder", "recorder"]
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert worker.await_activation(state, "d1") is False
+
+
+def test_sink_budget_covers_the_union_of_level_topics() -> None:
+    assert worker.sink_budget(100, 3) == 800
+    assert worker.sink_budget(100, 9) == 900
 
 
 def test_runtime_refuses_unknown_level(tmp_path: Path) -> None:
@@ -263,3 +314,32 @@ def test_truncation_becomes_a_gap_the_cloud_accepts(tmp_path: Path) -> None:
     assert gap["key"] == "recorder.max_bytes" and gap["kind"] == "truncated_at_max_bytes"
     assert cloud_accepts(channel.reports[-1])
     assert value.take_truncations() == []
+
+
+def test_a_failed_key_is_still_reverted_when_it_leaves_the_document(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    running.fail_commands = True  # the capture refuses the switch
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    assert channel.reports[-1]["keys"]["recorder.level"]["status"] == "failed"
+    running.fail_commands = False
+    channel.response = fetched({})
+    state.tick()
+    assert running.commands == ["level normal"]  # reverted, not left half-applied
+
+
+def test_reapply_after_a_refused_new_capture(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    replacement = FakeWorker()
+    replacement.refuse = True
+    value._activate_worker(replacement)
+    assert value.take_recorder_stale()
+    state.reapply()
+    assert replacement.commands == ["level detailed"]
+    assert value.recorder["level"] == "detailed"

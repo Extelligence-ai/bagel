@@ -216,6 +216,11 @@ class DesiredState:
 
     # Boot ---------------------------------------------------------------
 
+    def reapply(self) -> None:
+        """Apply the current document again, e.g. after a new capture refused it."""
+        if self.state.get("effective") is not None:
+            self._apply(self.state["effective"], report=True)
+
     def boot(self) -> None:
         """Apply the last persisted document without network.
 
@@ -335,9 +340,15 @@ class DesiredState:
 
     def _apply(self, effective: dict, report: bool) -> None:
         applied, keys, foreign, unreportable = {}, {}, {}, 0
-        for key in sorted(set(effective) | set(self.state["applied"])):
+        # Keys that were applied or attempted (and may have half-applied) are
+        # reverted when they leave the document.
+        attempted = set(self.state["applied"]) | {k for k in self.state["keys"] if k in KEYS}
+        for key in sorted(set(effective) | attempted):
             if key not in effective:
-                self._run(key, None)  # the key left the document: revert it
+                try:
+                    self._run(key, None)  # the key left the document: revert it
+                except KeyUnsupportedError:
+                    pass
                 continue
             status = self._apply_key(key, effective[key])
             if status is None:

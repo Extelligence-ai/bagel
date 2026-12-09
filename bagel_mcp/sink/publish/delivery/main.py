@@ -464,6 +464,8 @@ def desired_tick(
                 appliers=desired_state.appliers_for(runtime),
             )
         desired_state.record_truncations(desired, runtime.take_truncations())
+        if runtime.take_recorder_stale():
+            desired.reapply()
         desired.tick()
     except Exception as exc:
         log.warning("Desired state unavailable: %s", type(exc).__name__)
