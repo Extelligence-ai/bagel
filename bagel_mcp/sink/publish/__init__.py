@@ -5,8 +5,6 @@ entry point calls first; it never imports the MQTT client at module import
 time so the rest of Bagel does not depend on it.
 """
 
-from bagel_mcp.settings import settings
-
 INSTALL_HINT = (
     "Fleet streaming is not installed: the `fleet` extra (paho-mqtt, cryptography) is "
     "missing. Install it with: pip install 'bagel-mcp[fleet]' (uv sync --extra fleet in "
@@ -60,6 +58,11 @@ def require_fleet() -> None:
         FleetNotInstalledError: if ``paho`` or ``cryptography`` cannot be imported.
 
     """
+    # Imported here, not at package import: bagel_mcp.settings creates the
+    # cache directory as an import side effect, and read-only entry points
+    # in this package (the device-pairing show command) must write nothing.
+    from bagel_mcp.settings import settings
+
     if not settings.FLEET_ENABLED:
         raise FleetDisabledError(
             "Fleet streaming is disabled on this server (FLEET_ENABLED=0). "

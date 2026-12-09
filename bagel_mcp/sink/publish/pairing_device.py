@@ -27,6 +27,19 @@ across observations. On the ``CLOCK_SOURCE_MONOTONIC`` fallback it is the
 unclamped maximum of observed wall times, so a suspend that pauses the
 monotonic clock still reaches the wall deadline.
 
+Show command (``python -m bagel_mcp.sink.publish.pairing_device --show
+[--json]``): read-only, it reads only the public status file. Exit codes:
+0 code shown (pending, not stale), 1 error (including an invalid status
+file), 2 enrolled, 3 no status file or disabled, 4 stale, 5 denied,
+6 conflict, 7 working with no code to show yet (keyed, backoff or
+installing, not stale). Enrolled, disabled, denied and conflict keep their
+own codes even when stale; stale (4) applies only to pending, keyed,
+backoff and installing. A pending status whose ``expires_at`` has passed
+shows no code and exits 7. ``--json`` always prints all eight
+``SHOW_KEYS`` with null for absent values; the ``none`` shape (no or invalid
+status file) is state ``"none"`` with ``stale`` false. Usage errors and
+``--help`` exit 1, never a status code.
+
 Secrets: ``device_code`` and the private key are stored only in
 ``STATE_FILE`` (0600). ``status_fields`` is the only view meant for display
 and carries neither. Error messages are fixed strings: they never echo
@@ -271,6 +284,7 @@ STATUS_KEYS = (
     "pid",
 )
 STALE_AFTER_S = 180
+STATUS_MAX_BYTES = 64 * 1024  # a larger status file is invalid
 
 
 class UnsafeIdentityDirectoryError(ValueError):
@@ -628,7 +642,11 @@ def _parse_rfc3339(value: object) -> datetime.datetime | None:
 def read_status(directory: pathlib.Path) -> dict | None:
     """Read the status file as untrusted input; ``None`` if absent or invalid."""
     try:
-        status = json.loads((directory / STATUS_FILE).read_text())
+        with (directory / STATUS_FILE).open("rb") as handle:
+            raw = handle.read(STATUS_MAX_BYTES + 1)
+        if len(raw) > STATUS_MAX_BYTES:
+            return None
+        status = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(status, dict) or set(status) != set(STATUS_KEYS):
@@ -1199,3 +1217,149 @@ def recover_conflict(state: dict) -> Step:
     resumed = {**state, **known, "state": WAITING, "recovering": True, "failures": 0}
     del resumed["last_request"]
     return Step(resumed, "poll")
+
+
+# --------------------------------------------------------------------------
+# Read-only show command
+# --------------------------------------------------------------------------
+
+# Exit codes for ``--show`` (a published contract for display scripts).
+EXIT_CODE_SHOWN = 0  # a current code is shown: pending and not stale
+EXIT_ERROR = 1  # any other case, including an invalid status file
+EXIT_ENROLLED = 2
+EXIT_NONE = 3  # no status file, or pairing disabled
+EXIT_STALE = 4  # status file older than STALE_AFTER_S
+EXIT_DENIED = 5  # only a local ``pair --new`` clears it
+EXIT_CONFLICT = 6  # explicit local recovery or replacement needed
+EXIT_WORKING = 7  # keyed, backoff or installing, not stale: no code to show yet
+_WORKING_STATES = (KEYED, "backoff", "installing")
+
+SHOW_KEYS = (
+    "state",
+    "user_code",
+    "fingerprint_display",
+    "public_key_sha256",
+    "verification_uri",
+    "expires_at",
+    "updated_at",
+    "stale",
+)
+_NONE_SHAPE = {key: None for key in SHOW_KEYS} | {"state": "none", "stale": False}
+
+
+def show(directory: pathlib.Path, now: float) -> tuple[dict, int]:
+    """Project the public status file for display; never writes or locks anything.
+
+    Reads only ``STATUS_FILE``: never ``STATE_FILE`` (the only file holding the
+    device_code and key), never discovery, never the network. A missing file
+    gives the ``none`` shape (exit 3); an invalid one gives it with exit 1.
+
+    Exit codes: 0 code shown (pending, not stale); 1 error; 2 enrolled;
+    3 no status file or disabled; 4 stale; 5 denied; 6 conflict; 7 working
+    with no code yet (keyed, backoff or installing, not stale). Enrolled,
+    disabled, denied and conflict keep their own codes even when stale, since
+    the worker may stop refreshing a terminal state; stale (4) applies only
+    to pending, keyed, backoff and installing.
+    """
+    path = directory / STATUS_FILE
+    if not path.is_file():
+        return dict(_NONE_SHAPE), EXIT_NONE
+    status = read_status(directory)
+    if status is None:
+        return dict(_NONE_SHAPE), EXIT_ERROR
+    stale = is_stale(status, now)
+    shown = {key: status[key] for key in SHOW_KEYS if key != "stale"} | {"stale": stale}
+    state = status["state"]
+    expired = state == WAITING and _parse_rfc3339(status["expires_at"]).timestamp() <= now
+    if expired:
+        # Never show a code that can no longer be entered.
+        shown |= {"user_code": None, "verification_uri": None}
+    code = {
+        "disabled": EXIT_NONE,
+        ENROLLED: EXIT_ENROLLED,
+        STOPPED_DENIED: EXIT_DENIED,
+        STOPPED_CONFLICT: EXIT_CONFLICT,
+    }.get(state)
+    if code is None:
+        if stale:
+            code = EXIT_STALE
+        elif state == WAITING and not expired:
+            code = EXIT_CODE_SHOWN
+        elif state in _WORKING_STATES or expired:
+            code = EXIT_WORKING
+        else:
+            code = EXIT_ERROR
+    return shown, code
+
+
+def _printable(text: str) -> str:
+    """Escape control characters so a corrupted file cannot drive the terminal."""
+    return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in text)
+
+
+def _show_lines(shown: dict) -> list[str]:
+    labels = (
+        ("state", "State"),
+        ("user_code", "Code"),
+        ("fingerprint_display", "Fingerprint"),
+        ("verification_uri", "Enter it at"),
+        ("expires_at", "Expires"),
+        ("updated_at", "Updated"),
+    )
+    lines = [
+        f"{label}: {_printable(str(shown[key]))}" for key, label in labels if shown[key] is not None
+    ]
+    if shown["stale"]:
+        lines.append("Stale: is Bagel running with device pairing enabled?")
+    return lines
+
+
+def identity_directory() -> pathlib.Path:
+    """Resolve ``FLEET_IDENTITY_DIRECTORY`` exactly as Bagel's settings do, side-effect free.
+
+    Importing ``bagel_mcp.settings`` creates the cache directory, which a
+    read-only command must not do, so this reads the one setting through a
+    model with the same configuration and default (a test pins the two).
+    """
+    from pydantic_settings import BaseSettings, SettingsConfigDict
+
+    class _IdentitySetting(BaseSettings):
+        model_config = SettingsConfigDict(
+            case_sensitive=True, env_file=".env", env_file_encoding="utf-8", extra="ignore"
+        )
+        FLEET_IDENTITY_DIRECTORY: str = str(pathlib.Path.home() / ".bagel" / "identity")
+
+    return pathlib.Path(_IdentitySetting().FLEET_IDENTITY_DIRECTORY)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``python -m bagel_mcp.sink.publish.pairing_device --show [--json]``."""
+    import argparse
+    import sys
+    import time
+
+    class _Parser(argparse.ArgumentParser):
+        # argparse exits 2 on a usage error and 0 after --help; both are
+        # published status codes (enrolled, code shown). Always exit 1.
+        def exit(self, status: int = 0, message: str | None = None) -> None:
+            if message:
+                sys.stderr.write(message)
+            raise SystemExit(EXIT_ERROR)
+
+    parser = _Parser(
+        prog="python -m bagel_mcp.sink.publish.pairing_device",
+        description="Show this robot's device-pairing code (read-only).",
+    )
+    parser.add_argument("--show", action="store_true", required=True)
+    parser.add_argument("--json", action="store_true", help="print one JSON object")
+    args = parser.parse_args(argv)
+    shown, code = show(identity_directory(), time.time())
+    if args.json:
+        sys.stdout.write(json.dumps(shown) + "\n")
+    else:
+        sys.stdout.write("\n".join(_show_lines(shown)) + "\n")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
