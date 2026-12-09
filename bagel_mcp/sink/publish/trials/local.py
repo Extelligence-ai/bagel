@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import Protocol
 
 from bagel_mcp.sink.publish.trials import contract, isolation
-from bagel_mcp.sink.publish.trials.engine import Engine
+from bagel_mcp.sink.publish.trials.engine import Engine, EngineError
 from bagel_mcp.sink.publish.trials.executor import (
     LOCAL_APPROVAL_SENTINEL,
     SCRATCH_OWNER_FILE,
@@ -72,6 +72,9 @@ DEFAULT_TIMEOUT_SECONDS = 3600
 # After the soft timeout cancels the trial, this much longer is allowed for the
 # executor to stop, remove and collect; past it, run() preempts and returns timed_out.
 HARD_GRACE_SECONDS = 120.0
+# A recovery sweep owed from an unreachable engine (nothing in flight) waits this long
+# for the engine, then run() fails fast with "engine unavailable".
+OWED_SWEEP_SECONDS = 30.0
 
 
 class LocalRefusedError(RuntimeError):
@@ -295,8 +298,15 @@ class LocalBackend:
         try:
             # A previous session may have left a recovered attempt to finish first, or a
             # recovery sweep owed from an unreachable engine (even with an empty journal).
+            owed_until = time.monotonic() + OWED_SWEEP_SECONDS
             while self.executor.in_flight() or self.executor.state.get("recovery_unswept"):
-                if time.monotonic() > hard:
+                now = time.monotonic()
+                if not self.executor.in_flight() and now > owed_until:
+                    raise EngineError(
+                        "The container engine is unavailable: the recovery sweep this "
+                        "backend owes could not run. Start Docker and try again."
+                    )
+                if now > hard:
                     raise TimeoutError("A recovered local trial did not finish in time.")
                 self.executor.tick()
                 self._sleep(0.5)

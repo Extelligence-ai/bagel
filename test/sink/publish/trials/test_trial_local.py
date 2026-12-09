@@ -371,13 +371,23 @@ def test_a_fleet_executor_claims_its_scratch_mount(tmp_path: Path) -> None:
 def test_run_has_a_hard_bound_with_the_engine_down(
     tmp_path: Path, no_network: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P2: run() returns timed_out instead of looping forever."""
-    import time
+    """P2: run() returns timed_out instead of looping forever.
+
+    Deterministic: run()'s clock advances only when its loop sleeps, so the soft
+    timeout always falls after the driver started (and the engine went down).
+    """
+    import types
 
     from bagel_mcp.sink.publish.trials.engine import EngineError
 
     engine = Running(SCHEMA_TEXT)
-    local_backend = backend(tmp_path, engine)
+    now = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(local, "time", types.SimpleNamespace(monotonic=lambda: now[0]))
+    local_backend = backend(tmp_path, engine, sleep=fake_sleep)
     real_run = engine.run
 
     def down_after_start(args: list[str], timeout: float = 60, check: bool = True) -> bytes:
@@ -392,9 +402,8 @@ def test_run_has_a_hard_bound_with_the_engine_down(
         return out
 
     monkeypatch.setattr(engine, "run", down_after_start)
-    began = time.monotonic()
-    result = local_backend.run(trial(), timeout=0.05, hard_grace=0.3)
-    assert time.monotonic() - began < 5
+    result = local_backend.run(trial(), timeout=10, hard_grace=5)
+    assert now[0] <= 16  # bounded: soft 10 s, hard 15 s of run()'s clock
     assert result.status == "timed_out"
     assert result.exit_class is None
     record = json.loads(
@@ -699,3 +708,25 @@ def test_a_recovery_owed_with_an_empty_journal_is_finished_before_submit(
     monkeypatch.setattr(engine, "labelled", real)  # Docker is back
     result = local_backend.run(trial())
     assert result.status == "executed"
+
+
+def test_an_unavailable_engine_fails_fast_with_a_clear_error(
+    tmp_path: Path, no_network: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fleet round 4 P3: no hour-long wait, and no misleading "recovered trial" message."""
+    import time
+
+    from bagel_mcp.sink.publish.trials.engine import EngineError
+
+    engine = AutoFinish(SCHEMA_TEXT, tmp_path / "scratch")
+
+    def down(kind: str, label: str) -> list[str]:
+        raise EngineError("Docker operation failed: container ls")
+
+    monkeypatch.setattr(engine, "labelled", down)  # down at construction and after
+    monkeypatch.setattr(local, "OWED_SWEEP_SECONDS", 0.2)
+    local_backend = backend(tmp_path, engine)
+    began = time.monotonic()
+    with pytest.raises(EngineError, match="engine is unavailable"):
+        local_backend.run(trial())  # default timeout: an hour plus grace
+    assert time.monotonic() - began < 5
