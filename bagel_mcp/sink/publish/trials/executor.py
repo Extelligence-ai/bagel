@@ -374,16 +374,16 @@ class Executor:
         report.
         """
         execution_id = next(i for i, a in self.state["attempts"].items() if a is attempt)
-        if (
-            "files" not in result
-            and result.get("reason") != "commit_timeout"
-            and self._discardable(execution_id)
-        ):
+        if "files" not in result and result.get("reason") != "commit_timeout":
             # commit_timeout means storage is hung: no I/O on it from the tick thread.
             # The collector rolls its writes back itself once the fence refuses its
             # commit, and recover() discards them if the worker dies first. An
-            # unavailable manifest is never treated as unpublished.
-            self._discard_artifacts(execution_id)
+            # unavailable manifest is never treated as unpublished: the discard is
+            # journaled as owed and recover() retries it once the manifest reads.
+            if self._discardable(execution_id):
+                self._discard_artifacts(execution_id)
+            else:
+                attempt["discard_pending"] = True
         # The deadline timer stays armed through stopping and removing; it may have
         # fired after the attempt left running. Nothing reads the flag after this.
         if result.get("reason") != "removal_failed":
@@ -1271,11 +1271,8 @@ class Executor:
         for execution_id, attempt in self.state["attempts"].items():
             if attempt["phase"] not in TERMINAL:
                 self._discard_unpublished(execution_id)  # never published: never valid
-            elif (attempt.get("result") or {}).get("reason") == "commit_timeout":
-                # Its collector may have written after the end was journaled.
-                self._discard_artifacts(execution_id)
-            # Any other terminal attempt is left alone, its manifest not even re-read:
-            # _end() already guaranteed that it holds no unreferenced evidence.
+            else:
+                self._recover_ended(execution_id, attempt)
         self._claim_scratch()
         # Journal first, engine second: an unreachable engine must not leave an attempt
         # in a phase whose in-memory state (pulls, watches, deadlines) is gone.
@@ -1303,6 +1300,19 @@ class Executor:
         self.state["recovery_blocked"] = blocked
         self.state["recovery_unswept"] = unswept
         self.save()
+
+    def _recover_ended(self, execution_id: str, attempt: dict) -> None:
+        """Finish the discard a terminal attempt's end could not do safely."""
+        if (attempt.get("result") or {}).get("reason") == "commit_timeout":
+            # Its collector may have written after the end was journaled.
+            self._discard_artifacts(execution_id)
+        elif attempt.get("discard_pending"):
+            # _end() could not read the manifest; retry only once it reads again.
+            if self._discardable(execution_id):
+                self._discard_artifacts(execution_id)
+                del attempt["discard_pending"]
+        # Any other terminal attempt is left alone, its manifest not even re-read:
+        # _end() already guaranteed that it holds no unreferenced evidence.
 
 
 def _present(path: Path) -> bool:

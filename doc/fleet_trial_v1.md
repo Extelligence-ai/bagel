@@ -244,13 +244,15 @@ Its collector rolls its writes back once the fence refuses the commit, and recov
 discards them if the worker dies first. A manifest that is absent or invalid counts as
 unpublished; one that cannot be read right now (for example `EIO`) is never treated as
 unpublished anywhere: nothing is discarded, the skip is logged, and a later collection
-retries the read. Every file on disk is walked and its ownership
+retries the read. If `_end()` itself skips the discard this way, it journals
+`discard_pending` on the attempt, and `recover()` retries the discard at the next start
+once the manifest reads again (it stays owed while the read still fails). Every file on disk is walked and its ownership
 record deleted (never re-hashed, so this is cheap on the worker's thread), then the
 directory is removed. A missing record already counts as unstamped for the uploader and
 the edge query. Recovery applies the same discard to non-terminal attempts without a
-readable published manifest, and to `commit_timeout` attempts (whose collector may have
-written after the end was journaled); it never re-reads or touches any other terminal
-attempt, so a transient read error at startup cannot delete a finished trial's evidence. Re-collecting an already published collection goes
+readable published manifest, to `commit_timeout` attempts (whose collector may have
+written after the end was journaled) and to `discard_pending` attempts; it never re-reads
+or touches any other terminal attempt, so a transient read error at startup cannot delete a finished trial's evidence. Re-collecting an already published collection goes
 through the same lock and decision; at the collection cap, a published collection gets
 one more detached, deadline-bounded collection to (re)stamp it (for journals written
 by older executors), never stamping on the worker's thread. If that collection is
