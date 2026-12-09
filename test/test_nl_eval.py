@@ -103,6 +103,40 @@ def test_every_recording_is_committed() -> None:
         assert Path(rec["path"]).exists(), f"{rid}: {rec['path']}"
 
 
+@pytest.mark.parametrize(
+    ("builder", "name"),
+    [
+        ("build_xela_idle", "synthetic_xela_b_ros2.mcap"),
+        ("build_papillarray_idle", "synthetic_papillarray_b_ros2.mcap"),
+        *[
+            (f"build_campaign_run:{run}", f"synthetic_xela_campaign_run{run}_ros2.mcap")
+            for run in (1, 2, 3, 4)
+        ],
+    ],
+)
+def test_eval_fixtures_rebuild_byte_identically(builder: str, name: str, tmp_path: Path) -> None:
+    """The committed eval fixtures are what the script builds, on the locked dependencies.
+
+    Checked on Linux x86_64 (AVX2, AVX-512) and arm64, macOS arm64 and x86_64. That
+    holds because today's x86 float32 ``np.exp`` differences round away in the integer
+    XELA counts; other 1-ulp changes would flip a count. The ``mcap`` and ``zstandard``
+    versions also shape the bytes.
+    """
+    pytest.importorskip("test.tactile.synthetic_taxels")  # arrives with PR #350
+    import scripts.build_nl_eval_fixtures as fixtures
+
+    func, _, run = builder.partition(":")
+    built = tmp_path / name
+    if run:
+        getattr(fixtures, func)(int(run), built)
+    else:
+        getattr(fixtures, func)(built)
+    assert built.read_bytes() == (fixtures.FIXTURES / name).read_bytes(), (
+        f"{name}: rebuild with scripts/build_nl_eval_fixtures.py, or check the mcap, "
+        "zstandard and numpy versions and the CPU (x86 AVX2/AVX-512 vs arm64)"
+    )
+
+
 def test_recording_paths_do_not_give_answers_away() -> None:
     for rec in load_recordings().values():
         assert not any(word in rec["path"] for word in ("idle", "no_contact", "slip"))
