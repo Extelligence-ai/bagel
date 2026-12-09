@@ -20,6 +20,7 @@ from bagel_mcp.di import module
 from bagel_mcp.di.types.base_module import BaseModule
 from bagel_mcp.di.types.data_source import resolve
 from bagel_mcp.di.types.topic_sink import TopicSink, guess_host, guess_port
+from bagel_mcp.jsonable import jsonable_records
 from bagel_mcp.logging.base import NoLoggingTopicsFoundError
 from bagel_mcp.pipeline import (
     base,
@@ -189,8 +190,11 @@ def describe_topic(
         "Answer quantitative questions with read-only DuckDB SQL over one topic: filtering, "
         "aggregates, downsampling, and event evidence. Call describe_data_source and "
         "describe_topic first; use the returned schema and show the SQL to the user. Returns "
-        "rows as dictionaries. Use read_loggings for textual diagnostics. Time bounds are "
-        "inclusive source timestamps in seconds, not offsets from the first message."
+        f"rows as dictionaries; array cells over {settings.QUERY_MAX_ARRAY_ELEMENTS} elements "
+        "(nested lists counted together) and binary blobs come back as a summary (length, "
+        "dtype, head, truncated). Use "
+        "read_loggings for textual diagnostics. Time bounds are inclusive source timestamps "
+        "in seconds, not offsets from the first message."
     ),
     annotations=mcp_compat.tool_annotations(read_only=True, idempotent=True),
 )
@@ -225,6 +229,10 @@ def query_messages(  # noqa: PLR0913
 
     Returns:
         list[dict[str, Any]]: Query results as a list of dictionaries with column-value pairs.
+            Array cells are lists; a cell holding more than `QUERY_MAX_ARRAY_ELEMENTS`
+            elements in total (nested lists share one budget), and any binary blob, is a
+            summary dict with `length`, `dtype`, a short head and
+            `truncated` (see `bagel_mcp.jsonable`).
 
     Examples:
         As an LLM prompt:
@@ -244,7 +252,7 @@ def query_messages(  # noqa: PLR0913
         source.factory, source.registry, [topic], start_seconds, end_seconds
     )
     result = query.sql(relation, topic, sql_statement)
-    return result.to_df().to_dict(orient="records")
+    return jsonable_records(result.to_df().to_dict(orient="records"))
 
 
 @server.tool(
@@ -303,7 +311,7 @@ def read_loggings(
         relation = dataset.to_duckdb(factory, registry, start_seconds, end_seconds)
     except NoLoggingTopicsFoundError:
         return []
-    return relation.to_df().to_dict(orient="records")
+    return jsonable_records(relation.to_df().to_dict(orient="records"))
 
 
 @server.tool(
