@@ -230,7 +230,7 @@ class FakeEngine:
         self.calls.append(["pull", image, platform])
         return FakePull(self.pull_code)
 
-    def run_limited(self, args: list[str], limit: int, timeout: float = 60) -> bytes:
+    def run_limited(self, args: list[str], limit: int, *, timeout: float = 60) -> bytes:
         self.calls.append(args)
         assert args[0] == "cp"
         if len(self.schema) > limit:
@@ -260,7 +260,7 @@ class FakeEngine:
                 result.append(name)
         return result
 
-    def run(self, args: list[str], timeout: float = 60, check: bool = True) -> bytes:  # noqa: C901, PLR0912, PLR0915
+    def run(self, args: list[str], *, timeout: float = 60, check: bool = True) -> bytes:  # noqa: C901, PLR0912, PLR0915
         self.calls.append(args)
         if args[:2] == ["network", "create"]:
             if self.fail_network_create:
