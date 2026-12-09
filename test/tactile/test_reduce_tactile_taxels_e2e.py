@@ -202,6 +202,13 @@ def test_a_calibration_stored_by_an_older_window_rule_is_recomputed(
     meta = json.loads(meta_path.read_text())
     assert meta["settings"]["window_rule"] == WINDOW_RULE
     assert meta["window_start_index"] == window  # this run starts idle: the same window
+    # A record of what was replaced, and the old calibration kept where the WARNING says.
+    kept = meta["settings"]["recomputed_from"]
+    assert kept["window_rule"] == stored_rule
+    assert kept["created_at_ns"] == created["created_at_ns"]
+    assert f"The old one is kept at {kept['kept_at']}" in caplog.text
+    old_meta = json.loads((pathlib.Path(kept["kept_at"]) / "calibration.json").read_text())
+    assert old_meta["created_at_ns"] == created["created_at_ns"]
     # Recomputed once: the next run reuses it.
     third = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
     reused = pq.read_table(third["tactile_calibration"], partitioning=None).to_pylist()[0]
@@ -540,3 +547,28 @@ def test_per_unit_signal_override_on_one_xela_sensor_and_format_override_refused
                 "XELA-L-1": {"source": {"format": "papillarray_sensorstate", "signal": "force"}}
             },
         )
+
+
+def test_a_calibration_from_a_newer_release_is_reused_not_recomputed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """2.5.18 and a later release sharing a store must not recompute back and forth."""
+    import json
+
+    from bagel_mcp.settings import settings
+
+    first = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
+    created = pq.read_table(first["tactile_calibration"], partitioning=None).to_pylist()[0]
+    root = pathlib.Path(settings.ARTIFACT_DIRECTORY) / "tactile_calibration"
+    (meta_path,) = root.glob("PTS-0042-*/calibration.json")
+    meta = json.loads(meta_path.read_text())
+    meta["settings"]["window_rule"] = "a_rule_from_a_later_release"
+    meta_path.write_text(json.dumps(meta))
+    with caplog.at_level("WARNING"):
+        second = _run(synth.PAPILLARRAY_ROS2_FIXTURE, PAPILLARRAY_SENSORS)
+    assert "recalibrating" not in caplog.text
+    reused = pq.read_table(second["tactile_calibration"], partitioning=None).to_pylist()[0]
+    assert reused["created_at_ns"] == created["created_at_ns"]
+    assert json.loads(meta_path.read_text())["settings"]["window_rule"] == (
+        "a_rule_from_a_later_release"
+    )

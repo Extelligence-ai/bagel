@@ -136,12 +136,27 @@ Next to the reduced log you get `tactile_frames`, `tactile_events` and
 ## 4. Check that calibration came out clean
 
 Each unit's no-contact reference is built the first time Bagel sees its
-`sensor_id`: from 30 consecutive still frames in the first 5 s of the stream (the
-stillest, unless that is a press held after a still start; then the still start).
-Later runs reuse it. **The gel must be untouched for about a second near the start
-of the recording you calibrate from.** A calibration stored by Bagel 2.5.17 or
-earlier is recomputed once, with a WARNING, because the older rule could take a held
-press.
+`sensor_id`: from the earliest 30 consecutive still frames in the first 5 s of the
+stream. Later runs reuse it. **The gel must be untouched for about a second at the
+start of the recording you calibrate from.** A camera run that starts with the gel
+already pressed may calibrate on the press (a camera cannot tell a steady press from
+an idle gel); start recordings untouched, or recalibrate as below. Taxel sensors
+prefer the least-loaded still stretch, so a taxel run that starts in contact is
+covered when it goes idle within the first 5 s.
+
+**Upgrading from 2.5.17 or earlier.** 2.5.18 records the rule that picked each
+calibration's window (`window_rule`) and recomputes a calibration made by an older
+rule once, with a WARNING that says where the old one was kept
+(`<store>/retired/...`). Upgrade every Bagel that shares a calibration store (the
+same artifact directory) at once:
+- Bagel 2.5.17 refuses a camera calibration written by 2.5.18 with a hard error,
+  `The stored calibration of '<id>' was made with different  ({} now {}); rerun with
+  recalibrate: true` (the empty braces are the extra `window_rule` key it does not
+  know).
+- Bagel 2.5.17 and 2.5.18 recompute each other's taxel calibrations on alternate
+  runs (each sees the other's rule as different). 2.5.18 keeps every one it
+  replaces under `retired/`.
+- 2.5.18 itself never recomputes a calibration written by a newer release.
 
 How to spot a bad reference:
 

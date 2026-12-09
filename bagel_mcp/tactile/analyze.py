@@ -18,9 +18,12 @@ from bagel_mcp.tactile import events as ev
 from bagel_mcp.tactile import schema
 from bagel_mcp.tactile.calibration import (
     VISION_WINDOW_RULE,
+    VISION_WINDOW_RULES,
     Calibration,
     CalibrationStore,
     calibrate,
+    comparable_settings,
+    retire_outdated,
     vision_window,
 )
 from bagel_mcp.tactile.config import ModelConfig, ResolvedSensor, TactileConfig
@@ -39,6 +42,8 @@ class _Unit:
     buffer: list[TactileImage] = field(default_factory=list)
     rows: list[dict] = field(default_factory=list)
     calibration: Calibration | None = None
+    # The stored calibration this run replaces because its window rule is older.
+    recomputed_from: dict | None = None
 
 
 @dataclass
@@ -85,7 +90,7 @@ def _calibration_settings(config: ModelConfig) -> dict:
     if cal.method == "lowest_variance_window":
         # Which still window the reference came from. Calibrations stored before the
         # key existed (2.5.17 and earlier took the stillest window, which can be a
-        # held press) count as a mismatch and are recomputed once. Only this method
+        # held press) count as older and are recomputed once. Only this method
         # has the key, so a stored median_first_n calibration still matches.
         settings["window_rule"] = VISION_WINDOW_RULE
     return settings
@@ -97,7 +102,8 @@ _SETTINGS_BEFORE = {"highpass_sigma": 0.0}
 
 
 def _stored_settings(calibration: Calibration) -> dict:
-    return {"sensor_model": calibration.sensor_model, **_SETTINGS_BEFORE, **calibration.settings}
+    settings = comparable_settings(calibration.settings, VISION_WINDOW_RULES)
+    return {"sensor_model": calibration.sensor_model, **_SETTINGS_BEFORE, **settings}
 
 
 def _outdated_window_rule(unit: _Unit, calibration: Calibration) -> bool:
@@ -149,9 +155,11 @@ def _start_detector(
             method=cal.method,
             n_reference_frames=cal.n_reference_frames,
             sigma_floor=cal.sigma_floor,
-            window=lambda frames, n: vision_window(frames, n, cal.sigma_floor),
+            window=vision_window,
         )
         calibration.settings = _calibration_settings(unit.config)
+        if unit.recomputed_from is not None:
+            calibration.settings["recomputed_from"] = unit.recomputed_from
         calibration = store.save(calibration)
     unit.calibration = calibration
     unit.detector = VisionDetector(unit.config, calibration)
@@ -246,13 +254,7 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
         else:
             stored = None if recalibrate else store.load(unit.sensor.sensor_id)
         if stored is not None and _outdated_window_rule(unit, stored):
-            logging.warning(
-                "Stored tactile calibration for %s was made by an older window rule "
-                "(%s, now %s) that can baseline on a held press; recalibrating it",
-                unit.sensor.sensor_id,
-                stored.settings.get("window_rule", "stillest"),
-                VISION_WINDOW_RULE,
-            )
+            unit.recomputed_from = retire_outdated(store, stored, VISION_WINDOW_RULE)
             stored = None
         if stored is not None:
             _start_detector(unit, store, stored, log_time_pass=calibrations is not None)

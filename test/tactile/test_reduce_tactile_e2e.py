@@ -601,8 +601,13 @@ def test_a_camera_calibration_stored_before_the_window_rule_is_recomputed_once(
     assert redone["DIGIT-D20001"]["created_at_ns"] > created["DIGIT-D20001"]["created_at_ns"]
     # The GelSight calibration had the rule: reused, not recomputed.
     assert redone["GS-MINI-2412"]["created_at_ns"] == created["GS-MINI-2412"]["created_at_ns"]
-    # The same window as before (this run's stillest window is idle), and stored once.
-    assert json.loads(meta_path.read_text())["window_start_index"] == window
+    # Recomputed by the new rule (the earliest still window), with a record of the old one.
+    meta = json.loads(meta_path.read_text())
+    assert meta["window_start_index"] <= window
+    kept = meta["settings"]["recomputed_from"]
+    assert kept["window_rule"] is None
+    assert kept["created_at_ns"] == created["DIGIT-D20001"]["created_at_ns"]
+    assert f"The old one is kept at {kept['kept_at']}" in caplog.text
     assert json.loads(meta_path.read_text())["settings"]["window_rule"] == VISION_WINDOW_RULE
     caplog.clear()
     with caplog.at_level("WARNING"):
@@ -629,7 +634,7 @@ def test_a_camera_median_first_n_calibration_from_2_5_17_is_reused(
 
 
 def test_tuning_contact_thresholds_keeps_the_stored_calibration() -> None:
-    """The window rule uses fixed values, so a tuned ``on_thresh`` reuses the reference."""
+    """The window rule reads no ``contact`` threshold, so a tuned unit reuses its reference."""
     created = _calibration_rows(_run())
     tuned = {"DIGIT-D20001": {"contact": {"on_thresh": 0.02, "off_thresh": 0.01, "k_sigma": 5.0}}}
     reused = _calibration_rows(_run(overrides=tuned))

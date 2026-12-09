@@ -34,6 +34,10 @@ class DryRunCalibrationStore(CalibrationStore):
             self.reused.add(sensor_id)
         return calibration
 
+    def keep_retired(self, calibration: Calibration) -> None:
+        """Do not copy anything: a dry run writes nothing."""
+        return None
+
     def save(self, calibration: Calibration) -> Calibration:
         """Do not write; note that this sensor would get a new calibration."""
         self.created.add(calibration.sensor_id)

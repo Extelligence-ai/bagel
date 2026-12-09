@@ -86,6 +86,12 @@ def _window_moments(frames: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray,
     flat = frames.reshape(count, -1)
     stride = max(1, flat.shape[1] // _SEARCH_ELEMENTS)
     flat = flat[:, ::stride].astype(np.float64)
+    if not np.isfinite(flat).all():
+        # A NaN would make every comparison with the least score false (no window).
+        raise ValueError(
+            "calibration frames contain NaN or infinite values; a baseline needs finite "
+            "readings (check the sensor driver or the source signal)"
+        )
     s1 = np.cumsum(np.vstack([np.zeros((1, flat.shape[1])), flat]), axis=0)
     s2 = np.cumsum(np.vstack([np.zeros((1, flat.shape[1])), flat * flat]), axis=0)
     means = (s1[n:] - s1[:-n]) / n
@@ -128,7 +134,7 @@ class ContactTest:
     are compared, so sensor noise (std / sqrt(N) on a mean) almost never crosses it,
     while a press that the detector would see as contact does.
 
-    The window rules use fixed values (the shipped defaults), not a unit's tunable
+    The taxel window rule uses fixed values (the shipped defaults), not a unit's tunable
     ``contact`` thresholds: a stored reference must depend only on settings recorded
     with it, and tuning ``on_thresh`` must not invalidate the calibration it was
     tuned against. The values are part of ``window_rule``.
@@ -152,44 +158,86 @@ STILL_WINDOW_TOLERANCE = 0.5
 # so an idle stretch up to twice as noisy (in variance) as a hold still competes.
 LOAD_WINDOW_TOLERANCE = 1.0
 
-# "Reads as contact" for the window rules: the camera blocks' and the taxel blocks'
-# shipped contact defaults (camera k 4, 1 % of pixels; taxel k 5 to 6, 5 % of taxels).
-VISION_WINDOW_K_SIGMA, VISION_WINDOW_ON_THRESH = 4.0, 0.01
+# "Reads as contact" for the taxel window rule: the taxel blocks' shipped contact
+# defaults (k 5 to 6, 5 % of taxels), fixed so that tuning ``contact`` keeps a
+# stored calibration valid.
 TAXEL_WINDOW_K_SIGMA, TAXEL_WINDOW_ON_THRESH = 5.0, 0.05
 
-# Recorded in a calibration's settings: a stored calibration made by another rule is
+# Recorded in a calibration's settings: a stored calibration made by an older rule is
 # recomputed once (with a WARNING), since older rules could baseline on a held press.
-VISION_WINDOW_RULE = (
-    f"stillest_unless_it_differs_from_earliest_within_{STILL_WINDOW_TOLERANCE:g}"
-    f"_k{VISION_WINDOW_K_SIGMA:g}_on{VISION_WINDOW_ON_THRESH:g}"
-)
+VISION_WINDOW_RULE = f"earliest_within_{STILL_WINDOW_TOLERANCE:g}"
 TAXEL_WINDOW_RULE = (
     f"earliest_within_{STILL_WINDOW_TOLERANCE:g}"
     f"_unless_it_differs_from_least_load_within_{LOAD_WINDOW_TOLERANCE:g}"
     f"_k{TAXEL_WINDOW_K_SIGMA:g}_on{TAXEL_WINDOW_ON_THRESH:g}"
 )
 
+# Every window rule each path has shipped, oldest first (None: no ``window_rule`` key,
+# the stillest window). A stored calibration is recomputed only when its rule is
+# older than this release's; a rule this release does not know comes from a newer
+# release and is reused, so two versions sharing a store do not recompute back and
+# forth.
+VISION_WINDOW_RULES: tuple[str | None, ...] = (None, VISION_WINDOW_RULE)
+TAXEL_WINDOW_RULES: tuple[str | None, ...] = (None, "earliest_within_0.5", TAXEL_WINDOW_RULE)
 
-def vision_window(frames: np.ndarray, n: int, sigma_floor: float) -> int:
-    """Camera calibration window: the stillest, unless it is a press after an idle start.
 
-    The stillest window is kept when it reads the same as the earliest still window
-    (within ``STILL_WINDOW_TOLERANCE``); then both are the idle gel and the choice is
-    what it always was. When the stillest reads as contact against the earliest still
-    window, it is a steady press that came after a still start, and the earliest still
-    window (the idle start) is taken instead. A camera has no sign for "more load", so
-    a run that starts pressed and releases later is not covered (see NOTES).
+def window_rule_age(stored_rule: str | None, rules: tuple[str | None, ...]) -> int:
+    """-1 when ``stored_rule`` is older than this release's rule, 0 the same, 1 newer."""
+    if stored_rule not in rules:
+        return 1  # unknown here: written by a newer release
+    return 0 if rules.index(stored_rule) == len(rules) - 1 else -1
+
+
+def retire_outdated(store: CalibrationStore, stored: Calibration, rule: str) -> dict:
+    """Keep a calibration made by an older window rule aside, warn, and say what it was.
+
+    The returned record goes into the new calibration's settings as
+    ``recomputed_from``, so a recomputed baseline can be traced to the one it replaced.
     """
-    if frames.shape[0] <= n:
-        return 0
-    contact = ContactTest(VISION_WINDOW_K_SIGMA, VISION_WINDOW_ON_THRESH, sigma_floor)
-    scores, means, variances = _window_moments(frames, n)
-    stillest, earliest = int(np.argmin(scores)), int(_still(scores, STILL_WINDOW_TOLERANCE)[0])
-    if stillest != earliest and contact.differs(
-        means[stillest], means[earliest], variances[earliest]
-    ):
-        return earliest
-    return stillest
+    old_rule = stored.settings.get("window_rule")
+    kept = store.keep_retired(stored)
+    logging.warning(
+        "Stored tactile calibration for %s was made by an older window rule (%s, now %s) "
+        "that can baseline on a held press; recalibrating it. The old one is kept at %s",
+        stored.sensor_id,
+        old_rule or "stillest",
+        rule,
+        kept if kept is not None else "(not kept: dry run, or replaced meanwhile)",
+    )
+    return {
+        "window_rule": old_rule,
+        "created_at_ns": stored.created_at_ns,
+        "kept_at": str(kept) if kept is not None else None,
+    }
+
+
+def comparable_settings(settings: dict, rules: tuple[str | None, ...]) -> dict:
+    """Return a stored calibration's settings as compared with this release's.
+
+    Drops the ``recomputed_from`` record, and counts a newer release's window rule as
+    this one's (reused, never recomputed). An older rule, or none, still differs.
+    """
+    out = {k: v for k, v in settings.items() if k != "recomputed_from"}
+    if "window_rule" in out and window_rule_age(out["window_rule"], rules) > 0:
+        out["window_rule"] = rules[-1]
+    return out
+
+
+def vision_window(frames: np.ndarray, n: int) -> int:
+    """Camera calibration window: the earliest window within ``STILL_WINDOW_TOLERANCE``.
+
+    An idle gel and a gel held still under a press are equally still, so the stillest
+    window was a coin toss between the idle start and the first hold. The earliest
+    still window is the stream's idle start whenever the recording starts untouched.
+
+    A camera has no load sign (a press can brighten or darken the gel, and gradient
+    energy rises under a press on one gel and falls on another), so unlike the taxel
+    rule nothing here can tell a pressed start from an idle one: a run that starts
+    pressed and still calibrates on the press, unless its later idle stretch is
+    stiller than the press by more than the tolerance. Start recordings untouched,
+    or recalibrate (see NOTES).
+    """
+    return lowest_variance_window(frames, n, STILL_WINDOW_TOLERANCE)
 
 
 def taxel_window(frames: np.ndarray, n: int, sigma_floor: float) -> int:
@@ -286,6 +334,22 @@ class CalibrationStore:
                 return None  # never reuse another unit's baseline
             return calibration
         return None
+
+    def keep_retired(self, calibration: Calibration) -> pathlib.Path | None:
+        """Copy a stored calibration aside before it is recomputed; return where it went.
+
+        Goes to ``<store>/retired/<unit dir>-<created_at_ns>``, outside the per-unit
+        directories, so the store never reads it again. Returns None when the unit's
+        directory is already gone (another run replaced it meanwhile).
+        """
+        source = self.directory(calibration.sensor_id)
+        target = self.root / "retired" / f"{source.name}-{calibration.created_at_ns}"
+        with self._lock(calibration.sensor_id):
+            if not source.exists():
+                return None
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source, target, dirs_exist_ok=True)
+        return target
 
     @staticmethod
     def _swap_in_progress(directory: pathlib.Path) -> bool:

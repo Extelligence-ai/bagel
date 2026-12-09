@@ -73,43 +73,59 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
   gel held still under a press are equally still, so the stillest window could be
   a held press; a pressed reference inverts contact (touches read as releases).
   Windows within 50 % of the stillest window's variance count as still
-  (`STILL_WINDOW_TOLERANCE`). The stillest window is kept unless it reads as
-  contact against the earliest still window (more than 1 % of the pixels differ by
-  more than 4 times that window's noise, clamped up to `sigma_floor`, comparing
-  30-frame means, so noise alone does not cross it); then it is a press held after
-  a still start, and the earliest still window is taken. The 4 and 1 % are the
-  camera blocks' contact defaults, fixed in the rule rather than read from a unit's
-  `contact` thresholds, so tuning `on_thresh` or `k_sigma` neither changes the
-  window nor invalidates a stored calibration; they are named in `window_rule`. When both read the same, the
-  window is the one earlier releases took, so a run whose stillest window was
-  already idle calibrates exactly as before. On the benchmark logs the window moved
-  in 3 of 14:
-  - Touch and Go dev 20220517_184150 (frame 78 to 0): both windows are idle by the
-    labels; between them the markers shifted across the whole gel (the handheld
-    gel's drift, not a press), which is over `on_thresh`. Dev contact frames there
-    went from 2,624 to 2,615; events unchanged.
-  - YCB-Slide `006_mustard_bottle/dataset_1` (60 to 0) and `dataset_4` (100 to 5):
-    these logs start mid-slide and no window is idle, so both rules baseline on a
-    touched gel; in `dataset_4` the stillest window holds the stronger imprint.
-    YCB-Slide detector idle went from 3.8 % to 3.6 % (37 and 17 more frames in
-    contact, one fewer contact event and one more slip event). The rule is recorded in the stored settings
-  (`window_rule`), so a camera calibration stored by 2.5.17 or earlier (the
-  stillest window) is recomputed once on its next run, with a WARNING naming the old
-  and new rule; `median_first_n` calibrations have no window rule and are reused.
-  - Evaluated on the Touch and Go dev split, YCB-Slide and the synthetic fixture
-    only. The earliest still window alone (the taxel rule) also never picked a
-    labelled touch there, but it moved the window on 12 of the 14 real logs. A
-    window close to the global median of the search frames, or the window with the
-    fewest pixels away from that median (the nearest a camera has to "least load"),
-    was worse: in dev trial 20220410_032149 the gel drifts after the first
-    release, so the global median sits 5 % of the pixels away from the idle start.
-    In that trial the stillest window (frames 0-29) holds 20 frames of a labelled
-    touch, yet its median scores 0.008 % against the idle frames 0-9 (the touch
-    ramps in slowly), so it is the idle reference, and the new rule keeps it. That
-    trial is the "touched reference in 1 of 4" of the dev diagnostic.
+  (`STILL_WINDOW_TOLERANCE`), and the earliest of them is the reference: the idle
+  start whenever the recording starts untouched. This is the taxel rule without its
+  load check (a camera has no load sign; see "Touched during calibration"). The rule
+  is recorded in the stored settings (`window_rule: earliest_within_0.5`), so a
+  camera calibration stored by 2.5.17 or earlier (the stillest window) is recomputed
+  once on its next run (see "Stored calibrations from older releases").
+  - Chosen on the Touch and Go dev split. Side by side (4 trials, 10,253 frames):
+
+    | Rule | Detector idle | Contact events / labelled touches | Outside labels | Frame precision | Frame recall | Windows moved vs 2.5.17 |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | Stillest (2.5.17) | 60.3 % | 115 / 96 | 19 | 57.2 % | 90.7 % | - |
+    | Stillest unless it reads as contact against the earliest still window (reviewed, not shipped) | 60.4 % | 115 / 96 | 19 | 57.4 % | 90.8 % | 1 of 4 |
+    | **Earliest within 50 % (2.5.18)** | 60.5 % | 115 / 96 | 19 | 57.5 % | 90.6 % | 3 of 4 |
+
+    Per trial, earliest-still has the same contact events and detected touches as
+    both others in every trial; at frame level it has 1 labelled contact frame fewer
+    in 20220318_020426 (632 to 631) and 3 fewer in 20220417_024512 (514 to 511,
+    slips 72 to 70), with fewer contact frames overall. No rule picks a window with
+    a different labelled touch: in 20220410_032149 all three pick frames 0-29,
+    which hold 20 frames of a labelled touch, yet their median scores 0.008 %
+    against the idle frames 0-9 (the touch ramps in slowly), so the reference is
+    effectively idle. That trial is the "touched reference in 1 of 4" of the dev
+    diagnostic.
+  - The reviewed variant was dropped: with a pressed start it takes the press like
+    earliest-still does, and it keeps a stillest press too light for its fixed
+    contact test (4 sigma on 1 % of pixels) even after an idle start, which
+    earliest-still does not.
+  - YCB-Slide and the synthetic fixture were used to check for regressions and to
+    count moved windows, not to choose: the rule was decided on the dev criterion
+    above. A window near the global median of the search frames was also tried on
+    dev and was worse (in 20220410_032149 the gel drifts after the first release, so
+    the global median sits 5 % of the pixels away from the idle start).
   - A camera has no sign for load. Spatial gradient energy, the obvious candidate,
     rises under a press on the synthetic fixture (about 2x) but falls on the Touch
     and Go marker gel (labelled-touch windows 15-40 % below idle ones).
+- Stored calibrations from older releases. Each path keeps an ordered list of the
+  window rules it has shipped. A stored calibration is recomputed only when its rule
+  is older than this release's (camera: none, i.e. 2.5.17 and earlier; taxel: none
+  or `earliest_within_0.5`, i.e. 2.5.12 to 2.5.17), once, with a WARNING naming both
+  rules. The old calibration is kept, never read again, at
+  `<store>/retired/<unit dir>-<its created_at_ns>`, and the new one records
+  `recomputed_from` (old rule, old `created_at_ns`, `kept_at`) in its settings. A
+  rule this release does not know comes from a newer release and is reused, so a
+  newer and an older Bagel sharing a store do not recompute back and forth. Bagel
+  2.5.17 has no such ordering; see the runbook's upgrade note.
+- Concurrent runs on one `sensor_id`. Saves are atomic and locked per unit, but
+  looking a calibration up, deciding to recompute (a missing one, `recalibrate`, or
+  an older window rule) and saving the new one are separate steps, not one locked
+  section: the search window is buffered from the stream in between. Two runs that
+  both find nothing (or both find an older rule) each calibrate from their own log,
+  each detects against its own, and the last save wins; with an older rule both
+  keep the old calibration aside. Locking across the buffering would block one run
+  on the other's streaming, so it is not done.
 - Each run also copies the units' reference files next to its output; the paths in
   `tactile_calibration` are those file names, relative to the output.
 - The calibration search ends at `search_seconds` by header stamp or by log time,
@@ -205,17 +221,15 @@ timestamp (`VisionDetector.update(gray, timestamp_ns)`).
 ## Known failure modes
 
 - **Touched during calibration.** If the gel is pressed and held still for the
-  whole search window, or the recording starts pressed and is released later, the
-  reference is a contact; touches then read as releases. A camera has no sign for
-  "more load" (a press can brighten or darken, and the high-pass removes the mean),
-  so unlike the taxel rule the camera rule cannot tell a pressed start from an idle
-  one: when a run starts pressed and still, and its later idle stretch is stiller and
-  reads differently, 2.5.18 takes the pressed start, where 2.5.17 took the stiller
-  idle stretch (with equal stillness 2.5.17 was a coin toss between them). The rule
-  also keeps a held press whose variance is more than 50 % below the idle start's
-  (then the idle start does not count as still). Calibrate on an idle stretch
-  (`median_first_n` on a known-idle start, or `recalibrate: true` on a clean
-  recording).
+  whole search window, the reference is a contact; touches then read as releases.
+  **A camera run that starts pressed may calibrate on the press**: the earliest
+  still window is the press, unless the later idle stretch is stiller than the
+  press by more than the 50 % tolerance. A camera has no sign for "more load" (a
+  press can brighten or darken the gel, and the high-pass removes the mean), so
+  unlike the taxel rule nothing tells a pressed start from an idle one. 2.5.17 took
+  whichever was stiller, a coin toss when both are equally still. The remedy: start
+  recordings with the gel untouched, or recalibrate (`recalibrate: true` on a clean
+  recording, or `median_first_n` on a known-idle start).
 - **Lighting drift.** Gel LEDs warm up and room light leaks through thin gels, so
   the reference drifts over minutes and idle frames creep toward `on_thresh`.
   `gelsight_markers` handles this with the time-local baseline; for the static

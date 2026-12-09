@@ -244,30 +244,50 @@ def test_vision_window_skips_a_held_press_that_is_the_stillest_window() -> None:
     hold = _gel(100, rng, noise=1.0, press=40.0)  # a steady press, stiller than idle
     frames = np.concatenate([idle, ramp, hold])
     assert lowest_variance_window(frames, 30) >= 50  # the stillest window is the hold
-    assert vision_window(frames, 30, 2.0) <= 10  # the idle start
+    assert vision_window(frames, 30) <= 10  # the idle start
 
 
-def test_vision_window_keeps_the_stillest_window_when_both_are_idle() -> None:
-    """Normal runs: an idle start and a later, stiller idle stretch read the same."""
+def test_vision_window_skips_a_light_press_with_an_idle_start() -> None:
+    """A press too light for the detector's own contact test (k 4 on 1 % of pixels)."""
     from bagel_mcp.tactile.calibration import vision_window
 
-    rng = np.random.default_rng(4)
-    frames = np.concatenate(
-        [
-            _gel(40, rng, noise=1.2),
-            _gel(20, rng, noise=1.2, press=40.0),  # a touch and release
-            _gel(90, rng, noise=1.0),  # stiller idle
-        ]
-    )
-    stillest = lowest_variance_window(frames, 30)
-    assert stillest >= 60
-    assert vision_window(frames, 30, 2.0) == stillest
+    rng = np.random.default_rng(10)
+    y, x = np.mgrid[0:24, 0:32]
+    spot = ((x - 16) ** 2 + (y - 12) ** 2) < 2  # 5 pixels: 0.65 % of the gel
+    idle = 120.0 + rng.normal(0.0, 1.1, (60, 24, 32))
+    light = 120.0 + rng.normal(0.0, 1.0, (90, 24, 32))
+    light[:, spot] -= 6.0  # under 4 sigma of the 2.0 floor
+    frames = np.concatenate([idle, light])
+    assert lowest_variance_window(frames, 30) >= 60  # the stillest window is the press
+    assert vision_window(frames, 30) == 0  # the idle start
+
+
+def test_vision_window_on_a_pressed_start_takes_the_press_when_idle_is_as_still() -> None:
+    """Documented behaviour: a camera has no load sign to tell a press from idle.
+
+    A run that starts pressed and still, then goes idle about as still, calibrates on
+    the press (the earliest still window). Start recordings untouched or recalibrate.
+    """
+    from bagel_mcp.tactile.calibration import vision_window
+
+    rng = np.random.default_rng(11)
+    frames = np.concatenate([_gel(90, rng, noise=1.0, press=40.0), _gel(90, rng, noise=1.0)])
+    assert vision_window(frames, 30) == 0  # the press
+
+
+def test_vision_window_on_a_pressed_start_takes_a_much_stiller_idle_stretch() -> None:
+    """A later idle stretch stiller than the press beyond the tolerance is the window."""
+    from bagel_mcp.tactile.calibration import vision_window
+
+    rng = np.random.default_rng(12)
+    frames = np.concatenate([_gel(90, rng, noise=2.0, press=40.0), _gel(90, rng, noise=1.0)])
+    assert vision_window(frames, 30) >= 90  # the idle stretch
 
 
 def test_vision_window_on_a_short_stream_uses_everything() -> None:
     from bagel_mcp.tactile.calibration import vision_window
 
-    assert vision_window(np.zeros((10, 4, 4)), 30, 2.0) == 0
+    assert vision_window(np.zeros((10, 4, 4)), 30) == 0
 
 
 def _taxels(n: int, rng: np.random.Generator, noise: float, press: float = 0.0) -> np.ndarray:
@@ -315,3 +335,64 @@ def test_taxel_window_prefers_the_least_loaded_still_window(
     assert lowest_variance_window(frames, 50, tolerance=0.5) <= hold_end - 50
     # ... the load preference takes the idle stretch after it.
     assert taxel_window(frames, 50, 4.0) >= hold_end
+
+
+def test_taxel_window_on_n_frames_or_fewer_is_zero_without_a_load_check() -> None:
+    from bagel_mcp.tactile.calibration import taxel_window
+
+    rng = np.random.default_rng(7)
+    pressed = _taxels(50, rng, 2.0, press=800.0)  # exactly N frames, all pressed
+    assert taxel_window(pressed, 50, 4.0) == 0
+    assert taxel_window(pressed[:10], 50, 4.0) == 0
+
+
+def test_taxel_window_when_every_window_is_in_contact() -> None:
+    """No idle window in the search: the earliest still window (a press) is the baseline."""
+    from bagel_mcp.tactile.calibration import taxel_window
+
+    rng = np.random.default_rng(8)
+    frames = _taxels(300, rng, 2.0, press=800.0)
+    assert taxel_window(frames, 50, 4.0) == lowest_variance_window(frames, 50, tolerance=0.5)
+
+
+def test_window_ties_go_to_the_earliest_window() -> None:
+    from bagel_mcp.tactile.calibration import taxel_window, vision_window
+
+    flat = np.full((120, 16, 3), 1000.0)
+    assert taxel_window(flat, 50, 4.0) == 0
+    assert vision_window(np.full((120, 8, 8), 120.0), 30) == 0
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_non_finite_frames_are_refused_with_a_clear_error(bad: float) -> None:
+    from bagel_mcp.tactile.calibration import taxel_window, vision_window
+
+    rng = np.random.default_rng(9)
+    taxels = _taxels(120, rng, 2.0)
+    taxels[60, 3, 2] = bad
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        taxel_window(taxels, 50, 4.0)
+    gel = _gel(60, rng, noise=1.0)
+    gel[40, 2, 2] = bad
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        vision_window(gel, 30)
+
+
+def test_window_rule_ages() -> None:
+    from bagel_mcp.tactile.calibration import (
+        TAXEL_WINDOW_RULE,
+        TAXEL_WINDOW_RULES,
+        comparable_settings,
+        window_rule_age,
+    )
+
+    assert window_rule_age(None, TAXEL_WINDOW_RULES) == -1
+    assert window_rule_age("earliest_within_0.5", TAXEL_WINDOW_RULES) == -1
+    assert window_rule_age(TAXEL_WINDOW_RULE, TAXEL_WINDOW_RULES) == 0
+    assert window_rule_age("a_rule_from_2.5.19", TAXEL_WINDOW_RULES) == 1
+    newer = {"method": "lowest_variance_window", "window_rule": "a_rule_from_2.5.19"}
+    record = {"recomputed_from": {"window_rule": None}}
+    assert comparable_settings({**newer, **record}, TAXEL_WINDOW_RULES) == {
+        "method": "lowest_variance_window",
+        "window_rule": TAXEL_WINDOW_RULE,
+    }

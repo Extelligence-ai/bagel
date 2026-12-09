@@ -23,9 +23,12 @@ from bagel_mcp.tactile import events as ev
 from bagel_mcp.tactile import schema
 from bagel_mcp.tactile.calibration import (
     TAXEL_WINDOW_RULE,
+    TAXEL_WINDOW_RULES,
     Calibration,
     CalibrationStore,
     calibrate,
+    comparable_settings,
+    retire_outdated,
     taxel_window,
 )
 from bagel_mcp.tactile.config import SensorMapping, TactileConfig, TaxelModelConfig
@@ -98,6 +101,7 @@ class _Unit:
     rows: list[dict] = field(default_factory=list)
     calibration: Calibration | None = None
     recalibrate: bool = False  # its stored calibration predates the window rule
+    recomputed_from: dict | None = None  # what that stored calibration was
 
 
 @dataclass
@@ -192,9 +196,13 @@ def _outdated_window_rule(unit: _Unit, calibration: Calibration) -> bool:
     """Say whether a stored calibration differs from today's settings only in window rule."""
     n_taxels = int(calibration.reference.shape[0])
     expected = {"sensor_model": unit.sensor_model, **_settings(unit.config, n_taxels)}
-    stored = {"sensor_model": calibration.sensor_model, **calibration.settings}
-    changed = {k for k in expected if stored.get(k) != expected[k]}
+    changed = {k for k in expected if _stored(calibration).get(k) != expected[k]}
     return changed == {"window_rule"}
+
+
+def _stored(calibration: Calibration) -> dict:
+    settings = comparable_settings(calibration.settings, TAXEL_WINDOW_RULES)
+    return {"sensor_model": calibration.sensor_model, **settings}
 
 
 # A taxel at rest and a taxel under a steady press are equally still: only noise
@@ -220,7 +228,7 @@ def _calibration_ready(unit: _Unit) -> bool:
 
 def _check_stored(unit: _Unit, calibration: Calibration, n_taxels: int) -> None:
     expected = {"sensor_model": unit.sensor_model, **_settings(unit.config, n_taxels)}
-    stored = {"sensor_model": calibration.sensor_model, **calibration.settings}
+    stored = _stored(calibration)
     if stored != expected:
         changed = sorted(k for k in expected if stored.get(k) != expected[k])
         raise ValueError(
@@ -277,6 +285,8 @@ def _start_detector(
             window=lambda frames, n: taxel_window(frames, n, cal.sigma_floor),
         )
         calibration.settings = _settings(unit.config, int(calibration.reference.shape[0]))
+        if unit.recomputed_from is not None:
+            calibration.settings["recomputed_from"] = unit.recomputed_from
         calibration = store.save(calibration)
     unit.calibration = calibration
     unit.detector = TaxelDetector(unit.config, calibration)
@@ -418,13 +428,7 @@ def _detect(  # noqa: PLR0913
             units[key] = unit
             stored = _lookup(store, sensor_id, recalibrate, calibrations)
             if stored is not None and _outdated_window_rule(unit, stored):
-                logging.warning(
-                    "Stored tactile calibration for %s was made by an older window rule "
-                    "(%s, now %s) that can baseline on a held press; recalibrating it",
-                    sensor_id,
-                    stored.settings.get("window_rule", "stillest"),
-                    WINDOW_RULE,
-                )
+                unit.recomputed_from = retire_outdated(store, stored, WINDOW_RULE)
                 unit.recalibrate, stored = True, None
             if stored is not None:
                 _start_detector(
