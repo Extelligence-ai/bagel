@@ -86,7 +86,9 @@ def _blob(side: int) -> np.ndarray:
     """Contact footprint over a side x side grid, peak 1 at the centre."""
     y, x = np.mgrid[0:side, 0:side].astype(np.float32)
     c = (side - 1) / 2
-    return np.exp(-((x - c) ** 2 + (y - c) ** 2) / (2 * (0.45 * side) ** 2)).ravel()
+    arg = -((x - c) ** 2 + (y - c) ** 2) / (2 * (0.45 * side) ** 2)
+    # exp in float64, then float32: float32 np.exp takes CPU-specific SIMD paths.
+    return np.exp(arg.astype(np.float64)).astype(np.float32).ravel()
 
 
 # ---- XELA (ROS 2) --------------------------------------------------------------

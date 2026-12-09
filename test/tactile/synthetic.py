@@ -81,7 +81,9 @@ def render(t: float, phase: Phase, width: int, height: int, rng: np.random.Gener
         cx, cy = _center(t, phase, width, height)
         y, x = np.mgrid[0:height, 0:width].astype(np.float32)
         radius = 0.18 * width
-        blob = np.exp(-((x - cx) ** 2 + (y - cy) ** 2) / (2 * radius**2))
+        arg = -((x - cx) ** 2 + (y - cy) ** 2) / (2 * radius**2)
+        # exp in float64, then float32: float32 np.exp takes CPU-specific SIMD paths.
+        blob = np.exp(arg.astype(np.float64)).astype(np.float32)
         # Object texture moves with the contact, so sliding produces optical flow.
         texture = 0.5 + 0.5 * np.sin((x - cx) * 1.3) * np.sin((y - cy) * 1.1)
         frame = frame - (depth * blob * (35 + 25 * texture))[..., None]
