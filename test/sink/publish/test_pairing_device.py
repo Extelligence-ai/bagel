@@ -889,3 +889,19 @@ def test_a_new_code_after_a_reboot_with_the_clock_set_back_is_usable(waiting: di
     assert fresh.state["deadline_wall"] == NOW - 3600 + 600
     later = pd.Clock(wall=NOW - 3600 + 10, mono=15.0)
     assert pd.resume(fresh.state, later, enrolled=False).action == "poll"
+
+
+@pytest.mark.parametrize("kind", [pd.RATE_LIMITED, pd.UNAVAILABLE, pd.TRANSIENT, pd.PROTOCOL_ERROR])
+def test_conflict_recovery_survives_retryable_poll_failures(waiting: dict, kind: str) -> None:
+    refreshed = pd.after_poll(waiting, pd.Outcome(pd.EXPIRED), half).state
+    conflict = pd.after_start(refreshed, 409, {"error": "pairing_conflict"}, {}, at(NOW), half)
+    resumed = pd.recover_conflict(conflict.state).state
+    past_pending = at(waiting["deadline_wall"] + 3600)
+    retry = pd.after_poll(resumed, pd.Outcome(kind, retry_after=30), half)
+    assert retry.state["recovering"] is True
+    again = pd.resume(retry.state, past_pending, enrolled=False)
+    assert again.action == "poll"
+    issued = issued_fields(waiting)
+    done = pd.after_poll(again.state, pd.Outcome(pd.ISSUED, issued=issued), half)
+    assert done.action == "install"
+    assert "recovering" not in done.state

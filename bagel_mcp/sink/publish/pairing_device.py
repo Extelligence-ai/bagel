@@ -712,6 +712,9 @@ def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter sourc
     return dataclasses.replace(step, diagnostic=outcome.diagnostic)
 
 
+_RETRYABLE = (RATE_LIMITED, UNAVAILABLE, TRANSIENT, PROTOCOL_ERROR)
+
+
 def after_poll(  # noqa: PLR0911 -- one return per O5 outcome
     state: dict,
     outcome: Outcome,
@@ -725,7 +728,10 @@ def after_poll(  # noqa: PLR0911 -- one return per O5 outcome
     to a poll already in flight is handled here even past the deadline: only
     a fully validated ``issued`` response installs, and nothing extends it.
     """
-    state = {key: value for key, value in state.items() if key != "recovering"}
+    if outcome.kind not in _RETRYABLE:
+        # A definitive server answer ends a conflict recovery; a retryable
+        # failure keeps it, so an issued identity can still be fetched.
+        state = {key: value for key, value in state.items() if key != "recovering"}
     if outcome.kind == ISSUED:
         validate_issued(outcome.issued or {})
         return Step({**state, "failures": 0}, "install", issued=outcome.issued)
