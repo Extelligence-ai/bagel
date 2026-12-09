@@ -759,3 +759,10 @@ def test_request_expiring_during_rate_limit_backoff_refreshes(waiting: dict) -> 
     assert refresh.action == "start"
     assert refresh.state["public_key_sha256"] == waiting["public_key_sha256"]
     assert refresh.state["request_id"] != waiting["request_id"]
+
+
+def test_backoff_survives_a_very_long_outage(keyed: dict, waiting: dict) -> None:
+    start = pd.after_start({**keyed, "failures": 5000}, 0, None, {}, NOW, lambda: 1.0)
+    assert start.delay_s == pd.BACKOFF_BASE_S + pd.TRANSPORT_BACKOFF_CAP_S
+    poll = pd.after_poll({**waiting, "failures": 5000}, pd.Outcome(pd.RATE_LIMITED), lambda: 1.0)
+    assert poll.delay_s == waiting["interval"] + pd.BACKOFF_CAP_S

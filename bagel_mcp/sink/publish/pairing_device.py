@@ -115,6 +115,7 @@ BACKOFF_CAP_S = 300.0
 TRANSPORT_BACKOFF_CAP_S = 60.0
 RETRY_AFTER_CAP_S = 600.0
 EXPIRY_GRACE_S = 60.0
+_BACKOFF_MAX_EXPONENT = 16  # 10 s * 2**16 is far above every cap
 
 # Persisted states.
 KEYED = "keyed"  # key exists; a start is due
@@ -590,7 +591,9 @@ class Step:
 
 def _backoff(failures: int, cap: float, rng: Callable[[], float]) -> float:
     """Exponential backoff with full jitter."""
-    return rng() * min(cap, BACKOFF_BASE_S * 2 ** max(failures - 1, 0))
+    # Bound the exponent: an unbounded 2**n overflows float after ~1024 failures.
+    exponent = min(max(failures - 1, 0), _BACKOFF_MAX_EXPONENT)
+    return rng() * min(cap, BACKOFF_BASE_S * 2**exponent)
 
 
 def _refresh(state: dict, delay: float, failures: int = 0) -> Step:
