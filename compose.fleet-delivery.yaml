@@ -1,19 +1,33 @@
-# Optional override: use with compose.yaml after configuring sources.json.
-# Existing enrollment, streaming and MCP remain in the same Bagel image.
+# Optional override for capture delivery. Layer it on compose.fleet.yaml, which
+# provides the persistent state mounts (capture ownership, spool, artifacts):
+#   docker compose -f compose.yaml -f compose.fleet.yaml -f compose.fleet-delivery.yaml ...
+# The delivery directory holds the capture journal and the last desired-state
+# document, so it must survive container recreation. Binds never create a
+# missing host directory (it would be root-owned); create them first, owned by
+# you: mkdir -p ~/.bagel/delivery ~/.bagel/delivery-config
+# Run one variant per host: they share the same host delivery directory, and
+# its state lock lets only one supervisor use it.
+x-fleet-delivery: &fleet-delivery
+  environment:
+    FLEET_DELIVERY_SOURCES: /home/ubuntu/.bagel/delivery-config/sources.json
+    FLEET_CONTROL_URL: ${FLEET_CONTROL_URL:-}
+  volumes:
+    - type: bind
+      source: ${HOME}/.bagel/delivery-config
+      target: /home/ubuntu/.bagel/delivery-config
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${HOME}/.bagel/delivery
+      target: /home/ubuntu/.bagel/delivery
+      bind:
+        create_host_path: false
+  stop_grace_period: 25s
 services:
-  ros2-kilted:
-    environment:
-      FLEET_DELIVERY_SOURCES: /home/ubuntu/.bagel/delivery-config/sources.json
-      FLEET_CONTROL_URL: ${FLEET_CONTROL_URL:-}
-    volumes:
-      - ${HOME}/.bagel/delivery-config:/home/ubuntu/.bagel/delivery-config:ro
-      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
-    stop_grace_period: 25s
-  iot:
-    environment:
-      FLEET_DELIVERY_SOURCES: /home/ubuntu/.bagel/delivery-config/sources.json
-      FLEET_CONTROL_URL: ${FLEET_CONTROL_URL:-}
-    volumes:
-      - ${HOME}/.bagel/delivery-config:/home/ubuntu/.bagel/delivery-config:ro
-      - ${HOME}/.bagel/delivery:/home/ubuntu/.bagel/delivery
-    stop_grace_period: 25s
+  ros2-kilted: *fleet-delivery
+  ros2-jazzy: *fleet-delivery
+  ros2-jazzy-jev: *fleet-delivery
+  ros2-iron: *fleet-delivery
+  ros2-humble: *fleet-delivery
+  iot: *fleet-delivery
