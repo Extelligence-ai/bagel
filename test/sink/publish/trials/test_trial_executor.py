@@ -121,6 +121,7 @@ def make_executor(
         owner=lambda: {"tenant_id": "t", "robot_id": "r", "installation_id": "i"},
         tenant=lambda: TENANT,
         stamp=lambda paths, owner: stamped.append((paths, owner)),
+        unstamp=lambda paths: stamped.append((paths, None)),  # recorded as owner None
         chown=lambda *args: None,
         clock=clock,
         verify_scratch=lambda *args, **kwargs: None,
@@ -2404,13 +2405,15 @@ def test_the_fleet_reviewers_crash_between_stamp_and_manifest_repro(
     assert _invalidated(stamped, final, ["a.txt"])
 
 
-def test_recovery_discards_unpublished_artifacts(setup: tuple) -> None:
-    """Round 5, call site 1: recover() on a terminal attempt left by an older executor."""
+def test_recovery_discards_unpublished_artifacts_of_an_in_flight_attempt(
+    setup: tuple,
+) -> None:
+    """Round 5, call site 1: recover() on a non-terminal attempt (terminal ones are
+    guaranteed by _end(), and recover() leaves them alone)."""
     executor, engine, clock, stamped, tmp = setup
-    other = "exe_" + "c" * 32
-    executor.state["attempts"][other] = {"phase": "seen", "cancel": None}
-    executor._end(executor.attempt(other), "interrupted", {"reason": "collect_failed"})
-    final = _unpublished(executor, other, ["a.txt", "b.txt"])
+    submit(executor, engine)
+    run_to(executor, "running")
+    final = _unpublished(executor, EXE, ["a.txt", "b.txt"])
     make_executor(tmp, engine, executor.profile, stamped, clock)
     assert not final.exists()
     assert _invalidated(stamped, final, ["a.txt", "b.txt"])
@@ -2515,6 +2518,148 @@ def test_the_cap_never_stamps_on_the_worker_thread(
     release.set()
     thread.join(10)
     assert attempt["result"]["reason"] == "commit_timeout"  # bounded, not stuck
+
+
+def test_recovery_never_touches_a_finished_attempts_evidence(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 6 P2-1: a transient manifest read error at startup deletes nothing."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    (tmp / "scratch" / EXE / "a.txt").write_text("a")
+    engine.finish_driver(0)
+    assert finish(executor)["phase"] == "executed"
+    base = executor.root / "executions" / EXE
+    real_load = executor_module.load
+
+    def flaky_load(path: Path) -> object:
+        if Path(path).name == "manifest.json":
+            raise OSError(5, "Input/output error")
+        return real_load(path)
+
+    monkeypatch.setattr(executor_module, "load", flaky_load)
+    stamped.clear()
+    make_executor(tmp, engine, executor.profile, stamped, clock)  # recovers
+    assert (base / "artifacts" / "a.txt").exists() and (base / "manifest.json").exists()
+    assert stamped == []  # nothing invalidated
+
+
+def test_invalidation_never_reads_the_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 6 P2-2: real hooks; deleting records only, on the tick and in recover()."""
+    from bagel_mcp.settings import settings
+    from bagel_mcp.sink.publish import capture_metadata
+
+    monkeypatch.setattr(settings, "CAPTURE_OWNERSHIP_DIRECTORY", str(tmp_path / "owners"))
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "capture").mkdir()
+    (tmp_path / "capture" / "journal.json").write_text(json.dumps(IDLE_JOURNAL))
+    engine = FakeEngine(SCHEMA_TEXT)
+    engine.cgroup_root = tmp_path / "cgroup"
+    profile = TrialProfile.from_config(trials_config(tmp_path))
+    owner = {"tenant_id": "t", "robot_id": "r", "installation_id": "i"}
+
+    def build() -> Executor:  # the real stamp and unstamp hooks
+        value = Executor(
+            tmp_path / "state",
+            profile,
+            engine,
+            owner=lambda: owner,
+            tenant=lambda: TENANT,
+            chown=lambda *a: None,
+            clock=Clock(),
+            verify_scratch=lambda *a, **k: None,
+        )
+        value.recover()
+        return value
+
+    executor = build()
+    executor.submit(obligation(engine, profile), EXE)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    other = "exe_" + "c" * 32
+    executor.state["attempts"][other] = {"phase": "seen", "cancel": None}
+    executor._end(executor.attempt(other), "interrupted", {"reason": "commit_timeout"})
+    for execution_id in (EXE, other):
+        final = executor.root / "executions" / execution_id / "artifacts"
+        final.mkdir(parents=True)
+        (final / "big.bin").write_bytes(b"x" * 1024)
+        capture_metadata.stamp(final / "big.bin", owner)
+    executor.attempt(EXE)["collect_attempts"] = executor_module.COLLECT_ATTEMPTS
+    executor.save()
+
+    def hashed(*args: object, **kwargs: object) -> str:
+        raise AssertionError("invalidation read (hashed) a file")
+
+    monkeypatch.setattr(capture_metadata, "fingerprint", hashed)
+    executor.tick()  # the cap ends EXE on the tick thread: _end() discards
+    build()  # recover() discards the commit_timeout attempt's late writes
+    for execution_id in (EXE, other):
+        final = executor.root / "executions" / execution_id / "artifacts"
+        assert not final.exists()
+        assert not capture_metadata.metadata_path(final / "big.bin").exists()
+
+
+@pytest.mark.parametrize(
+    ("status", "result"),
+    [
+        ("interrupted", {"reason": "collect_failed", "scratch_retained": True}),
+        ("interrupted", {"reason": "collect_timeout", "scratch_retained": True}),
+        ("interrupted", {"reason": "collect_attempts_exhausted", "scratch_retained": True}),
+        ("interrupted", {"reason": "commit_timeout", "scratch_retained": True}),
+        ("interrupted", {"reason": "removal_failed", "scratch_retained": True}),
+        ("interrupted", {"started": False}),
+        ("rejected", {"reason": "rejected", "detail": "x"}),
+        ("cancelled", {"reason": "cancelled"}),
+    ],
+)
+def test_every_ending_without_evidence_leaves_no_valid_stamp(
+    setup: tuple, status: str, result: dict
+) -> None:
+    """The _end() invariant: no terminal attempt keeps a stamp it does not report."""
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    final = _unpublished(executor, EXE, ["a.txt", "b.txt"])
+    (final.parent / "manifest.json").write_text('{"files": [{"path": "a.txt"}]}')
+    executor._end(executor.attempt(EXE), status, result)
+    assert not final.exists() and not (final.parent / "manifest.json").exists()
+    assert _invalidated(stamped, final, ["a.txt", "b.txt"])
+
+
+def test_a_crash_during_finishing_published_leaves_no_valid_stamp(
+    setup: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fleet round 6 repro: one owner stamp is written, then the collection fails."""
+    from bagel_mcp.sink.publish.trials.journal import atomic
+
+    executor, engine, clock, stamped, tmp = setup
+    submit(executor, engine)
+    run_to(executor, "running")
+    engine.finish_driver(0)
+    run_to(executor, "stopped")
+    base = executor.root / "executions" / EXE
+    (base / "artifacts").mkdir(parents=True)
+    for name in ("a.txt", "b.txt"):
+        (base / "artifacts" / name).write_text(name)
+    atomic(
+        base / "manifest.json",
+        {"files": [{"path": "a.txt"}, {"path": "b.txt"}], "partial": False},
+    )
+    executor.attempt(EXE)["collect_attempts"] = executor_module.COLLECT_ATTEMPTS
+
+    def one_then_fail(paths: list, owner: object) -> None:
+        if owner is not None:
+            stamped.append(([paths[0]], owner))  # one real owner stamp lands
+            raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(executor, "_stamp", one_then_fail)
+    attempt = finish(executor, 20)
+    assert attempt["result"]["reason"] in ("collect_failed", "collect_attempts_exhausted")
+    assert not (base / "artifacts").exists()
+    assert _invalidated(stamped, base / "artifacts", ["a.txt"])
 
 
 def test_status_never_raises(setup: tuple, monkeypatch: pytest.MonkeyPatch) -> None:

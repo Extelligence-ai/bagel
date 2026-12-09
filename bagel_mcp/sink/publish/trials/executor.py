@@ -84,6 +84,7 @@ class Executor:
         owner: Callable[[], dict | None] | None = None,
         tenant: Callable[[], str | None] | None = None,
         stamp: Callable[[list[Path], dict | None], None] | None = None,
+        unstamp: Callable[[list[Path]], None] | None = None,
         chown: Callable[[str, int, int], None] = os.chown,
         clock: Callable[[], float] = time.monotonic,
         verify_scratch: Callable[..., None] = scratch.verify,
@@ -100,6 +101,8 @@ class Executor:
         self._owner = owner or functools.partial(_current_owner, identity_directory)
         self._tenant = tenant or functools.partial(_enrolled_tenant, identity_directory)
         self._stamp = stamp or _stamp_outputs
+        # Invalidation deletes ownership records; it never reads (hashes) the files.
+        self._unstamp = unstamp or _unstamp_outputs
         self._chown = chown
         self._clock = clock
         self._verify_scratch = verify_scratch
@@ -339,8 +342,17 @@ class Executor:
         self._end(attempt, "rejected", {"reason": reason, "detail": str(exc)[:500]})
 
     def _end(self, attempt: dict, status: str, result: dict) -> None:
-        """Record a terminal state. A recorded cancel request wins over any other ending."""
+        """Record a terminal state. A recorded cancel request wins over any other ending.
+
+        The single exit point also enforces one invariant: unless the result references
+        a published manifest as its outputs, whatever is under artifacts/ is discarded
+        (stamps invalidated by deleting their records, never by hashing) before the end
+        is journaled. No terminal attempt can leave a valid owner stamp it does not
+        report.
+        """
         execution_id = next(i for i, a in self.state["attempts"].items() if a is attempt)
+        if "files" not in result:
+            self._discard_artifacts(execution_id)
         # The deadline timer stays armed through stopping and removing; it may have
         # fired after the attempt left running. Nothing reads the flag after this.
         if result.get("reason") != "removal_failed":
@@ -1022,8 +1034,13 @@ class Executor:
             with lock or contextlib.nullcontext():
                 if fence is not None and fence.is_set():
                     raise TimeoutError("Collection finished after its attempt ended; discarded.")
-                self._stamp(paths, attempt.get("owner"))  # idempotent
-                if commit is not None and not commit(published):
+                try:
+                    self._stamp(paths, attempt.get("owner"))  # idempotent
+                    committed = commit is None or commit(published)
+                except Exception:
+                    self._rollback(paths, final, manifest_path)  # as the fresh path does
+                    raise
+                if not committed:
                     self._rollback(paths, final, manifest_path)  # given up: never valid
                     raise TimeoutError("Collection finished after its attempt ended.")
             shutil.rmtree(self._scratch(execution_id), ignore_errors=True)
@@ -1063,7 +1080,7 @@ class Executor:
     def _rollback(self, paths: list[Path], final: Path, manifest_path: Path) -> None:
         """Undo an uncommitted collection: stamps invalidated, manifest and copies gone."""
         try:
-            self._stamp(paths, None)  # unknown ownership invalidates any stamp just written
+            self._unstamp(paths)  # delete the ownership records; never reads the files
         finally:
             manifest_path.unlink(missing_ok=True)
             shutil.rmtree(final, ignore_errors=True)
@@ -1087,10 +1104,6 @@ class Executor:
         final = self.root / "executions" / execution_id / "artifacts"
         if final.exists() and self._published_manifest(execution_id) is None:
             self._discard_artifacts(execution_id)
-
-    def _discard_late_commit(self, execution_id: str) -> None:
-        """Remove what a commit_timeout attempt's collector wrote before a crash."""
-        self._discard_artifacts(execution_id)
 
     def _published_manifest(self, execution_id: str) -> dict | None:
         base = self.root / "executions" / execution_id
@@ -1149,10 +1162,13 @@ class Executor:
         They then end as interrupted, with partial evidence or the collection error.
         """
         for execution_id, attempt in self.state["attempts"].items():
-            if (attempt.get("result") or {}).get("reason") == "commit_timeout":
-                self._discard_late_commit(execution_id)  # the commit was given up
-            else:
+            if attempt["phase"] not in TERMINAL:
                 self._discard_unpublished(execution_id)  # never published: never valid
+            elif (attempt.get("result") or {}).get("reason") == "commit_timeout":
+                # Its collector may have written after the end was journaled.
+                self._discard_artifacts(execution_id)
+            # Any other terminal attempt is left alone, its manifest not even re-read:
+            # _end() already guaranteed that it holds no unreferenced evidence.
         # Journal first, engine second: an unreachable engine must not leave an attempt
         # in a phase whose in-memory state (pulls, watches, deadlines) is gone.
         for execution_id, attempt in self.state["attempts"].items():
@@ -1355,6 +1371,20 @@ def _enrolled_tenant(directory: Path | None = None) -> str | None:
             " certificate CN; trials refused."
         )
     return identity.tenant
+
+
+def _unstamp_outputs(paths: list[Path]) -> None:
+    """Delete the ownership records of ``paths`` without reading the files.
+
+    A missing record already counts as unstamped for the uploader and the edge query.
+    """
+    from bagel_mcp.sink.publish import capture_metadata
+
+    for path in paths:
+        try:
+            capture_metadata.metadata_path(Path(path)).unlink(missing_ok=True)
+        except OSError:
+            log.warning("Trial output stamp not removed; it stays unverifiable locally.")
 
 
 def _stamp_outputs(paths: list[Path], owner: dict | None) -> None:

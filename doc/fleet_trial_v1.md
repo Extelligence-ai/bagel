@@ -235,13 +235,21 @@ place. A stamp hook that raises fails the collection (retried, then `interrupted
 never `executed` with unstamped outputs; the real stamper
 (`capture_metadata.stamp_outputs`) instead swallows and logs a per-file `OSError` or
 `ValueError`, leaving that output unstamped (not uploadable, fail-safe) while the
-collection commits. One rule covers evidence that was never published: an
-`artifacts/` without a readable published manifest is never valid. Recovery, the
-collection cap, a fresh collection and the late-commit cleanup all apply it the same
-way: every file on disk is walked, its stamp invalidated, then the directory removed. Re-collecting an already published collection goes
+collection commits. One invariant covers evidence that no result
+reports, enforced at the single exit point: when an attempt ends with a result that does
+not reference a published manifest as its outputs, `_end()` discards `artifacts/` and
+the manifest before journaling the end. Every file on disk is walked and its ownership
+record deleted (never re-hashed, so this is cheap on the worker's thread), then the
+directory is removed. A missing record already counts as unstamped for the uploader and
+the edge query. Recovery applies the same discard to non-terminal attempts without a
+readable published manifest, and to `commit_timeout` attempts (whose collector may have
+written after the end was journaled); it never re-reads or touches any other terminal
+attempt, so a transient read error at startup cannot delete a finished trial's evidence. Re-collecting an already published collection goes
 through the same lock and decision; at the collection cap, a published collection gets
 one more detached, deadline-bounded collection to (re)stamp it (for journals written
-by older executors), never stamping on the worker's thread. If the worker dies after journaling
+by older executors), never stamping on the worker's thread. If that collection is
+fenced, a valid collection is rolled back and the attempt ends without evidence; this
+is accepted, like the `commit_timeout` case. If the worker dies after journaling
 `commit_timeout` but before the rollback, recovery discards those writes.
 `scratch_retained` is recorded only when the scratch directory actually exists. The worker's tick never waits for that lock: while the
 collector holds it, the tick looks again next time, so slow storage cannot stall the
