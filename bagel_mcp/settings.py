@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     # resolves to millions of buffered rows and can OOM the server (#134).
     MAX_ARROW_RECORD_BATCH_SIZE_COUNT: int = 100_000
 
+    # Longest array a query_messages / read_loggings cell returns in full. Longer
+    # arrays (an image's uint8[] data, a point cloud) come back as a summary with
+    # their length, dtype and first few elements instead of being dumped.
+    QUERY_MAX_ARRAY_ELEMENTS: int = 1024
+
     # Bytes per topic buffer in a topic sink. Always respected
     JSONL_BUFFER_SIZE_PER_TOPIC_BYTES: int = 1 * GB
 
