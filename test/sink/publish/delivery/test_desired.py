@@ -573,3 +573,30 @@ def test_desired_failures_never_reach_the_capture_loop(tmp_path: Path) -> None:
     assert state is not None
     (tmp_path / "desired.json").write_text("{trunc")
     assert desired_tick(None, tmp_path, Broken()) is not None
+
+
+def test_failed_journal_write_leaves_the_document_for_the_next_poll(
+    make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = []
+    channel = Channel()
+    state = make(channel, appliers={"labels": seen.append})
+    state.tick()
+    channel.response = fetched({"labels": ["site-c"]})
+    real_save, failures = DesiredState.save, [OSError("disk full")]
+
+    def flaky_save(self: DesiredState) -> None:
+        if failures:
+            raise failures.pop()
+        real_save(self)
+
+    monkeypatch.setattr(DesiredState, "save", flaky_save)
+    with pytest.raises(OSError):
+        state.tick()  # the new document could not be made durable
+    assert seen == [["site-b"]]
+    assert state.state["effective_digest"] == contract.digest({"labels": ["site-b"]})
+    state.tick()  # storage recovered: the same document is applied and reported
+    assert seen == [["site-b"], ["site-c"]]
+    assert journal(tmp_path)["effective"] == {"labels": ["site-c"]}
+    assert channel.reports[-1]["effective_digest"] == contract.digest({"labels": ["site-c"]})
+    assert channel.reports[-1]["keys"] == {"labels": {"status": "applied"}}

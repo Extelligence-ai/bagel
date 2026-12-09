@@ -272,10 +272,19 @@ class DesiredState:
         self.state["identity"] = enrollment
         self._resume(response.get("last_accepted_sequence"))
         if response["effective_digest"] != self.state.get("effective_digest"):
+            fields = ("effective", "effective_digest", "report_due")
+            previous = {k: self.state[k] for k in fields if k in self.state}
             self.state["effective"] = effective
             self.state["effective_digest"] = response["effective_digest"]
             self.state["report_due"] = True  # every new document is acknowledged
-            self.save()  # the document is durable before any effect
+            try:
+                self.save()  # the document is durable before any effect
+            except Exception:
+                # Not adopted: the next poll of this document must apply it.
+                for key in fields:
+                    self.state.pop(key, None)
+                self.state.update(previous)
+                raise
             self._apply(effective, report=True)
         else:
             self.save()
