@@ -368,6 +368,34 @@ def test_one_repeated_stamp_keeps_header_time(
     assert result.kept_frames == normal.kept_frames
 
 
+_SLIDE_STALLS = {
+    # 80 ms of one stamp inside the slide: below the 0.1 s switch, so header time.
+    "repeat_80ms": lambda ts: _at(3.0) if _at(3.0) <= ts < _at(3.08) else ts,
+    # Stamps 50 ms behind from inside the slide on: also below the switch.
+    "back_50ms": lambda ts: ts - 50_000_000 if ts >= _at(3.0) else ts,
+}
+
+
+@pytest.mark.parametrize("case", sorted(_SLIDE_STALLS))
+def test_a_short_stall_in_a_slide_keeps_one_slip(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """Header dt <= 0 inside a short stall falls back to log-time dt: no split slip."""
+    fixture = synth.build_papillarray_ros2(tmp_path / "short.mcap", stamp=_SLIDE_STALLS[case])
+    reference = synth.build_papillarray_ros2(tmp_path / "normal.mcap")
+    with caplog.at_level("WARNING"):
+        result = _analyze_papillarray(fixture, tmp_path / "c")
+    normal = _analyze_papillarray(reference, tmp_path / "n")
+    assert "header stamps" not in caplog.text
+    assert result.clock == "header"
+    _check_events(result.events.to_pylist(), "PTS-0042", synth.PAPILLARRAY_PHASE)
+
+    def rated(analysis: object) -> int:
+        return sum(f["shear_rate"] is not None for f in analysis.frames.to_pylist())
+
+    assert rated(result) == rated(normal)  # no shear rate dropped by the stall
+
+
 def test_wrong_message_type_and_unknown_override_fail_before_reading() -> None:
     sensors = [{"topic": "/robot/status", "sensor_model": "xela_uskin", "sensor_id": "x"}]
     with pytest.raises(ValueError, match="SensStream"):

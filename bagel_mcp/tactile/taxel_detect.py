@@ -60,15 +60,27 @@ class TaxelDetector:
             contact.on_thresh, contact.off_thresh, contact.m_on, contact.m_off
         )
         self._slip = RunFilter(config.slip.m_slip)
-        self._history: deque[tuple[int, np.ndarray]] = deque(maxlen=config.slip.window_frames)
+        # (stamp, log time, shear, whether the stamp failed to advance) per frame.
+        self._history: deque[tuple[int, int | None, np.ndarray, bool]] = deque(
+            maxlen=config.slip.window_frames
+        )
+        self._newest_ns: int | None = None
 
     @property
     def n_taxels(self) -> int:
         """Taxels per frame, from the calibration."""
         return int(self.reference.shape[0])
 
-    def update(self, values: np.ndarray, timestamp_ns: int) -> TaxelMeasurement:
-        """Measure one frame (``n_taxels x 3``)."""
+    def update(
+        self, values: np.ndarray, timestamp_ns: int, log_time_ns: int | None = None
+    ) -> TaxelMeasurement:
+        """Measure one frame (``n_taxels x 3``).
+
+        The shear rate's dt is the ``timestamp_ns`` difference, unless a stamp in
+        the window did not advance (it repeated or went back, too briefly for the run
+        to switch to log time): then the stamps shrink or stretch dt, splitting a
+        slip, and the ``log_time_ns`` difference is used instead.
+        """
         if values.shape != self.reference.shape:
             raise ValueError(
                 f"frame has {values.shape[0]} taxels, the calibration {self.n_taxels}; "
@@ -82,6 +94,9 @@ class TaxelDetector:
         score = n_active / self.n_taxels
         state = self._hysteresis.update(score)
 
+        advanced = self._newest_ns is None or timestamp_ns > self._newest_ns
+        if advanced:
+            self._newest_ns = timestamp_ns
         shear_now = deviation[:, :2]
         shear_x = shear_y = rate = None
         if n_active:
@@ -90,12 +105,15 @@ class TaxelDetector:
             # The history holds the previous window_frames frames, so its oldest entry
             # is exactly window_frames frames before this one.
             if len(self._history) == self._history.maxlen:
-                old_ns, old_shear = self._history[0]
+                old_ns, old_log_ns, old_shear, _ = self._history[0]
                 dt = (timestamp_ns - old_ns) / SECOND_NS
+                stalled = not advanced or any(entry[3] for entry in self._history)
+                if stalled and log_time_ns is not None and old_log_ns is not None:
+                    dt = (log_time_ns - old_log_ns) / SECOND_NS
                 if dt > 0:
                     change = mean_now - old_shear[active].mean(axis=0)
                     rate = float(np.hypot(change[0], change[1]) / dt)
-        self._history.append((timestamp_ns, shear_now))
+        self._history.append((timestamp_ns, log_time_ns, shear_now, not advanced))
         slipping = self._slip.update(
             state and rate is not None and rate > self.config.slip.rate_thresh
         )
