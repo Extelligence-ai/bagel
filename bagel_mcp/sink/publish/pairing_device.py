@@ -8,6 +8,25 @@ CLI and display surfaces come later and drive these functions.
 Contract-pinned values ("wire pins v1") live together under "Contract
 constants" so a contract change is a one-line edit there.
 
+Pending deadline (``deadline_passed``). Each request records the clock
+source it started with (``clock_source``: ``CLOCK_SOURCE_BOOTTIME`` or
+``CLOCK_SOURCE_MONOTONIC``). Without monotonic continuity (another boot, no
+boot identity after a restart, or another clock source) the request counts
+as expired. With continuity:
+- ``CLOCK_SOURCE_BOOTTIME`` (Linux CLOCK_BOOTTIME, which keeps counting
+  through suspend): the monotonic deadline ``deadline_mono`` alone decides,
+  so a wall-clock step in either direction can neither extend nor shorten it.
+- ``CLOCK_SOURCE_MONOTONIC`` (the fallback, which may pause during suspend):
+  BOTH bounds apply, ``deadline_mono`` and ``deadline_wall`` against the wall
+  high-water mark, so a paused monotonic clock can never extend the request.
+The wall high-water mark (``wall_high_water``) never falls. For a
+``CLOCK_SOURCE_BOOTTIME`` request under continuity it is capped at
+``anchor_wall + (mono_now - anchor_mono) + WALL_SLACK_S`` (5 s), where the
+anchor is fixed when the request starts, so the slack never accumulates
+across observations. On the ``CLOCK_SOURCE_MONOTONIC`` fallback it is the
+unclamped maximum of observed wall times, so a suspend that pauses the
+monotonic clock still reaches the wall deadline.
+
 Secrets: ``device_code`` and the private key are stored only in
 ``STATE_FILE`` (0600). ``status_fields`` is the only view meant for display
 and carries neither. Error messages are fixed strings: they never echo
@@ -23,10 +42,12 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import pathlib
 import random
 import re
 import secrets
+import stat
 from collections.abc import Callable, Iterator, Mapping
 
 # --------------------------------------------------------------------------
@@ -169,6 +190,9 @@ _REQUEST_FIELDS = (
     "deadline_mono",
     "boot_id",
     "process",
+    "clock_source",
+    "anchor_wall",
+    "anchor_mono",
 )
 
 
@@ -185,6 +209,14 @@ class Clock:
     mono: float
     boot_id: str | None
     process: str
+    # Which monotonic clock ``mono`` came from; the fallback is assumed by
+    # default because it keeps both deadline bounds.
+    source: str = "monotonic"
+
+
+CLOCK_SOURCE_BOOTTIME = "boottime"
+CLOCK_SOURCE_MONOTONIC = "monotonic"
+CLOCK_SOURCES = (CLOCK_SOURCE_BOOTTIME, CLOCK_SOURCE_MONOTONIC)
 
 
 BOOT_ID_PATH = pathlib.Path("/proc/sys/kernel/random/boot_id")
@@ -201,11 +233,30 @@ def read_boot_id(path: pathlib.Path = BOOT_ID_PATH) -> str | None:
     return value if _BOOT_ID_RE.fullmatch(value) else None
 
 
+def monotonic_reading(clock: object | None = None) -> tuple[float, str]:
+    """Read CLOCK_BOOTTIME where available (it counts through suspend), else monotonic.
+
+    Returns ``(seconds, source)``. ``clock`` is the ``time`` module,
+    injectable for tests.
+    """
+    import time
+
+    clock = time if clock is None else clock
+    boottime = getattr(clock, "CLOCK_BOOTTIME", None)
+    if boottime is not None:
+        try:
+            return clock.clock_gettime(boottime), CLOCK_SOURCE_BOOTTIME  # type: ignore[attr-defined]
+        except OSError:
+            pass
+    return clock.monotonic(), CLOCK_SOURCE_MONOTONIC  # type: ignore[attr-defined]
+
+
 def read_clock() -> Clock:
     """Read the clocks for a pending-deadline decision."""
     import time
 
-    return Clock(time.time(), time.monotonic(), read_boot_id(), _PROCESS)
+    mono, source = monotonic_reading()
+    return Clock(time.time(), mono, read_boot_id(), _PROCESS, source)
 
 
 STATUS_KEYS = (
@@ -220,6 +271,10 @@ STATUS_KEYS = (
     "pid",
 )
 STALE_AFTER_S = 180
+
+
+class UnsafeIdentityDirectoryError(ValueError):
+    """The identity directory is writable by group or other; pairing refuses to lock it."""
 
 
 class PairingProtocolError(ValueError):
@@ -370,8 +425,14 @@ def transaction(directory: pathlib.Path, held: object | None = None) -> Iterator
     - The lock is non-blocking: ``filelock.Timeout`` is raised at once if
       another holder has it, so two writers never act on the same state.
     - Pass ``held`` (from ``hold``) to reuse a lock this process already holds
-      for its lifetime; the lock is then neither taken nor released here.
+      for its lifetime; the lock is then neither taken nor released here. It
+      must be the lock for this same directory, or ValueError is raised.
+    - The yielded state holds the private key and the device_code: never log it.
     """
+    if held is not None:
+        expected = os.path.abspath(directory / LOCK_FILE)
+        if os.path.abspath(str(getattr(held, "lock_file", ""))) != expected:
+            raise ValueError("held lock is not this identity directory's pairing lock")
     lock = held if held is not None else acquire_lock(directory)
     try:
         box = [load_state(directory)]
@@ -401,14 +462,25 @@ def hold(directory: pathlib.Path) -> Iterator[object]:
 def acquire_lock(directory: pathlib.Path) -> object:
     """Take the per-identity-directory device-pairing lock without waiting.
 
-    The identity directory is made owner-only (0700) and the lock file is
-    created 0600. Raises ``filelock.Timeout`` when another holder has it; the
-    caller releases the returned lock.
+    A directory created here is made 0700. An existing one is never chmodded:
+    it holds the certificate, key and identity.yaml and may be a mount owned
+    by another uid. It is refused with ``UnsafeIdentityDirectoryError`` if
+    group or other can write it. The lock file is created 0600. Raises
+    ``filelock.Timeout`` when another holder has the lock; the caller
+    releases the returned lock.
     """
     from filelock import FileLock
 
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    directory.chmod(0o700)
+    try:
+        directory.mkdir(parents=True, mode=0o700)
+    except FileExistsError:
+        if stat.S_IMODE(directory.stat().st_mode) & 0o022:
+            raise UnsafeIdentityDirectoryError(
+                f"Identity directory {directory} is writable by group or other; "
+                "make it writable only by its owner before pairing."
+            ) from None
+    else:
+        directory.chmod(0o700)  # we created it: undo any umask widening
     lock = FileLock(str(directory / LOCK_FILE), mode=0o600, thread_local=False)
     lock.acquire(timeout=0)
     return lock
@@ -499,6 +571,8 @@ def _valid_pending(state: dict) -> bool:
         and all(_is_number(state.get(key)) for key in ("deadline_wall", "deadline_mono"))
         and (state.get("boot_id") is None or isinstance(state["boot_id"], str))
         and isinstance(state.get("process"), str)
+        and state.get("clock_source") in CLOCK_SOURCES
+        and all(_is_number(state.get(key)) for key in ("anchor_wall", "anchor_mono"))
     )
 
 
@@ -728,6 +802,11 @@ def parse_start_response(state: dict, body: object, sent: Clock) -> dict:
         "mono_high_water": sent.mono,
         "boot_id": sent.boot_id,
         "process": sent.process,
+        "clock_source": sent.source,
+        # Fixed for this request's lifetime: the wall-slack cap is measured
+        # from here, so it never accumulates.
+        "anchor_wall": sent.wall,
+        "anchor_mono": sent.mono,
         "failures": 0,
     }
 
@@ -892,6 +971,8 @@ def monotonic_continuous(state: dict, now: Clock) -> bool:
     Value ordering never does: a rebooted host can already have more uptime
     than the old recorded high.
     """
+    if now.source != state.get("clock_source"):
+        return False  # values from different clocks are never comparable
     if now.process == state.get("process"):
         return True
     return now.boot_id is not None and now.boot_id == state.get("boot_id")
@@ -900,15 +981,19 @@ def monotonic_continuous(state: dict, now: Clock) -> bool:
 def deadline_passed(state: dict, now: Clock, extra_s: float = 0.0) -> bool:
     """Whether a pending request's local deadline (plus ``extra_s``) is reached.
 
-    Without proven monotonic continuity (another boot, or no boot identity
-    after a restart) the elapsed time is unknowable, so the deadline counts
-    as passed rather than guessed. With it, the monotonic deadline is exact:
-    a wall clock stepped back cannot extend it, and a wall clock stepped
-    forward (an NTP step on a robot without an RTC) cannot shorten it.
+    Without proven monotonic continuity the elapsed time is unknowable, so the
+    deadline counts as passed rather than guessed. With it, under
+    ``CLOCK_SOURCE_BOOTTIME`` the monotonic deadline alone decides (a wall
+    step can neither extend nor shorten it). Under the
+    ``CLOCK_SOURCE_MONOTONIC`` fallback, which may pause during suspend, the
+    wall deadline against the high-water mark applies as well, so a local
+    clock choice never extends the request.
     """
     if not monotonic_continuous(state, now) or now.mono < state.get("mono_high_water", now.mono):
         return True
-    return now.mono >= state["deadline_mono"] + extra_s
+    if now.mono >= state["deadline_mono"] + extra_s:
+        return True
+    return state["clock_source"] != CLOCK_SOURCE_BOOTTIME and _wall_passed(state, now, extra_s)
 
 
 def _wall_passed(state: dict, now: Clock, extra_s: float) -> bool:
@@ -919,19 +1004,24 @@ def _wall_passed(state: dict, now: Clock, extra_s: float) -> bool:
 def _raise_marks(state: dict, now: Clock) -> dict:
     """Record the highest clock readings seen; never lower them.
 
-    While monotonic continuity holds, the wall mark rises by at most the
-    monotonic time elapsed since the last mark (plus ``WALL_SLACK_S``), so a
-    forward wall-clock step cannot inflate it. The wall mark only bounds the
-    24 h recovery path, which may span a reboot.
+    Only for a request started on ``CLOCK_SOURCE_BOOTTIME``, and under
+    continuity, the wall mark is capped at
+    ``anchor_wall + (now.mono - anchor_mono) + WALL_SLACK_S`` with the anchor
+    fixed at the request's start: a forward wall-clock step cannot inflate
+    it, and the slack is counted once, never per observation. On the
+    ``CLOCK_SOURCE_MONOTONIC`` fallback the mark stays the plain maximum of
+    observed wall times: a monotonic clock paused by suspend must not freeze
+    it and hide the suspend from the wall deadline.
     """
     old_wall = state.get("wall_high_water", now.wall)
     wall = max(now.wall, old_wall)
     marks = {}
     if monotonic_continuous(state, now):
-        old_mono = state.get("mono_high_water", now.mono)
-        elapsed = max(now.mono - old_mono, 0.0)
-        wall = max(old_wall, min(now.wall, old_wall + elapsed + WALL_SLACK_S))
-        marks["mono_high_water"] = max(now.mono, old_mono)
+        if state["clock_source"] == CLOCK_SOURCE_BOOTTIME:
+            elapsed = max(now.mono - state["anchor_mono"], 0.0)
+            cap = state["anchor_wall"] + elapsed + WALL_SLACK_S
+            wall = max(old_wall, min(now.wall, cap))
+        marks["mono_high_water"] = max(now.mono, state.get("mono_high_water", now.mono))
     return {**state, **marks, "wall_high_water": wall}
 
 
