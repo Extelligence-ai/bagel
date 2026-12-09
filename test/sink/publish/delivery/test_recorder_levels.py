@@ -549,3 +549,28 @@ def test_no_reset_is_sent_to_an_untouched_capture(tmp_path: Path) -> None:
     value.set_level(None)  # nothing to undo, and no operator levels: a no-op
     value.set_max_bytes(None)
     assert running.commands == []
+
+
+def test_truncations_survive_stopping_or_replacing_the_capture(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    running.truncations.append({"type": "truncated", "window_bytes": 120, "max_bytes": 100})
+    value.stop()  # the control loop stops the capture before the desired tick drains
+    replacement = FakeWorker()
+    replacement.truncations.append({"type": "truncated", "window_bytes": 9, "max_bytes": 5})
+    value._activate_worker(replacement)
+    assert [e["window_bytes"] for e in value.take_truncations()] == [120, 9]
+    assert value.take_truncations() == []
+
+
+def test_truncation_from_a_stopped_capture_reaches_the_report(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.truncations.append({"type": "truncated", "window_bytes": 120, "max_bytes": 100})
+    value.stop()
+    desired.record_truncations(state, value.take_truncations())
+    state.tick()
+    [gap] = channel.reports[-1]["gaps"]
+    assert gap["kind"] == "truncated_at_max_bytes" and cloud_accepts(channel.reports[-1])

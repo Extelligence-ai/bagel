@@ -215,6 +215,9 @@ class BagelRuntime:
         # Desired recorder settings outlive workers: every activation gets them.
         self.recorder = {"level": None, "max_bytes": None}
         self.recorder_stale = False
+        # Truncation events of stopped or replaced workers, kept until drained,
+        # so a gap is never lost when the capture changes between polls.
+        self.retired_truncations: list[dict] = []
         self.reclaim_caches()
 
     @property
@@ -339,11 +342,19 @@ class BagelRuntime:
         return stale
 
     def take_truncations(self) -> list[dict]:
-        """Drain truncation events of the current worker for gap reports."""
-        if not self.worker:
-            return []
-        events, self.worker.truncations = self.worker.truncations, []
+        """Drain truncation events (retired workers' first) for gap reports."""
+        events, self.retired_truncations = self.retired_truncations, []
+        if self.worker:
+            events += self.worker.truncations
+            self.worker.truncations = []
         return events
+
+    def _retire_worker(self) -> None:
+        """Keep the current worker's undrained truncation events before dropping it."""
+        if self.worker is not None:
+            self.retired_truncations += getattr(self.worker, "truncations", [])
+            self.worker.truncations = []
+        self.worker = None
 
     def reclaim_caches(self) -> None:
         """Reclaim only journaled caches whose owner and child released their lease."""
@@ -411,7 +422,7 @@ class BagelRuntime:
                 except Exception:
                     if previous:
                         previous.discard_prepared()
-                    self.worker = None
+                    self._retire_worker()
             raise
 
     def restore(self, job: dict) -> None:
@@ -421,5 +432,5 @@ class BagelRuntime:
     def stop(self) -> None:
         """Stop the owned worker and wait for termination."""
         if self.worker:
-            self.worker.stop()
-            self.worker = None
+            self.worker.stop()  # its reader has seen every event once the process ends
+            self._retire_worker()
