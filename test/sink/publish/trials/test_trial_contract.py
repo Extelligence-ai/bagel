@@ -414,3 +414,11 @@ def test_approval_digest_ignores_its_own_placeholder() -> None:
     expected = body["approval_digest"]
     body["approval_digest"] = "sha256:" + "0" * 64
     assert contract.approval_digest(body, VALID[0]["tenant_id"]) == expected
+
+
+@pytest.mark.parametrize("required", [[{}], [[]], [{"grip_force": 1}], ["grip_force", {}], [None]])
+def test_unhashable_required_entries_are_refused(required: list) -> None:
+    schema = json.loads(SCHEMA_TEXT)
+    schema["required"] = required
+    with pytest.raises(ValueError, match="required must list"):
+        contract.load_param_schema(json.dumps(schema).encode())

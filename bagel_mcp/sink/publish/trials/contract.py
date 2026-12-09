@@ -467,10 +467,12 @@ def load_param_schema(data: bytes) -> dict:
         _name(name, "Parameter")
         _property(name, spec)
     required = schema["required"]
+    # Validate every entry's type before building a set: unhashable entries must be
+    # refused, not raise TypeError.
     if (
         not isinstance(required, list)
-        or len(set(required)) != len(required)
         or any(not isinstance(r, str) or r not in properties for r in required)
+        or len(set(required)) != len(required)
     ):
         raise ValueError("required must list distinct declared properties.")
     bagel = _keys(schema["bagel"], ("sut_port",), (), "parameter schema bagel block")
