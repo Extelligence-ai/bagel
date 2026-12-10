@@ -49,7 +49,10 @@ class Worker:
         manifest.write_text(json.dumps(job))
         self.events = queue.Queue(maxsize=100)
         self.last_execution = {}
+        # Appended by the stdout reader thread, drained by the supervisor: both
+        # under one lock, so no truncation event is lost between them.
         self.truncations: list[dict] = []
+        self._truncations_lock = threading.Lock()
         self.recorder_failed = False
         # Share the supervisor session so forced server shutdown also kills workers.
         try:
@@ -86,7 +89,7 @@ class Worker:
                 if event.get("type") == "execution":
                     self.last_execution = event
                 elif event.get("type") == "truncated":
-                    self.truncations.append(event)
+                    self.record_truncation(event)
                 else:
                     self.events.put_nowait(event)
             except (ValueError, queue.Full):
@@ -138,6 +141,17 @@ class Worker:
         self.process.stdin.write("activate\n")
         self.process.stdin.flush()
         self.wait("active")
+
+    def record_truncation(self, event: dict) -> None:
+        """Queue a truncation event from the worker (reader thread)."""
+        with self._truncations_lock:
+            self.truncations.append(event)
+
+    def drain_truncations(self) -> list[dict]:
+        """Take every queued truncation event atomically."""
+        with self._truncations_lock:
+            events, self.truncations = self.truncations, []
+        return events
 
     def command(self, line: str) -> None:
         """Send one recorder command to the worker and await the reply to it."""
@@ -345,15 +359,14 @@ class BagelRuntime:
         """Drain truncation events (retired workers' first) for gap reports."""
         events, self.retired_truncations = self.retired_truncations, []
         if self.worker:
-            events += self.worker.truncations
-            self.worker.truncations = []
+            events += self.worker.drain_truncations()
         return events
 
     def _retire_worker(self) -> None:
         """Keep the current worker's undrained truncation events before dropping it."""
         if self.worker is not None:
-            self.retired_truncations += getattr(self.worker, "truncations", [])
-            self.worker.truncations = []
+            drain = getattr(self.worker, "drain_truncations", None)
+            self.retired_truncations += drain() if drain else []
         self.worker = None
 
     def reclaim_caches(self) -> None:

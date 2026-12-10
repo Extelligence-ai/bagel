@@ -144,6 +144,10 @@ class FakeWorker:
         self.fail_commands = self.refuse = self.recorder_failed = False
         self.activated_with: tuple[str, ...] = ()
 
+    def drain_truncations(self) -> list[dict]:
+        events, self.truncations = self.truncations, []
+        return events
+
     def command(self, line: str) -> None:
         self.commands_sent = getattr(self, "commands_sent", 0) + 1  # as Worker.command
         if self.fail_commands:
@@ -597,3 +601,24 @@ def test_accounting_is_a_passthrough_without_operator_levels(tmp_path: Path) -> 
     event = {"type": "execution", "status": "completed"}
     assert worker.accounted(None, "normal", tmp_path, lambda: event) is event
     assert "level" not in event
+
+
+def test_no_truncation_is_lost_between_the_reader_and_a_drain() -> None:
+    import threading
+
+    from bagel_mcp.sink.publish.delivery.runtime import Worker
+
+    running = object.__new__(Worker)
+    running.truncations, running._truncations_lock = [], threading.Lock()
+    total, drained = 20000, []
+
+    def reader() -> None:
+        for i in range(total):
+            running.record_truncation({"type": "truncated", "n": i})
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    while thread.is_alive():
+        drained += running.drain_truncations()
+    drained += running.drain_truncations()
+    assert sorted(e["n"] for e in drained) == list(range(total))
