@@ -350,3 +350,28 @@ def test_body_shorter_than_its_content_length_is_never_accepted(server: FakeServ
     server.fake.inject(pd.NONCE_PATH, Injected(200, body, content_length=len(body) + 50))
     reply = client.fetch_nonce(server.url, **opts(server))
     assert (reply.status, reply.body, reply.diagnostic) == (0, None, "truncated response")
+
+
+def test_total_deadline_holds_when_the_server_sends_connection_close(
+    server: FakeServer,
+) -> None:
+    # "Connection: close" makes http.client detach the socket from the
+    # connection; the watchdog must still reach it.
+    trickle = Injected(
+        200, b" " * 3000, headers={"Connection": "close"}, delay_s=0.05, piece_size=10
+    )
+    server.fake.inject(pd.NONCE_PATH, trickle)
+    began = time.monotonic()
+    reply = client.fetch_nonce(server.url, total_deadline=0.5, **opts(server))
+    assert (reply.status, reply.diagnostic) == (0, "transport failure")
+    assert time.monotonic() - began < 1.5
+
+
+def test_deeply_nested_json_is_a_protocol_error_not_an_exception(
+    server: FakeServer, keyed: dict
+) -> None:
+    waiting = start_once(server, keyed).state
+    nested = b"[" * 10000 + b"]" * 10000  # 20 000 bytes, within the poll limit
+    server.fake.inject(pd.POLL_PATH, Injected(200, nested))
+    reply = client.post_poll(server.url, pd.poll_request(waiting), **opts(server))
+    assert (reply.status, reply.body, reply.diagnostic) == (200, None, "response is not JSON")

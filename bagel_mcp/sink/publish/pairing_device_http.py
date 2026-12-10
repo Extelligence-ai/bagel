@@ -111,18 +111,22 @@ def _exchange(  # noqa: PLR0913 -- one request, its limits and test hooks
     parts = urlsplit(enroll_url)
     target = parts.path.rstrip("/") + path
     connection = _connection(parts.scheme, parts.hostname, parts.port, context, connect_timeout)
-    expired, watchdog = _watchdog(connection, total_deadline)
+    # getresponse() detaches the socket from the connection on
+    # "Connection: close" or HTTP/1.0, so keep our own reference to it.
+    sockets: list[socket.socket] = []
+    expired, watchdog = _watchdog(connection, sockets, total_deadline)
     try:
         connection.connect()
+        sockets.append(connection.sock)
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if data is not None:
             headers["Content-Type"] = "application/json"
-        _set_remaining(connection, started, total_deadline)
+        _set_remaining(sockets, started, total_deadline)
         connection.request(method, target, body=data, headers=headers)
-        _set_remaining(connection, started, total_deadline)
+        _set_remaining(sockets, started, total_deadline)
         response = connection.getresponse()
         reply_headers = {key.lower(): value for key, value in response.getheaders()}
-        raw, problem = _read_bounded(connection, response, max_response, started, total_deadline)
+        raw, problem = _read_bounded(sockets, response, max_response, started, total_deadline)
         if expired.is_set():
             raise _DeadlineExceededError
     except (OSError, http.client.HTTPException, _DeadlineExceededError):
@@ -151,7 +155,7 @@ def _connection(
 
 
 def _watchdog(
-    connection: http.client.HTTPConnection, total_deadline: float
+    connection: http.client.HTTPConnection, sockets: list, total_deadline: float
 ) -> tuple[threading.Event, threading.Timer]:
     """Enforce the total deadline even inside a blocking read.
 
@@ -163,10 +167,10 @@ def _watchdog(
 
     def _expire() -> None:
         expired.set()
-        sock = connection.sock
-        if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
+        for sock in (*sockets, connection.sock):
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
 
     watchdog = threading.Timer(total_deadline, _expire)
     watchdog.daemon = True
@@ -182,7 +186,8 @@ def _reply(status: int, headers: dict, raw: bytes, problem: str | None) -> Reply
         return Reply(status, None, headers)
     try:
         body = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # RecursionError: deeply nested JSON that still fits the size limit.
         return Reply(status, None, headers, "response is not JSON")
     return Reply(status, body, headers)
 
@@ -195,18 +200,16 @@ class _TruncatedError(Exception):
     """The body ended before its declared Content-Length."""
 
 
-def _set_remaining(
-    connection: http.client.HTTPConnection, started: float, total_deadline: float
-) -> None:
+def _set_remaining(sockets: list, started: float, total_deadline: float) -> None:
     remaining = total_deadline - (time.monotonic() - started)
     if remaining <= 0:
         raise _DeadlineExceededError
-    if connection.sock is not None:
-        connection.sock.settimeout(remaining)
+    for sock in sockets:
+        sock.settimeout(remaining)
 
 
 def _read_bounded(
-    connection: http.client.HTTPConnection,
+    sockets: list,
     response: http.client.HTTPResponse,
     limit: int,
     started: float,
@@ -224,7 +227,7 @@ def _read_bounded(
     chunks: list[bytes] = []
     size = 0
     while True:
-        _set_remaining(connection, started, total_deadline)
+        _set_remaining(sockets, started, total_deadline)
         chunk = response.read(min(_READ_CHUNK, limit + 1 - size))
         if not chunk:
             if expected is not None and size != expected:
