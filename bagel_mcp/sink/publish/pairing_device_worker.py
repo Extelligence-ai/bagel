@@ -80,6 +80,8 @@ class DeviceWorker:
         self.activate = activate or _activate_streams
         self.held: object | None = None
         self.diagnostic: str | None = None
+        self._installed = False
+        self._last_start_problem: str | None = None
         self.display = "keyed"
         self.state: dict | None = None
         self._banner: tuple[str, float] | None = None
@@ -112,16 +114,20 @@ class DeviceWorker:
                     self._loop()
                     return
             except Timeout:
-                log.warning("Device pairing waits: another device-pairing worker holds the lock.")
+                self._start_problem("another device-pairing worker holds the lock")
             except pd.UnsafeIdentityDirectoryError as exc:
-                log.error("Device pairing waits: %s", exc)  # fixed, path and uid only
+                self._start_problem(str(exc))  # fixed, path and uid only
             except OSError as exc:
-                log.error(
-                    "Device pairing waits: identity directory error (%s).", type(exc).__name__
-                )
+                self._start_problem(f"identity directory error ({type(exc).__name__})")
             except Exception as exc:
-                log.error("Device pairing failed to start (%s).", type(exc).__name__)
+                self._start_problem(f"failed to start ({type(exc).__name__})")
             self.wait(STATUS_REFRESH_S)
+
+    def _start_problem(self, problem: str) -> None:
+        """Log a start-up problem at ERROR once, then quietly until it changes."""
+        level = logging.INFO if problem == self._last_start_problem else logging.ERROR
+        self._last_start_problem = problem
+        log.log(level, "Device pairing waits: %s", problem)
 
     def stop(self) -> None:
         """Ask ``run`` to finish at its next wait."""
@@ -165,14 +171,24 @@ class DeviceWorker:
             shared.acquire(timeout=0)
         except Timeout:
             self.diagnostic = "another pairing method is in progress"
+            if self.display == pd.WAITING:
+                self.display = "backoff"  # no code while another method is pairing
             self._write_status()
             return STATUS_REFRESH_S
         try:
             pairing.clear_active(self.directory)  # a stale marker from a dead holder
             self.diagnostic = None
-            return self._locked_step()
+            delay = self._locked_step()
         finally:
             shared.release()
+        if self._installed:
+            # Reload streaming only after .pairing.lock is released: the
+            # identity is already committed, and a slow reload must not
+            # block the browser or CLI flows.
+            self._reload_streams()
+            self._finish(installed=True)
+            return None
+        return delay
 
     def _locked_step(self) -> float | None:
         enrolled = identity.is_enrolled(self.directory)  # re-read once the lock is held
@@ -185,12 +201,13 @@ class DeviceWorker:
                 return None
             state, refused = self._same_service(state)
             if refused:
-                # Never offer the old code: stop (shown as denied, exit 5).
-                state = pd.stop_with_reason(state, pd.STOP_SERVICE_CHANGED)
+                # Never offer the old code. A conflict keeps its evidence
+                # (shown as conflict, exit 6); anything else stops as denied.
+                state = pd.stop_for_service_change(state)
                 box[0] = state
                 self.state = state
                 log.warning("Device pairing: the configured service changed during a pairing.")
-                self.display = pd.STOPPED_DENIED
+                self.display = state["state"]
                 self._write_status()
                 return None
             step = pd.resume(state, self.clock(), enrolled)
@@ -276,15 +293,16 @@ class DeviceWorker:
         except (ValueError, OSError) as exc:
             log.warning("Device pairing install refused (%s); retrying.", type(exc).__name__)
             return ERROR_BACKOFF_S
+        self._installed = True
+        return None
+
+    def _reload_streams(self) -> None:
         for _ in range(10):
             if self.activate():
-                break
+                return
             self._write_status()  # keep "installing" fresh during a slow reload
             self.wait(3)
-        else:
-            log.warning("Device pairing installed; restart Bagel to load the new identity.")
-        self._finish(installed=True)
-        return None
+        log.warning("Device pairing installed; restart Bagel to load the new identity.")
 
     def _finish(self, installed: bool = False) -> None:
         """Stop for good once enrolled; never touch an identity another method installed."""

@@ -410,3 +410,23 @@ def test_human_output_escapes_control_characters() -> None:
     assert "\x07" not in text
     assert "\\x1b[2J" in text
     assert "\\x07" in text
+
+
+def test_status_written_before_the_diagnostic_key_still_reads(
+    tmp_path: Path, waiting: dict
+) -> None:
+    write(tmp_path, waiting)
+    status = json.loads((tmp_path / pd.STATUS_FILE).read_text())
+    del status["diagnostic"]  # the previous key set
+    (tmp_path / pd.STATUS_FILE).write_text(json.dumps(status))
+    shown, code = pd.show(tmp_path, NOW)
+    assert (code, shown["user_code"]) == (pd.EXIT_CODE_SHOWN, "BCDF-GH23")
+    assert pd.read_status(tmp_path)["diagnostic"] is None
+
+
+def test_unknown_status_keys_are_still_refused(tmp_path: Path, waiting: dict) -> None:
+    write(tmp_path, waiting)
+    status = json.loads((tmp_path / pd.STATUS_FILE).read_text())
+    status["surprise"] = 1
+    (tmp_path / pd.STATUS_FILE).write_text(json.dumps(status))
+    assert pd.show(tmp_path, NOW)[1] == pd.EXIT_ERROR

@@ -140,12 +140,15 @@ python -m bagel_mcp.sink.publish.pairing_device --new
 
 `--new` keeps the robot's key, except after a service change: then it drops
 the old service's request, and the next code comes from the configured service
-with a new key. A running worker picks up `--new` within a minute.
+with a new key. A conflict (exit 6) is never cleared by `--new`, not even
+after a service change: it keeps the request that recovery needs, and only an
+explicit replacement may discard it. A running worker picks up `--new` within a minute.
 
 ### Browser setup and the CLI together
 
 The worker takes the shared `.pairing.lock` only for one short step at a
-time, and releases it while it waits. Browser setup and
+time, and releases it while it waits. While another method holds it, the
+status shows no code (exit 7). Browser setup and
 `pair --url/--resume` can therefore run at any time. The first method to enrol
 the robot wins. The device worker then stops without touching that identity,
 and the CLI refuses to overwrite an enrolled robot.
@@ -156,7 +159,7 @@ The worker refuses an identity directory another user could control:
 - The directory must be owned by the effective uid of the Bagel process.
 - A symlink owned by another user is never followed.
 - The parent (after resolving symlinks) must be owned by that uid or by root.
-- The parent must not be world-writable unless it has the sticky bit.
+- The parent must not be world-writable, even with the sticky bit.
 
 The worker logs the reason and retries every minute until it is fixed.
 
@@ -164,7 +167,11 @@ In Docker the container user is uid 1000, so the bind-mounted identity
 directory must appear as uid 1000 inside the container. Check with
 `stat -c %u <identity dir>` and `id -u` in the container.
 
-The default Docker Desktop setup has been checked and shows uid 1000. Rootless
+On the device-pairing acceptance host (Docker Desktop on macOS, default
+settings), a read-only check at 2026-12-10T01:37:54Z inside each of the three
+simulated-robot containers gave `id -u` = 1000 and `stat -c %u` of the identity
+mount = 1000. Both commands exited 0 and there was no mismatch. Repeat the check
+whenever the image or the container setup is replaced. Rootless
 Docker, Podman, or user-namespace remapping (`userns-remap`) changes the uid
 the container sees, and pairing then refuses with "owned by uid X, not this
 process". Fix the mount's ownership for the in-container uid, or run the

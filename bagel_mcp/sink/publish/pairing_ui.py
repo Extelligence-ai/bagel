@@ -44,6 +44,13 @@ HEADERS = {
 }
 
 
+PAIRING_BUSY_MESSAGE = "Another pairing is in progress on this robot. Try again in a minute."
+
+
+class PairingBusyError(ValueError):
+    """The shared pairing lock is held by another method; a fixed, safe message."""
+
+
 class BrowserPairing:
     """Own one enrollment worker; persist identity before making outbound requests."""
 
@@ -82,7 +89,11 @@ class BrowserPairing:
             self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             self.directory.chmod(0o700)
             lock = FileLock(str(self.directory / ".pairing.lock"), thread_local=False)
-            lock.acquire(timeout=0)
+            try:
+                lock.acquire(timeout=0)
+            except Timeout:
+                # Another method (the CLI, or a device-pairing step) holds it.
+                raise PairingBusyError(PAIRING_BUSY_MESSAGE) from None
             try:
                 # A marker left by a holder that died would otherwise describe
                 # an attempt this one may not be.
@@ -275,7 +286,12 @@ def register(server: object) -> BrowserPairing | None:  # noqa: C901 -- small, s
             url, code, pairing_id = _start_arguments(json.loads(body), manager.enroll_url)
             result = await asyncio.to_thread(manager.start, url, code, pairing_id)
             return JSONResponse(result, headers=HEADERS)
-        except (pairing.PairingIdMismatchError, FleetDisabledError, FleetNotInstalledError) as exc:
+        except (
+            pairing.PairingIdMismatchError,
+            PairingBusyError,
+            FleetDisabledError,
+            FleetNotInstalledError,
+        ) as exc:
             # Fixed operator-facing messages (shared with the CLI); no secrets.
             return JSONResponse({"error": str(exc)}, status_code=409, headers=HEADERS)
         except (ValueError, OSError, Timeout, RuntimeError):

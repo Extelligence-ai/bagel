@@ -305,6 +305,8 @@ STATUS_KEYS = (
     "pid",
     "diagnostic",
 )
+_OPTIONAL_STATUS_KEYS = ("diagnostic",)
+_REQUIRED_STATUS_KEYS = set(STATUS_KEYS) - set(_OPTIONAL_STATUS_KEYS)
 STALE_AFTER_S = 180
 DIAGNOSTIC_MAX_LENGTH = 200
 STATUS_MAX_BYTES = 64 * 1024  # a larger status file is invalid
@@ -574,7 +576,7 @@ def check_identity_directory(directory: pathlib.Path) -> tuple[int, int] | None:
     The parent is resolved first (a symlinked parent such as ``~/.bagel`` is
     judged by its target, since a symlink's own mode is meaningless), then
     refused if it is owned by anyone but this process's euid or root, or is
-    world-writable without the sticky bit. An existing directory is examined
+    world-writable (with or without the sticky bit). An existing directory is examined
     with ``lstat`` first, so a symlink owned by another user is never
     followed, and the directory itself must be owned by this euid. Returns
     the directory's (st_dev, st_ino) so the caller can confirm, once locked,
@@ -594,7 +596,7 @@ def check_identity_directory(directory: pathlib.Path) -> tuple[int, int] | None:
                 f"The parent of identity directory {directory} is owned by uid "
                 f"{parent.st_uid}; it must belong to this process (uid {euid}) or root."
             )
-        if mode & 0o002 and not mode & stat.S_ISVTX:
+        if mode & 0o002:  # world-writable, sticky or not: refused outright
             raise UnsafeIdentityDirectoryError(
                 f"The parent of identity directory {directory} is world-writable; "
                 "move the identity directory somewhere only its owner can write."
@@ -623,30 +625,33 @@ def acquire_lock(directory: pathlib.Path) -> object:
 
     A directory created here is made 0700. An existing one is never chmodded:
     it holds the certificate, key and identity.yaml and may be a mount owned
-    by another uid. It is refused with ``UnsafeIdentityDirectoryError`` if
-    group or other can write it. The lock file is created 0600. Raises
-    ``filelock.Timeout`` when another holder has the lock; the caller
-    releases the returned lock.
+    by another uid. Whether this call created it or found it, the full
+    ownership and mode check runs again on the directory that now exists,
+    BEFORE the first write into it (the lock file): another user could have
+    created it between the first check and ``mkdir``. Once locked, its device
+    and inode must still match what was checked. The lock file is created
+    0600. Raises ``UnsafeIdentityDirectoryError``, or ``filelock.Timeout``
+    when another holder has the lock; the caller releases the returned lock.
     """
     from filelock import FileLock
 
-    checked = check_identity_directory(directory)
+    check_identity_directory(directory)  # the parent, before creating anything
     try:
         directory.mkdir(parents=True, mode=0o700)
     except FileExistsError:
-        if stat.S_IMODE(directory.stat().st_mode) & 0o022:
-            raise UnsafeIdentityDirectoryError(
-                f"Identity directory {directory} is writable by group or other; "
-                "make it writable only by its owner before pairing."
-            ) from None
+        pass
     else:
         directory.chmod(0o700)  # we created it: undo any umask widening
+    checked = check_identity_directory(directory)  # the directory that now exists
+    if checked is None or stat.S_IMODE(os.stat(directory).st_mode) & 0o022:
+        raise UnsafeIdentityDirectoryError(
+            f"Identity directory {directory} is writable by group or other; "
+            "make it writable only by its owner before pairing."
+        )
     lock = FileLock(str(directory / LOCK_FILE), mode=0o600, thread_local=False)
     lock.acquire(timeout=0)
-    # Narrow the check-then-use window: once locked, it must still be the
-    # directory that was checked (nothing swapped in between).
     current = os.stat(directory)
-    if checked is not None and (current.st_dev, current.st_ino) != checked:
+    if (current.st_dev, current.st_ino) != checked:
         lock.release()
         raise UnsafeIdentityDirectoryError(f"Identity directory {directory} changed while locking.")
     return lock
@@ -832,8 +837,13 @@ def read_status(directory: pathlib.Path) -> dict | None:
         status = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(status, dict) or set(status) != set(STATUS_KEYS):
+    # Accept files written before newer optional keys existed (currently
+    # ``diagnostic``): every required key must be present, nothing unknown.
+    if not isinstance(status, dict) or not (
+        _REQUIRED_STATUS_KEYS <= set(status) <= set(STATUS_KEYS)
+    ):
         return None
+    status = {key: None for key in _OPTIONAL_STATUS_KEYS} | status
     fingerprint = status["public_key_sha256"]
     pending = status["state"] == WAITING
     if not (
@@ -1456,6 +1466,21 @@ STOP_SERVICE_CHANGED = "configured service changed"
 def stop_with_reason(state: dict, reason: str) -> dict:
     """Stop (shown as denied, exit 5) with a fixed reason; ``pair --new`` clears it."""
     return {**state, "state": STOPPED_DENIED, "stop_reason": reason}
+
+
+def stop_for_service_change(state: dict) -> dict:
+    """Stop when the configured service changed during a pairing.
+
+    A conflict, or a conflict-recovery poll, stays a CONFLICT and keeps its
+    ``last_request``: that is the evidence pin (b) requires, and only an
+    explicit owner-authorised replacement may discard it. The reason is
+    recorded alongside. Anything else becomes a denied stop.
+    """
+    if state.get("recovering"):
+        state = _stop_in_conflict(state)
+    if state["state"] == STOPPED_CONFLICT:
+        return {**state, "stop_reason": STOP_SERVICE_CHANGED}
+    return stop_with_reason(state, STOP_SERVICE_CHANGED)
 
 
 def stop_for_budget(state: dict) -> dict:

@@ -378,7 +378,7 @@ def test_unsafe_identity_directory_disables_the_worker(
     with caplog.at_level(logging.ERROR):
         worker.run()  # retried on the 60 s cadence, never killed
     assert attempts == [worker_mod.STATUS_REFRESH_S] * 2
-    assert caplog.text.count("Device pairing waits") == 2
+    assert caplog.text.count("Device pairing waits") == 1  # ERROR once, then quietly
     assert "owned by uid" in caplog.text  # the parent is checked first
     assert server.fake.requests == []
 
@@ -390,8 +390,9 @@ def test_world_writable_parent_is_refused(tmp_path: Path) -> None:
     try:
         with pytest.raises(pd.UnsafeIdentityDirectoryError, match="world-writable"):
             pd.check_identity_directory(shared / "identity")
-        shared.chmod(0o1777)  # world-writable with the sticky bit, like /tmp
-        pd.check_identity_directory(shared / "identity")
+        shared.chmod(0o1777)  # world-writable with the sticky bit, like /tmp: refused too
+        with pytest.raises(pd.UnsafeIdentityDirectoryError, match="world-writable"):
+            pd.check_identity_directory(shared / "identity")
     finally:
         shared.chmod(0o700)
 
@@ -832,3 +833,172 @@ def test_main_with_the_flag_unset_starts_no_thread_and_touches_nothing(tmp_path:
     report = json.loads(result.stdout.strip().splitlines()[-1])
     assert report == {"threads": [], "loaded": [], "connects": []}
     assert not identity_dir.exists()
+
+
+# -- round 3 ----------------------------------------------------------------------------
+
+
+def test_service_change_keeps_a_conflict_and_its_evidence(
+    server: FakeServer, vt: VirtualTime, directory: Path
+) -> None:
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        known = worker.state
+    conflicted = pd.after_start(
+        pd.after_poll(known, pd.Outcome(pd.EXPIRED), lambda: 0.5).state,
+        409,
+        {"error": "pairing_conflict"},
+        {},
+        vt.clock(),
+        lambda: 0.5,
+    )
+    stopped = pd.after_poll(conflicted.state, pd.Outcome(pd.EXPIRED), lambda: 0.5).state
+    assert stopped["state"] == pd.STOPPED_CONFLICT
+    pd.save_state(directory, stopped)
+    with FakeServer() as other:
+        moved = make_worker(other, vt, directory)
+        with moved.session():
+            assert moved.step() is None
+        assert other.fake.requests == []
+    saved = pd.load_state(directory)
+    assert saved["state"] == pd.STOPPED_CONFLICT
+    assert saved["last_request"]["pairing_id"] == known["pairing_id"]
+    assert saved["stop_reason"] == pd.STOP_SERVICE_CHANGED
+    assert pd.show(directory, time.time())[1] == pd.EXIT_CONFLICT
+    message, code = pd.request_new(directory, time.time())
+    assert code == pd.EXIT_ERROR  # pair --new never discards conflict evidence
+    assert pd.load_state(directory)["last_request"]["pairing_id"] == known["pairing_id"]
+
+
+def test_service_change_during_a_recovery_poll_becomes_a_conflict(
+    server: FakeServer, vt: VirtualTime, directory: Path
+) -> None:
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        confirm(server, worker.state)
+        vt.wait(601)
+        steps(worker, vt)  # refresh -> 409 -> a recovery poll is scheduled
+        recovering = worker.state
+        assert recovering.get("recovering") is True
+    with FakeServer() as other:
+        moved = make_worker(other, vt, directory)
+        with moved.session():
+            moved.step()
+    saved = pd.load_state(directory)
+    assert saved["state"] == pd.STOPPED_CONFLICT
+    assert saved["last_request"]["pairing_id"] == recovering["pairing_id"]
+    assert "recovering" not in saved
+
+
+def test_code_is_hidden_while_another_method_holds_the_lock(
+    server: FakeServer, vt: VirtualTime, directory: Path
+) -> None:
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        assert pd.show(directory, time.time())[1] == pd.EXIT_CODE_SHOWN
+        shared = FileLock(str(directory / worker_mod.BROWSER_LOCK), thread_local=False)
+        with shared.acquire(timeout=0):
+            worker.step()
+            shown, code = pd.show(directory, time.time())
+            assert (shown["state"], code) == ("backoff", pd.EXIT_WORKING)
+            assert shown["user_code"] is None
+        steps(worker, vt)  # the lock is free again: the code is shown again
+        assert pd.show(directory, time.time())[1] == pd.EXIT_CODE_SHOWN
+
+
+def test_start_up_problem_logs_error_once_then_quietly(
+    server: FakeServer,
+    vt: VirtualTime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    directory = tmp_path / "identity"
+    directory.mkdir(mode=0o700)
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+    worker = make_worker(server, vt, directory)
+    attempts: list[float] = []
+
+    def stop_after_three(seconds: float) -> bool:
+        attempts.append(seconds)
+        if len(attempts) == 3:
+            worker.stop()
+        return False
+
+    worker.wait = stop_after_three
+    with caplog.at_level(logging.INFO):
+        worker.run()
+    levels = [r.levelno for r in caplog.records if "Device pairing waits" in r.getMessage()]
+    assert levels == [logging.ERROR, logging.INFO, logging.INFO]
+
+
+def test_streams_reload_after_the_pairing_lock_is_released(
+    server: FakeServer, vt: VirtualTime, directory: Path
+) -> None:
+    from filelock import Timeout
+
+    seen: list[bool] = []
+
+    def activate() -> bool:
+        shared = FileLock(str(directory / worker_mod.BROWSER_LOCK), thread_local=False)
+        try:
+            shared.acquire(timeout=0)
+        except Timeout:
+            seen.append(False)
+            return True
+        shared.release()
+        seen.append(True)
+        return True
+
+    worker = make_worker(server, vt, directory)
+    worker.activate = activate
+    with worker.session():
+        steps(worker, vt)
+        confirm(server, worker.state)
+        steps(worker, vt)
+    assert seen == [True]
+    assert worker.display == pd.ENROLLED
+
+
+def test_acquire_lock_rechecks_a_directory_created_by_someone_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "identity"
+    real_mkdir = Path.mkdir
+
+    def racing_mkdir(self: Path, *args: object, **kwargs: object) -> None:
+        if self == directory:
+            real_mkdir(self)  # "another user" wins the race...
+            self.chmod(0o777)  # ...with a directory anyone can write
+            raise FileExistsError(str(self))
+        real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", racing_mkdir)
+    with pytest.raises(pd.UnsafeIdentityDirectoryError, match="group or other"):
+        pd.acquire_lock(directory)
+    assert not (directory / pd.LOCK_FILE).exists()  # refused before the first write
+    directory.chmod(0o700)
+
+
+def test_acquire_lock_rechecks_the_owner_after_a_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "identity"
+    real_mkdir = Path.mkdir
+    real_euid = os.geteuid()
+
+    def racing_mkdir(self: Path, *args: object, **kwargs: object) -> None:
+        if self == directory:
+            real_mkdir(self, mode=0o700)
+            # From here on the directory looks owned by "someone else".
+            monkeypatch.setattr(os, "geteuid", lambda: real_euid + 1)
+            raise FileExistsError(str(self))
+        real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", racing_mkdir)
+    with pytest.raises(pd.UnsafeIdentityDirectoryError, match="owned by uid"):
+        pd.acquire_lock(directory)
+    assert not (directory / pd.LOCK_FILE).exists()
