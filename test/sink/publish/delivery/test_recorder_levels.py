@@ -611,24 +611,40 @@ def test_accounting_is_a_passthrough_without_operator_levels(tmp_path: Path) -> 
 
 
 def test_no_truncation_is_lost_between_the_reader_and_a_drain() -> None:
+    """Force a drain into the middle of an append: it must wait, not lose the event."""
     import threading
 
     from bagel_mcp.sink.publish.delivery.runtime import Worker
 
+    appending, release = threading.Event(), threading.Event()
+
+    class SlowList(list):
+        def append(self, item: object) -> None:
+            appending.set()  # the reader is inside its append
+            release.wait(5)
+            super().append(item)
+
     running = object.__new__(Worker)
-    running.truncations, running._truncations_lock = [], threading.Lock()
-    total, drained = 20000, []
+    running.truncations, running._truncations_lock = SlowList(), threading.Lock()
+    reader = threading.Thread(target=running.record_truncation, args=({"n": 1},))
+    reader.start()
+    assert appending.wait(5)
+    drained: list[dict] = []
+    returned = threading.Event()
 
-    def reader() -> None:
-        for i in range(total):
-            running.record_truncation({"type": "truncated", "n": i})
+    def drain() -> None:
+        drained.extend(list(running.drain_truncations()))
+        returned.set()
 
-    thread = threading.Thread(target=reader)
-    thread.start()
-    while thread.is_alive():
-        drained += running.drain_truncations()
-    drained += running.drain_truncations()
-    assert sorted(e["n"] for e in drained) == list(range(total))
+    drainer = threading.Thread(target=drain)
+    drainer.start()
+    # Without the lock the drain returns at once, missing the event; with it,
+    # the drain blocks until the append ends, and this wait times out.
+    returned.wait(2)
+    release.set()
+    reader.join(5)
+    drainer.join(5)
+    assert drained + running.drain_truncations() == [{"n": 1}]
 
 
 def test_explicit_normal_returns_a_capture_after_levels_are_removed(tmp_path: Path) -> None:
