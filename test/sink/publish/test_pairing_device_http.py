@@ -312,8 +312,8 @@ def test_connection_refused_is_transient() -> None:
 
 
 def test_insecure_service_url_is_refused_before_any_connection() -> None:
-    with pytest.raises(Exception, match="insecure"):
-        client.fetch_nonce("http://fleet.example")
+    reply = client.fetch_nonce("http://fleet.example")
+    assert (reply.status, reply.diagnostic) == (0, "insecure service URL")
 
 
 # -- secrecy -------------------------------------------------------------------------------
@@ -375,3 +375,114 @@ def test_deeply_nested_json_is_a_protocol_error_not_an_exception(
     server.fake.inject(pd.POLL_PATH, Injected(200, nested))
     reply = client.post_poll(server.url, pd.poll_request(waiting), **opts(server))
     assert (reply.status, reply.body, reply.diagnostic) == (200, None, "response is not JSON")
+
+
+# -- round 4: deadline over the whole connection setup, and no escaping exceptions ----
+
+
+def test_stalled_tls_handshake_returns_within_the_total_deadline() -> None:
+    with SilentServer() as silent:  # accepts TCP, never answers the TLS handshake
+        began = time.monotonic()
+        reply = client.fetch_nonce(silent.url, total_deadline=0.5)  # 5 s connect timeout
+        assert (reply.status, reply.diagnostic) == (0, "transport failure")
+        assert time.monotonic() - began < 1.5
+
+
+def test_slow_name_resolution_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow_lookup(*_args: object, **_kwargs: object) -> list:
+        time.sleep(3)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_lookup)
+    began = time.monotonic()
+    reply = client.fetch_nonce("https://fleet.example", total_deadline=0.5)
+    assert (reply.status, reply.diagnostic) == (0, "transport failure")
+    assert time.monotonic() - began < 1.5
+
+
+def test_several_unreachable_addresses_share_one_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Unroutable addresses: each connect would wait up to the 5 s connect
+    # timeout; together they must still end at the total deadline.
+    blackholes = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"10.255.255.{n}", 443)) for n in (1, 2, 3)
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: blackholes)
+    began = time.monotonic()
+    reply = client.fetch_nonce("https://fleet.example", total_deadline=0.6)
+    assert reply.status == 0
+    assert time.monotonic() - began < 1.6
+
+
+def test_unicode_digit_content_length_is_a_protocol_error(server: FakeServer) -> None:
+    server.fake.inject(pd.NONCE_PATH, Injected(200, b"{}", content_length="\xb2"))
+    reply = client.fetch_nonce(server.url, **opts(server))
+    assert (reply.status, reply.body, reply.diagnostic) == (200, None, "invalid Content-Length")
+
+
+def test_header_bytes_over_16_kib_are_a_protocol_error(server: FakeServer) -> None:
+    bulky = {f"X-Pad-{n}": "v" * 1000 for n in range(20)}
+    server.fake.inject(pd.NONCE_PATH, Injected(200, b"{}", headers=bulky))
+    reply = client.fetch_nonce(server.url, **opts(server))
+    assert (reply.status, reply.body, reply.diagnostic) == (
+        200,
+        None,
+        "response headers too large",
+    )
+
+
+def test_more_than_100_headers_is_refused(server: FakeServer) -> None:
+    many = {f"X-H-{n}": "v" for n in range(101)}
+    server.fake.inject(pd.NONCE_PATH, Injected(200, b"{}", headers=many))
+    reply = client.fetch_nonce(server.url, **opts(server))
+    assert (reply.status, reply.diagnostic) == (0, "response headers too large")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://fleet.example:99999",
+        "https://:443",
+        "https://user@fleet.example",
+        "https://user:pw@fleet.example",
+        "https://fleet.example?x=1",
+        "https://fleet.example#frag",
+        "ftp://fleet.example",
+    ],
+)
+def test_invalid_service_urls_are_refused_without_an_exception(url: str) -> None:
+    reply = client.fetch_nonce(url)
+    assert (reply.status, reply.diagnostic) == (0, "invalid service URL")
+
+
+def test_non_verifying_tls_context_is_refused(server: FakeServer) -> None:
+    import ssl
+
+    lax = ssl.create_default_context()
+    lax.check_hostname = False
+    lax.verify_mode = ssl.CERT_NONE
+    reply = client.fetch_nonce(server.url, context=lax)
+    assert (reply.status, reply.diagnostic) == (0, "unverified TLS context refused")
+    assert server.fake.requests == []
+
+
+def test_watchdog_during_tls_reads_never_leaks_an_exception(server: FakeServer) -> None:
+    for _ in range(3):
+        server.fake.inject(pd.NONCE_PATH, Injected(200, b" " * 3000, delay_s=0.02, piece_size=5))
+        reply = client.fetch_nonce(server.url, total_deadline=0.2, **opts(server))
+        assert (reply.status, reply.diagnostic) == (0, "transport failure")
+
+
+@pytest.mark.parametrize(
+    "url", ["https://user@fleet.example", "https://fleet.example?x=1", "https://fleet.example#f"]
+)
+def test_new_attempt_refuses_url_extras(tmp_path: Path, url: str) -> None:
+    with pytest.raises(ValueError, match="userinfo"):
+        pd.new_attempt(tmp_path, url)
+
+
+def test_new_attempt_refits_discovery_on_the_same_service_path(tmp_path: Path, keyed: dict) -> None:
+    oversized = {**keyed, "discovery": {**keyed["discovery"], "hostname": "\U0001f916" * 40}}
+    again = pd.new_attempt(tmp_path, keyed["enroll_url"], previous=oversized)
+    assert again["public_key_sha256"] == keyed["public_key_sha256"]
+    assert pd.escaped_size(again["discovery"]["hostname"]) <= 200
+    assert pd.start_request(again, "a.b")["discovery"] == again["discovery"]

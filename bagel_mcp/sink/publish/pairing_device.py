@@ -474,6 +474,7 @@ def new_attempt(directory: pathlib.Path, enroll_url: str, previous: dict | None 
     """
     from bagel_mcp.sink.publish import identity, pairing
 
+    _refuse_url_extras(enroll_url)  # before normalization, which drops a fragment
     enroll_url = normalize_enroll_url(enroll_url)
     identity._validate_enroll_url(enroll_url)
     if previous is not None:
@@ -485,7 +486,11 @@ def new_attempt(directory: pathlib.Path, enroll_url: str, previous: dict | None 
         same_service = normalize_enroll_url(previous.get("enroll_url", "")) == enroll_url
         if same_service:
             # Same key; keeps last_request and the clock marks for recovery.
-            return _refresh({**previous, "enroll_url": enroll_url}, 0.0).state
+            # Refit too: a state written before the budget was pinned is
+            # brought within it before anything is signed again.
+            refitted = {**previous, "enroll_url": enroll_url}
+            refitted["discovery"] = fit_discovery(previous["discovery"])
+            return _refresh(refitted, 0.0).state
         if previous.get("pairing_id") or previous.get("last_request"):
             raise ValueError("pairing in progress for another service: replace it explicitly")
     from cryptography.hazmat.primitives import serialization
@@ -574,6 +579,15 @@ def acquire_lock(directory: pathlib.Path) -> object:
     lock = FileLock(str(directory / LOCK_FILE), mode=0o600, thread_local=False)
     lock.acquire(timeout=0)
     return lock
+
+
+def _refuse_url_extras(url: str) -> None:
+    """Refuse userinfo, a query or a fragment rather than silently dropping them."""
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    if "@" in parts.netloc or parts.query or parts.fragment:
+        raise ValueError("enroll URL must not carry userinfo, a query or a fragment")
 
 
 def normalize_enroll_url(url: str) -> str:

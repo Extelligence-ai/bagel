@@ -61,7 +61,7 @@ def _validity(builder: x509.CertificateBuilder) -> x509.CertificateBuilder:
     )
 
 
-class TestCA:
+class FakeFleetCA:
     """A throwaway CA that signs the server certificate and robot certificates."""
 
     def __init__(self) -> None:
@@ -119,7 +119,7 @@ class Injected:
     headers: dict = dataclasses.field(default_factory=dict)
     chunked: bool = False
     delay_s: float = 0.0
-    content_length: int | None = None
+    content_length: int | str | None = None
     piece_size: int = 1024
 
 
@@ -127,7 +127,7 @@ class FakeDeviceEnroll:
     """State and behaviour of the fake service (see the module docstring)."""
 
     def __init__(self) -> None:
-        self.ca = TestCA()
+        self.ca = FakeFleetCA()
         self.lock = threading.Lock()
         self.clock = time.time
         self.nonce_lifetime_s = 300

@@ -17,11 +17,21 @@ there; this module only moves bytes, within the "Slice 2 transport pins":
   for the whole request including body reads. Neither extends the pending
   lifetime: the caller checks its deadline before every dispatch.
 
-An oversized, compressed, non-JSON or truncated response keeps its HTTP
-status but has ``body=None`` and a fixed ``diagnostic``, so the transitions
-treat it as a protocol error: it never installs, never rekeys. A transport
-failure or deadline is status 0 (transient). Bodies and secrets are never
-logged; diagnostics are fixed strings.
+An oversized, compressed or non-JSON response, an invalid Content-Length,
+or headers over ``MAX_HEADER_BYTES`` (16 KiB) keep their HTTP status but
+have ``body=None`` and a fixed ``diagnostic``, so the transitions treat them
+as protocol errors: they never install and never rekey. A truncated body
+(shorter than its Content-Length), more than ``MAX_HEADERS`` (100) header
+lines, a transport failure or the total deadline give status 0 (transient).
+An invalid or insecure service URL, or a TLS context that does not verify
+hostnames and certificates, is refused with status 0 before connecting. No
+exception escapes an exchange. Bodies and secrets are never logged;
+diagnostics are fixed strings.
+
+The total deadline covers every step, including name resolution (run in a
+worker thread joined within the remaining budget), each address's connect
+(at most ``CONNECT_TIMEOUT_S`` or the remaining budget), and the TLS
+handshake (on a socket registered with the deadline watchdog first).
 """
 
 from __future__ import annotations
@@ -30,6 +40,7 @@ import contextlib
 import dataclasses
 import http.client
 import json
+import re
 import socket
 import ssl
 import threading
@@ -47,6 +58,8 @@ POLL_MAX_REQUEST = 4096
 CONNECT_TIMEOUT_S = 5.0
 TOTAL_DEADLINE_S = 15.0
 _READ_CHUNK = 4096
+MAX_HEADERS = 100
+MAX_HEADER_BYTES = 16 * 1024
 
 
 class RequestTooLargeError(ValueError):
@@ -104,78 +117,196 @@ def _exchange(  # noqa: PLR0913 -- one request, its limits and test hooks
     connect_timeout: float = CONNECT_TIMEOUT_S,
     total_deadline: float = TOTAL_DEADLINE_S,
 ) -> Reply:
-    from bagel_mcp.sink.publish import identity
-
-    identity._validate_enroll_url(enroll_url)
+    """Run one bounded exchange. Only a ``Reply`` ever comes back: no exception escapes."""
+    target, problem = _target(enroll_url, path, context)
+    if target is None:
+        return Reply(0, diagnostic=problem)
     started = time.monotonic()
-    parts = urlsplit(enroll_url)
-    target = parts.path.rstrip("/") + path
-    connection = _connection(parts.scheme, parts.hostname, parts.port, context, connect_timeout)
-    # getresponse() detaches the socket from the connection on
-    # "Connection: close" or HTTP/1.0, so keep our own reference to it.
+    # Every socket created here, plain or TLS, is registered before it can
+    # block, so the watchdog can interrupt resolution-free blocking at any
+    # point: connect, handshake, request, headers or body.
     sockets: list[socket.socket] = []
-    expired, watchdog = _watchdog(connection, sockets, total_deadline)
+    expired, watchdog = _watchdog(sockets, total_deadline)
+    clock = _Budget(started, total_deadline, expired)
     try:
-        connection.connect()
-        sockets.append(connection.sock)
+        sock = _connect(target, sockets, clock, connect_timeout, context)
+        connection = http.client.HTTPConnection(target.host, target.port)
+        connection.sock = sock  # already connected (and handshaken) within the budget
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if data is not None:
             headers["Content-Type"] = "application/json"
-        _set_remaining(sockets, started, total_deadline)
-        connection.request(method, target, body=data, headers=headers)
-        _set_remaining(sockets, started, total_deadline)
-        response = connection.getresponse()
-        reply_headers = {key.lower(): value for key, value in response.getheaders()}
-        raw, problem = _read_bounded(sockets, response, max_response, started, total_deadline)
-        if expired.is_set():
-            raise _DeadlineExceededError
-    except (OSError, http.client.HTTPException, _DeadlineExceededError):
-        return Reply(0, diagnostic="transport failure")
+        clock.apply(sockets)
+        connection.request(method, target.path, body=data, headers=headers)
+        clock.apply(sockets)
+        try:
+            response = connection.getresponse()
+        except (http.client.LineTooLong, http.client.HTTPException) as exc:
+            if "header" in str(exc):  # over 100 header lines, or an over-long line
+                raise _HeadersTooLargeError from None
+            raise
+        reply_headers, header_problem = _bounded_headers(response)
+        if header_problem is not None:
+            return Reply(response.status, None, reply_headers, header_problem)
+        raw, problem = _read_bounded(sockets, response, max_response, clock)
+        clock.apply(sockets)
     except _TruncatedError:
         return Reply(0, diagnostic="truncated response")
+    except _HeadersTooLargeError:
+        return Reply(0, diagnostic="response headers too large")
+    except Exception:  # the contract: a fixed diagnostic, never an exception
+        return Reply(0, diagnostic="transport failure")
     finally:
         watchdog.cancel()
-        connection.close()
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.close()
     return _reply(response.status, reply_headers, raw, problem)
 
 
-def _connection(
-    scheme: str,
-    host: str | None,
-    port: int | None,
-    context: ssl.SSLContext | None,
+@dataclasses.dataclass(frozen=True)
+class _Target:
+    scheme: str
+    host: str
+    port: int
+    path: str
+
+
+def _target(
+    enroll_url: str, path: str, context: ssl.SSLContext | None
+) -> tuple[_Target | None, str | None]:
+    """Validate the service URL and TLS context up front; never raise."""
+    from bagel_mcp.sink.publish import identity
+
+    try:
+        parts = urlsplit(enroll_url)
+        port = parts.port
+    except ValueError:
+        return None, "invalid service URL"
+    if (
+        parts.scheme not in ("https", "http")
+        or not parts.hostname
+        or parts.username is not None
+        or "@" in parts.netloc
+        or parts.query
+        or parts.fragment
+    ):
+        return None, "invalid service URL"
+    try:
+        identity._validate_enroll_url(enroll_url)
+    except Exception:  # refused with a fixed diagnostic
+        return None, "insecure service URL"
+    if context is not None and not (
+        context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+    ):
+        return None, "unverified TLS context refused"
+    default_port = 443 if parts.scheme == "https" else 80
+    target_path = parts.path.rstrip("/") + path
+    return _Target(parts.scheme, parts.hostname, port or default_port, target_path), None
+
+
+class _Budget:
+    """The remaining share of the total deadline, checked at every step."""
+
+    def __init__(self, started: float, total: float, expired: threading.Event) -> None:
+        self.started, self.total, self.expired = started, total, expired
+
+    def remaining(self) -> float:
+        left = self.total - (time.monotonic() - self.started)
+        if left <= 0 or self.expired.is_set():
+            raise _DeadlineExceededError
+        return left
+
+    def apply(self, sockets: list) -> None:
+        left = self.remaining()
+        for sock in sockets:
+            sock.settimeout(left)
+
+
+def _resolve(host: str, port: int, clock: _Budget) -> list:
+    """Run getaddrinfo in a worker thread, joined within the remaining budget."""
+    result: list = []
+
+    def lookup() -> None:
+        with contextlib.suppress(OSError):
+            result.extend(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(clock.remaining())
+    if worker.is_alive():
+        raise _DeadlineExceededError
+    if not result:
+        raise OSError("name resolution failed")
+    return result
+
+
+def _connect(
+    target: _Target,
+    sockets: list,
+    clock: _Budget,
     connect_timeout: float,
-) -> http.client.HTTPConnection:
-    if scheme == "https":
-        return http.client.HTTPSConnection(
-            host, port, timeout=connect_timeout, context=context or ssl.create_default_context()
-        )
-    # Only a loopback/private host or FLEET_DEV_INSECURE passes the URL gate here.
-    return http.client.HTTPConnection(host, port, timeout=connect_timeout)
+    context: ssl.SSLContext | None,
+) -> socket.socket:
+    """Connect to each resolved address with min(connect timeout, remaining), then TLS."""
+    for family, kind, proto, _name, address in _resolve(target.host, target.port, clock):
+        sock = socket.socket(family, kind, proto)
+        sockets.append(sock)
+        try:
+            sock.settimeout(min(connect_timeout, clock.remaining()))
+            sock.connect(address)
+            break
+        except OSError:
+            with contextlib.suppress(OSError):
+                sock.close()
+            sockets.remove(sock)
+            clock.remaining()  # stop once the budget is spent
+    else:
+        raise OSError("no address connected")
+    if target.scheme != "https":
+        return sock
+    tls_context = context or ssl.create_default_context()
+    wrapped = tls_context.wrap_socket(
+        sock, server_hostname=target.host, do_handshake_on_connect=False
+    )
+    sockets.remove(sock)  # wrapping detached it; the SSLSocket owns the descriptor now
+    sockets.append(wrapped)  # registered with the watchdog BEFORE the handshake
+    wrapped.settimeout(min(connect_timeout, clock.remaining()))
+    wrapped.do_handshake()
+    clock.remaining()
+    return wrapped
 
 
-def _watchdog(
-    connection: http.client.HTTPConnection, sockets: list, total_deadline: float
-) -> tuple[threading.Event, threading.Timer]:
-    """Enforce the total deadline even inside a blocking read.
+def _watchdog(sockets: list, total_deadline: float) -> tuple[threading.Event, threading.Timer]:
+    """Enforce the total deadline even inside a blocking call.
 
-    A server that trickles bytes faster than any socket timeout keeps a single
-    ``read`` alive; at the deadline this shuts the socket down and flags the
-    exchange as expired, whatever the read was doing.
+    A peer that trickles bytes faster than any socket timeout keeps a single
+    ``recv`` (or handshake) alive; at the deadline this flags the exchange as
+    expired and shuts every registered socket down at the OS level. The base
+    ``socket.socket.shutdown`` is used even for an SSLSocket: its own
+    ``shutdown`` clears the SSL object under a concurrent reader.
     """
     expired = threading.Event()
 
     def _expire() -> None:
         expired.set()
-        for sock in (*sockets, connection.sock):
-            if sock is not None:
-                with contextlib.suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
+        for sock in list(sockets):
+            with contextlib.suppress(OSError, ValueError):
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
     watchdog = threading.Timer(total_deadline, _expire)
     watchdog.daemon = True
     watchdog.start()
     return expired, watchdog
+
+
+def _bounded_headers(response: http.client.HTTPResponse) -> tuple[dict, str | None]:
+    """Lower-cased headers, refused above ``MAX_HEADER_BYTES`` or ``MAX_HEADERS``."""
+    pairs = response.getheaders()
+    size = sum(len(key) + len(value) + 4 for key, value in pairs)
+    headers = {key.lower(): value for key, value in pairs}
+    if len(pairs) > MAX_HEADERS or size > MAX_HEADER_BYTES:
+        return {}, "response headers too large"
+    return headers, None
 
 
 def _reply(status: int, headers: dict, raw: bytes, problem: str | None) -> Reply:
@@ -200,34 +331,34 @@ class _TruncatedError(Exception):
     """The body ended before its declared Content-Length."""
 
 
-def _set_remaining(sockets: list, started: float, total_deadline: float) -> None:
-    remaining = total_deadline - (time.monotonic() - started)
-    if remaining <= 0:
-        raise _DeadlineExceededError
-    for sock in sockets:
-        sock.settimeout(remaining)
+class _HeadersTooLargeError(Exception):
+    """More header lines than http.client accepts."""
 
 
 def _read_bounded(
     sockets: list,
     response: http.client.HTTPResponse,
     limit: int,
-    started: float,
-    total_deadline: float,
+    clock: _Budget,
 ) -> tuple[bytes, str | None]:
     """Read at most ``limit`` bytes, whatever Content-Length claims.
 
-    A body that ends before its declared Content-Length is truncated and is
-    never accepted, even when the bytes that did arrive parse as JSON.
+    Content-Length must be 1-10 ASCII digits; anything else is a protocol
+    error. A body that ends before its declared Content-Length is truncated
+    and is never accepted, even when the bytes that did arrive parse as JSON.
     """
     declared = response.getheader("Content-Length")
-    expected = int(declared) if declared is not None and declared.strip().isdigit() else None
-    if expected is not None and expected > limit:
-        return b"", "response too large"
+    expected = None
+    if declared is not None:
+        if not re.fullmatch(r"[0-9]{1,10}", declared.strip()):
+            return b"", "invalid Content-Length"
+        expected = int(declared.strip())
+        if expected > limit:
+            return b"", "response too large"
     chunks: list[bytes] = []
     size = 0
     while True:
-        _set_remaining(sockets, started, total_deadline)
+        clock.apply(sockets)
         chunk = response.read(min(_READ_CHUNK, limit + 1 - size))
         if not chunk:
             if expected is not None and size != expected:
