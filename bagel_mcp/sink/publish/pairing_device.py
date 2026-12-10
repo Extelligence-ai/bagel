@@ -1603,6 +1603,16 @@ def _printable(text: str) -> str:
     return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in text)
 
 
+def public_status(directory: pathlib.Path, now: float) -> dict:
+    """Return the ``--show --json`` object for other surfaces (MCP, setup page).
+
+    Exactly the show schema: the eight ``SHOW_KEYS``, public fields only, with
+    the same hiding (no code while another method holds the lock, none once
+    expired). Reads only the status file.
+    """
+    return show(directory, now)[0]
+
+
 def _show_lines(shown: dict) -> list[str]:
     labels = (
         ("state", "State"),

@@ -131,3 +131,39 @@ def test_consent_text_names_everything_sent_to_the_fleet() -> None:
         "private key never leaves",
     ):
         assert item in text, item
+
+
+DEVICE = {
+    "state": "pending",
+    "user_code": "BCDF-GH23",
+    "fingerprint_display": "0123 4567 89ab cdef " * 3 + "0123 4567 89ab cdef",
+    "public_key_sha256": "0123456789abcdef" * 4,
+    "verification_uri": "https://fleet.example/robots",
+    "expires_at": "2026-12-10T12:00:00Z",
+    "updated_at": "2026-12-10T11:55:00Z",
+    "stale": False,
+}
+
+
+def test_device_code_is_shown_when_device_pairing_has_one() -> None:
+    report = page("", {"status": "ready", "device": DEVICE})
+    assert report["view"]["device"]["hidden"] is False
+    assert report["view"]["device-code"]["text"] == "BCDF-GH23"
+    assert report["view"]["device-link"]["text"] == "Fleet page: https://fleet.example/robots"
+    assert report["view"]["device-fingerprint"]["text"] == DEVICE["fingerprint_display"]
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        None,
+        {**DEVICE, "state": "backoff", "user_code": None, "verification_uri": None},
+        {**DEVICE, "state": "enrolled", "user_code": None},
+        {**DEVICE, "state": "none", "user_code": None, "fingerprint_display": None},
+    ],
+)
+def test_device_section_stays_hidden_without_a_usable_code(device: dict | None) -> None:
+    status = {"status": "ready"} | ({"device": device} if device is not None else {})
+    report = page("", status)
+    assert report["view"].get("device", {"hidden": True})["hidden"] is True
+    assert report["view"].get("device-code", {"text": ""})["text"] == ""

@@ -7,7 +7,7 @@ import vm from "node:vm";
 
 const [script, hash, statusJson, actionsJson] = process.argv.slice(2);
 const elements = {};
-const el = id => (elements[id] ??= {id, hidden: ["connect", "resume", "restart", "review", "identity"].includes(id), textContent: "", disabled: false, onclick: null});
+const el = id => (elements[id] ??= {id, hidden: ["connect", "resume", "restart", "review", "identity", "device"].includes(id), textContent: "", disabled: false, onclick: null});
 const requests = [];
 let replaced = null;
 let pending = null; // the next scheduled status poll
