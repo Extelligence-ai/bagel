@@ -136,9 +136,36 @@ Next to the reduced log you get `tactile_frames`, `tactile_events` and
 ## 4. Check that calibration came out clean
 
 Each unit's no-contact reference is built the first time Bagel sees its
-`sensor_id`: from the stillest 30 consecutive frames in the first 5 s of the
-stream. Later runs reuse it. **The gel must be untouched for about a second near
-the start of the recording you calibrate from.**
+`sensor_id`: from the earliest 30 consecutive still frames in the first 5 s of the
+stream. Later runs reuse it. **The gel must be untouched for about a second at the
+start of the recording you calibrate from.** A camera run that starts with the gel
+already pressed may calibrate on the press (a camera cannot tell a steady press from
+an idle gel); start recordings untouched, or recalibrate as below. Taxel sensors
+prefer the least-loaded still stretch, so a taxel run that starts in contact is
+covered when it goes idle within the first 5 s.
+
+**Upgrading from 2.5.17 or earlier.** 2.5.18 records the rule that picked each
+calibration's window (`window_rule`) and recomputes a calibration made by an older
+rule once, with a WARNING that says where the old one was kept
+(`<store>/retired/...`). Upgrade every Bagel that shares a calibration store (the
+same artifact directory) at once:
+- Bagel 2.5.17 refuses a camera calibration written by 2.5.18 with a hard error,
+  `The stored calibration of '<id>' was made with different  ({} now {}); rerun with
+  recalibrate: true` (the empty braces are the extra `window_rule` key it does not
+  know).
+- Bagel 2.5.17 and 2.5.18 recompute each other's taxel calibrations on alternate
+  runs (each sees the other's rule as different). 2.5.18 keeps every one it
+  replaces under `retired/`.
+- 2.5.18 itself never recomputes a calibration written by a newer release. It
+  tells a newer rule only by not knowing it, so a mistyped or hand-edited
+  `window_rule` in `calibration.json` is also treated as newer and kept as it is.
+- To restore a calibration that a recompute replaced (for example one you had
+  checked by hand), copy its directory from `<store>/retired/<unit dir>-<created_at_ns>`
+  back over `<store>/<unit dir>`, and set `settings.window_rule` in its
+  `calibration.json` to the current rule (the one in the recomputed calibration it
+  replaces). Copied back unchanged, it still names the old rule and is recomputed
+  again on the next run. Retired copies are never read and can be deleted; a WARNING
+  says when one unit has more than 10.
 
 How to spot a bad reference:
 

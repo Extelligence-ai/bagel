@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from bagel_mcp.tactile.calibration import (
+    Calibration,
     CalibrationStore,
     baseline,
     calibrate,
@@ -222,3 +223,248 @@ def test_lowest_variance_window_constant_float_frames() -> None:
 
     frames = np.full((500, 16, 3), 1000.1, dtype=np.float32)
     assert lowest_variance_window(frames, 50, tolerance=0.5) == 0
+
+
+# ---- calibration window rules (camera and taxel) ---------------------------------
+
+
+def _gel(n: int, rng: np.random.Generator, noise: float, press: float = 0.0) -> np.ndarray:
+    """``n`` 24x32 gel frames; ``press`` darkens a disc covering about a fifth of the gel."""
+    y, x = np.mgrid[0:24, 0:32]
+    frames = 120.0 + rng.normal(0.0, noise, size=(n, 24, 32))
+    frames[:, ((x - 16) ** 2 + (y - 12) ** 2) < 36] -= press
+    return frames
+
+
+def test_vision_window_skips_a_held_press_that_is_the_stillest_window() -> None:
+    from bagel_mcp.tactile.calibration import vision_window
+
+    rng = np.random.default_rng(3)
+    idle = _gel(40, rng, noise=1.2)  # idle start
+    ramp = np.stack([_gel(1, rng, 1.2, press=40.0 * i / 10)[0] for i in range(10)])
+    hold = _gel(100, rng, noise=1.0, press=40.0)  # a steady press, stiller than idle
+    frames = np.concatenate([idle, ramp, hold])
+    assert lowest_variance_window(frames, 30) >= 50  # the stillest window is the hold
+    assert vision_window(frames, 30) <= 10  # the idle start
+
+
+def test_vision_window_skips_a_light_press_with_an_idle_start() -> None:
+    """A press too light for the detector's own contact test (k 4 on 1 % of pixels)."""
+    from bagel_mcp.tactile.calibration import vision_window
+
+    rng = np.random.default_rng(10)
+    y, x = np.mgrid[0:24, 0:32]
+    spot = ((x - 16) ** 2 + (y - 12) ** 2) < 2  # 5 pixels: 0.65 % of the gel
+    idle = 120.0 + rng.normal(0.0, 1.1, (60, 24, 32))
+    light = 120.0 + rng.normal(0.0, 1.0, (90, 24, 32))
+    light[:, spot] -= 6.0  # under 4 sigma of the 2.0 floor
+    frames = np.concatenate([idle, light])
+    assert lowest_variance_window(frames, 30) >= 60  # the stillest window is the press
+    assert vision_window(frames, 30) == 0  # the idle start
+
+
+def test_vision_window_on_a_pressed_start_takes_the_press_when_idle_is_as_still() -> None:
+    """Documented behaviour: a camera has no load sign to tell a press from idle.
+
+    A run that starts pressed and still, then goes idle about as still, calibrates on
+    the press (the earliest still window). Start recordings untouched or recalibrate.
+    """
+    from bagel_mcp.tactile.calibration import vision_window
+
+    rng = np.random.default_rng(11)
+    frames = np.concatenate([_gel(90, rng, noise=1.0, press=40.0), _gel(90, rng, noise=1.0)])
+    assert vision_window(frames, 30) == 0  # the press
+
+
+def test_vision_window_on_a_pressed_start_takes_a_much_stiller_idle_stretch() -> None:
+    """A later idle stretch stiller than the press beyond the tolerance is the window."""
+    from bagel_mcp.tactile.calibration import vision_window
+
+    rng = np.random.default_rng(12)
+    frames = np.concatenate([_gel(90, rng, noise=2.0, press=40.0), _gel(90, rng, noise=1.0)])
+    assert vision_window(frames, 30) >= 90  # the idle stretch
+
+
+def test_vision_window_on_a_short_stream_uses_everything() -> None:
+    from bagel_mcp.tactile.calibration import vision_window
+
+    assert vision_window(np.zeros((10, 4, 4)), 30) == 0
+
+
+def _taxels(n: int, rng: np.random.Generator, noise: float, press: float = 0.0) -> np.ndarray:
+    """``n`` XELA-like 16 x 3 raw readings; ``press`` raises z on the four centre taxels."""
+    frames = np.tile([32000.0, 32000.0, 30000.0], (n, 16, 1))
+    frames[:, [5, 6, 9, 10], 2] += press
+    return frames + rng.normal(0.0, noise, frames.shape)
+
+
+def test_taxel_window_keeps_the_earliest_still_window_on_a_normal_run() -> None:
+    from bagel_mcp.tactile.calibration import taxel_window
+
+    rng = np.random.default_rng(5)
+    frames = np.concatenate(
+        [_taxels(100, rng, 2.0), _taxels(150, rng, 2.0, press=800.0), _taxels(100, rng, 2.0)]
+    )
+    assert taxel_window(frames, 50, 4.0) == lowest_variance_window(frames, 50, tolerance=0.5)
+    assert taxel_window(frames, 50, 4.0) <= 50
+
+
+@pytest.mark.parametrize(
+    ("idle_start", "idle_noise"),
+    [
+        pytest.param(0, 2.0, id="starts in contact"),
+        pytest.param(30, 2.0, id="idle start shorter than N"),
+        pytest.param(30, 2.6, id="idle noisier than the hold"),  # 1.3x std, 1.69x variance
+    ],
+)
+def test_taxel_window_prefers_the_least_loaded_still_window(
+    idle_start: int, idle_noise: float
+) -> None:
+    """Bagelistan Review's repro: runs with no idle window before the first hold."""
+    from bagel_mcp.tactile.calibration import taxel_window
+
+    rng = np.random.default_rng(6)
+    frames = np.concatenate(
+        [
+            _taxels(idle_start, rng, idle_noise),
+            _taxels(150, rng, 2.0, press=800.0),  # a hold
+            _taxels(150, rng, idle_noise),  # idle after the release
+        ]
+    )
+    hold_end = idle_start + 150
+    # The earliest still window alone (the 2.5.13 rule) baselines on the hold ...
+    assert lowest_variance_window(frames, 50, tolerance=0.5) <= hold_end - 50
+    # ... the load preference takes the idle stretch after it.
+    assert taxel_window(frames, 50, 4.0) >= hold_end
+
+
+def test_taxel_window_on_n_frames_or_fewer_is_zero_without_a_load_check() -> None:
+    from bagel_mcp.tactile.calibration import taxel_window
+
+    rng = np.random.default_rng(7)
+    pressed = _taxels(50, rng, 2.0, press=800.0)  # exactly N frames, all pressed
+    assert taxel_window(pressed, 50, 4.0) == 0
+    assert taxel_window(pressed[:10], 50, 4.0) == 0
+
+
+def test_taxel_window_when_every_window_is_in_contact() -> None:
+    """No idle window in the search: the earliest still window (a press) is the baseline."""
+    from bagel_mcp.tactile.calibration import taxel_window
+
+    rng = np.random.default_rng(8)
+    frames = _taxels(300, rng, 2.0, press=800.0)
+    assert taxel_window(frames, 50, 4.0) == lowest_variance_window(frames, 50, tolerance=0.5)
+
+
+def test_window_ties_go_to_the_earliest_window() -> None:
+    from bagel_mcp.tactile.calibration import taxel_window, vision_window
+
+    flat = np.full((120, 16, 3), 1000.0)
+    assert taxel_window(flat, 50, 4.0) == 0
+    assert vision_window(np.full((120, 8, 8), 120.0), 30) == 0
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_non_finite_frames_are_refused_with_a_clear_error(bad: float) -> None:
+    from bagel_mcp.tactile.calibration import taxel_window, vision_window
+
+    rng = np.random.default_rng(9)
+    taxels = _taxels(120, rng, 2.0)
+    taxels[60, 3, 2] = bad
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        taxel_window(taxels, 50, 4.0)
+    gel = _gel(60, rng, noise=1.0)
+    gel[40, 2, 2] = bad
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        vision_window(gel, 30)
+
+
+def test_window_rule_ages() -> None:
+    from bagel_mcp.tactile.calibration import (
+        TAXEL_WINDOW_RULE,
+        TAXEL_WINDOW_RULES,
+        VISION_WINDOW_RULE,
+        VISION_WINDOW_RULES,
+        comparable_settings,
+        window_rule_age,
+    )
+
+    assert window_rule_age(None, TAXEL_WINDOW_RULES) == -1
+    assert window_rule_age("earliest_within_0.5", TAXEL_WINDOW_RULES) == -1
+    assert window_rule_age(TAXEL_WINDOW_RULE, TAXEL_WINDOW_RULES) == 0
+    assert window_rule_age("a_rule_from_2.5.19", TAXEL_WINDOW_RULES) == 1
+    # Written by pre-release 2.5.18 builds (the run-5 benchmark store): older, not newer.
+    pre_release_taxel = "earliest_within_0.5_unless_it_differs_from_least_load_within_1"
+    assert window_rule_age(pre_release_taxel, TAXEL_WINDOW_RULES) == -1
+    for rule in (
+        "stillest_unless_it_differs_from_earliest_within_0.5",
+        "stillest_unless_it_differs_from_earliest_within_0.5_k4_on0.01",
+    ):
+        assert window_rule_age(rule, VISION_WINDOW_RULES) == -1
+    assert window_rule_age(VISION_WINDOW_RULE, VISION_WINDOW_RULES) == 0
+    assert window_rule_age("a_rule_from_2.5.19", VISION_WINDOW_RULES) == 1
+    newer = {"method": "lowest_variance_window", "window_rule": "a_rule_from_2.5.19"}
+    record = {"recomputed_from": {"window_rule": None}}
+    assert comparable_settings({**newer, **record}, TAXEL_WINDOW_RULES) == {
+        "method": "lowest_variance_window",
+        "window_rule": TAXEL_WINDOW_RULE,
+    }
+
+
+def _stored_taxel(store: CalibrationStore, value: float) -> Calibration:
+    cal = calibrate(
+        np.full((5, 3), value), sensor_id="unit", sensor_model="m", sensor_kind="taxel",
+        method="median_first_n", n_reference_frames=5, sigma_floor=0.0,
+    )  # fmt: skip
+    return store.save(cal)
+
+
+def test_keep_retired_copies_the_loaded_generation(tmp_path: pathlib.Path) -> None:
+    store = CalibrationStore(tmp_path)
+    old = _stored_taxel(store, 1.0)
+    kept = store.keep_retired(old)
+    assert kept is not None and kept.name.endswith(f"-{old.created_at_ns}")
+    assert np.all(np.load(kept / "reference.npy") == 1.0)
+
+
+def test_keep_retired_never_archives_a_replacement_as_the_old_one(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Another run saved between load() and keep_retired(): copy nothing (Codex P2)."""
+    store = CalibrationStore(tmp_path)
+    old = _stored_taxel(store, 1.0)
+    new = _stored_taxel(store, 2.0)  # a concurrent run's replacement
+    assert new.created_at_ns != old.created_at_ns
+    assert store.keep_retired(old) is None
+    assert not (tmp_path / "retired").exists()
+
+
+def test_keep_retired_returns_none_when_the_unit_is_gone(tmp_path: pathlib.Path) -> None:
+    import shutil
+
+    store = CalibrationStore(tmp_path)
+    old = _stored_taxel(store, 1.0)
+    shutil.rmtree(store.directory("unit"))
+    assert store.keep_retired(old) is None
+
+
+def test_keep_retired_never_overwrites_an_existing_archive(tmp_path: pathlib.Path) -> None:
+    store = CalibrationStore(tmp_path)
+    old = _stored_taxel(store, 1.0)
+    kept = store.keep_retired(old)
+    assert kept is not None
+    np.save(kept / "reference.npy", np.full((3,), 9.0))  # tell the archive apart
+    assert store.keep_retired(old) == kept
+    assert np.all(np.load(kept / "reference.npy") == 9.0)
+
+
+def test_many_retired_copies_of_one_unit_warn(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = CalibrationStore(tmp_path)
+    old = _stored_taxel(store, 1.0)
+    for i in range(10):
+        (tmp_path / "retired" / f"{store.directory('unit').name}-{i}").mkdir(parents=True)
+    with caplog.at_level("WARNING"):
+        assert store.keep_retired(old) is not None
+    assert "holds 11 retired calibrations of unit" in caplog.text

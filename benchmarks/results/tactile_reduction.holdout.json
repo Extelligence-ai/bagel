@@ -1,12 +1,12 @@
 {
   "environment": {
-    "bagel_commit": "0450826abd9cd26ea56f5077915a35eacf617864",
+    "bagel_commit": "aa7579287f8b3fed83b22f607f11fafa940d1628",
     "bagel_tree_dirty": false,
-    "tree_bagel_mcp": "58e33feee3fb925d9463a241e01bb57f6a8830fc",
-    "tree_benchmarks": "e85501a75da60ad3be68fad3dfb64c4fb45a9432",
+    "tree_bagel_mcp": "538e0847c69a36a0c7ab418634b9b8e36f85e567",
+    "tree_benchmarks": "5d12a1b0c65be9cf2e95348d0fedd827c3404ca0",
     "tree_examples": "89c73488aa22a5dfe7eed63d1f483c0ada4f4e07",
     "source_pixels": "decoded from the datasets' lossy files (Touch and Go: H.264 gelsight.mp4; YCB-Slide: JPEG frames), not raw sensor output. Raw/zstd sizes are of the decoded pixels, and re-encoding content that was already H.264 flatters the H.264 baseline.",
-    "generated_at": "2026-12-07T17:14:21+00:00",
+    "generated_at": "2026-12-10T00:15:27+00:00",
     "cpu": "Apple M2 Max",
     "platform": "macOS-15.7.9-arm64-arm-64bit",
     "python": "3.12.11",
@@ -16,7 +16,7 @@
     "h264": "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p",
     "zstd": "MCAP chunk compression zstd, mcap writer defaults (chunk 1 MiB), both sides",
     "encoding": "sensor_msgs/Image rgb8 (raw pixels), ROS 2 CDR",
-    "run_note": "Clean check: trial 20220318_022611 was never in the dev or test sample and no decision looked at it."
+    "run_note": "Clean check: trial 20220318_022611 was never in the dev or test sample and no decision looked at it. Third run on it (0450826, 638e050, aa75792)."
   },
   "datasets": {
     "touch_and_go": {
@@ -53,7 +53,7 @@
       "h264_bytes_full": 608828,
       "h264_bytes_kept": 504264,
       "h264_reduction": 0.1717,
-      "throughput_fps": 39.2,
+      "throughput_fps": 38.7,
       "contact_events": 5,
       "slip_events": 18,
       "encoding": "sensor_msgs/Image rgb8 (raw pixels), ROS 2 CDR",
@@ -91,7 +91,7 @@
       "zstd_out": 68629901,
       "h264_in": 608828,
       "h264_out": 504264,
-      "analysis_seconds": 11.134,
+      "analysis_seconds": 11.253,
       "label_frames": 173,
       "labelled_events": 6,
       "labelled_events_detected": 6,
@@ -100,7 +100,7 @@
       "detected_events_spanning_several_labels": 1,
       "extra": {
         "calibration_window": {
-          "start_frame": 1,
+          "start_frame": 0,
           "frames": 30,
           "labelled_touch_frames": 0
         },

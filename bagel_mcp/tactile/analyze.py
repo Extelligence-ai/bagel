@@ -16,7 +16,16 @@ import pyarrow as pa
 
 from bagel_mcp.tactile import events as ev
 from bagel_mcp.tactile import schema
-from bagel_mcp.tactile.calibration import Calibration, CalibrationStore, calibrate
+from bagel_mcp.tactile.calibration import (
+    VISION_WINDOW_RULE,
+    VISION_WINDOW_RULES,
+    Calibration,
+    CalibrationStore,
+    calibrate,
+    comparable_settings,
+    retire_outdated,
+    vision_window,
+)
 from bagel_mcp.tactile.config import ModelConfig, ResolvedSensor, TactileConfig
 from bagel_mcp.tactile.images import TactileImage
 from bagel_mcp.tactile.logs import TactileLog
@@ -33,6 +42,8 @@ class _Unit:
     buffer: list[TactileImage] = field(default_factory=list)
     rows: list[dict] = field(default_factory=list)
     calibration: Calibration | None = None
+    # The stored calibration this run replaces because its window rule is older.
+    recomputed_from: dict | None = None
 
 
 @dataclass
@@ -66,7 +77,7 @@ def _calibration_ready(unit: _Unit) -> bool:
 def _calibration_settings(config: ModelConfig) -> dict:
     """Return the settings a stored reference depends on (changing one invalidates it)."""
     cal = config.calibration
-    return {
+    settings = {
         "sensor_kind": config.sensor_kind,
         "method": cal.method,
         "n_reference_frames": cal.n_reference_frames,
@@ -76,11 +87,30 @@ def _calibration_settings(config: ModelConfig) -> dict:
         "blur_ksize": config.preprocess.blur_ksize,
         "highpass_sigma": config.preprocess.highpass_sigma,
     }
+    if cal.method == "lowest_variance_window":
+        # Which still window the reference came from. Calibrations stored before the
+        # key existed (2.5.17 and earlier took the stillest window, which can be a
+        # held press) count as older and are recomputed once. Only this method
+        # has the key, so a stored median_first_n calibration still matches.
+        settings["window_rule"] = VISION_WINDOW_RULE
+    return settings
 
 
 # Settings added after calibrations were first stored, with the value a stored
 # calibration that predates them was made with.
 _SETTINGS_BEFORE = {"highpass_sigma": 0.0}
+
+
+def _stored_settings(calibration: Calibration) -> dict:
+    settings = comparable_settings(calibration.settings, VISION_WINDOW_RULES)
+    return {"sensor_model": calibration.sensor_model, **_SETTINGS_BEFORE, **settings}
+
+
+def _outdated_window_rule(unit: _Unit, calibration: Calibration) -> bool:
+    """Say whether a stored calibration differs from today's settings only in window rule."""
+    expected = {"sensor_model": unit.sensor.sensor_model, **_calibration_settings(unit.config)}
+    stored = _stored_settings(calibration)
+    return {k for k in expected if stored.get(k) != expected[k]} == {"window_rule"}
 
 
 def _start_detector(
@@ -97,11 +127,7 @@ def _start_detector(
     sensor = unit.sensor
     if calibration is not None:
         expected = {"sensor_model": sensor.sensor_model, **_calibration_settings(unit.config)}
-        stored = {
-            "sensor_model": calibration.sensor_model,
-            **_SETTINGS_BEFORE,
-            **calibration.settings,
-        }
+        stored = _stored_settings(calibration)
         if stored != expected:
             changed = sorted(k for k in expected if stored.get(k) != expected[k])
             raise ValueError(
@@ -129,8 +155,11 @@ def _start_detector(
             method=cal.method,
             n_reference_frames=cal.n_reference_frames,
             sigma_floor=cal.sigma_floor,
+            window=vision_window,
         )
         calibration.settings = _calibration_settings(unit.config)
+        if unit.recomputed_from is not None:
+            calibration.settings["recomputed_from"] = unit.recomputed_from
         calibration = store.save(calibration)
     unit.calibration = calibration
     unit.detector = VisionDetector(unit.config, calibration)
@@ -224,6 +253,9 @@ def analyze(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one linear pass over th
             stored = calibrations.get(unit.sensor.sensor_id)
         else:
             stored = None if recalibrate else store.load(unit.sensor.sensor_id)
+        if stored is not None and _outdated_window_rule(unit, stored):
+            unit.recomputed_from = retire_outdated(store, stored, VISION_WINDOW_RULE)
+            stored = None
         if stored is not None:
             _start_detector(unit, store, stored, log_time_pass=calibrations is not None)
 

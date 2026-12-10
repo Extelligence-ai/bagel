@@ -25,9 +25,9 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
 
 | Key | Default | How chosen |
 | --- | --- | --- |
-| `calibration.method` | `lowest_variance_window` | A recording is not guaranteed to start untouched. `median_first_n` is the spec's simpler method; use it when the start is known idle. |
+| `calibration.method` | `lowest_variance_window` | A recording is not guaranteed to start untouched. `median_first_n` is the spec's simpler method; use it when the start is known idle. Which still window is taken: see "Calibration window" below. |
 | `calibration.n_reference_frames` | 30 | Spec default (0.5 s at 60 fps, 1 s at 30 fps). The median of 30 frames suppresses sensor noise; more frames only help if the gel is idle for longer. |
-| `calibration.search_seconds` | 5.0 | Spec default (T = 5 s). The stillest 30 consecutive frames inside the first 5 s become the reference. |
+| `calibration.search_seconds` | 5.0 | Spec default (T = 5 s). 30 consecutive still frames inside the first 5 s become the reference (the stillest, unless that is a press; see "Calibration window"). |
 | `calibration.max_search_frames` | 1000 | Not in the spec. A memory bound on the search window (5 s at 200 fps), for streams whose clocks stall. |
 | `calibration.sigma_floor` | 2.0 gray levels | Not in the spec. Per-pixel std is clamped up to this. Without it a pixel that never moved in the reference window (std 0, common after JPEG and blur) turns a one-level flicker into contact. 2.0 is a conservative guess, not a measurement; provisional until checked on real units. |
 | `preprocess.highpass_sigma` | 0 (`gelsight_markers`: 5.0 px) | Frame minus a Gaussian of this sigma, after the blur: removes the slow brightness gradients that ambient light through the gel adds, keeps marker displacement and local deformation. Tuned on the Touch and Go dev split, where it raises detector idle from 26 % to 53 % at the final code (labels: 75 %). It erases the smooth imprint of markerless gels (on YCB-Slide's DIGIT it left 99.9 % of frames idle; it also blanks the synthetic fixture), so it is off for `digit` and `gelsight_mini`. Changing it invalidates a stored calibration; calibrations stored before it existed count as 0. |
@@ -69,6 +69,81 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
   calibration method, N, T, `max_search_frames`, `sigma_floor`, `blur_ksize` or
   `highpass_sigma` differ
   from what the stored reference was made with, or when the frame size differs.
+- Calibration window (`lowest_variance_window`, since 2.5.18). An idle gel and a
+  gel held still under a press are equally still, so the stillest window could be
+  a held press; a pressed reference inverts contact (touches read as releases).
+  Windows within 50 % of the stillest window's variance count as still
+  (`STILL_WINDOW_TOLERANCE`), and the earliest of them is the reference: the idle
+  start whenever the recording starts untouched. This is the taxel rule without its
+  load check (a camera has no load sign; see "Touched during calibration"). The rule
+  is recorded in the stored settings (`window_rule: earliest_within_0.5`), so a
+  camera calibration stored by 2.5.17 or earlier (the stillest window) is recomputed
+  once on its next run (see "Stored calibrations from older releases").
+  - Chosen on the Touch and Go dev split. Side by side (4 trials, 10,253 frames):
+
+    | Rule | Detector idle | Contact events / labelled touches | Outside labels | Frame precision | Frame recall | Windows moved vs 2.5.17 |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | Stillest (2.5.17) | 60.3 % | 115 / 96 | 19 | 57.2 % | 90.7 % | - |
+    | Stillest unless it reads as contact against the earliest still window (reviewed, not shipped) | 60.4 % | 115 / 96 | 19 | 57.4 % | 90.8 % | 1 of 4 |
+    | **Earliest within 50 % (2.5.18)** | 60.5 % | 115 / 96 | 19 | 57.5 % | 90.6 % | 3 of 4 |
+
+    Per trial, earliest-still has the same contact events and detected touches as
+    both others in every trial; at frame level it has 1 labelled contact frame fewer
+    in 20220318_020426 (632 to 631) and 3 fewer in 20220417_024512 (514 to 511,
+    slips 72 to 70), with fewer contact frames overall. No rule picks a window with
+    a different labelled touch: in 20220410_032149 all three pick frames 0-29,
+    which hold 20 frames of a labelled touch, yet their median scores 0.008 %
+    against the idle frames 0-9 (the touch ramps in slowly), so the reference is
+    effectively idle. That trial is the "touched reference in 1 of 4" of the dev
+    diagnostic.
+  - The reviewed variant was dropped: with a pressed start it takes the press like
+    earliest-still does, and it keeps a stillest press too light for its fixed
+    contact test (4 sigma on 1 % of pixels) even after an idle start, which
+    earliest-still does not.
+  - YCB-Slide and the synthetic fixture were used to check for regressions and to
+    count moved windows, not to choose: the rule was decided on the dev criterion
+    above. In run 6 (the test-split run that includes YCB-Slide) the camera window
+    moved to an earlier start in all 10 YCB-Slide logs against 2.5.17 (8 against
+    run 5), and
+    detector idle went from 3.8 % (2.5.17) and 3.6 % (run 5) to 2.5 %. Most of the
+    drop is one log, 004_sugar_box/dataset_0: the window moved from frame 102 to 0
+    and its first contact from frame 694 to 248 (idle 19.0 % to 6.8 % of that log).
+    Its gel changes gradually from about frame 60 on (mean absolute difference from
+    frames 0-29 grows from 0.5 to 3.3 grey levels by frame 680), which fits a slow
+    approach or drift alike; YCB-Slide has no contact labels, so which first contact
+    is right is not known. Nothing was changed because of it. A window near the
+    global median of the search frames was also tried on dev and was worse (in 20220410_032149 the gel drifts after the first release, so
+    the global median sits 5 % of the pixels away from the idle start).
+  - A camera has no sign for load. Spatial gradient energy, the obvious candidate,
+    rises under a press on the synthetic fixture (about 2x) but falls on the Touch
+    and Go marker gel (labelled-touch windows 15-40 % below idle ones).
+- Stored calibrations from older releases. Each path keeps an ordered list of the
+  window rules it has shipped. A stored calibration is recomputed only when its rule
+  is older than this release's (camera: none, i.e. 2.5.17 and earlier; taxel: none
+  or `earliest_within_0.5`, i.e. 2.5.12 to 2.5.17), once, with a WARNING naming both
+  rules. The old calibration is kept, never read again, at
+  `<store>/retired/<unit dir>-<its created_at_ns>`, and the new one records
+  `recomputed_from` (old rule, old `created_at_ns`, `kept_at`) in its settings.
+  The copy is made under the unit's lock and only if the stored calibration is
+  still the one loaded: if another run replaced it meanwhile, nothing is copied and
+  `kept_at` is null, and an existing archive is never overwritten. The rules written
+  by pre-release builds of 2.5.18 (camera `stillest_unless_it_differs_from_earliest_within_0.5`
+  with or without `_k4_on0.01`, which the run-5 benchmark store holds; taxel
+  `earliest_within_0.5_unless_it_differs_from_least_load_within_1`) are listed as
+  older. Any other unknown rule, including a typo or a hand edit, counts as newer
+  and is kept. Restoring a retired copy means setting its `window_rule` to the
+  current one (runbook). More than 10 retired copies of one unit log a WARNING. A
+  rule this release does not know comes from a newer release and is reused, so a
+  newer and an older Bagel sharing a store do not recompute back and forth. Bagel
+  2.5.17 has no such ordering; see the runbook's upgrade note.
+- Concurrent runs on one `sensor_id`. Saves are atomic and locked per unit, but
+  looking a calibration up, deciding to recompute (a missing one, `recalibrate`, or
+  an older window rule) and saving the new one are separate steps, not one locked
+  section: the search window is buffered from the stream in between. Two runs that
+  both find nothing (or both find an older rule) each calibrate from their own log,
+  each detects against its own, and the last save wins; with an older rule both
+  keep the old calibration aside. Locking across the buffering would block one run
+  on the other's streaming, so it is not done.
 - Each run also copies the units' reference files next to its output; the paths in
   `tactile_calibration` are those file names, relative to the output.
 - The calibration search ends at `search_seconds` by header stamp or by log time,
@@ -164,9 +239,15 @@ timestamp (`VisionDetector.update(gray, timestamp_ns)`).
 ## Known failure modes
 
 - **Touched during calibration.** If the gel is pressed and held still for the
-  whole search window, the stillest window is a contact and becomes the reference;
-  touches then read as releases. Calibrate on an idle stretch (`median_first_n` on a
-  known-idle start, or `recalibrate: true` on a clean recording).
+  whole search window, the reference is a contact; touches then read as releases.
+  **A camera run that starts pressed may calibrate on the press**: the earliest
+  still window is the press, unless the later idle stretch is stiller than the
+  press by more than the 50 % tolerance. A camera has no sign for "more load" (a
+  press can brighten or darken the gel, and the high-pass removes the mean), so
+  unlike the taxel rule nothing tells a pressed start from an idle one. 2.5.17 took
+  whichever was stiller, a coin toss when both are equally still. The remedy: start
+  recordings with the gel untouched, or recalibrate (`recalibrate: true` on a clean
+  recording, or `median_first_n` on a known-idle start).
 - **Lighting drift.** Gel LEDs warm up and room light leaks through thin gels, so
   the reference drifts over minutes and idle frames creep toward `on_thresh`.
   `gelsight_markers` handles this with the time-local baseline; for the static
@@ -262,12 +343,27 @@ per-frame table is `tactile_taxel_frames`. Recipe: `compose/tactile_taxels_reduc
   `sigma_floor`. Stored as `n_taxels x 3` `.npy`; no PNG.
 - Calibration window (`lowest_variance_window`): the earliest still stretch, i.e.
   the earliest window whose variance is within 50 % of the least
-  (`STILL_WINDOW_TOLERANCE`), not the single stillest one. A taxel at rest and one
-  under a steady press are equally still (only noise moves either), so the stillest
-  window was a coin toss between the idle start and the first hold; a hold baseline
-  inverts contact, misses the slide and reads the release as slip. Since 2.5.13 the
-  rule is part of the stored settings (`window_rule`), so a taxel calibration stored
-  by 2.5.12 or earlier is a settings mismatch and is recomputed on the next run.
+  (`STILL_WINDOW_TOLERANCE`), not the single stillest one, unless that window is
+  under load. A taxel at rest and one under a steady press are equally still (only
+  noise moves either), so the stillest window was a coin toss between the idle start
+  and the first hold; a hold baseline inverts contact, misses the slide and reads
+  the release as slip.
+  - Load (since 2.5.18): the earliest still window is a hold when the run starts in
+    contact or idles for less than N frames first. So the least-loaded window (the
+    lowest mean `|z|`) among the windows within 100 % of the least variance
+    (`LOAD_WINDOW_TOLERANCE`, so an idle stretch up to twice as noisy as a hold
+    still competes) is found, and the earliest still window is kept unless its
+    normal axis reads as contact against it (at least 5 % of the taxels differ by
+    more than 5 times its noise, clamped up to `sigma_floor`, on window means; fixed
+    values, named in `window_rule`, so tuning `contact` keeps the calibration); then
+    the least-loaded window is taken. A normal run, whose earliest still window is idle,
+    calibrates exactly as in 2.5.13 to 2.5.17. `|z|` is zero at rest for tared
+    signals (PapillArray force and displacement, XELA forces); for raw XELA counts
+    the rule assumes z rises under a press, as in the synthetic model.
+  - The rule is part of the stored settings (`window_rule`), so a taxel calibration
+    stored by 2.5.12 or earlier (no rule: the stillest window) or by 2.5.13 to
+    2.5.17 (`earliest_within_0.5`) is a settings mismatch and is recomputed once on
+    its next run, with a WARNING naming the old and new rule.
 - Active taxel: `|z - baseline_z| > k_sigma * sigma_z` (z is the normal axis).
   `contact_score` = active taxels / taxels, through the same hysteresis.
 - `normal_force_sum` / `normal_force_max`: sum and max of `|z - baseline_z|` over all
@@ -329,10 +425,11 @@ only. No public XELA or Contactile recording has been run through them yet.
   the server's force calibration is optional; the per-unit `overrides` exist for this.
 - **Magnetic interference (XELA).** uSkin is magnetic (Hall effect): nearby magnets or
   motors shift the baseline; recalibrate in the working pose.
-- **Touched during calibration.** Same as the camera path: a held press during the
-  whole search window becomes the baseline. So does a run whose idle start is
-  shorter than `n_reference_frames` (0.5 s on XELA): no idle window exists for the
-  earliest-still rule to pick.
+- **Touched during calibration.** A held press during the whole search window (no
+  idle window in the first `search_seconds`) becomes the baseline. Runs that start
+  in contact, or idle for less than `n_reference_frames` (0.5 s on XELA), are covered
+  by the load preference since 2.5.18 as long as an idle stretch follows inside the
+  search window; on raw XELA counts this relies on z rising under a press.
 
 ## Tuning on your own data (beta)
 
@@ -404,46 +501,58 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
 
 - **Numbers** (script output: `tactile_reduction.dev.md`, `tactile_reduction.md`
   for test, `tactile_reduction.holdout.md`, all generated from the clean commit
-  `0450826`; earlier test runs in `benchmarks/results/history/`; since then
-  `vision.py` only gained a lint `noqa` comment, so the numbers describe this code).
-  **This is the fourth run on the Touch and Go test split, and it is
-  test-informed.** Run 1 (`64d54a8`) had a bug: a partly pressed gel could become
+  `aa75792` (2.5.18); earlier test runs in `benchmarks/results/history/`).
+  **This is the sixth run on the Touch and Go test split, and runs 3 onward are
+  test-informed.** A first attempt at run 6, from the same commit, aborted when the
+  disk filled after printing per-trial lines for the 10 YCB-Slide logs and 6 of the
+  12 test trials; nothing was chosen from it, and run 6 was rerun unchanged. Run 1 (`64d54a8`) had a bug: a partly pressed gel could become
   the reference, turning its lift into a contact that never ended. Run 2 (`f391c39`)
   fixed that with a guard on the whole-frame score, which also refused re-references
   when drift followed a release and regressed on the long walking trials. The region
   guard of run 3 (`a1d87f1`) was designed **after seeing run 2 on the test split**,
-  so runs 3 and 4 are not unbiased held-out estimates. Run 4 adds a review fix
+  so runs 3 to 6 are not unbiased held-out estimates. Run 4 adds a review fix
   (undoing a re-reference whose lift matches the replaced reference); it did not
-  change the dev numbers. Thresholds were tuned on the dev split only, and each run
-  is reported as it came out.
-  - YCB-Slide (DIGIT, static baseline): 3.8 % idle by the detector, unchanged.
+  change the dev numbers. Run 5 (`638e050`) changes only the calibration window
+  rule ("Calibration window" above), chosen on the dev split and the synthetic
+  fixture; on the test split every trial kept its window and its results, so run 5
+  equals run 4 there. Run 6 (`aa75792`) replaces that rule, after review, with the
+  earliest window within 50 % of the least variance, decided on the dev split
+  alone; nothing was chosen from run 6's numbers. Thresholds were tuned on the dev split only, and each run is
+  reported as it came out.
+  - YCB-Slide (DIGIT, static baseline): 2.5 % idle by the detector (2.5.17: 3.8 %;
+    run 5: 3.6 %). The window moved earlier in all 10 logs, and one log,
+    004_sugar_box/dataset_0, accounts for most of the drop; YCB-Slide has no labels
+    to say whether its earlier first contact is right (see "Calibration window").
   - Touch and Go **dev** (4 trials, 10,253 frames, `gelsight_markers`): detector
-    idle 60.3 % (labels 74.9 %; static reference 2.4 %), 115 contact events for 96
+    idle 60.5 % (labels 74.9 %; static reference 2.4 %), 115 contact events for 96
     labelled touches (static 10), 0 spanning several touches, 19 overlapping none;
-    frame precision 57.2 %, frame recall 90.7 %.
-  - Touch and Go **test** (12 trials, 38,225 frames, run 4): detector idle 39.0 %
-    (labels 80.8 %), 303 contact events for 266 labelled touches, 11 spanning several
-    and 74 overlapping none; frame precision 31.1 %, frame recall 98.9 %. The script
-    still flags recall/precision as degenerate (39.0 % idle is just under half the
-    label idle).
+    frame precision 57.5 %, frame recall 90.6 % (2.5.17: 60.3 %, 57.2 %, 90.7 %;
+    3 of 4 trials' windows moved).
+  - Touch and Go **test** (12 trials, 38,225 frames, run 6): detector idle 39.2 %
+    (labels 80.8 %), 302 contact events for 266 labelled touches, 11 spanning several
+    and 73 overlapping none; frame precision 31.2 %, frame recall 98.9 % (run 5:
+    39.0 %, 303, 74, 31.1 %, 98.9 %). The window moved earlier in 10 of 12 trials;
+    every trial's first contact frame is unchanged. The script still flags
+    recall/precision as degenerate (39.2 % idle is just under half the label idle).
   - **Clean check** (`tactile_reduction.holdout.md`): trial 20220318_022611, the
     only downloaded labelled trial outside the dev and test sample, which no
-    decision looked at. 436 frames: idle 43.6 % (labels 60.3 %), all 6 labelled
+    decision looked at (run three times, at `0450826`, `638e050` and `aa75792`,
+    with the same results). 436 frames: idle 43.6 % (labels 60.3 %), all 6 labelled
     touches found in 5 contact events (one spans two touches), none outside the
     labels; frame precision 58.5 %, frame recall 83.2 %. One short trial; it says
     nothing about the long walking trials.
 
-    | Test trials | Frames | Static (#344) | Run 1 (bug) | Run 2 (whole-frame guard) | Run 3 (region guard, test-informed) | Run 4 (this code, test-informed) | Labels |
-    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-    | 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 59.6 % |
-    | 6 long (walking, capped at 6,000) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 38.2 % | 82.1 % |
-    | all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 39.0 % | 80.8 % |
+    | Test trials | Frames | Static (#344) | Run 1 (bug) | Run 2 (whole-frame guard) | Run 3 (region guard, test-informed) | Run 4 (test-informed) | Run 5 (test-informed) | Run 6 (this code, test-informed) | Labels |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+    | 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 53.5 % | 59.6 % |
+    | 6 long (walking, capped at 6,000) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 38.2 % | 38.2 % | 38.3 % | 82.1 % |
+    | all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 39.0 % | 39.0 % | 39.2 % | 80.8 % |
 
     The short trials get one contact event per labelled touch in every time-local
     run (29 / 29). On the long trials the region guard recovers most of run 2's loss,
     but 20220512_201754 stays stuck (9 % idle, 13 events for 32 touches) in runs 3
-    and 4 alike, so the light-residual case that run 4 fixes is not what holds it;
-    the long trials also carry most of the 74 events outside the labels.
+    to 6 alike, so the light-residual case that run 4 fixes is not what holds it;
+    the long trials also carry most of the 73 events outside the labels.
 - **How the defaults were tuned (dev split only).** Time-local baseline without the
   high-pass (`gelsight_mini` settings with `baseline.mode: time_local`): about 26 %
   idle. With `highpass_sigma: 5` (`gelsight_markers`): 60.3 %. The high-pass alone,
@@ -451,7 +560,7 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
   the high-pass removes the light gradients that kept the local score up.
 - **Remaining gap on Touch and Go.** The long walking trials: the handheld gel moves
   and changes its light between touches, which the motion cue reads as onsets (some
-  are real unlabelled touches, many are not: 74 test events overlap no label), and
+  are real unlabelled touches, many are not: 73 test events overlap no label), and
   one trial still never re-references. The short trials match the labels.
 - **Why contact never ended with the static reference (dev-split diagnostic, the
   basis of the time-local baseline).** In every test trial contact started at the

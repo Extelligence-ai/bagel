@@ -6,6 +6,7 @@ extra). The fixture is rendered, not recorded; see test/tactile/synthetic.py.
 
 import pathlib
 
+import numpy as np
 import pyarrow.parquet as pq
 import pytest
 from mcap.reader import make_reader
@@ -499,3 +500,186 @@ def test_analysis_looks_each_stored_calibration_up_once(
     )
     analyze(log, sensors, TactileConfig.load(), store)
     assert sorted(calls) == sorted(s.sensor_id for s in sensors.values())
+
+
+# A DIGIT run whose stillest window is a held press: idle (0-1.0 s), a press held
+# still (1.3-4.5 s, a little quieter than idle: the stillest window by a hair), a release and
+# idle again. The stillest-window rule of 2.5.17 baselined on the hold, which inverts
+# contact: the hold reads as idle and both idle stretches as contact.
+HELD_PRESS = synthetic.Phase(press=1.0, hold=1.3, slide=9.0, slide_end=9.5, release=4.5, lifted=4.8)
+
+
+def _held_press_fixture(path: pathlib.Path) -> pathlib.Path:
+    from mcap_ros2.writer import Writer
+
+    from bagel_mcp.tactile import images
+
+    rng = np.random.default_rng(20261209)
+    y, x = np.mgrid[0:36, 0:48]
+    disc = ((x - 24) ** 2 + (y - 18) ** 2) < 100
+    with open(path, "wb") as stream:
+        writer = Writer(stream)
+        image = writer.register_msgdef("sensor_msgs/msg/Image", images.ROS2_IMAGE_MSGDEF)
+        status = writer.register_msgdef("std_msgs/msg/String", "string data\n")
+        for i in range(int(6.0 * 30)):
+            t = i / 30
+            ts = _phase_ns(t)
+            depth = synthetic._depth(t, HELD_PRESS)
+            noise = 1.35 if depth == 1.0 else 1.5
+            gray = 120.0 + rng.normal(0.0, noise, (36, 48)) - 50.0 * depth * disc
+            rgb = np.repeat(np.clip(np.rint(gray), 0, 255).astype(np.uint8)[..., None], 3, axis=2)
+            writer.write_message(
+                "/digit/image_raw", image, images.ros2_image(ts, "digit", rgb), log_time=ts,
+                publish_time=ts,
+            )  # fmt: skip
+            if i % 3 == 0:
+                writer.write_message("/robot/status", status, {"data": "tick"}, log_time=ts + 1)
+        writer.finish()
+    return path
+
+
+def test_a_held_press_that_is_the_stillest_window_is_not_the_reference(
+    tmp_path: pathlib.Path,
+) -> None:
+    from bagel_mcp.tactile import calibration
+    from bagel_mcp.tactile.analyze import analyze
+    from bagel_mcp.tactile.calibration import CalibrationStore
+    from bagel_mcp.tactile.config import SensorMapping, TactileConfig, resolve_topics
+    from bagel_mcp.tactile.logs import McapLog
+    from bagel_mcp.tactile.vision import preprocess
+
+    fixture = _held_press_fixture(tmp_path / "held.mcap")
+    log = McapLog([fixture])
+    sensors = resolve_topics(sorted(log.image_topics()), [SensorMapping.model_validate(SENSORS[0])])
+    config = TactileConfig.load()
+    # The fixture is what it claims: the stillest window is inside the hold.
+    digit = config.for_unit("digit", "DIGIT-D20001")
+    stack = np.stack([preprocess(f.gray, digit) for f in log.iter_frames(["/digit/image_raw"])])
+    assert calibration.lowest_variance_window(stack[:150], 30) >= 39  # 1.3 s at 30 fps
+
+    result = analyze(log, sensors, config, CalibrationStore(tmp_path / "store"))
+    assert result.calibrations["DIGIT-D20001"].window_start_index == 0  # the idle start
+    contacts = [e for e in result.events.to_pylist() if e["event_type"] == "contact"]
+    assert len(contacts) == 1
+    assert _phase_ns(HELD_PRESS.press) <= contacts[0]["t_start_ns"] <= _phase_ns(HELD_PRESS.hold)
+    assert _phase_ns(HELD_PRESS.release) <= contacts[0]["t_end_ns"] <= _phase_ns(5.0)
+
+
+def _stored_digit_meta() -> pathlib.Path:
+    from bagel_mcp.settings import settings
+
+    root = pathlib.Path(settings.ARTIFACT_DIRECTORY) / "tactile_calibration"
+    (meta_path,) = root.glob("DIGIT-D20001-*/calibration.json")
+    return meta_path
+
+
+def _calibration_rows(produced: list[pathlib.Path]) -> dict[str, dict]:
+    table = pq.read_table(next(p for p in produced if "calibration" in p.name), partitioning=None)
+    return {r["sensor_id"]: r for r in table.to_pylist()}
+
+
+@pytest.mark.parametrize(
+    "old_rule",
+    [
+        None,  # 2.5.17: no window_rule, the stillest window
+        # pre-release 2.5.18 builds, including the run-5 benchmark store
+        "stillest_unless_it_differs_from_earliest_within_0.5_k4_on0.01",
+    ],
+)
+def test_a_camera_calibration_stored_by_an_older_window_rule_is_recomputed_once(
+    caplog: pytest.LogCaptureFixture, old_rule: str | None
+) -> None:
+    """An older rule could take the stillest window, a held press: recompute it."""
+    import json
+
+    from bagel_mcp.tactile.calibration import VISION_WINDOW_RULE
+
+    created = _calibration_rows(_run())
+    meta_path = _stored_digit_meta()
+    meta = json.loads(meta_path.read_text())
+    window = meta["window_start_index"]
+    assert meta["settings"]["window_rule"] == VISION_WINDOW_RULE
+    if old_rule is None:
+        del meta["settings"]["window_rule"]  # as 2.5.17 stored it
+    else:
+        meta["settings"]["window_rule"] = old_rule
+    meta_path.write_text(json.dumps(meta))
+
+    with caplog.at_level("WARNING"):
+        redone = _calibration_rows(_run())
+    shown = old_rule or "stillest"
+    assert f"DIGIT-D20001 was made by an older window rule ({shown}" in caplog.text
+    assert "recalibrating it" in caplog.text
+    assert redone["DIGIT-D20001"]["created_at_ns"] > created["DIGIT-D20001"]["created_at_ns"]
+    # The GelSight calibration had the rule: reused, not recomputed.
+    assert redone["GS-MINI-2412"]["created_at_ns"] == created["GS-MINI-2412"]["created_at_ns"]
+    # Recomputed by the new rule (the earliest still window), with a record of the old one.
+    meta = json.loads(meta_path.read_text())
+    assert meta["window_start_index"] <= window
+    kept = meta["settings"]["recomputed_from"]
+    assert kept["window_rule"] == old_rule
+    assert kept["created_at_ns"] == created["DIGIT-D20001"]["created_at_ns"]
+    assert f"The old one is kept at {kept['kept_at']}" in caplog.text
+    assert json.loads(meta_path.read_text())["settings"]["window_rule"] == VISION_WINDOW_RULE
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        reused = _calibration_rows(_run())
+    assert "recalibrating" not in caplog.text
+    assert reused["DIGIT-D20001"]["created_at_ns"] == redone["DIGIT-D20001"]["created_at_ns"]
+
+
+def test_a_retired_calibration_restored_with_the_current_rule_is_kept(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The runbook's restore: copy the retired copy back and set the current rule."""
+    import json
+    import shutil
+
+    from bagel_mcp.tactile.calibration import VISION_WINDOW_RULE
+
+    created = _calibration_rows(_run())
+    meta_path = _stored_digit_meta()
+    meta = json.loads(meta_path.read_text())
+    del meta["settings"]["window_rule"]  # a 2.5.17 calibration
+    meta_path.write_text(json.dumps(meta))
+    _run()  # recomputed; the old one goes to retired/
+    kept_at = pathlib.Path(
+        json.loads(meta_path.read_text())["settings"]["recomputed_from"]["kept_at"]
+    )
+
+    unit_dir = meta_path.parent
+    shutil.rmtree(unit_dir)
+    shutil.copytree(kept_at, unit_dir)
+    restored = json.loads(meta_path.read_text())
+    restored["settings"]["window_rule"] = VISION_WINDOW_RULE
+    meta_path.write_text(json.dumps(restored))
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        reused = _calibration_rows(_run())
+    assert "recalibrating" not in caplog.text
+    assert reused["DIGIT-D20001"]["created_at_ns"] == created["DIGIT-D20001"]["created_at_ns"]
+
+
+def test_a_camera_median_first_n_calibration_from_2_5_17_is_reused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``median_first_n`` has no window rule: its 2.5.17 settings still match."""
+    import json
+
+    first_n = {"digit": {"calibration": {"method": "median_first_n"}}}
+    created = _calibration_rows(_run(model_overrides=first_n))
+    meta_path = _stored_digit_meta()
+    meta = json.loads(meta_path.read_text())
+    assert "window_rule" not in meta["settings"]
+    with caplog.at_level("WARNING"):
+        reused = _calibration_rows(_run(model_overrides=first_n))
+    assert "recalibrating" not in caplog.text
+    assert reused["DIGIT-D20001"]["created_at_ns"] == created["DIGIT-D20001"]["created_at_ns"]
+
+
+def test_tuning_contact_thresholds_keeps_the_stored_calibration() -> None:
+    """The window rule reads no ``contact`` threshold, so a tuned unit reuses its reference."""
+    created = _calibration_rows(_run())
+    tuned = {"DIGIT-D20001": {"contact": {"on_thresh": 0.02, "off_thresh": 0.01, "k_sigma": 5.0}}}
+    reused = _calibration_rows(_run(overrides=tuned))
+    assert reused["DIGIT-D20001"]["created_at_ns"] == created["DIGIT-D20001"]["created_at_ns"]
