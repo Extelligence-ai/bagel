@@ -102,8 +102,17 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
     earliest-still does not.
   - YCB-Slide and the synthetic fixture were used to check for regressions and to
     count moved windows, not to choose: the rule was decided on the dev criterion
-    above. A window near the global median of the search frames was also tried on
-    dev and was worse (in 20220410_032149 the gel drifts after the first release, so
+    above. In run 6 (the test-split run that includes YCB-Slide) the camera window
+    moved to an earlier start in all 10 YCB-Slide logs against 2.5.17 (8 against
+    run 5), and
+    detector idle went from 3.8 % (2.5.17) and 3.6 % (run 5) to 2.5 %. Most of the
+    drop is one log, 004_sugar_box/dataset_0: the window moved from frame 102 to 0
+    and its first contact from frame 694 to 248 (idle 19.0 % to 6.8 % of that log).
+    Its gel changes gradually from about frame 60 on (mean absolute difference from
+    frames 0-29 grows from 0.5 to 3.3 grey levels by frame 680), which fits a slow
+    approach or drift alike; YCB-Slide has no contact labels, so which first contact
+    is right is not known. Nothing was changed because of it. A window near the
+    global median of the search frames was also tried on dev and was worse (in 20220410_032149 the gel drifts after the first release, so
     the global median sits 5 % of the pixels away from the idle start).
   - A camera has no sign for load. Spatial gradient energy, the obvious candidate,
     rises under a press on the synthetic fixture (about 2x) but falls on the Touch
@@ -483,54 +492,58 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
 
 - **Numbers** (script output: `tactile_reduction.dev.md`, `tactile_reduction.md`
   for test, `tactile_reduction.holdout.md`, all generated from the clean commit
-  `638e050` (2.5.18); earlier test runs in `benchmarks/results/history/`; since then
-  only documentation changed, plus #375's `query_messages` serialization from the
-  rebase onto 2.5.17, outside the tactile code, so the numbers describe this code).
-  **This is the fifth run on the Touch and Go test split, and runs 3 onward are
-  test-informed.** Run 1 (`64d54a8`) had a bug: a partly pressed gel could become
+  `aa75792` (2.5.18); earlier test runs in `benchmarks/results/history/`).
+  **This is the sixth run on the Touch and Go test split, and runs 3 onward are
+  test-informed.** A first attempt at run 6, from the same commit, aborted when the
+  disk filled after printing per-trial lines for the 10 YCB-Slide logs and 6 of the
+  12 test trials; nothing was chosen from it, and run 6 was rerun unchanged. Run 1 (`64d54a8`) had a bug: a partly pressed gel could become
   the reference, turning its lift into a contact that never ended. Run 2 (`f391c39`)
   fixed that with a guard on the whole-frame score, which also refused re-references
   when drift followed a release and regressed on the long walking trials. The region
   guard of run 3 (`a1d87f1`) was designed **after seeing run 2 on the test split**,
-  so runs 3, 4 and 5 are not unbiased held-out estimates. Run 4 adds a review fix
+  so runs 3 to 6 are not unbiased held-out estimates. Run 4 adds a review fix
   (undoing a re-reference whose lift matches the replaced reference); it did not
   change the dev numbers. Run 5 (`638e050`) changes only the calibration window
   rule ("Calibration window" above), chosen on the dev split and the synthetic
   fixture; on the test split every trial kept its window and its results, so run 5
-  equals run 4 there. Thresholds were tuned on the dev split only, and each run is
+  equals run 4 there. Run 6 (`aa75792`) replaces that rule, after review, with the
+  earliest window within 50 % of the least variance, decided on the dev split
+  alone; nothing was chosen from run 6's numbers. Thresholds were tuned on the dev split only, and each run is
   reported as it came out.
-  - YCB-Slide (DIGIT, static baseline): 3.6 % idle by the detector (3.8 % before
-    2.5.18: the window moved in 2 of 10 logs, both touched at the start; see
-    "Calibration window").
+  - YCB-Slide (DIGIT, static baseline): 2.5 % idle by the detector (2.5.17: 3.8 %;
+    run 5: 3.6 %). The window moved earlier in all 10 logs, and one log,
+    004_sugar_box/dataset_0, accounts for most of the drop; YCB-Slide has no labels
+    to say whether its earlier first contact is right (see "Calibration window").
   - Touch and Go **dev** (4 trials, 10,253 frames, `gelsight_markers`): detector
-    idle 60.4 % (labels 74.9 %; static reference 2.4 %), 115 contact events for 96
+    idle 60.5 % (labels 74.9 %; static reference 2.4 %), 115 contact events for 96
     labelled touches (static 10), 0 spanning several touches, 19 overlapping none;
-    frame precision 57.4 %, frame recall 90.8 % (2.5.17: 60.3 %, 57.2 %, 90.7 %;
-    one trial's window moved).
-  - Touch and Go **test** (12 trials, 38,225 frames, run 5): detector idle 39.0 %
-    (labels 80.8 %), 303 contact events for 266 labelled touches, 11 spanning several
-    and 74 overlapping none; frame precision 31.1 %, frame recall 98.9 %. The script
-    still flags recall/precision as degenerate (39.0 % idle is just under half the
-    label idle).
+    frame precision 57.5 %, frame recall 90.6 % (2.5.17: 60.3 %, 57.2 %, 90.7 %;
+    3 of 4 trials' windows moved).
+  - Touch and Go **test** (12 trials, 38,225 frames, run 6): detector idle 39.2 %
+    (labels 80.8 %), 302 contact events for 266 labelled touches, 11 spanning several
+    and 73 overlapping none; frame precision 31.2 %, frame recall 98.9 % (run 5:
+    39.0 %, 303, 74, 31.1 %, 98.9 %). The window moved earlier in 10 of 12 trials;
+    every trial's first contact frame is unchanged. The script still flags
+    recall/precision as degenerate (39.2 % idle is just under half the label idle).
   - **Clean check** (`tactile_reduction.holdout.md`): trial 20220318_022611, the
     only downloaded labelled trial outside the dev and test sample, which no
-    decision looked at (run twice, at `0450826` and `638e050`, with the same
-    results). 436 frames: idle 43.6 % (labels 60.3 %), all 6 labelled
+    decision looked at (run three times, at `0450826`, `638e050` and `aa75792`,
+    with the same results). 436 frames: idle 43.6 % (labels 60.3 %), all 6 labelled
     touches found in 5 contact events (one spans two touches), none outside the
     labels; frame precision 58.5 %, frame recall 83.2 %. One short trial; it says
     nothing about the long walking trials.
 
-    | Test trials | Frames | Static (#344) | Run 1 (bug) | Run 2 (whole-frame guard) | Run 3 (region guard, test-informed) | Run 4 (test-informed) | Run 5 (this code, test-informed) | Labels |
-    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-    | 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 59.6 % |
-    | 6 long (walking, capped at 6,000) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 38.2 % | 38.2 % | 82.1 % |
-    | all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 39.0 % | 39.0 % | 80.8 % |
+    | Test trials | Frames | Static (#344) | Run 1 (bug) | Run 2 (whole-frame guard) | Run 3 (region guard, test-informed) | Run 4 (test-informed) | Run 5 (test-informed) | Run 6 (this code, test-informed) | Labels |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+    | 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 53.5 % | 59.6 % |
+    | 6 long (walking, capped at 6,000) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 38.2 % | 38.2 % | 38.3 % | 82.1 % |
+    | all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 39.0 % | 39.0 % | 39.2 % | 80.8 % |
 
     The short trials get one contact event per labelled touch in every time-local
     run (29 / 29). On the long trials the region guard recovers most of run 2's loss,
     but 20220512_201754 stays stuck (9 % idle, 13 events for 32 touches) in runs 3
-    to 5 alike, so the light-residual case that run 4 fixes is not what holds it;
-    the long trials also carry most of the 74 events outside the labels.
+    to 6 alike, so the light-residual case that run 4 fixes is not what holds it;
+    the long trials also carry most of the 73 events outside the labels.
 - **How the defaults were tuned (dev split only).** Time-local baseline without the
   high-pass (`gelsight_mini` settings with `baseline.mode: time_local`): about 26 %
   idle. With `highpass_sigma: 5` (`gelsight_markers`): 60.3 %. The high-pass alone,
@@ -538,7 +551,7 @@ Numbers: [benchmarks/results/tactile_reduction.md](../../benchmarks/results/tact
   the high-pass removes the light gradients that kept the local score up.
 - **Remaining gap on Touch and Go.** The long walking trials: the handheld gel moves
   and changes its light between touches, which the motion cue reads as onsets (some
-  are real unlabelled touches, many are not: 74 test events overlap no label), and
+  are real unlabelled touches, many are not: 73 test events overlap no label), and
   one trial still never re-references. The short trials match the labels.
 - **Why contact never ended with the static reference (dev-split diagnostic, the
   basis of the time-local baseline).** In every test trial contact started at the

@@ -14,6 +14,12 @@ at (`environment.bagel_commit`), the git tree hashes and the sha256 of every inp
 - `run4_test_0450826.json`: run 3's guard plus a review fix (undoing a re-reference whose
   lift matches the replaced reference). **Test-informed**, like run 3.
 
-Run 5 (2.5.18, `638e050`, the current `../tactile_reduction.json`) changes only the
-calibration window rule and is also test-informed: runs 3 onward follow the design
-choice made after seeing run 2 on the test split.
+- `run5_test_638e050.json`: 2.5.18's first calibration window rule (the stillest window
+  unless it reads as contact against the earliest still window). **Test-informed**,
+  like runs 3 and 4.
+
+Run 6 (2.5.18, `aa75792`, the current `../tactile_reduction.json`) replaces run 5's
+camera window rule with the earliest window within 50 % of the least variance, chosen
+on the dev split. It is also test-informed: runs 3 onward follow the design choice
+made after seeing run 2 on the test split. A first attempt at run 6, from the same
+commit, aborted when the disk filled; its partial output was not kept as a result.

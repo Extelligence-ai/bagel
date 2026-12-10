@@ -479,12 +479,12 @@ raw `sensor_msgs/Image` rgb8 in MCAP; every byte number is that encoding.
 
 | Dataset | Sensor | Split | Logs | Frames | Idle (detector) | Idle (labels) | Frame red. | Raw MCAP in → out | Raw red. | zstd MCAP in → out | zstd red. | H.264 full → kept | H.264 red. | Recall | Precision | Frames/s |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| touch_and_go | gelsight_markers | test | 12 | 38,225 | 39.0 % | 80.8 % | 31.2 % | 35,234.9 MB → 24,235.4 MB | 31.2 % | 9,419.9 MB → 7,318.3 MB | 22.3 % | 60.9 MB → 52.3 MB | 14.1 % | 100.0 % ⚠ | 75.6 % ⚠ | 29.6 |
-| ycb_slide | digit | all | 10 | 36,599 | 3.6 % | n/a | 3.3 % | 8,437.1 MB → 8,156.6 MB | 3.3 % | 6,058.6 MB → 5,858.3 MB | 3.3 % | 9.6 MB → 9.4 MB | 2.2 % | n/a | n/a | 97.1 |
+| touch_and_go | gelsight_markers | test | 12 | 38,225 | 39.2 % | 80.8 % | 31.4 % | 35,234.9 MB → 24,171.7 MB | 31.4 % | 9,419.9 MB → 7,336.2 MB | 22.1 % | 60.9 MB → 52.2 MB | 14.2 % | 100.0 % ⚠ | 75.8 % ⚠ | 40.4 |
+| ycb_slide | digit | all | 10 | 36,599 | 2.5 % | n/a | 2.2 % | 8,437.1 MB → 8,252.2 MB | 2.2 % | 6,058.6 MB → 5,926.4 MB | 2.2 % | 9.6 MB → 9.5 MB | 1.4 % | n/a | n/a | 110.0 |
 
-⚠ touch_and_go (test): recall/precision are degenerate, not evidence of good detection: detector idle 39.0% vs label idle 80.8%. Against labels: 303 detected contact events for 266 labelled touches, 11 spanning several touches and 74 overlapping none; frame precision 31.1 %, frame recall 98.9 %.
+⚠ touch_and_go (test): recall/precision are degenerate, not evidence of good detection: detector idle 39.2% vs label idle 80.8%. Against labels: 302 detected contact events for 266 labelled touches, 11 spanning several touches and 73 overlapping none; frame precision 31.2 %, frame recall 98.9 %.
 
-**This is the fifth run on the Touch and Go test split, and runs 3 onward are test-informed.**
+**This is the sixth run on the Touch and Go test split, and runs 3 onward are test-informed.**
 - **Run 1** had a bug: a partly pressed gel could become the reference, so its lift
   read as a contact that never ended.
 - **Run 2** fixed the bug with a guard that also blocked re-referencing after drift,
@@ -496,10 +496,26 @@ raw `sensor_msgs/Image` rgb8 in MCAP; every byte number is that encoding.
   the dev split and the synthetic fixture. Every test trial kept its window and its
   results, so run 5 equals run 4 on the test split. On YCB-Slide the window moved in
   2 of 10 logs that start touched, and detector idle went from 3.8 % to 3.6 %.
-  Frames/s came out lower than run 4's (29.6 vs 40.7, same machine, not
-  re-measured); the window rule runs once per unit, over at most the search window.
+- **Run 6** (2.5.18, `aa75792`) replaces run 5's camera rule, after review, with the
+  earliest window within 50 % of the least variance, decided on the dev split alone;
+  nothing was chosen from run 6's numbers. The window moved earlier in 10 of 12 test
+  trials, with every first contact frame unchanged: idle 39.0 % to 39.2 %, events
+  outside the labels 74 to 73. On YCB-Slide it moved earlier in all 10 logs and
+  detector idle went from 3.6 % to 2.5 % (3.8 % at 2.5.17), mostly from one log whose
+  first contact moved from frame 694 to 248; YCB-Slide has no labels to say which is
+  right. A first attempt at run 6, from the same commit, aborted when the disk
+  filled, after per-trial lines for the YCB-Slide logs and 6 of the 12 test trials;
+  nothing was chosen from it.
+- **Frames/s.** Run 5's figures were taken under heavy machine load (load average
+  50-150), which is the likely cause of its drop from 40.7 to 29.6. Run 6's run note
+  says the same of run 6, but that sentence was written before the run: run 6 itself
+  ran at a load average of about 10 (40.4 frames/s on the test split). An
+  interleaved timing on the 4 dev trials (10,253 frames; main `3e81feb`, then this
+  branch, twice, load average 10-24) gave 52.1 and 52.0 frames/s on main and 50.1
+  and 51.3 on this branch, analysis time 196.7 / 197.3 s against 204.6 / 199.9 s:
+  1-4 % slower, within run-to-run noise on this shared machine.
 
-So runs 3, 4 and 5 are not unbiased held-out estimates. Thresholds were tuned on the
+So runs 3 to 6 are not unbiased held-out estimates. Thresholds were tuned on the
 dev split only ([tactile_reduction.dev.md](./benchmarks/results/tactile_reduction.dev.md)),
 and each run is reported as it came out. Earlier runs' output is in
 [benchmarks/results/history](./benchmarks/results/history/). All current result
@@ -508,7 +524,7 @@ every input.
 
 **Clean check** ([tactile_reduction.holdout.md](./benchmarks/results/tactile_reduction.holdout.md)):
 one labelled trial outside the dev and test sample, which no decision looked at (436
-frames; run at 2.5.17 and 2.5.18 with the same results):
+frames; run three times, at `0450826`, `638e050` and `aa75792`, with the same results):
 - idle 43.6 % (labels 60.3 %);
 - all 6 labelled touches found, in 5 contact events, none outside the labels;
 - frame precision 58.5 %, frame recall 83.2 %.
@@ -518,18 +534,18 @@ It is one short trial and says nothing about the long walking trials.
 Read the idle fractions first. **The detector does not yet deliver the
 edge-reduce win on long in-the-wild GelSight recordings:**
 
-| Touch and Go test trials | Frames | Static reference | Run 1 (bug) | Run 2 | Run 3 (test-informed) | Run 4 (test-informed) | Run 5 (this code, test-informed) | Labels |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 59.6 % |
-| 6 long (walking, first 6,000 frames) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 38.2 % | 38.2 % | 82.1 % |
-| all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 39.0 % | 39.0 % | 80.8 % |
+| Touch and Go test trials | Frames | Static reference | Run 1 (bug) | Run 2 | Run 3 (test-informed) | Run 4 (test-informed) | Run 5 (test-informed) | Run 6 (this code, test-informed) | Labels |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6 short | 2,225 | 11.6 % idle | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 53.3 % | 53.5 % | 59.6 % |
+| 6 long (walking, first 6,000 frames) | 36,000 | 1.0 % | 46.3 % | 13.4 % | 38.1 % | 38.2 % | 38.2 % | 38.3 % | 82.1 % |
+| all 12 | 38,225 | 1.6 % | 46.7 % | 15.8 % | 39.0 % | 39.0 % | 39.0 % | 39.2 % | 80.8 % |
 
 - **Touch and Go** (GelSight with printed markers, handheld outdoors, run as
   `gelsight_markers`): label idle is an **upper bound**, because the labels mark
   touches annotated with a material and are not exhaustive. On the short trials
   the detector finds one contact event per labelled touch. On the long trials,
   walking with the sensor moves the gel and changes its light, which reads as
-  extra touches (most of the 74 events outside the labels), and one trial still
+  extra touches (most of the 73 events outside the labels), and one trial still
   never re-references.
 - **What changed.** A static reference only held for about 10 s on these gels (light
   and marker offset drift; dev-split diagnostic in NOTES.md). `gelsight_markers` now
@@ -539,7 +555,7 @@ edge-reduce win on long in-the-wild GelSight recordings:**
   ambient-light gradients. On the 4 dev trials idle went from 2.4 % to 60.3 %
   (labels 74.9 %).
 - **YCB-Slide** (DIGIT, real logs) is one long sliding contact per log after a short
-  approach, so there is little idle data to drop (3.8 % idle, unchanged). `digit`
+  approach, so there is little idle data to drop (2.5 % idle at 2.5.18; see run 6 above). `digit`
   and `gelsight_mini` keep the static reference by default; the time-local baseline
   raised YCB-Slide's idle to 33 % because its slow slides start no motion onset.
 - Details and the open problems are in
