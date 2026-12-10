@@ -1134,3 +1134,25 @@ def test_a_new_document_starts_its_retries_at_the_shortest_wait(tmp_path: Path) 
     state.clock.now += desired.MIN_BACKOFF_SECONDS
     state.tick()
     assert running.commands == ["level detailed"]
+
+
+def test_a_command_during_a_capture_replies_busy_at_once() -> None:
+    import threading
+    import time
+
+    run_lock = threading.Lock()
+    state = recorder_levels.Recorder(LEVELS)
+    with run_lock:  # a long capture holds the lock
+        started = time.monotonic()
+        reply = worker.locked_command("#3 level detailed", state, "d1", run_lock, wait=0.05)
+        assert time.monotonic() - started < 1
+    assert reply == {"type": "failed", "error": "CaptureBusy", "code": "busy", "id": "3"}
+    assert state.level == "normal"  # not applied: a retry is safe
+    reply = worker.locked_command("#4 level detailed", state, "d1", run_lock, wait=0.05)
+    assert reply["type"] == "recorder" and reply["id"] == "4" and state.level == "detailed"
+
+
+def test_the_supervisor_never_waits_long_for_a_recorder_reply() -> None:
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    assert worker.BUSY_WAIT_SECONDS < runtime.COMMAND_TIMEOUT_SECONDS <= 10

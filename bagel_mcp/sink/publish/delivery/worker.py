@@ -188,6 +188,11 @@ def capture_once(  # noqa: PLR0913 -- the worker's per-release capture context
 
 # Reply code: this capture was prepared without recorder levels.
 NO_LEVELS = "no_levels"
+# Reply code: a capture held the run lock, so the command was not applied.
+BUSY = "busy"
+# How long a command waits for a running capture before replying busy. Well
+# under the supervisor's reply deadline, so its main loop never stalls on it.
+BUSY_WAIT_SECONDS = 2.0
 
 
 def plan_levels(spec: dict, config: dict, source: dict) -> tuple[dict | None, str | None]:
@@ -280,6 +285,28 @@ def command(line: str, state: recorder_levels.Recorder | None, digest: str) -> d
             "max_bytes": state.max_bytes,
         }
     return _with_id(reply, command_id)
+
+
+def locked_command(
+    line: str,
+    state: recorder_levels.Recorder | None,
+    digest: str,
+    run_lock: threading.Lock,
+    wait: float = BUSY_WAIT_SECONDS,
+) -> dict:
+    """Apply a command between captures, or reply busy if a capture runs on.
+
+    Never between a capture's level choice and its accounting. A busy reply
+    means the command was not applied, so the supervisor can safely retry it.
+    """
+    if not run_lock.acquire(timeout=wait):
+        text = line.strip()
+        command_id = text[1:].partition(" ")[0] if text.startswith("#") else None
+        return _with_id({"type": "failed", "error": "CaptureBusy", "code": BUSY}, command_id)
+    try:
+        return command(line, state, digest)
+    finally:
+        run_lock.release()
 
 
 def _with_id(reply: dict, command_id: str | None) -> dict:
@@ -484,8 +511,7 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915 -- one worker preparation/ac
 
         def commands() -> None:
             for line in sys.stdin:
-                with run_lock:  # never between a capture's level choice and its accounting
-                    emit(command(line, levels, job["digest"]))
+                emit(locked_command(line, levels, job["digest"], run_lock))
 
         threading.Thread(target=commands, daemon=True).start()
         while not stop.wait(1):

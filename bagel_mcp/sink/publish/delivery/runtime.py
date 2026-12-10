@@ -16,6 +16,9 @@ import uuid
 from pathlib import Path
 
 log = logging.getLogger("fleet-agent")
+# A recorder command's reply deadline. The worker replies busy within its own
+# shorter wait when a capture runs, so only a wedged worker reaches this.
+COMMAND_TIMEOUT_SECONDS = 10
 
 
 class RuntimeFailureError(RuntimeError):
@@ -183,8 +186,8 @@ class Worker:
         command_id = str(self.commands_sent)
         self.process.stdin.write(f"#{command_id} {line}\n")
         self.process.stdin.flush()
-        # A running capture holds the worker lock briefly.
-        self.wait("recorder", command_id=command_id)
+        # A running capture makes the worker reply busy (not applied) at once.
+        self.wait("recorder", timeout=COMMAND_TIMEOUT_SECONDS, command_id=command_id)
 
     def stop(self) -> None:
         """Stop the owned worker and wait for termination."""
