@@ -121,10 +121,22 @@ and sets a byte cap; it never sends topics, rates or paths.
 - Every level's topics are subscribed when the capture activates, so switching
   levels changes only which pipeline the trigger runs: the capture is not
   restarted. A replacement capture starts at the desired level.
-- `recorder.max_bytes` caps the bytes written in a detailed window (from the
-  switch to `detailed` until the next switch). The first capture it stops
-  sends one `truncated_at_max_bytes` gap. The artifact quota still applies at
-  every level.
+- `recorder.max_bytes` is a soft cap per detailed window. It counts the bytes
+  each capture leaves on disk, and a capture can go over it once before the
+  next trigger is stopped. The first capture it stops sends one
+  `truncated_at_max_bytes` gap. The window restarts on every level change and
+  with every new capture worker (a replacement, a restart or a recovery), so
+  the cap does not bound disk across them. The artifact quota is the real disk
+  bound, at every level.
+- Detailed never runs without the cap the document asks for. If
+  `recorder.max_bytes` is invalid or cannot be installed, the level is held at
+  normal and `recorder.level` is reported failed.
+- A `recorder` section that does not fit a capture never stops that capture.
+  This covers level topics that are not approved for its source or are not
+  available now, too many topics for one capture, or storage limits the extra
+  topics would break. The capture prepares at normal only, the supervisor logs
+  a warning with a fixed reason code, and `recorder.level` is reported failed
+  with that reason.
 - Without a `recorder` section, both keys are reported as `unsupported`.
 
 The state directory must be on a persistent volume (see the

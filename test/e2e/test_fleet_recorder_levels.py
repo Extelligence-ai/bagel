@@ -270,3 +270,84 @@ def test_recorder_levels_switch_live_capture_without_restart(  # noqa: PLR0915 -
         if os.environ.get("BAGEL_E2E_EVIDENCE"):
             evidence = {"reports": cloud.reports, "rejected": cloud.rejected, "worker_pid": pid}
             print(json.dumps(evidence, indent=1), file=sys.stderr)  # noqa: T201
+
+
+def test_a_recorder_section_that_does_not_fit_leaves_the_normal_capture_running(
+    tmp_path: Path, ros_graph: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1, P2-C: an offline detailed-only topic must not stop the capture."""
+    from bagel_mcp.sink.publish.delivery import contract, desired
+    from bagel_mcp.sink.publish.delivery.runtime import BagelRuntime
+    from test._fixtures.desired_cloud import DesiredCloud
+
+    monkeypatch.setenv("FLEET_DELIVERY_DIRECTORY", str(tmp_path / "delivery"))
+    sources = tmp_path / "sources.json"
+    sources.write_text(
+        json.dumps(
+            {
+                "sources": {
+                    "sim": {
+                        "sink": "ros2.bridge",
+                        "host": "127.0.0.1",
+                        "port": ros_graph,
+                        # Approved, but nothing publishes it: offline right now.
+                        "topics": [*TOPICS, "/offline"],
+                    }
+                },
+                "buffer_bytes_per_topic": 1048576,
+                "artifact_quota_bytes": 67108864,
+                "recorder": {
+                    "levels": {
+                        "normal": {"topics": [], "min_interval_seconds": 0},
+                        "detailed": {"topics": ["/offline"], "min_interval_seconds": 0},
+                    }
+                },
+            }
+        )
+    )
+    spec = {
+        "schema": contract.SCHEMA,
+        "name": "recorder_levels_degraded_e2e",
+        "source": "sim",
+        "topics": ["/temp"],
+        "trigger": {"kind": "periodic", "topic": "/temp", "every_seconds": CADENCE_SECONDS},
+        "lookback_seconds": CADENCE_SECONDS,
+        "output_format": "csv",
+    }
+    job = {
+        "tenant_id": "t1",
+        "robot_id": "r1",
+        "asset_id": "a1",
+        "installation_id": "i1",
+        "credential_generation": 1,
+        "target_id": "target-degraded-e2e",
+        "revision": 1,
+        "spec": spec,
+        "digest": contract.digest(spec),
+        "runtime": contract.RUNTIME,
+    }
+    runtime = BagelRuntime(tmp_path / "releases", sources)
+    runtime.activate(runtime.prepare(job))  # prepares despite the offline level topic
+    try:
+        worker = runtime.worker
+        assert worker.recorder_disabled == "recorder_level_topics_unavailable"
+
+        def completed() -> dict | None:
+            event = runtime.execution
+            return event if event.get("status") == "completed" else None
+
+        event = wait_for(completed, CADENCE_SECONDS * 4, "a normal capture")
+        assert event.get("level", "normal") == "normal"
+        (tmp_path / "state").mkdir()
+        cloud = DesiredCloud({"recorder.level": "detailed"})
+        client = desired.DesiredState(
+            tmp_path / "state", cloud, cloud.installation, appliers=desired.appliers_for(runtime)
+        )
+        client.tick()
+        status = cloud.reports[-1]["keys"]["recorder.level"]
+        assert status["status"] == "failed"
+        assert "recorder_level_topics_unavailable" in status["detail"]
+        assert cloud.rejected == []
+        assert worker.process.poll() is None  # the capture keeps running at normal
+    finally:
+        runtime.stop()

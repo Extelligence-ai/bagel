@@ -54,6 +54,8 @@ class Worker:
         self.truncations: list[dict] = []
         self._truncations_lock = threading.Lock()
         self.recorder_failed = False
+        # Set when the worker dropped its recorder levels (a fixed reason code).
+        self.recorder_disabled: str | None = None
         # Share the supervisor session so forced server shutdown also kills workers.
         try:
             self.process = subprocess.Popen(  # noqa: S603 -- fixed worker module and local paths
@@ -78,7 +80,8 @@ class Worker:
             (self.root / "worker.lock").unlink(missing_ok=True)
             self.root.rmdir()
             raise
-        threading.Thread(target=self._read, daemon=True).start()
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
 
     def _read(self) -> None:
         for line in self.process.stdout:
@@ -90,6 +93,12 @@ class Worker:
                     self.last_execution = event
                 elif event.get("type") == "truncated":
                     self.record_truncation(event)
+                elif event.get("type") == "recorder_disabled":
+                    self.recorder_disabled = str(event.get("reason", "unknown"))[:80]
+                    log.warning(
+                        "Recorder levels disabled for this capture (%s); capturing at normal",
+                        self.recorder_disabled,
+                    )
                 else:
                     self.events.put_nowait(event)
             except (ValueError, queue.Full):
@@ -132,12 +141,19 @@ class Worker:
         A refused setting leaves the capture at the normal level with no cap
         and is flagged for reconciliation; it never blocks the capture.
         """
+        cap_failed = False
         for line in recorder:
+            if line == "level detailed" and cap_failed:
+                # Never detailed without the cap that was asked for.
+                logging.warning("Recorder kept at normal: its cap was not installed")
+                self.recorder_failed = True
+                continue
             try:
                 self.command(line)
             except RuntimeFailureError as exc:
                 logging.warning("Recorder setting not installed: %s", exc)
                 self.recorder_failed = True
+                cap_failed = cap_failed or line.startswith("max_bytes ")
         self.process.stdin.write("activate\n")
         self.process.stdin.flush()
         self.wait("active")
@@ -174,6 +190,10 @@ class Worker:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(timeout=5)
+        reader = getattr(self, "_reader", None)
+        if reader is not None and self.process.poll() is not None:
+            # The reader may still hold the last lines (a final truncation).
+            reader.join(timeout=5)
         if not self._cache_cleaned and self.process.poll() is not None:
             self._cache_cleaned = True
             cache = self.root / "cache"
@@ -299,12 +319,16 @@ class BagelRuntime:
         if value == "normal":
             # Returning a capture to normal never needs the operator's levels:
             # it was built with them. Only a robot with nothing to undo and no
-            # levels configured reports the key unsupported.
+            # levels configured reports the key unsupported, and even then the
+            # cached level is cleared first, so a later capture starts normal.
             if not self._reset_needed("level"):
+                self.recorder["level"] = None
                 self._recorder_configured()
+                return
             self._reset("level", "level normal")
             return
         self._recorder_configured()
+        self._check_capture_levels()
         name = recorder.level_name(value)
         if self.digest:
             self.worker.command("level " + name)
@@ -318,6 +342,7 @@ class BagelRuntime:
             self._reset("max_bytes", "max_bytes 0")
             return
         self._recorder_configured()
+        self._check_capture_levels()
         limit = recorder.cap(value)
         if self.digest:
             self.worker.command(f"max_bytes {limit or 0}")
@@ -331,9 +356,20 @@ class BagelRuntime:
         cache says so, or a command was sent to it (one that timed out may still
         have taken effect).
         """
-        if self._reset_needed(key):
-            self.worker.command(line)
+        if self._reset_needed(key) and not getattr(self.worker, "recorder_disabled", None):
+            try:
+                self.worker.command(line)
+            except RuntimeFailureError as exc:
+                if "RecorderUnsupportedError" not in str(exc):
+                    raise
+                # A capture without levels is already at normal: the reset is done.
         self.recorder[key] = None
+
+    def _check_capture_levels(self) -> None:
+        """Explain why a running capture cannot take a recorder setting."""
+        reason = getattr(self.worker, "recorder_disabled", None) if self.digest else None
+        if reason:
+            raise RuntimeFailureError(f"Recorder levels disabled for this capture: {reason}")
 
     def _reset_needed(self, key: str) -> bool:
         """Return True if the running capture may hold a setting for this key."""

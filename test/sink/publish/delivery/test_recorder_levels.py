@@ -143,6 +143,8 @@ class FakeWorker:
         self.stopped = False
         self.fail_commands = self.refuse = self.recorder_failed = False
         self.activated_with: tuple[str, ...] = ()
+        self.fail_prefixes: tuple[str, ...] = ()
+        self.failure = "Bagel did not acknowledge recorder"
 
     def drain_truncations(self) -> list[dict]:
         events, self.truncations = self.truncations, []
@@ -150,8 +152,8 @@ class FakeWorker:
 
     def command(self, line: str) -> None:
         self.commands_sent = getattr(self, "commands_sent", 0) + 1  # as Worker.command
-        if self.fail_commands:
-            raise RuntimeFailureError("Bagel did not acknowledge recorder")
+        if self.fail_commands or any(line.startswith(p) for p in self.fail_prefixes):
+            raise RuntimeFailureError(self.failure)
         self.commands.append(line)
 
     def activate(self, recorder: tuple[str, ...] = ()) -> None:
@@ -645,3 +647,185 @@ def test_explicit_normal_without_levels_or_anything_to_undo_is_unsupported(
     with pytest.raises(recorder_levels.RecorderUnsupportedError):
         value.set_level("normal")
     assert running.commands == []
+
+
+# Round 1 review on fd1750c ---------------------------------------------------------
+
+
+def test_an_invalid_cap_holds_detailed_at_normal(tmp_path: Path) -> None:
+    """P2-A: detailed with a 100 MB cap, then a document asking for a 3 GiB cap."""
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100 << 20}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.commands.clear()
+    channel.response = fetched({"recorder.level": "detailed", "recorder.max_bytes": 3221225472})
+    state.tick()
+    # Back to normal before the old cap is lifted: never detailed and uncapped.
+    assert running.commands == ["level normal", "max_bytes 0"]
+    keys = channel.reports[-1]["keys"]
+    assert keys["recorder.max_bytes"]["status"] == "failed"
+    assert keys["recorder.level"] == {"status": "failed", "detail": desired.HELD_AT_NORMAL}
+    assert value.recorder == {"level": None, "max_bytes": None}
+
+
+def test_a_cap_that_cannot_be_installed_holds_detailed_at_normal(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    running.fail_prefixes = ("max_bytes ",)  # the cap command times out
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    client(tmp_path, value, channel).tick()
+    assert "level detailed" not in running.commands
+    assert channel.reports[-1]["keys"]["recorder.level"]["status"] == "failed"
+    assert value.recorder["level"] is None
+
+
+def test_a_new_capture_is_not_made_detailed_when_its_cap_fails() -> None:
+    from bagel_mcp.sink.publish.delivery.runtime import Worker
+
+    sent = []
+    replacement = object.__new__(Worker)
+    replacement.recorder_failed = False
+
+    def command(line: str) -> None:
+        sent.append(line)
+        if line.startswith("max_bytes "):
+            raise RuntimeFailureError("Bagel did not acknowledge recorder")
+
+    replacement.command = command
+    replacement.process = type("P", (), {"stdin": __import__("io").StringIO()})()
+    replacement.wait = lambda kind, **_: None
+    replacement.activate(("max_bytes 100", "level detailed"))
+    assert sent == ["max_bytes 100"] and replacement.recorder_failed
+
+
+def test_explicit_normal_with_no_capture_and_levels_removed_clears_the_cache(
+    tmp_path: Path,
+) -> None:
+    """P2-B, the fleet reviewer's probe: stop, remove levels, normal, restore, activate."""
+    value, _ = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    value.stop()  # no capture running
+    Path(value.sources).write_text(json.dumps(config(None)))
+    channel.response = fetched({"recorder.level": "normal"})
+    state.tick()
+    assert channel.reports[-1]["keys"]["recorder.level"]["status"] == "unsupported"
+    assert value.recorder["level"] is None
+    Path(value.sources).write_text(json.dumps(config()))  # levels restored
+    replacement = FakeWorker()
+    value._activate_worker(replacement)
+    assert "level detailed" not in replacement.activated_with
+
+
+@pytest.mark.parametrize(
+    ("levels", "settings", "reason"),
+    [
+        (  # a level topic not approved for this source
+            {**LEVELS, "detailed": {"topics": ["not_here"], "min_interval_seconds": 5}},
+            {},
+            "recorder_levels_invalid_for_source",
+        ),
+        (  # more topics than one capture may hold
+            {
+                **LEVELS,
+                "detailed": {"topics": [f"t{i}" for i in range(8)], "min_interval_seconds": 5},
+            },
+            {},
+            "recorder_levels_exceed_topic_limit",
+        ),
+        (  # the extra topics break the storage limits
+            LEVELS,
+            {"buffer_bytes_per_topic": 1 << 20, "artifact_quota_bytes": 5 << 20},
+            "recorder_levels_exceed_storage_limits",
+        ),
+    ],
+)
+def test_a_recorder_section_that_does_not_fit_degrades_to_normal(
+    levels: dict, settings: dict, reason: str
+) -> None:
+    """P2-C: the baseline capture still prepares, with the levels dropped."""
+    from bagel_mcp.sink.publish.delivery import contract
+
+    source = {**SOURCE, "topics": [*SOURCE["topics"], *(f"t{i}" for i in range(8))]}
+    spec = {
+        "schema": contract.SCHEMA,
+        "name": "c",
+        "source": "sensors",
+        "topics": ["temp"],
+        "trigger": {"kind": "periodic", "topic": "temp", "every_seconds": 5},
+        "lookback_seconds": 5,
+        "output_format": "csv",
+    }
+    cfg = {**config(levels), **settings}
+    assert worker.plan_levels(spec, cfg, source) == (None, reason)
+    assert worker.level_topics(spec, None) == {"normal": ["temp"]}  # the baseline capture
+    worker.storage_limits(cfg, len(spec["topics"]))  # still within limits on its own
+
+
+def test_an_unavailable_level_topic_degrades_to_normal() -> None:
+    configured, reason = worker.available_levels(
+        SPEC,
+        LEVELS,
+        None,
+        ["temp", "pressure"],  # "imu" (detailed only) is offline
+    )
+    assert (configured, reason) == (None, "recorder_level_topics_unavailable")
+    assert worker.available_levels(SPEC, LEVELS, None, ["temp", "pressure", "imu"]) == (
+        LEVELS,
+        None,
+    )
+
+
+def test_a_degraded_capture_reports_the_reason_and_takes_resets(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    running.recorder_disabled = "recorder_level_topics_unavailable"
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    status = channel.reports[-1]["keys"]["recorder.level"]
+    assert status["status"] == "failed" and "recorder_level_topics_unavailable" in status["detail"]
+    channel.response = fetched({})
+    state.tick()
+    assert state.state["pending_resets"] == []  # nothing to undo on a degraded capture
+    assert running.commands == []
+
+
+def test_a_capture_without_levels_takes_reset_commands() -> None:
+    assert worker.command("#1 level normal", None, "d1")["type"] == "recorder"
+    assert worker.command("#2 max_bytes 0", None, "d1")["type"] == "recorder"
+    assert worker.command("#3 level detailed", None, "d1")["type"] == "failed"
+
+
+def test_an_unsupported_reset_counts_as_done(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    value.set_level("detailed")
+    running.failure = "Bagel preparation or activation failed: RecorderUnsupportedError"
+    running.fail_prefixes = ("level normal",)
+    value.set_level(None)  # does not raise: a capture without levels is at normal
+    assert value.recorder["level"] is None
+
+
+def test_stop_waits_for_the_reader_before_draining() -> None:
+    import threading
+    import time
+
+    from bagel_mcp.sink.publish.delivery.runtime import Worker
+
+    stopped = object.__new__(Worker)
+    stopped.truncations, stopped._truncations_lock = [], threading.Lock()
+    stopped._cache_cleaned = True
+    stopped.process = type("P", (), {"poll": lambda self: 0})()
+
+    def late_reader() -> None:
+        time.sleep(0.3)  # the last line is still in the pipe when the process ends
+        stopped.record_truncation({"type": "truncated", "window_bytes": 9, "max_bytes": 5})
+
+    stopped._reader = threading.Thread(target=late_reader)
+    stopped._reader.start()
+    stopped.stop()
+    assert [e["window_bytes"] for e in stopped.drain_truncations()] == [9]

@@ -186,6 +186,46 @@ def capture_once(  # noqa: PLR0913 -- the worker's per-release capture context
     return event
 
 
+def plan_levels(spec: dict, config: dict, source: dict) -> tuple[dict | None, str | None]:
+    """Return the usable recorder levels for this capture, or None and a reason code.
+
+    Checked before any source connects: the levels must be valid and approved
+    for this source, every level must stay within the capture topic limit, and
+    the storage limits must hold for every level's topics. Any failure drops
+    the levels (normal only) instead of failing the capture.
+    """
+    try:
+        configured = recorder_levels.levels(config, source)
+    except ValueError:
+        return None, "recorder_levels_invalid_for_source"
+    if configured is None:
+        return None, None
+    per_level = level_topics(spec, configured)
+    try:
+        for topics in per_level.values():
+            contract.validate({**spec, "topics": topics})
+    except ValueError:
+        return None, "recorder_levels_exceed_topic_limit"
+    union = {t for topics in per_level.values() for t in topics}
+    try:
+        storage_limits(config, len(union))
+    except ValueError:
+        return None, "recorder_levels_exceed_storage_limits"
+    return configured, None
+
+
+def available_levels(
+    spec: dict, configured: dict | None, disabled: str | None, available: list[str]
+) -> tuple[dict | None, str | None]:
+    """Drop the levels when a topic only they record is not available now."""
+    if configured is None:
+        return None, disabled
+    extra = {t for level in configured.values() for t in level["topics"]}
+    if extra - set(available):
+        return None, "recorder_level_topics_unavailable"
+    return configured, disabled
+
+
 def level_topics(spec: dict, configured: dict | None) -> dict[str, list[str]]:
     """Topics each level records: the approved capture's, plus the operator's extras."""
     if configured is None:
@@ -209,6 +249,12 @@ def command(line: str, state: recorder_levels.Recorder | None, digest: str) -> d
     try:
         verb, _, value = text.partition(" ")
         if state is None:
+            if text in ("level normal", "max_bytes 0"):
+                # Nothing to undo on a capture without levels: the reset is done.
+                return _with_id(
+                    {"type": "recorder", "digest": digest, "level": "normal", "max_bytes": None},
+                    command_id,
+                )
             raise recorder_levels.RecorderUnsupportedError
         if verb == "level":
             state.set_level(value)
@@ -225,6 +271,10 @@ def command(line: str, state: recorder_levels.Recorder | None, digest: str) -> d
             "level": state.level,
             "max_bytes": state.max_bytes,
         }
+    return _with_id(reply, command_id)
+
+
+def _with_id(reply: dict, command_id: str | None) -> dict:
     if command_id is not None:
         reply["id"] = command_id
     return reply
@@ -290,7 +340,7 @@ def await_activation(levels: recorder_levels.Recorder | None, digest: str) -> bo
     return False
 
 
-def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation lifecycle
+def main() -> None:  # noqa: C901, PLR0912, PLR0915 -- one worker preparation/activation lifecycle
     """Run the opt-in fleet capture process."""
     parent = os.getppid()
     job = json.loads(Path(sys.argv[1]).read_text())
@@ -306,10 +356,9 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
     if contract.digest(spec) != job["digest"] or job["runtime"] != contract.RUNTIME:
         raise ValueError("Artifact digest or runtime contract mismatch.")
     # Recorder levels come only from this operator-owned file, never the cloud.
-    configured = recorder_levels.levels(config, source)
-    levels = recorder_levels.Recorder(configured) if configured else None
-    per_level = level_topics(spec, configured)
-    every_topic = list(dict.fromkeys(t for topics in per_level.values() for t in topics))
+    # A recorder section that does not fit this capture disables the levels;
+    # it never stops the normal capture from preparing.
+    configured, disabled = plan_levels(spec, config, source)
     # Pin the runtime contract at installation time. An older Bagel image must
     # fail preparation rather than silently treat an unsupported task as active.
     from bagel_mcp.di import module
@@ -326,6 +375,8 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
     # Per-process settings prevent different revisions sharing source buffers.
     settings.CACHE_DIRECTORY = str(directory / "cache")
     settings.ARTIFACT_DIRECTORY = str(directory / "artifacts")
+    per_level = level_topics(spec, configured)
+    every_topic = list(dict.fromkeys(t for topics in per_level.values() for t in topics))
     settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES, quota = storage_limits(config, len(every_topic))
     settings.SINK_TOTAL_BUFFER_BYTES = sink_budget(
         settings.JSONL_BUFFER_SIZE_PER_TOPIC_BYTES, len(every_topic)
@@ -351,9 +402,14 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
         {"host": source["host"], "port": source["port"], **source.get("args", {})},
     )
     try:
-        missing = set(every_topic) - set(sink.available_topics)
-        if missing:
+        if set(spec["topics"]) - set(sink.available_topics):
             raise ValueError("Required topics are unavailable.")
+        configured, disabled = available_levels(spec, configured, disabled, sink.available_topics)
+        per_level = level_topics(spec, configured)
+        every_topic = list(dict.fromkeys(t for topics in per_level.values() for t in topics))
+        if disabled:
+            emit({"type": "recorder_disabled", "digest": job["digest"], "reason": disabled})
+        levels = recorder_levels.Recorder(configured) if configured else None
         # One pipeline per level, all built now; the cadence pipeline's run_at
         # dispatches to the current level's. contract.native bounds each.
         pipelines = {

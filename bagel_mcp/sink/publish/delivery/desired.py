@@ -114,15 +114,30 @@ APPLIERS: dict[str, Callable[[object], None]] = {"labels": _keep}
 NOT_REVERTED = "; not reverted: "
 
 
+HELD_AT_NORMAL = "held at normal: recorder.max_bytes not installed"
+
+
+def _cap_invalid(effective: dict) -> bool:
+    """Return True if the document asks for a cap this robot must refuse."""
+    if "recorder.max_bytes" not in effective:
+        return False
+    try:
+        KEYS["recorder.max_bytes"](effective["recorder.max_bytes"])
+    except ValueError:
+        return True
+    return False
+
+
 def _recorder_order(effective: dict) -> Callable[[str], tuple]:
     """Order recorder changes so a detailed capture never runs uncapped.
 
     Going to detailed, the cap is installed first. Going to normal (the level
     set to normal, invalid, or withdrawn), the level changes first and only
     then is the cap changed or lifted. This holds whether each key is updated
-    or withdrawn.
+    or withdrawn. A detailed level whose cap is invalid is held at normal, so
+    it is ordered like a move to normal.
     """
-    to_normal = effective.get("recorder.level") != "detailed"
+    to_normal = effective.get("recorder.level") != "detailed" or _cap_invalid(effective)
     first, second = ("recorder.level", "recorder.max_bytes")[:: 1 if to_normal else -1]
     rank = {first: 0, second: 1}
     return lambda key: (rank.get(key, 2), key)
@@ -370,15 +385,16 @@ class DesiredState:
         self.state["pending_resets"] = [
             k for k in self.state.get("pending_resets") or [] if k in effective
         ]
+        cap_failed = _cap_invalid(effective)
         for key in sorted(set(effective) | attempted, key=_recorder_order(effective)):
             if key not in effective:
                 self._withdraw(key, keys)
                 continue
-            status = self._apply_key(key, effective[key])
+            status = self._apply_one(key, effective[key], cap_failed)
+            if key == "recorder.max_bytes" and status is not None:
+                cap_failed = True  # detailed must not run without the cap asked for
             if status is None:
                 applied[key] = effective[key]
-                if key in self.state["pending_resets"]:
-                    self.state["pending_resets"].remove(key)  # superseded by the new value
             if key in KEYS:
                 keys[key] = status or {"status": "applied"}
             elif UNKNOWN_KEY.fullmatch(key):
@@ -404,6 +420,30 @@ class DesiredState:
         if changed and report:
             self.state["report_due"] = True
         self.save()
+
+    def _apply_one(self, key: str, value: object, cap_failed: bool) -> dict | None:
+        """Apply one key; None when applied, else its report status."""
+        if key == "recorder.level" and value == "detailed" and cap_failed:
+            return self._hold_at_normal()
+        status = self._apply_key(key, value)
+        if status is None and key in self.state["pending_resets"]:
+            self.state["pending_resets"].remove(key)  # superseded by the new value
+        return status
+
+    def _hold_at_normal(self) -> dict:
+        """Keep the capture at normal when the requested cap was not installed."""
+        error = self._revert("recorder.level")
+        pending = self.state.setdefault("pending_resets", [])
+        if error:
+            if "recorder.level" not in pending:
+                pending.append("recorder.level")
+            return {
+                "status": "failed",
+                "detail": _printable(f"{HELD_AT_NORMAL}{NOT_REVERTED}{error}", MAX_DETAIL),
+            }
+        if "recorder.level" in pending:
+            pending.remove("recorder.level")
+        return {"status": "failed", "detail": HELD_AT_NORMAL}
 
     def _withdraw(self, key: str, keys: dict) -> None:
         """Revert a key that left the document.
