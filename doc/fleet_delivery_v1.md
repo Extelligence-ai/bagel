@@ -124,7 +124,8 @@ and sets a byte cap; it never sends topics, rates or paths.
 - `recorder.max_bytes` is a soft cap per detailed window. It counts the bytes
   each capture leaves on disk, and a capture can go over it once before the
   next trigger is stopped. The first capture it stops sends one
-  `truncated_at_max_bytes` gap. The window restarts on every level change and
+  `truncated_at_max_bytes` gap; if the cap is then raised past the window and
+  is hit again, that stop sends another. The window restarts on every level change and
   with every new capture worker (a replacement, a restart or a recovery), so
   the cap does not bound disk across them. The artifact quota is the real disk
   bound, at every level.

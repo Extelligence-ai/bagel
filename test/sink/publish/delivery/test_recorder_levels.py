@@ -1203,3 +1203,33 @@ def _held() -> object:
     lock = threading.Lock()
     lock.acquire()
     return lock
+
+
+def test_each_stop_after_a_raised_cap_is_its_own_truncation() -> None:
+    clock = Clock()
+    state = recorder_levels.Recorder(LEVELS, clock=clock)
+    state.set_level("detailed")
+    state.set_max_bytes(100)
+    clock.now += 5
+    worker.admit(state, "d1")
+    state.record(120)
+    clock.now += 5
+    assert worker.admit(state, "d1")[1]["type"] == "truncated"  # the first gap
+    state.set_max_bytes(110)  # raised, but still under the window: the same gap
+    clock.now += 5
+    assert worker.admit(state, "d1")[1] == {"type": "skipped", "reason": "max_bytes"}
+    state.set_max_bytes(200)  # raised past the window: captures resume
+    clock.now += 5
+    assert worker.admit(state, "d1") == ("detailed", None)
+    state.record(90)
+    clock.now += 5
+    level, event = worker.admit(state, "d1")  # hit again: a second, distinct gap
+    assert event == {
+        "type": "truncated",
+        "digest": "d1",
+        "level": "detailed",
+        "window_bytes": 210,
+        "max_bytes": 200,
+    }
+    clock.now += 5
+    assert worker.admit(state, "d1")[1] == {"type": "skipped", "reason": "max_bytes"}

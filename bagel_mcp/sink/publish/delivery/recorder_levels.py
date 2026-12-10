@@ -112,13 +112,17 @@ class Recorder:
         return None
 
     def record(self, written: int) -> None:
-        """Account one capture attempt and the bytes it left on disk."""
-        self.last = self.clock()
+        """Account one capture attempt and the bytes it left on disk.
+
+        A capture that runs ends any stop by the cap, so the next stop (after
+        the cap was raised past the window) is a new gap.
+        """
+        self.last, self.truncated = self.clock(), False
         if self.level == "detailed":
             self.window_bytes += written
 
     def first_truncation(self) -> bool:
-        """Return True once per detailed window, when the cap first stops a capture."""
+        """Return True once per stop: when the cap first stops a capture since one ran."""
         if self.truncated:
             return False
         self.truncated = True
