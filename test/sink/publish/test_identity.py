@@ -143,6 +143,9 @@ class _FakeEnrollHandler(http.server.BaseHTTPRequestHandler):
         # An "installation:<id>" token asks for that `installation_id`.
         if token is not None and token.startswith("installation:"):
             response_fields["installation_id"] = token[len("installation:") :]
+        # A "generation:<json>" token asks for that `credential_generation`.
+        if token is not None and token.startswith("generation:"):
+            response_fields["credential_generation"] = json.loads(token[len("generation:") :])
         body = json.dumps(response_fields).encode()
         self._respond(200, body)
 
@@ -184,6 +187,8 @@ _BAD_RENEW_FIELDS = {
 
 _RENEW_FIELD_OVERRIDES = {f"renew-bad:{case}": v for case, v in _BAD_RENEW_FIELDS.items()} | {
     "renew-url-null": {"renew_url": None},
+    # A renew response must never change the stored credential generation.
+    "renew-other-generation": {"credential_generation": 99},
 }
 
 
@@ -1403,6 +1408,127 @@ class TestInstallationId:
         )
         assert identity_mod.renew(current) is None
         assert identity_mod.load_identity(directory).installation_id == "inst-1"
+
+
+class TestCredentialGeneration:
+    """credential_generation: optional on legacy enrolment, strict, kept across renewal."""
+
+    LEGACY_KEYS = (
+        "broker_url",
+        "ca_file",
+        "cert_file",
+        "enroll_url",
+        "expires_at",
+        "key_file",
+        "robot_id",
+        "tenant",
+    )
+
+    def test_legacy_enrolment_writes_byte_identical_identity_yaml(
+        self, fake_server: str, tmp_path: object
+    ) -> None:
+        directory = tmp_path / "identity"
+        enrolled = identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+        expected = yaml.safe_dump(
+            {
+                "tenant": "acme",
+                "robot_id": "robot-42",
+                "broker_url": "mqtts://fleet.example.com:8883",
+                "enroll_url": fake_server,
+                "expires_at": "2027-01-01T00:00:00Z",
+                "key_file": "robot.key",
+                "cert_file": "robot.crt",
+                "ca_file": "ca.crt",
+            }
+        ).encode()
+        assert (directory / "identity.yaml").read_bytes() == expected
+        assert enrolled.credential_generation is None
+        assert identity_mod.load_identity(directory).credential_generation is None
+
+    @pytest.mark.parametrize("value", [1, 7, 2_147_483_647])
+    def test_enroll_stores_and_loads_a_valid_generation(
+        self, fake_server: str, tmp_path: object, value: int
+    ) -> None:
+        directory = tmp_path / "identity"
+        enrolled = identity_mod.enroll(f"generation:{value}", fake_server, directory)
+        assert enrolled.credential_generation == value
+        doc = yaml.safe_load((directory / "identity.yaml").read_text())
+        assert doc["credential_generation"] == value
+        assert set(doc) == {*self.LEGACY_KEYS, "credential_generation"}
+        assert identity_mod.load_identity(directory).credential_generation == value
+
+    @pytest.mark.parametrize("bad", ["0", "2147483648", "-1", "true", "1.0", '"1"', "[1]"])
+    def test_invalid_generation_rejects_enrolment_before_writing(
+        self, fake_server: str, tmp_path: object, bad: str
+    ) -> None:
+        directory = tmp_path / "identity"
+        with pytest.raises(EnrollmentError, match="credential_generation"):
+            identity_mod.enroll("generation:" + bad, fake_server, directory)
+        assert not (directory / "identity.yaml").exists()
+
+    def test_null_generation_is_treated_as_absent(self, fake_server: str, tmp_path: object) -> None:
+        directory = tmp_path / "identity"
+        enrolled = identity_mod.enroll("generation:null", fake_server, directory)
+        assert enrolled.credential_generation is None
+        assert "credential_generation" not in (directory / "identity.yaml").read_text()
+
+    @pytest.mark.parametrize("bad", [0, True, 1.5, "3", [3], 2**31])
+    def test_invalid_stored_generation_loads_as_none(
+        self, fake_server: str, tmp_path: object, bad: object
+    ) -> None:
+        directory = tmp_path / "identity"
+        identity_mod.enroll("generation:3", fake_server, directory)
+        doc = yaml.safe_load((directory / "identity.yaml").read_text())
+        doc["credential_generation"] = bad
+        (directory / "identity.yaml").write_text(yaml.safe_dump(doc))
+        assert identity_mod.load_identity(directory).credential_generation is None
+
+    @pytest.mark.parametrize("scenario", ["renew-ok", "renew-other-generation"])
+    def test_generation_is_carried_forward_unchanged_by_renewal(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object, scenario: str
+    ) -> None:
+        directory = tmp_path / "identity"
+        enrolled = identity_mod.enroll("generation:3", fake_server, directory)
+        current = _current(
+            dataclasses.replace(enrolled, robot_id=scenario, enroll_url=fake_renew_server)
+        )
+        renewed = identity_mod.renew(current)
+        assert renewed is not None
+        assert renewed.credential_generation == 3
+        assert identity_mod.load_identity(directory).credential_generation == 3
+
+    def test_renewal_of_a_legacy_identity_writes_no_generation(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    ) -> None:
+        directory = tmp_path / "identity"
+        enrolled = identity_mod.enroll(VALID_TOKEN, fake_server, directory)
+        current = _current(
+            dataclasses.replace(
+                enrolled, robot_id="renew-other-generation", enroll_url=fake_renew_server
+            )
+        )
+        assert identity_mod.renew(current) is not None
+        assert "credential_generation" not in (directory / "identity.yaml").read_text()
+        assert identity_mod.load_identity(directory).credential_generation is None
+
+    def test_failed_renewal_attempt_keeps_generation(
+        self, fake_server: str, fake_renew_server: str, tmp_path: object
+    ) -> None:
+        directory = tmp_path / "identity"
+        enrolled = identity_mod.enroll("generation:3", fake_server, directory)
+        current = _current(
+            dataclasses.replace(enrolled, robot_id="renew-500", enroll_url=fake_renew_server)
+        )
+        assert identity_mod.renew(current) is None
+        assert identity_mod.load_identity(directory).credential_generation == 3
+
+    def test_identity_and_device_validators_agree(self) -> None:
+        from bagel_mcp.sink.publish import pairing_device
+
+        for value in (None, True, False, 0, 1, 2**31 - 1, 2**31, -1, 1.0, "1", [1]):
+            assert identity_mod.valid_credential_generation(
+                value
+            ) is pairing_device.valid_credential_generation(value)
 
 
 class TestLastRenewalAttemptAtPersistence:
