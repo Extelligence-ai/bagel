@@ -2,21 +2,29 @@ name: codex-gate
 
 # Codex review is mandatory: this check passes only once the Codex cloud
 # reviewer OR Claude (claude-review.yaml) has reviewed the PR's *current head
-# commit*. When neither has, the job posts the "@codex review" trigger (once
-# per commit) and fails; either reviewer submitting its review re-runs the
-# gate via pull_request_review.
+# commit* with no unresolved findings. Nothing merges unreviewed.
 #
-# Note: the auto-trigger comment is posted by github-actions[bot]; if the
-# Codex app ignores bot-authored triggers, comment "@codex review" manually
-# and the gate turns green when the review lands.
+# Codex runs ONLY on the deciding round (owner decision, 2026-12-10): the head
+# the author marks final, never an intermediate push. This gate therefore
+# NEVER requests a review itself, on any event. It used to post "@codex review"
+# (as github-actions[bot], which Codex ignores) and failed every new head with
+# "Codex has not yet reviewed head commit", which pushed authors to re-request
+# Codex after every push -- a full review of the whole diff per head, each one
+# discarded by the next push. Now:
 #
-# The auto-trigger fires only on opened/reopened/ready_for_review. It used to
-# fire on every `synchronize` too, which bought a full review of the whole
-# diff per pushed commit -- and since the gate only accepts a review of the
-# FINAL head, each intermediate one was discarded by the next push. Iterating
-# is now free; add the `codex-rerequest` label (codex-rerequest.yaml) when the
-# branch is ready for another round. The gate still evaluates on every push,
-# so a head without a review is still visibly red -- it just costs nothing.
+#   - Until the deciding round is marked, a head without a receipt fails with
+#     an "awaiting deciding round" notice that says NOT to request a review.
+#     It stays a failure, not success or skipped: this is a required check,
+#     and a passing or skipped run on an unreviewed head would let it merge.
+#     (Actions jobs cannot conclude neutral or stay pending.)
+#   - The author marks the deciding round with the `codex-deciding` label or
+#     their own "@codex review" comment on the final head. Only the comment
+#     actually starts Codex (it ignores bot-authored requests); the label marks
+#     the round and re-runs this gate (`labeled` below).
+#   - When the receipt lands, the gate re-runs itself: a findings receipt is a
+#     review (pull_request_review below); a clean receipt is an issue comment,
+#     which codex-gate-refresh.yaml turns into a re-run of this check on the PR
+#     head, so no manual `gh run rerun` is needed.
 #
 # Claude's reviews are posted by a deterministic, non-model shell step in
 # claude-review.yaml (see that file's header) -- the model itself is given
@@ -41,7 +49,9 @@ name: codex-gate
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
+    # `labeled` re-evaluates when `codex-deciding` is added. Every label runs
+    # the job rather than skipping: a skipped required check reads as passing.
+    types: [opened, reopened, synchronize, ready_for_review, labeled]
   pull_request_review:
     types: [submitted]
   # NOT pull_request_review_thread: it is a real webhook but NOT a supported
@@ -51,9 +61,11 @@ on:
   # why the clearing path below is a fresh REVIEW, not a resolve: a new review
   # fires pull_request_review above and re-runs this job.
 
+# Read-only: the gate never posts anything.
 permissions:
-  pull-requests: write
-  issues: write
+  pull-requests: read
+  issues: read
+  contents: read
 
 jobs:
   codex-review-gate:
@@ -265,27 +277,33 @@ jobs:
                 ;;
             esac
           done
-          # Only `opened` and `ready_for_review` buy a review round. A `synchronize`
-          # used to request one per pushed head, and since the gate only ever accepts
-          # a review of the FINAL head, every intermediate review was paid for and
-          # then discarded on the next push -- #250 bought two rounds for one PR.
-          # Iterating on a PR now costs nothing; add the `codex-rerequest` label
-          # (codex-rerequest.yaml) when the branch is ready for another look.
-          case "$GITHUB_EVENT_NAME:$ACTION" in
-            pull_request:opened|pull_request:reopened|pull_request:ready_for_review)
-              marker="<!-- codex-gate:$HEAD_SHA -->"
-              if gh api "repos/$REPO/issues/$PR/comments" --paginate --jq '.[].body' \
-                   | grep -qF "$marker"; then
-                echo "Codex review already requested for $HEAD_SHA; waiting for it to land."
-              else
-                gh api -X POST "repos/$REPO/issues/$PR/comments" \
-                  -f body="$(printf '@codex review\n\n%s' "$marker")" >/dev/null
-                echo "Requested a Codex review of $HEAD_SHA."
-              fi
-              ;;
-            *)
-              echo "Not requesting a review for $HEAD_SHA: this is a $GITHUB_EVENT_NAME/$ACTION, and intermediate pushes are not worth a review round. Add the 'codex-rerequest' label when the branch is ready."
-              ;;
-          esac
-          echo "::error::Codex has not yet reviewed head commit $HEAD_SHA. Add the 'codex-rerequest' label when this branch is ready for review; the gate re-runs when the review lands."
+          # No receipt for this head. Never request one here (see the header): just
+          # say whether the deciding round has been marked. These reads only pick
+          # the message -- the job fails either way -- so an API error just reads
+          # as "not marked". `grep >/dev/null`, not `grep -q`: -q exits on the first
+          # match, gh dies of SIGPIPE, and pipefail turns a match into a failure.
+          deciding_label() {
+            gh api "repos/$REPO/issues/$PR/labels" --paginate --jq '.[].name' 2>/dev/null \
+              | grep -x 'codex-deciding' >/dev/null
+          }
+          # The author's own "@codex review", posted after the head commit. Bots
+          # don't count: Codex ignores their requests, so they start no round.
+          deciding_comment() {
+            local head_date
+            head_date="$(gh api "repos/$REPO/commits/$HEAD_SHA" --jq '.commit.committer.date' 2>/dev/null)" \
+              || return 1
+            [ -n "$head_date" ] || return 1
+            gh api "repos/$REPO/issues/$PR/comments" --paginate \
+              --jq ".[] | select(.user.type == \"User\") | select(.created_at >= \"$head_date\")
+                    | select(.body | test(\"^\\\\s*@codex review\")) | .id" 2>/dev/null \
+              | grep . >/dev/null
+          }
+          if deciding_label || deciding_comment; then
+            summary="Deciding round open for $HEAD_SHA; waiting for the Codex receipt. This check re-runs itself when it lands -- no manual re-run needed."
+            echo "::error::$summary"
+          else
+            summary="Awaiting deciding round: no review of $HEAD_SHA yet, and none is wanted until this head is final. Do NOT request Codex on intermediate pushes. When this head is final, comment \"@codex review\" (and optionally add the 'codex-deciding' label); this check re-runs itself when the receipt lands."
+            echo "::notice::$summary"
+          fi
+          echo "$summary" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           exit 1
