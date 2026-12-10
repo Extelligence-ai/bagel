@@ -96,14 +96,57 @@ KEYS: dict[str, Callable[[object], object]] = {
 }
 
 
+class KeyUnsupportedError(Exception):
+    """An applier's key is understood but not available on this robot."""
+
+
 def _keep(value: object) -> None:
     """Labels take effect by being persisted with the applied state."""
 
 
 # Keys this agent can apply, each with a handler that receives the value, or
 # None when the key left the document. Others are reported as unsupported.
-# recorder.* arrives with C2 and upload.threshold with the upload gate later.
+# recorder.* handlers belong to the capture runtime (see appliers_for), and
+# upload.threshold arrives with the upload gate later.
 APPLIERS: dict[str, Callable[[object], None]] = {"labels": _keep}
+
+
+NOT_REVERTED = "; not reverted: "
+
+
+HELD_AT_NORMAL = "held at normal: recorder.max_bytes not installed"
+LEVEL_NOT_NORMAL = "kept: the level is not confirmed at normal"
+
+
+def _cap_problem(effective: dict) -> str | None:
+    """Return why the document's cap must be refused, or None if it is valid or absent."""
+    if "recorder.max_bytes" not in effective:
+        return None
+    try:
+        KEYS["recorder.max_bytes"](effective["recorder.max_bytes"])
+    except ValueError as exc:
+        return _printable(exc, MAX_DETAIL)
+    return None
+
+
+def _cap_invalid(effective: dict) -> bool:
+    """Return True if the document asks for a cap this robot must refuse."""
+    return _cap_problem(effective) is not None
+
+
+def _recorder_order(effective: dict) -> Callable[[str], tuple]:
+    """Order recorder changes so a detailed capture never runs uncapped.
+
+    Going to detailed, the cap is installed first. Going to normal (the level
+    set to normal, invalid, or withdrawn), the level changes first and only
+    then is the cap changed or lifted. This holds whether each key is updated
+    or withdrawn. A detailed level whose cap is invalid is held at normal, so
+    it is ordered like a move to normal.
+    """
+    to_normal = effective.get("recorder.level") != "detailed" or _cap_invalid(effective)
+    first, second = ("recorder.level", "recorder.max_bytes")[:: 1 if to_normal else -1]
+    rank = {first: 0, second: 1}
+    return lambda key: (rank.get(key, 2), key)
 
 
 def _journal_shape(state: object) -> bool:
@@ -121,9 +164,31 @@ def _journal_shape(state: object) -> bool:
         and isinstance(state.get("pending_report", {}), dict)
         and isinstance(state.get("report_gap_ids", []), list)
         and all(type(i) is int and i > 0 for i in state.get("report_gap_ids", []))
+        and isinstance(state.get("pending_resets", []), list)
+        and all(k in KEYS for k in state.get("pending_resets", []))
         and type(state.get("next_gap", 0)) is int
         and state.get("next_gap", 0) >= 0
     )
+
+
+def appliers_for(runtime: object) -> dict[str, Callable[[object], None]]:
+    """Return the applier table with the capture runtime's recorder handlers."""
+    return {
+        **APPLIERS,
+        "recorder.level": runtime.set_level,
+        "recorder.max_bytes": runtime.set_max_bytes,
+    }
+
+
+def record_truncations(state: DesiredState, events: list[dict]) -> None:
+    """Turn the capture's truncation events into truncated_at_max_bytes gaps."""
+    for event in events:
+        state.gap(
+            "recorder.max_bytes",
+            "truncated_at_max_bytes",
+            f"detailed window stopped at {event.get('window_bytes')} of "
+            f"{event.get('max_bytes')} bytes",
+        )
 
 
 def _printable(text: str, limit: int) -> str:
@@ -156,6 +221,12 @@ class DesiredState:
         # never resets the wait of a report endpoint that keeps failing.
         self.backoff = {"poll": 0.0, "report": 0.0}
         self.booted = False
+        # True once, in this pass, the level could not be confirmed at normal:
+        # until then no cap is lifted, so detailed never runs uncapped.
+        self._level_unconfirmed = False
+        # Set on any 403 and cleared by an accepted poll: while the credential
+        # is refused, the report lane sends nothing.
+        self.forbidden = False
         self.retry_at = {"poll": 0.0, "report": 0.0}
         self.state = self._load()
 
@@ -191,6 +262,11 @@ class DesiredState:
 
     # Boot ---------------------------------------------------------------
 
+    def reapply(self) -> None:
+        """Apply the current document again, e.g. after a new capture refused it."""
+        if self.state.get("effective") is not None:
+            self._apply(self.state["effective"], report=True)
+
     def boot(self) -> None:
         """Apply the last persisted document without network.
 
@@ -224,6 +300,7 @@ class DesiredState:
         """One poll: fetch, apply a changed document, then send due reports."""
         if not self.booted:
             self.boot()
+        self.retry_resets()
         if self.clock() < self.retry_at["poll"]:
             self._flush_due()  # reports keep their own schedule during a poll outage
             return
@@ -231,8 +308,7 @@ class DesiredState:
             response = self.channel.request("GET", "next", prefix="desired")
         except httpx.HTTPStatusError as exc:
             self._refused(exc.response.status_code, "poll")
-            if exc.response.status_code != HTTPStatus.FORBIDDEN:
-                self._flush_due()
+            self._flush_due()  # nothing goes out after a 403 (the forbidden flag)
             return
         except httpx.RequestError as exc:
             log.warning("Desired state unavailable: %s", type(exc).__name__)
@@ -242,11 +318,12 @@ class DesiredState:
         if not self._accept(response):
             return
         self._back_off("poll", reset=True)
+        self.forbidden = False
         self._flush_due()
 
     def _flush_due(self) -> None:
         """Send a due report when the report lane allows, for this enrollment only."""
-        if self.clock() < self.retry_at["report"]:
+        if self.forbidden or self.clock() < self.retry_at["report"]:
             return
         mine = self.local_identity()
         held = self.state.get("identity") or {}
@@ -282,9 +359,14 @@ class DesiredState:
             "credential_generation": identity["credential_generation"],
         }
         if self.state.get("identity") not in (None, enrollment):
-            # Re-paired: the old document and sequence belong to the old credential.
+            # Re-paired: the old document and sequence belong to the old credential,
+            # but the robot does not change with it. A revert that failed stays
+            # pending, so a stuck detailed capture is still brought to normal.
             self._apply({}, report=False)
+            outstanding = [k for k in self.state.get("pending_resets") or [] if k in KEYS]
             self.state = self._empty()
+            if outstanding:
+                self.state["pending_resets"] = outstanding
         self.state["identity"] = enrollment
         self._resume(response.get("last_accepted_sequence"))
         if response["effective_digest"] != self.state.get("effective_digest"):
@@ -309,12 +391,29 @@ class DesiredState:
     # Applying -----------------------------------------------------------
 
     def _apply(self, effective: dict, report: bool) -> None:
-        applied, keys, foreign, unreportable = {}, {}, {}, 0
-        for key in sorted(set(effective) | set(self.state["applied"])):
+        foreign, unreportable, applied, keys = {}, 0, {}, {}
+        # Keys that were applied or attempted (and may have half-applied) are
+        # reverted when they leave the document. A reset still pending for a
+        # key that stays in the document is kept until that key is applied.
+        # A reset still pending (for example carried over a re-pairing) counts
+        # as attempted, so a withdrawn key is retried here, not dropped.
+        attempted = (
+            set(self.state["applied"])
+            | {k for k in self.state["keys"] if k in KEYS}
+            | {k for k in self.state.get("pending_resets") or [] if k in KEYS}
+        )
+        self.state["pending_resets"] = [
+            k for k in self.state.get("pending_resets") or [] if k in effective
+        ]
+        # Why the requested cap is not installed (None while it is), and whether
+        # a valid cap was refused by the capture.
+        cap = {"cause": _cap_problem(effective), "refused": False}
+        self._level_unconfirmed = False
+        for key in sorted(set(effective) | attempted, key=_recorder_order(effective)):
             if key not in effective:
-                self._run(key, None)  # the key left the document: revert it
+                self._withdraw(key, keys)
                 continue
-            status = self._apply_key(key, effective[key])
+            status = self._apply_one(key, effective[key], cap)
             if status is None:
                 applied[key] = effective[key]
             if key in KEYS:
@@ -335,11 +434,141 @@ class DesiredState:
                 unreportable,
                 omitted,
             )
+        if cap["refused"]:
+            self._revert_refused_cap(keys)
         changed = keys != self.state["keys"] or applied != self.state["applied"]
         self.state.update(
             applied=applied, keys=keys, unreportable_keys=unreportable, omitted_keys=omitted
         )
         if changed and report:
+            self.state["report_due"] = True
+        self.save()
+
+    def _apply_one(self, key: str, value: object, cap: dict) -> dict | None:
+        """Apply one key; None when applied, else its report status.
+
+        Only a FAILED cap holds detailed at normal; an unsupported one does not,
+        so on a robot without levels both keys report unsupported.
+        """
+        if key == "recorder.level" and value == "detailed" and cap["cause"]:
+            return self._hold_at_normal(cap["cause"])
+        status = self._apply_key(key, value)
+        if status is None and key in self.state["pending_resets"]:
+            self.state["pending_resets"].remove(key)  # superseded by the new value
+        if key == "recorder.level" and status and status["status"] == "failed":
+            self._level_unconfirmed = True  # the capture may still be detailed
+            if value == "normal" and key not in self.state["pending_resets"]:
+                # Retried ahead of any cap reset on later ticks, so the cap is
+                # never lifted before the move to normal is confirmed.
+                self.state["pending_resets"].insert(0, key)
+        if key == "recorder.max_bytes" and status and status["status"] == "failed":
+            # A valid cap the capture refused (an invalid one is reverted inline).
+            cap["refused"] = cap["cause"] is None
+            cap["cause"] = cap["cause"] or status.get("detail", "")
+        return status
+
+    def _hold_at_normal(self, cause: str) -> dict:
+        """Keep the capture at normal when the requested cap was not installed.
+
+        The cap's own failure (for example a recorder reason code) is carried
+        into the level's status.
+        """
+        held = f"{HELD_AT_NORMAL} ({cause})"
+        error = self._revert("recorder.level")
+        pending = self.state.setdefault("pending_resets", [])
+        if error:
+            if "recorder.level" not in pending:
+                pending.append("recorder.level")
+            return {
+                "status": "failed",
+                "detail": _printable(f"{held}{NOT_REVERTED}{error}", MAX_DETAIL),
+            }
+        if "recorder.level" in pending:
+            pending.remove("recorder.level")
+        return {"status": "failed", "detail": _printable(held, MAX_DETAIL)}
+
+    def _revert_refused_cap(self, keys: dict) -> None:
+        """Revert a cap the capture refused, only after the level is at normal.
+
+        Runs after every key in the document, so the level has already been
+        held at normal (or never went detailed): the capture is never detailed
+        and uncapped, even for a moment. While a level reset is still pending,
+        the old cap stays.
+        """
+        pending = self.state["pending_resets"]
+        if "recorder.level" in pending:
+            return
+        # Also on a first refusal: a refused command may still take effect late.
+        error = self._revert("recorder.max_bytes")
+        if error:
+            if "recorder.max_bytes" not in pending:
+                pending.append("recorder.max_bytes")
+            status = keys["recorder.max_bytes"]
+            status["detail"] = _printable(
+                f"{status.get('detail', '')}{NOT_REVERTED}{error}", MAX_DETAIL
+            )
+        elif "recorder.max_bytes" in pending:
+            pending.remove("recorder.max_bytes")
+
+    def _withdraw(self, key: str, keys: dict) -> None:
+        """Revert a key that left the document.
+
+        A revert that fails stays pending and is reported, so a withdrawn
+        setting is never silently left running.
+        """
+        error = self._revert(key)
+        pending = self.state["pending_resets"]
+        if error:
+            keys[key] = {"status": "failed", "detail": "not reverted: " + error}
+            if key not in pending:
+                pending.append(key)
+        elif key in pending:
+            pending.remove(key)
+
+    def _revert(self, key: str, first: bool = True) -> str | None:
+        """Revert a key that left the document; return the error, if any.
+
+        Only the first failure is a gap; retries update the key status. A cap
+        is never lifted while the level is not confirmed at normal: the old cap
+        stays and its revert stays pending.
+        """
+        if key == "recorder.max_bytes" and self._level_unconfirmed:
+            error = LEVEL_NOT_NORMAL
+        else:
+            try:
+                error = self._run(key, None)
+            except KeyUnsupportedError:
+                return None
+            if error and key == "recorder.level":
+                self._level_unconfirmed = True
+        if error and first:
+            self.gap(key, "apply_failed", "not reverted: " + error)
+        return error
+
+    def retry_resets(self) -> None:
+        """Retry reverts that failed earlier; the document itself is unchanged."""
+        pending = self.state.get("pending_resets") or []
+        if not pending:
+            return
+        still = []
+        effective = self.state.get("effective") or {}
+        self._level_unconfirmed = False
+        # The level first: a pending cap is retried only once it is at normal.
+        for key in sorted(pending, key=lambda k: k != "recorder.level"):
+            if self._revert(key, first=False):
+                still.append(key)
+            elif key == "recorder.level" and effective.get(key) == "normal":
+                # The explicit move to normal went through on retry.
+                self.state["keys"][key] = {"status": "applied"}
+                self.state["applied"][key] = "normal"
+            elif key in effective:  # an invalid value: still failed, now reverted
+                status = self.state["keys"].get(key) or {"status": "failed"}
+                status["detail"] = status.get("detail", "").split(NOT_REVERTED)[0]
+                self.state["keys"][key] = status
+            else:
+                self.state["keys"].pop(key, None)
+        self.state["pending_resets"] = still
+        if still != pending:
             self.state["report_due"] = True
         self.save()
 
@@ -351,10 +580,26 @@ class DesiredState:
         try:
             KEYS[key](value)
         except ValueError as exc:
-            return {"status": "failed", "detail": _printable(exc, MAX_DETAIL)}
+            detail = _printable(exc, MAX_DETAIL)
+            if key in self.state["applied"] or key in self.state["keys"]:
+                # Revert anything applied or attempted (an attempt that timed
+                # out may still have taken effect), so observed_digest matches
+                # what runs. A revert that fails stays pending and is retried.
+                error = self._revert(key)
+                pending = self.state.setdefault("pending_resets", [])
+                if error:
+                    if key not in pending:
+                        pending.append(key)
+                    detail = _printable(f"{detail}{NOT_REVERTED}{error}", MAX_DETAIL)
+                elif key in pending:
+                    pending.remove(key)  # reverted now
+            return {"status": "failed", "detail": detail}
         if key not in self.appliers:
             return {"status": "unsupported", "detail": "not supported by this agent"}
-        error = self._run(key, value)
+        try:
+            error = self._run(key, value)
+        except KeyUnsupportedError:
+            return {"status": "unsupported", "detail": "not configured on this robot"}
         if error:
             self.gap(key, "apply_failed", error)
             return {"status": "failed", "detail": error}
@@ -366,6 +611,8 @@ class DesiredState:
             return None
         try:
             handler(value)
+        except KeyUnsupportedError:
+            raise
         except Exception as exc:
             log.warning("Desired key %s could not be applied: %s", key, type(exc).__name__)
             return _printable(f"{type(exc).__name__}: {exc}", MAX_DETAIL)
@@ -517,6 +764,8 @@ class DesiredState:
         # response; certificates are reloaded on every request, so the next
         # attempt uses a renewed credential. 503 and anything else: back off.
         log.warning("Desired %s refused: HTTP %s", what, code)
+        if code == HTTPStatus.FORBIDDEN:
+            self.forbidden = True
         self._back_off(what)
 
     def _back_off(self, lane: str, reset: bool = False) -> None:

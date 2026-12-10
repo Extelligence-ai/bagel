@@ -569,10 +569,17 @@ def test_desired_failures_never_reach_the_capture_loop(tmp_path: Path) -> None:
 
     not_a_directory = tmp_path / "file"
     not_a_directory.write_text("x")
-    state = desired_tick(None, not_a_directory, Broken())  # saving fails inside
+
+    class Runtime:
+        def set_level(self, value: object) -> None: ...
+        def set_max_bytes(self, value: object) -> None: ...
+        def take_truncations(self) -> list:
+            return []
+
+    state = desired_tick(None, not_a_directory, Broken(), Runtime())  # saving fails inside
     assert state is not None
     (tmp_path / "desired.json").write_text("{trunc")
-    assert desired_tick(None, tmp_path, Broken()) is not None
+    assert desired_tick(None, tmp_path, Broken(), Runtime()) is not None
 
 
 def test_failed_journal_write_leaves_the_document_for_the_next_poll(
@@ -688,3 +695,27 @@ def test_a_report_is_never_sent_before_it_is_on_disk(
     assert durable_at_post == [sent]  # on disk, exactly, before the POST
     sequences = [r["sequence"] for r in channel.attempts]
     assert len(sequences) == len(set(sequences))  # no sequence sent with two bodies
+
+
+@pytest.mark.parametrize("refused_on", ["poll", "report"])
+def test_no_report_while_the_credential_is_refused(make: Make, refused_on: str) -> None:
+    channel = Channel()
+    clock = Clock()
+    state = make(channel, clock=clock)
+    state.tick()
+    state.gap("labels", "apply_failed", "while refused")
+    if refused_on == "poll":
+        channel.get_error = refused(403)
+    else:
+        channel.post_errors = [refused(403)]
+    state.tick()  # the 403 tick
+    attempts = len(channel.attempts)
+    channel.get_error = refused(403)
+    for _ in range(4):  # later ticks, inside and after the poll backoff
+        clock.now += desired.MIN_BACKOFF_SECONDS
+        state.tick()
+    assert len(channel.attempts) == attempts  # no refused POST per backoff cycle
+    channel.get_error = None
+    clock.now += desired.MAX_BACKOFF_SECONDS
+    state.tick()  # an accepted poll clears the flag; the gap goes out
+    assert channel.reports[-1]["gaps"][0]["detail"] == "while refused"

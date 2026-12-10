@@ -449,13 +449,23 @@ def reconcile_once(agent: Agent, runtime: BagelRuntime) -> None:
     agent.tick()
 
 
-def desired_tick(desired: object | None, root: Path, channel: Channel) -> object | None:
+def desired_tick(
+    desired: object | None, root: Path, channel: Channel, runtime: BagelRuntime
+) -> object | None:
     """Run one desired-state tick; its failures never reach the capture loop."""
-    from bagel_mcp.sink.publish.delivery.desired import DesiredState
+    from bagel_mcp.sink.publish.delivery import desired as desired_state
 
     try:
         if desired is None:
-            desired = DesiredState(root, channel, channel.installation)
+            desired = desired_state.DesiredState(
+                root,
+                channel,
+                channel.installation,
+                appliers=desired_state.appliers_for(runtime),
+            )
+        desired_state.record_truncations(desired, runtime.take_truncations())
+        if runtime.take_recorder_stale():
+            desired.reapply()
         desired.tick()
     except Exception as exc:
         log.warning("Desired state unavailable: %s", type(exc).__name__)
@@ -508,11 +518,16 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
     threading.Thread(target=query_loop.run, daemon=True).start()
     # fleet.desired.v1 rides the same loop and identity. Its failures never
     # deny or stop the managed capture.
-    from bagel_mcp.sink.publish.delivery.desired import DesiredState
+    from bagel_mcp.sink.publish.delivery import desired as desired_state
 
     desired = None
     try:
-        desired = DesiredState(root, agent.channel, agent.channel.installation)
+        desired = desired_state.DesiredState(
+            root,
+            agent.channel,
+            agent.channel.installation,
+            appliers=desired_state.appliers_for(runtime),
+        )
         desired.boot()  # last persisted document, without network
     except Exception as exc:  # never takes the managed capture down
         log.warning("Persisted desired state could not be applied: %s", type(exc).__name__)
@@ -545,7 +560,7 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
                 if isinstance(exc, FleetNotEnrolledError | FileNotFoundError):
                     agent.deny()
                 log.warning("Control reconciliation unavailable: %s", type(exc).__name__)
-            desired = desired_tick(desired, root, agent.channel)
+            desired = desired_tick(desired, root, agent.channel, runtime)
             for _ in range(args.poll_seconds * 5):
                 if stopping:
                     break
