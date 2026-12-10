@@ -123,7 +123,10 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
   or `earliest_within_0.5`, i.e. 2.5.12 to 2.5.17), once, with a WARNING naming both
   rules. The old calibration is kept, never read again, at
   `<store>/retired/<unit dir>-<its created_at_ns>`, and the new one records
-  `recomputed_from` (old rule, old `created_at_ns`, `kept_at`) in its settings. A
+  `recomputed_from` (old rule, old `created_at_ns`, `kept_at`) in its settings.
+  The copy is made under the unit's lock and only if the stored calibration is
+  still the one loaded: if another run replaced it meanwhile, nothing is copied and
+  `kept_at` is null, and an existing archive is never overwritten. A
   rule this release does not know comes from a newer release and is reused, so a
   newer and an older Bagel sharing a store do not recompute back and forth. Bagel
   2.5.17 has no such ordering; see the runbook's upgrade note.

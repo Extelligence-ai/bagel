@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from bagel_mcp.tactile.calibration import (
+    Calibration,
     CalibrationStore,
     baseline,
     calibrate,
@@ -396,3 +397,50 @@ def test_window_rule_ages() -> None:
         "method": "lowest_variance_window",
         "window_rule": TAXEL_WINDOW_RULE,
     }
+
+
+def _stored_taxel(store: CalibrationStore, value: float) -> Calibration:
+    cal = calibrate(
+        np.full((5, 3), value), sensor_id="unit", sensor_model="m", sensor_kind="taxel",
+        method="median_first_n", n_reference_frames=5, sigma_floor=0.0,
+    )  # fmt: skip
+    return store.save(cal)
+
+
+def test_keep_retired_copies_the_loaded_generation(tmp_path: pathlib.Path) -> None:
+    store = CalibrationStore(tmp_path)
+    old = _stored_taxel(store, 1.0)
+    kept = store.keep_retired(old)
+    assert kept is not None and kept.name.endswith(f"-{old.created_at_ns}")
+    assert np.all(np.load(kept / "reference.npy") == 1.0)
+
+
+def test_keep_retired_never_archives_a_replacement_as_the_old_one(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Another run saved between load() and keep_retired(): copy nothing (Codex P2)."""
+    store = CalibrationStore(tmp_path)
+    old = _stored_taxel(store, 1.0)
+    new = _stored_taxel(store, 2.0)  # a concurrent run's replacement
+    assert new.created_at_ns != old.created_at_ns
+    assert store.keep_retired(old) is None
+    assert not (tmp_path / "retired").exists()
+
+
+def test_keep_retired_returns_none_when_the_unit_is_gone(tmp_path: pathlib.Path) -> None:
+    import shutil
+
+    store = CalibrationStore(tmp_path)
+    old = _stored_taxel(store, 1.0)
+    shutil.rmtree(store.directory("unit"))
+    assert store.keep_retired(old) is None
+
+
+def test_keep_retired_never_overwrites_an_existing_archive(tmp_path: pathlib.Path) -> None:
+    store = CalibrationStore(tmp_path)
+    old = _stored_taxel(store, 1.0)
+    kept = store.keep_retired(old)
+    assert kept is not None
+    np.save(kept / "reference.npy", np.full((3,), 9.0))  # tell the archive apart
+    assert store.keep_retired(old) == kept
+    assert np.all(np.load(kept / "reference.npy") == 9.0)

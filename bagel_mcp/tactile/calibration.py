@@ -339,16 +339,23 @@ class CalibrationStore:
         """Copy a stored calibration aside before it is recomputed; return where it went.
 
         Goes to ``<store>/retired/<unit dir>-<created_at_ns>``, outside the per-unit
-        directories, so the store never reads it again. Returns None when the unit's
-        directory is already gone (another run replaced it meanwhile).
+        directories, so the store never reads it again. Under the unit's lock, the
+        stored generation must still be ``calibration`` (same ``created_at_ns``):
+        when another run replaced or removed it since it was loaded, nothing is
+        copied and None is returned, so a replacement is never archived as the old
+        calibration. An archive of that generation that already exists is kept as it
+        is, never overwritten.
         """
         source = self.directory(calibration.sensor_id)
         target = self.root / "retired" / f"{source.name}-{calibration.created_at_ns}"
         with self._lock(calibration.sensor_id):
-            if not source.exists():
+            current = self.read(calibration.sensor_id)
+            if current is None or current.created_at_ns != calibration.created_at_ns:
                 return None
+            if target.exists():
+                return target
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(source, target, dirs_exist_ok=True)
+            shutil.copytree(source, target)
         return target
 
     @staticmethod
