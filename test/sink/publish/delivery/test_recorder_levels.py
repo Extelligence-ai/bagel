@@ -622,3 +622,26 @@ def test_no_truncation_is_lost_between_the_reader_and_a_drain() -> None:
         drained += running.drain_truncations()
     drained += running.drain_truncations()
     assert sorted(e["n"] for e in drained) == list(range(total))
+
+
+def test_explicit_normal_returns_a_capture_after_levels_are_removed(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    Path(value.sources).write_text(json.dumps(config(None)))  # recorder section removed
+    channel.response = fetched({"recorder.level": "normal"})  # explicit normal, cap withdrawn
+    state.tick()
+    assert running.commands[-2:] == ["level normal", "max_bytes 0"]  # normal first, then uncap
+    assert value.recorder == {"level": None, "max_bytes": None}
+    assert channel.reports[-1]["keys"]["recorder.level"] == {"status": "applied"}
+
+
+def test_explicit_normal_without_levels_or_anything_to_undo_is_unsupported(
+    tmp_path: Path,
+) -> None:
+    value, running = runtime(tmp_path, levels=None)
+    with pytest.raises(recorder_levels.RecorderUnsupportedError):
+        value.set_level("normal")
+    assert running.commands == []

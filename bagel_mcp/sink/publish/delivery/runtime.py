@@ -296,6 +296,14 @@ class BagelRuntime:
         if value is None:
             self._reset("level", "level normal")
             return
+        if value == "normal":
+            # Returning a capture to normal never needs the operator's levels:
+            # it was built with them. Only a robot with nothing to undo and no
+            # levels configured reports the key unsupported.
+            if not self._reset_needed("level"):
+                self._recorder_configured()
+            self._reset("level", "level normal")
+            return
         self._recorder_configured()
         name = recorder.level_name(value)
         if self.digest:
@@ -323,11 +331,19 @@ class BagelRuntime:
         cache says so, or a command was sent to it (one that timed out may still
         have taken effect).
         """
-        if self.digest and (
-            self.recorder[key] not in (None, "normal") or getattr(self.worker, "commands_sent", 0)
-        ):
+        if self._reset_needed(key):
             self.worker.command(line)
         self.recorder[key] = None
+
+    def _reset_needed(self, key: str) -> bool:
+        """Return True if the running capture may hold a setting for this key."""
+        return bool(
+            self.digest
+            and (
+                self.recorder[key] not in (None, "normal")
+                or getattr(self.worker, "commands_sent", 0)
+            )
+        )
 
     def _initial_recorder(self) -> tuple[str, ...]:
         """Commands that give a new worker the desired settings before it subscribes."""
