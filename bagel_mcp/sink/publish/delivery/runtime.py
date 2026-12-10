@@ -31,6 +31,23 @@ class CaptureWithoutLevelsError(RuntimeFailureError):
     """The capture was prepared without recorder levels (worker reply code no_levels)."""
 
 
+class CaptureBusyError(RuntimeFailureError):
+    """A capture held the worker's run lock, so the command was not applied (code busy)."""
+
+
+# Worker reply codes for a refused recorder command, with the error each raises.
+REFUSALS = {
+    "no_levels": (
+        CaptureWithoutLevelsError,
+        "Bagel recorder command refused: this capture has no recorder levels",
+    ),
+    "busy": (
+        CaptureBusyError,
+        "Bagel recorder command not applied: a capture was running; it is retried",
+    ),
+}
+
+
 class Worker:
     """One isolated native capture runtime with an acknowledgment channel."""
 
@@ -127,10 +144,9 @@ class Worker:
                 continue
             if "id" in event and event["id"] != command_id:
                 continue  # the reply to another (timed-out) command
-            if event.get("type") == "failed" and event.get("code") == "no_levels":
-                raise CaptureWithoutLevelsError(
-                    "Bagel recorder command refused: this capture has no recorder levels"
-                )
+            if event.get("type") == "failed" and event.get("code") in REFUSALS:
+                error, message = REFUSALS[event["code"]]
+                raise error(message)
             if event.get("type") == "failed":
                 raise RuntimeFailureError(
                     "Bagel preparation or activation failed: " + event.get("error", "unknown")

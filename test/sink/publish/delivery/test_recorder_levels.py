@@ -1173,3 +1173,33 @@ def test_each_event_reaches_stdout_in_one_locked_write(monkeypatch: pytest.Monke
     monkeypatch.setattr(worker.sys, "stdout", Out())
     worker.emit({"type": "recorder", "id": "1"})
     assert writes == ['{"type": "recorder", "id": "1"}\n']
+
+
+def test_a_busy_reply_is_its_own_error_with_a_clear_detail(tmp_path: Path) -> None:
+    import queue
+
+    from bagel_mcp.sink.publish.delivery.runtime import REFUSALS, CaptureBusyError, Worker
+
+    running = object.__new__(Worker)
+    running.job, running.process, running.events = {"digest": "d1"}, Process(), queue.Queue()
+    running.events.put(worker.locked_command("#1 level detailed", None, "d1", _held(), wait=0))
+    with pytest.raises(CaptureBusyError, match="not applied: a capture was running"):
+        running.wait("recorder", command_id="1")
+
+    value, fake = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    fake.failure_type, fake.failure = CaptureBusyError, REFUSALS["busy"][1]
+    fake.fail_counts = {"level detailed": 1}
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    client(tmp_path, value, channel).tick()
+    status = channel.reports[-1]["keys"]["recorder.level"]
+    assert status["status"] == "failed"
+    assert status["detail"].startswith("CaptureBusyError: Bagel recorder command not applied")
+
+
+def _held() -> object:
+    import threading
+
+    lock = threading.Lock()
+    lock.acquire()
+    return lock
