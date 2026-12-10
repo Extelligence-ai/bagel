@@ -507,9 +507,10 @@ raw `sensor_msgs/Image` rgb8 in MCAP; every byte number is that encoding.
   filled, after per-trial lines for the YCB-Slide logs and 6 of the 12 test trials;
   nothing was chosen from it.
 - **Frames/s.** Run 5's figures were taken under heavy machine load (load average
-  50-150), which is the likely cause of its drop from 40.7 to 29.6. Run 6's run note
-  says the same of run 6, but that sentence was written before the run: run 6 itself
-  ran at a load average of about 10 (40.4 frames/s on the test split). An
+  50-150), which is the likely cause of its drop from 40.7 to 29.6. Run 6 ran at a
+  load average of about 10 (40.4 frames/s on the test split); its run note first
+  repeated the heavy-load sentence, written before the run, and was corrected after
+  the run (no numbers changed). An
   interleaved timing on the 4 dev trials (10,253 frames; main `3e81feb`, then this
   branch, twice, load average 10-24) gave 52.1 and 52.0 frames/s on main and 50.1
   and 51.3 on this branch, analysis time 196.7 / 197.3 s against 204.6 / 199.9 s:
