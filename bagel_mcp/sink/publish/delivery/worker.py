@@ -53,7 +53,15 @@ def artifact_bytes(releases: Path, exclude: Path | None = None) -> int:
 
 
 def usage(releases: Path, part: Path) -> tuple[int, int]:
-    """Count managed bytes in one walk: the whole tree, and the share under part."""
+    """Count managed bytes in one walk: the whole tree, and the share under part.
+
+    part is matched against the paths of the resolved walk, so it must be a
+    real directory inside releases. In the worker it is the release's own
+    artifacts directory: main() resolves the release root, and the pipeline
+    creates artifacts under it. A symlink there would only read the share as
+    0, which overcounts the capture's bytes (the cap stops sooner), never
+    undercounts them.
+    """
     part = part.resolve()
     total = within = 0
     for path, size in _file_sizes(releases):
