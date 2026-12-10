@@ -588,17 +588,17 @@ def test_truncation_from_a_stopped_capture_reaches_the_report(tmp_path: Path) ->
 
 
 def test_bytes_of_a_failed_detailed_capture_count_toward_the_cap(tmp_path: Path) -> None:
-    artifacts = tmp_path / "artifacts"
-    artifacts.mkdir()
+    artifacts = tmp_path / "releases" / "r1" / "artifacts"
+    artifacts.mkdir(parents=True)
     state = recorder_levels.Recorder(LEVELS)
     state.set_level("detailed")
     state.set_max_bytes(100)
 
-    def failing_capture() -> dict:
+    def failing_capture(used: int | None) -> dict:
         (artifacts / "capture.csv").write_bytes(b"x" * 150)  # written, then a later step fails
         return {"type": "execution", "status": "failed", "error": "OSError"}
 
-    event = worker.accounted(state, "detailed", artifacts, failing_capture)
+    event = worker.accounted(state, "detailed", artifacts.parent, failing_capture)
     assert event["status"] == "failed" and event["level"] == "detailed"
     assert state.window_bytes == 150
     assert worker.admit(state, "d1")[1]["type"] == "truncated"  # the cap now stops captures
@@ -606,7 +606,7 @@ def test_bytes_of_a_failed_detailed_capture_count_toward_the_cap(tmp_path: Path)
 
 def test_accounting_is_a_passthrough_without_operator_levels(tmp_path: Path) -> None:
     event = {"type": "execution", "status": "completed"}
-    assert worker.accounted(None, "normal", tmp_path, lambda: event) is event
+    assert worker.accounted(None, "normal", tmp_path, lambda used: event) is event
     assert "level" not in event
 
 
@@ -1249,3 +1249,54 @@ def test_each_stop_after_a_raised_cap_is_its_own_truncation() -> None:
     }
     clock.now += 5
     assert worker.admit(state, "d1")[1] == {"type": "skipped", "reason": "max_bytes"}
+
+
+def test_a_capture_walks_the_release_tree_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    releases = tmp_path / "releases"
+    directory, artifacts = releases / "r1", releases / "r1" / "artifacts"
+    artifacts.mkdir(parents=True)
+    (releases / "r0").mkdir()
+    (releases / "r0" / "retained.csv").write_bytes(b"x" * 40)
+    (artifacts / "earlier.csv").write_bytes(b"x" * 10)
+    walks: list[Path] = []
+    real = Path.glob
+
+    def counted(self: Path, pattern: str, *args: object, **kwargs: object) -> object:
+        if pattern == "**/*":
+            walks.append(self)
+        return real(self, pattern, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "glob", counted)
+    state = recorder_levels.Recorder(LEVELS)
+    state.set_level("detailed")
+    seen: list[int | None] = []
+
+    def capture(used: int | None) -> dict:
+        seen.append(used)
+        (artifacts / "new.csv").write_bytes(b"x" * 25)
+        return {"type": "execution", "status": "completed"}
+
+    worker.accounted(state, "detailed", directory, capture)
+    assert seen == [50]  # the quota total comes from the same walk as the baseline
+    assert state.window_bytes == 25
+    assert walks == [releases.resolve(), artifacts.resolve()]  # not three walks
+
+    class Produced:
+        def __init__(self) -> None:
+            self._produced: list = []
+
+    walks.clear()
+    event = worker.capture_once(
+        0.0,
+        pipeline=Produced(),
+        original=lambda *a, **k: None,
+        directory=directory,
+        job={"digest": "d1"},
+        spec={},
+        source={},
+        quota=50,
+        used=50,
+    )
+    assert event["error"] == "quota_reached" and walks == []  # no walk of its own

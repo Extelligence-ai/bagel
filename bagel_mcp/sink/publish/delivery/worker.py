@@ -14,7 +14,7 @@ import stat
 import sys
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from bagel_mcp.sink.publish.delivery import contract, recorder_levels
@@ -34,10 +34,9 @@ def emit(value: object) -> None:
         sys.stdout.flush()
 
 
-def artifact_bytes(releases: Path, exclude: Path | None = None) -> int:
-    """Count managed files once, omitting an explicitly excluded predecessor cache."""
-    total = 0
-    for path in releases.resolve().glob("**/*"):
+def _file_sizes(root: Path, exclude: Path | None = None) -> Iterator[tuple[Path, int]]:
+    """Walk a tree once, yielding each regular file and its size (never stat excluded)."""
+    for path in root.resolve().glob("**/*"):
         if exclude is not None and path.is_relative_to(exclude):
             continue
         try:
@@ -45,8 +44,31 @@ def artifact_bytes(releases: Path, exclude: Path | None = None) -> int:
         except FileNotFoundError:
             continue
         if stat.S_ISREG(info.st_mode):
-            total += info.st_size
-    return total
+            yield path, info.st_size
+
+
+def artifact_bytes(releases: Path, exclude: Path | None = None) -> int:
+    """Count managed files once, omitting an explicitly excluded predecessor cache."""
+    return sum(size for _, size in _file_sizes(releases, exclude))
+
+
+def usage(releases: Path, part: Path) -> tuple[int, int]:
+    """Count managed bytes in one walk: the whole tree, and the share under part.
+
+    part is matched against the paths of the resolved walk, so it must be a
+    real directory inside releases. In the worker it is the release's own
+    artifacts directory: main() resolves the release root, and the pipeline
+    creates artifacts under it. A symlink there would only read the share as
+    0, which overcounts the capture's bytes (the cap stops sooner), never
+    undercounts them.
+    """
+    part = part.resolve()
+    total = within = 0
+    for path, size in _file_sizes(releases):
+        total += size
+        if path.is_relative_to(part):
+            within += size
+    return total, within
 
 
 def preparation_bytes(releases: Path, predecessor: Path | None = None) -> int:
@@ -86,8 +108,12 @@ def capture_once(  # noqa: PLR0913 -- the worker's per-release capture context
     source: dict,
     quota: int,
     recorder: object | None = None,
+    used: int | None = None,
 ) -> dict:
     """Run one capture and return its execution event.
+
+    used is the managed bytes already counted for this capture (see accounted);
+    without it the release tree is walked here.
 
     The provenance record is written only after every output is stamped and
     enqueued, outside the ``try`` that reports failure, so a record problem can
@@ -99,7 +125,8 @@ def capture_once(  # noqa: PLR0913 -- the worker's per-release capture context
     event_id = None
     artifacts: list[dict] = []
     try:
-        used = artifact_bytes(directory.parent)
+        if used is None:
+            used = artifact_bytes(directory.parent)
         if used >= quota:
             raise CaptureQuotaError("Local capture storage quota reached.")
         job_owner = {key: job.get(key) for key in ("tenant_id", "robot_id", "installation_id")}
@@ -348,19 +375,21 @@ def admit(state: recorder_levels.Recorder | None, digest: str) -> tuple[str, dic
 def accounted(
     levels: recorder_levels.Recorder | None,
     level: str,
-    artifacts: Path,
-    run: Callable[[], dict],
+    directory: Path,
+    run: Callable[[int | None], dict],
 ) -> dict:
     """Run one capture and count the bytes it left on disk against the level.
 
     The bytes are measured on disk, not taken from the event, so a capture that
     writes its output and then fails afterwards still counts toward
-    recorder.max_bytes.
+    recorder.max_bytes. One walk of the release tree gives both the quota total
+    passed to run and the artifacts baseline; only the artifacts are walked after.
     """
     if levels is None:
-        return run()
-    before = artifact_bytes(artifacts)
-    event = run()
+        return run(None)
+    artifacts = directory / "artifacts"
+    used, before = usage(directory.parent, artifacts)
+    event = run(used)
     levels.record(max(0, artifact_bytes(artifacts) - before))
     event["level"] = level
     return event
@@ -477,8 +506,8 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915 -- one worker preparation/ac
                 event = accounted(
                     levels,
                     level,
-                    directory / "artifacts",
-                    lambda: capture_once(
+                    directory,
+                    lambda used: capture_once(
                         asof,
                         pipeline=pipelines[level],
                         original=originals[level],
@@ -488,6 +517,7 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915 -- one worker preparation/ac
                         source=source,
                         quota=quota,
                         recorder=recorder,
+                        used=used,
                     ),
                 )
                 emit(event)
