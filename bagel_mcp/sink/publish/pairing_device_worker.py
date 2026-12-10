@@ -156,6 +156,14 @@ class DeviceWorker:
             if state is None:  # enrolled by another path, nothing of ours on disk
                 self.display = pd.ENROLLED
                 return None
+            state, refused = self._same_service(state)
+            if refused:
+                box[0] = state
+                self.state = state
+                log.warning("Device pairing: the configured service changed during a pairing.")
+                self.display = _display(pd.Step(state, "stop"))
+                self._write_status()
+                return None
             step = pd.resume(state, self.clock(), enrolled)
             step = self._dispatch(step)
             box[0] = step.state
@@ -171,6 +179,20 @@ class DeviceWorker:
         self._write_status()
         self._banner_if_due()
         return None if step.action == "stop" else step.delay_s
+
+    def _same_service(self, state: dict) -> tuple[dict, bool]:
+        """Keep every request on the service its state was started with.
+
+        A pending or known request is never sent to a different configured
+        service (its credentials belong to the old one): the worker refuses
+        and stays stopped. A state with no request yet starts over with a new
+        key for the configured service, as ``new_attempt`` allows.
+        """
+        if pd.normalize_enroll_url(state["enroll_url"]) == pd.normalize_enroll_url(self.enroll_url):
+            return state, False
+        if state.get("pairing_id") or state.get("last_request") or state["state"] != pd.KEYED:
+            return state, True
+        return pd.new_attempt(self.directory, self.enroll_url, previous=state), False
 
     def _apply_new_request(self, state: dict | None) -> dict | None:
         marker = self.directory / pd.NEW_REQUEST_FILE
@@ -189,7 +211,7 @@ class DeviceWorker:
         if step.action == "poll":
             if pd.rejected_before_dispatch(state, "poll"):
                 return pd.Step(state, "stop", diagnostic="request too large")
-            reply = http.post_poll(self.enroll_url, pd.poll_request(state), **self.http_options)
+            reply = http.post_poll(state["enroll_url"], pd.poll_request(state), **self.http_options)
             now = self.clock()
             outcome = pd.classify(reply.status, reply.body, reply.headers, now_wall=now.wall)
             return pd.after_poll(state, outcome, self.rng, now=now)
@@ -198,7 +220,7 @@ class DeviceWorker:
     def _start(self, state: dict) -> pd.Step:
         if pd.rejected_before_dispatch(state, "start"):
             return pd.Step(state, "stop", diagnostic="request too large")
-        reply = http.fetch_nonce(self.enroll_url, **self.http_options)
+        reply = http.fetch_nonce(state["enroll_url"], **self.http_options)
         nonce, failure = pd.parse_nonce_response(
             reply.status, reply.body, reply.headers, now_wall=time.time()
         )
@@ -207,7 +229,7 @@ class DeviceWorker:
         sent = self.clock()  # read immediately before the start POST
         try:
             body = pd.start_request(state, nonce)
-            reply = http.post_start(self.enroll_url, body, **self.http_options)
+            reply = http.post_start(state["enroll_url"], body, **self.http_options)
         except ValueError:  # over the start budget (incl. RequestTooLargeError)
             stopped = pd.stop_for_budget(state)
             return pd.Step(stopped, "stop", diagnostic="start budget exceeded")

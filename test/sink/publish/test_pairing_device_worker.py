@@ -522,3 +522,37 @@ def test_boot_hook_starts_the_worker_with_the_flag_on(monkeypatch: pytest.Monkey
     monkeypatch.setattr(server, "_optional_fleet_action", lambda *args: calls.append(args))
     server._start_device_pairing()
     assert calls == [("pairing_device_worker", "start_background")]
+
+
+# -- the configured service changes --------------------------------------------------------
+
+
+def test_service_change_never_sends_a_pending_request_elsewhere(
+    server: FakeServer, vt: VirtualTime, directory: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        pending = worker.state
+    with FakeServer() as other:
+        moved = make_worker(other, vt, directory)
+        with caplog.at_level(logging.WARNING), moved.session():
+            assert moved.step() is None
+            assert moved.step() is None
+        assert other.fake.requests == []  # nothing of the old pairing reaches it
+    assert "configured service changed" in caplog.text
+    assert pending["device_code"] not in caplog.text
+    saved = pd.load_state(directory)
+    assert (saved["pairing_id"], saved["enroll_url"]) == (pending["pairing_id"], server.url)
+
+
+def test_service_change_before_any_request_starts_over_for_the_new_service(
+    server: FakeServer, vt: VirtualTime, directory: Path
+) -> None:
+    directory.mkdir(mode=0o700)
+    pd.save_state(directory, pd.new_attempt(directory, "https://old.example"))
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+    assert worker.state["enroll_url"] == server.url
+    assert worker.display == "pending"
