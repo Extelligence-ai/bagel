@@ -129,6 +129,7 @@ INVALID = "invalid_request"  # 400
 CONFLICT = "pairing_conflict"  # 409 on start: key already approved/issued
 UNAVAILABLE = "temporarily_unavailable"  # 503
 TRANSIENT = "transient"  # robot-side: transport failure (no HTTP response)
+REQUEST_TOO_LARGE = "request_too_large"  # 413: never resend the same payload
 PROTOCOL_ERROR = "protocol_error"  # robot-side: unknown 200 status or undocumented HTTP status
 SLOW_DOWN_INCREMENT_S = 5
 
@@ -891,6 +892,13 @@ _ERRORS_BY_STATUS = {
 }
 
 
+# Status codes whose outcome does not depend on the body.
+_FIXED_OUTCOMES = {
+    0: Outcome(TRANSIENT),  # no HTTP response at all
+    413: Outcome(REQUEST_TOO_LARGE, diagnostic="request too large"),
+}
+
+
 def classify(  # noqa: PLR0911 -- one return per O5 table row
     http_status: int,
     body: object,
@@ -916,8 +924,9 @@ def classify(  # noqa: PLR0911 -- one return per O5 table row
         return Outcome(error, interval=interval, retry_after=retry_after)
     if http_status == 429:  # noqa: PLR2004 -- unlabelled 429: still never sooner than Retry-After
         return Outcome(RATE_LIMITED, retry_after=retry_after)
-    if http_status == 0:
-        return Outcome(TRANSIENT)
+    fixed = _FIXED_OUTCOMES.get(http_status)
+    if fixed is not None:
+        return fixed
     if not 100 <= http_status <= 599:  # noqa: PLR2004 -- HTTP status range
         return Outcome(PROTOCOL_ERROR, retry_after=retry_after, diagnostic="unexpected HTTP status")
     return Outcome(
@@ -1109,6 +1118,10 @@ def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter sourc
         if conflicted.get("last_request"):
             return recover_conflict(conflicted)
         return Step(conflicted, "stop")
+    if outcome.kind == REQUEST_TOO_LARGE:
+        # Non-retryable for this request: stop automatic starts (no resend of
+        # the same-sized payload, no rekey). The state is kept unchanged.
+        return Step(state, "stop", diagnostic=outcome.diagnostic)
     return start_failed(state, outcome, rng)
 
 
@@ -1154,6 +1167,10 @@ def after_poll(  # noqa: C901, PLR0911 -- one branch per O5 outcome
         else:
             installed = {key: value for key, value in state.items() if key != "recovering"}
             return Step({**installed, "failures": 0}, "install", issued=outcome.issued)
+    if outcome.kind == REQUEST_TOO_LARGE:
+        # A poll body is bounded below the limit; a 413 means the request
+        # cannot get through. Stop rather than resend it unchanged.
+        return Step(state, "stop", diagnostic=outcome.diagnostic)
     if outcome.kind == CONFLICT:
         # O5 has no 409 for poll: a retryable protocol error on the same
         # request, deadline untouched. Only a documented 409 on START leads to
