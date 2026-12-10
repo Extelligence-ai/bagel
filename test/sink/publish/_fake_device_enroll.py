@@ -120,6 +120,7 @@ class Injected:
     chunked: bool = False
     delay_s: float = 0.0
     content_length: int | None = None
+    piece_size: int = 1024
 
 
 class FakeDeviceEnroll:
@@ -314,8 +315,9 @@ def _handler(fake: FakeDeviceEnroll) -> type[http.server.BaseHTTPRequestHandler]
                     "Content-Length", str(len(injected.raw) if length is None else length)
                 )
             self.end_headers()
-            for index in range(0, len(injected.raw), 1024):
-                piece = injected.raw[index : index + 1024]
+            step = injected.piece_size
+            for index in range(0, len(injected.raw), step):
+                piece = injected.raw[index : index + step]
                 if injected.chunked:
                     self.wfile.write(f"{len(piece):x}\r\n".encode() + piece + b"\r\n")
                 else:

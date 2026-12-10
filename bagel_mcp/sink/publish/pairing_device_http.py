@@ -26,10 +26,13 @@ logged; diagnostics are fixed strings.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import http.client
 import json
+import socket
 import ssl
+import threading
 import time
 from collections.abc import Mapping
 from urllib.parse import urlsplit
@@ -107,15 +110,8 @@ def _exchange(  # noqa: PLR0913 -- one request, its limits and test hooks
     started = time.monotonic()
     parts = urlsplit(enroll_url)
     target = parts.path.rstrip("/") + path
-    if parts.scheme == "https":
-        connection: http.client.HTTPConnection = http.client.HTTPSConnection(
-            parts.hostname,
-            parts.port,
-            timeout=connect_timeout,
-            context=context or ssl.create_default_context(),
-        )
-    else:  # only loopback/private or FLEET_DEV_INSECURE, per the URL gate above
-        connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=connect_timeout)
+    connection = _connection(parts.scheme, parts.hostname, parts.port, context, connect_timeout)
+    expired, watchdog = _watchdog(connection, total_deadline)
     try:
         connection.connect()
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
@@ -127,25 +123,76 @@ def _exchange(  # noqa: PLR0913 -- one request, its limits and test hooks
         response = connection.getresponse()
         reply_headers = {key.lower(): value for key, value in response.getheaders()}
         raw, problem = _read_bounded(connection, response, max_response, started, total_deadline)
+        if expired.is_set():
+            raise _DeadlineExceededError
     except (OSError, http.client.HTTPException, _DeadlineExceededError):
         return Reply(0, diagnostic="transport failure")
+    except _TruncatedError:
+        return Reply(0, diagnostic="truncated response")
     finally:
+        watchdog.cancel()
         connection.close()
-    if problem is None:
-        problem = _encoding_problem(reply_headers)
+    return _reply(response.status, reply_headers, raw, problem)
+
+
+def _connection(
+    scheme: str,
+    host: str | None,
+    port: int | None,
+    context: ssl.SSLContext | None,
+    connect_timeout: float,
+) -> http.client.HTTPConnection:
+    if scheme == "https":
+        return http.client.HTTPSConnection(
+            host, port, timeout=connect_timeout, context=context or ssl.create_default_context()
+        )
+    # Only a loopback/private host or FLEET_DEV_INSECURE passes the URL gate here.
+    return http.client.HTTPConnection(host, port, timeout=connect_timeout)
+
+
+def _watchdog(
+    connection: http.client.HTTPConnection, total_deadline: float
+) -> tuple[threading.Event, threading.Timer]:
+    """Enforce the total deadline even inside a blocking read.
+
+    A server that trickles bytes faster than any socket timeout keeps a single
+    ``read`` alive; at the deadline this shuts the socket down and flags the
+    exchange as expired, whatever the read was doing.
+    """
+    expired = threading.Event()
+
+    def _expire() -> None:
+        expired.set()
+        sock = connection.sock
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+    watchdog = threading.Timer(total_deadline, _expire)
+    watchdog.daemon = True
+    watchdog.start()
+    return expired, watchdog
+
+
+def _reply(status: int, headers: dict, raw: bytes, problem: str | None) -> Reply:
+    problem = problem or _encoding_problem(headers)
     if problem is not None:
-        return Reply(response.status, None, reply_headers, problem)
+        return Reply(status, None, headers, problem)
     if not raw:
-        return Reply(response.status, None, reply_headers)
+        return Reply(status, None, headers)
     try:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return Reply(response.status, None, reply_headers, "response is not JSON")
-    return Reply(response.status, body, reply_headers)
+        return Reply(status, None, headers, "response is not JSON")
+    return Reply(status, body, headers)
 
 
 class _DeadlineExceededError(Exception):
     pass
+
+
+class _TruncatedError(Exception):
+    """The body ended before its declared Content-Length."""
 
 
 def _set_remaining(
@@ -165,9 +212,14 @@ def _read_bounded(
     started: float,
     total_deadline: float,
 ) -> tuple[bytes, str | None]:
-    """Read at most ``limit`` bytes, whatever Content-Length claims."""
+    """Read at most ``limit`` bytes, whatever Content-Length claims.
+
+    A body that ends before its declared Content-Length is truncated and is
+    never accepted, even when the bytes that did arrive parse as JSON.
+    """
     declared = response.getheader("Content-Length")
-    if declared is not None and declared.strip().isdigit() and int(declared) > limit:
+    expected = int(declared) if declared is not None and declared.strip().isdigit() else None
+    if expected is not None and expected > limit:
         return b"", "response too large"
     chunks: list[bytes] = []
     size = 0
@@ -175,6 +227,8 @@ def _read_bounded(
         _set_remaining(connection, started, total_deadline)
         chunk = response.read(min(_READ_CHUNK, limit + 1 - size))
         if not chunk:
+            if expected is not None and size != expected:
+                raise _TruncatedError
             return b"".join(chunks), None
         size += len(chunk)
         if size > limit:

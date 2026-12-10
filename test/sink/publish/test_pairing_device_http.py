@@ -332,3 +332,20 @@ def test_reply_repr_and_logs_never_show_the_device_code(
 def test_no_user_agent_is_sent(server: FakeServer) -> None:
     client.fetch_nonce(server.url, **opts(server))
     assert "user-agent" not in {k.lower() for k in server.fake.requests[-1][2]}
+
+
+def test_total_deadline_holds_against_a_trickling_server(server: FakeServer) -> None:
+    # Ten bytes every 50 ms keeps every socket read alive; only the total
+    # deadline can end it.
+    server.fake.inject(pd.NONCE_PATH, Injected(200, b" " * 3000, delay_s=0.05, piece_size=10))
+    began = time.monotonic()
+    reply = client.fetch_nonce(server.url, total_deadline=0.5, **opts(server))
+    assert (reply.status, reply.diagnostic) == (0, "transport failure")
+    assert time.monotonic() - began < 1.5
+
+
+def test_body_shorter_than_its_content_length_is_never_accepted(server: FakeServer) -> None:
+    body = json.dumps({"nonce": "a.b", "expires_in": 300}).encode()
+    server.fake.inject(pd.NONCE_PATH, Injected(200, body, content_length=len(body) + 50))
+    reply = client.fetch_nonce(server.url, **opts(server))
+    assert (reply.status, reply.body, reply.diagnostic) == (0, None, "truncated response")
