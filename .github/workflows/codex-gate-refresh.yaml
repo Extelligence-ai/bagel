@@ -1,0 +1,62 @@
+# Re-runs codex-gate when a clean Codex receipt lands as an issue comment.
+#
+# Codex posts a findings receipt as a PR review (which fires
+# pull_request_review, so codex-gate re-runs on its own) but a clean one
+# ("Didn't find any major issues") as an issue comment. codex-gate cannot just
+# listen on issue_comment: an issue_comment run is attached to the default
+# branch's head commit, not the PR head, so its result never reaches the PR's
+# required check. Instead this job re-runs the latest failed codex-gate run for
+# the PR's current head, which updates the check on that head.
+#
+# Safe on a public repo: it fires only for comments by the Codex connector
+# (a login nobody else can post as), checks out nothing, and its only write
+# is a re-run of a read-only gate, which re-reads every receipt itself.
+name: codex-gate-refresh
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  actions: write
+  pull-requests: read
+
+jobs:
+  rerun-gate:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
+      contains(github.event.comment.body, 'Reviewed commit')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run codex-gate on the PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          head="$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')"
+          # The newest gate run for this head; a run still in flight may have read
+          # the receipts before this one existed, so wait for it to finish.
+          for _ in $(seq 1 20); do
+            run="$(gh api "repos/$REPO/actions/workflows/codex-gate.yaml/runs?head_sha=$head&per_page=50" \
+              --jq '[.workflow_runs[] | select(.event == "pull_request" or .event == "pull_request_review")]
+                    | sort_by(.created_at) | last // empty | "\(.id) \(.status) \(.conclusion)"')"
+            if [ -z "$run" ]; then
+              echo "No codex-gate run for $head (draft PR?); nothing to refresh."
+              exit 0
+            fi
+            read -r id status conclusion <<< "$run"
+            [ "$status" = "completed" ] && break
+            sleep 15
+          done
+          if [ "$status" != "completed" ]; then
+            echo "::warning::codex-gate run $id for $head is still $status; not re-running it."
+            exit 0
+          fi
+          if [ "$conclusion" = "success" ]; then
+            echo "codex-gate already passed for $head."
+            exit 0
+          fi
+          gh api -X POST "repos/$REPO/actions/runs/$id/rerun-failed-jobs" >/dev/null
+          echo "Re-ran codex-gate run $id for $head."
