@@ -303,9 +303,15 @@ STATUS_KEYS = (
     "updated_at",
     "request_id",
     "pid",
+    "diagnostic",
 )
 STALE_AFTER_S = 180
+DIAGNOSTIC_MAX_LENGTH = 200
 STATUS_MAX_BYTES = 64 * 1024  # a larger status file is invalid
+
+
+class StartBudgetError(ValueError):
+    """The start request cannot fit its agreed byte budget (a non-retryable stop)."""
 
 
 class UnsafeIdentityDirectoryError(ValueError):
@@ -471,7 +477,7 @@ def fit_discovery(discovery: Mapping) -> dict:
 def check_csr(csr_pem: str) -> None:
     """Refuse (never truncate) a CSR over 4096 characters or 4608 escaped bytes."""
     if len(csr_pem) > CSR_MAX_CHARS or escaped_size(csr_pem) > CSR_MAX_ESCAPED:
-        raise ValueError("CSR exceeds the start budget")
+        raise StartBudgetError("CSR exceeds the start budget")
 
 
 def new_attempt(directory: pathlib.Path, enroll_url: str, previous: dict | None = None) -> dict:
@@ -562,29 +568,41 @@ def hold(directory: pathlib.Path) -> Iterator[object]:
         lock.release()
 
 
-def check_identity_directory(directory: pathlib.Path) -> None:
+def check_identity_directory(directory: pathlib.Path) -> tuple[int, int] | None:
     """Refuse an identity directory another user could control.
 
-    The parent must not be world-writable. An existing directory is examined
+    The parent is resolved first (a symlinked parent such as ``~/.bagel`` is
+    judged by its target, since a symlink's own mode is meaningless), then
+    refused if it is owned by anyone but this process's euid or root, or is
+    world-writable without the sticky bit. An existing directory is examined
     with ``lstat`` first, so a symlink owned by another user is never
-    followed; the directory itself must be owned by this process's
-    effective uid. Raises ``UnsafeIdentityDirectoryError``.
+    followed, and the directory itself must be owned by this euid. Returns
+    the directory's (st_dev, st_ino) so the caller can confirm, once locked,
+    that it is still the same directory. Raises ``UnsafeIdentityDirectoryError``.
     """
     directory = pathlib.Path(os.path.abspath(directory))
     euid = os.geteuid()
+    parent_path = os.path.realpath(directory.parent)
     try:
-        parent = os.lstat(directory.parent)
+        parent = os.stat(parent_path)
     except FileNotFoundError:
-        parent = None  # created with the directory below, by this process
-    if parent is not None and stat.S_IMODE(parent.st_mode) & 0o002:
-        raise UnsafeIdentityDirectoryError(
-            f"The parent of identity directory {directory} is world-writable; "
-            "move the identity directory somewhere only its owner can write."
-        )
+        parent = None  # created with the directory, by this process
+    if parent is not None:
+        mode = stat.S_IMODE(parent.st_mode)
+        if parent.st_uid not in (euid, 0):
+            raise UnsafeIdentityDirectoryError(
+                f"The parent of identity directory {directory} is owned by uid "
+                f"{parent.st_uid}; it must belong to this process (uid {euid}) or root."
+            )
+        if mode & 0o002 and not mode & stat.S_ISVTX:
+            raise UnsafeIdentityDirectoryError(
+                f"The parent of identity directory {directory} is world-writable; "
+                "move the identity directory somewhere only its owner can write."
+            )
     try:
         link = os.lstat(directory)
     except FileNotFoundError:
-        return
+        return None
     if stat.S_ISLNK(link.st_mode) and link.st_uid != euid:
         raise UnsafeIdentityDirectoryError(
             f"Identity directory {directory} is a symlink owned by another user."
@@ -597,6 +615,7 @@ def check_identity_directory(directory: pathlib.Path) -> None:
             f"Identity directory {directory} is owned by uid {target.st_uid}, "
             f"not this process (uid {euid})."
         )
+    return target.st_dev, target.st_ino
 
 
 def acquire_lock(directory: pathlib.Path) -> object:
@@ -611,7 +630,7 @@ def acquire_lock(directory: pathlib.Path) -> object:
     """
     from filelock import FileLock
 
-    check_identity_directory(directory)
+    checked = check_identity_directory(directory)
     try:
         directory.mkdir(parents=True, mode=0o700)
     except FileExistsError:
@@ -624,6 +643,12 @@ def acquire_lock(directory: pathlib.Path) -> object:
         directory.chmod(0o700)  # we created it: undo any umask widening
     lock = FileLock(str(directory / LOCK_FILE), mode=0o600, thread_local=False)
     lock.acquire(timeout=0)
+    # Narrow the check-then-use window: once locked, it must still be the
+    # directory that was checked (nothing swapped in between).
+    current = os.stat(directory)
+    if checked is not None and (current.st_dev, current.st_ino) != checked:
+        lock.release()
+        raise UnsafeIdentityDirectoryError(f"Identity directory {directory} changed while locking.")
     return lock
 
 
@@ -746,7 +771,11 @@ def _is_number(value: object) -> bool:
 
 
 def status_fields(
-    state: dict, now: float, display_state: str | None = None, pid: int | None = None
+    state: dict,
+    now: float,
+    display_state: str | None = None,
+    pid: int | None = None,
+    diagnostic: str | None = None,
 ) -> dict:
     """Public, displayable fields only: never ``device_code`` or the key."""
     shown = display_state or state["state"]
@@ -763,20 +792,23 @@ def status_fields(
         "updated_at": rfc3339(now),
         "request_id": state["request_id"],
         "pid": pid,
+        # A fixed diagnostic (never a body or secret); the stop reason if any.
+        "diagnostic": diagnostic or state.get("stop_reason"),
     }
 
 
-def write_status(
+def write_status(  # noqa: PLR0913 -- the status fields plus who writes them
     directory: pathlib.Path,
     state: dict,
     now: float,
     display_state: str | None = None,
     pid: int | None = None,
+    diagnostic: str | None = None,
 ) -> None:
     """Write the public status file read by display surfaces."""
     from bagel_mcp.sink.publish import identity
 
-    fields = status_fields(state, now, display_state, pid)
+    fields = status_fields(state, now, display_state, pid, diagnostic)
     identity._atomic_write(directory / STATUS_FILE, json.dumps(fields).encode(), mode=0o600)
 
 
@@ -810,6 +842,7 @@ def read_status(directory: pathlib.Path) -> dict | None:
         and FINGERPRINT_RE.fullmatch(fingerprint) is not None
         and status["fingerprint_display"] == format_fingerprint(fingerprint)
         and _parse_rfc3339(status["updated_at"]) is not None
+        and _valid_diagnostic(status["diagnostic"])
     ):
         return None
     if pending:
@@ -821,6 +854,12 @@ def read_status(directory: pathlib.Path) -> dict | None:
     else:
         valid = all(status[key] is None for key in ("user_code", "verification_uri", "expires_at"))
     return status if valid else None
+
+
+def _valid_diagnostic(value: object) -> bool:
+    return value is None or (
+        isinstance(value, str) and len(value) <= DIAGNOSTIC_MAX_LENGTH and value.isprintable()
+    )
 
 
 def is_stale(status: dict, now: float) -> bool:
@@ -891,7 +930,7 @@ def start_request(state: dict, nonce: str) -> dict:
     # Signed exactly as fitted: never truncate or normalize after signing.
     check_csr(state["csr_pem"])
     if fit_discovery(state["discovery"]) != state["discovery"]:
-        raise ValueError("discovery exceeds the start budget")
+        raise StartBudgetError("discovery exceeds the start budget")
     body = {
         "protocol_version": PROTOCOL_VERSION,
         "request_id": state["request_id"],
@@ -901,7 +940,7 @@ def start_request(state: dict, nonce: str) -> dict:
     }
     body["proof"] = sign(state["private_key_pem"], start_envelope(body))
     if len(body["proof"]) > PROOF_MAX_LENGTH:
-        raise ValueError("proof exceeds the start budget")
+        raise StartBudgetError("proof exceeds the start budget")
     return body
 
 
@@ -995,6 +1034,12 @@ def validate_issued(issued: Mapping) -> None:
     """Check the O7 field set; ``pairing.install`` does the certificate checks."""
     if any(issued.get(key) is None for key in ISSUED_REQUIRED_FIELDS):
         raise PairingProtocolError("Issued pairing response is incomplete.")
+    text_fields = [key for key in ISSUED_REQUIRED_FIELDS if key != "credential_generation"]
+    if any(not isinstance(issued[key], str) or not issued[key] for key in text_fields):
+        raise PairingProtocolError("Issued pairing response has a field of the wrong type.")
+    renew_url = issued.get("renew_url")
+    if renew_url is not None and not isinstance(renew_url, str):
+        raise PairingProtocolError("Issued pairing response has a field of the wrong type.")
     if not valid_credential_generation(issued["credential_generation"]):
         raise PairingProtocolError("Issued pairing response has an invalid credential generation.")
 
@@ -1403,9 +1448,32 @@ def rejected_before_dispatch(state: dict, operation: str) -> bool:
     )
 
 
+STOP_BUDGET = "start budget exceeded"
+STOP_START_INVALID = "start request could not be built"
+STOP_SERVICE_CHANGED = "configured service changed"
+
+
+def stop_with_reason(state: dict, reason: str) -> dict:
+    """Stop (shown as denied, exit 5) with a fixed reason; ``pair --new`` clears it."""
+    return {**state, "state": STOPPED_DENIED, "stop_reason": reason}
+
+
 def stop_for_budget(state: dict) -> dict:
     """Stop after a start that cannot fit its budget; ``pair --new`` clears it."""
-    return {**state, "state": STOPPED_DENIED, "stop_reason": "start budget exceeded"}
+    return stop_with_reason(state, STOP_BUDGET)
+
+
+def clear_stop(state: dict) -> dict:
+    """Apply ``pair --new`` to a stopped (denied) state.
+
+    Starts again with the same key. After a refused service change it also
+    explicitly drops the old service's known request, so the next start goes
+    to the configured service (with a new key, via ``new_attempt``).
+    """
+    cleared = deny_cleared(state).state
+    if state.get("stop_reason") == STOP_SERVICE_CHANGED:
+        cleared.pop("last_request", None)
+    return cleared
 
 
 def deny_cleared(state: dict) -> Step:
@@ -1564,14 +1632,18 @@ def request_new(directory: pathlib.Path, now: float) -> tuple[str, int]:
                 return "Pairing conflict: use explicit recovery or replacement.", EXIT_ERROR
             if state["state"] != STOPPED_DENIED:
                 return "Device pairing is not stopped; nothing to clear.", EXIT_CODE_SHOWN
-            box[0] = deny_cleared(state).state
+            box[0] = clear_stop(state)
             write_status(directory, box[0], now, pid=None)
-            return "Cleared: device pairing starts again with the same key.", EXIT_CODE_SHOWN
+            return "Cleared: device pairing starts again.", EXIT_CODE_SHOWN
     except Timeout:
         from bagel_mcp.sink.publish import identity
 
         identity._atomic_write(directory / NEW_REQUEST_FILE, b"new\n", mode=0o600)
-        return "Queued: the running device-pairing worker will start again.", EXIT_CODE_SHOWN
+        return (
+            "Queued for the running device-pairing worker; "
+            "it applies only if pairing is stopped (denied).",
+            EXIT_CODE_SHOWN,
+        )
     except (ValueError, OSError):
         return "Could not clear the device pairing state.", EXIT_ERROR
 

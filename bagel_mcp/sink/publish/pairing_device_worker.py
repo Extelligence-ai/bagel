@@ -5,11 +5,17 @@ Off by default: ``start_background`` does nothing unless
 otherwise. The worker:
 
 - checks the identity directory (``pairing_device.check_identity_directory``)
-  and holds the device-pairing lock for its whole lifetime, so the lock
-  covers every request including the start POST, plus ``.pairing.lock`` so
-  the browser and CLI pairing flows cannot run at the same time;
-- runs ``resume`` before every dispatch (the exact pending deadline), then one
-  nonce+start, poll or install, and saves the new state under the lock;
+  and holds the device-pairing lock for its whole lifetime, so there is a
+  single device worker and the lock covers every request;
+- takes the shared ``.pairing.lock`` only for one bounded step (a nonce fetch
+  with its immediate start, a poll, or an install) and releases it for every
+  wait, so browser setup and ``pair --url/--resume`` can run in between.
+  Lock order: device lock, then ``.pairing.lock``, then the enrollment lock
+  inside ``pairing.install``. Contention means a bounded wait: never a new
+  request, a rekey or a deadline change;
+- after taking ``.pairing.lock`` re-reads enrollment and the saved request,
+  runs ``resume`` (the exact pending deadline), then dispatches and saves. If
+  another method enrolled the robot it stops without touching that identity;
 - refuses to resend a payload the server rejected with 413
   (``rejected_413``, also after a restart) and turns a start that cannot fit
   its budget into a stopped state; both show as denied until ``--new``;
@@ -28,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import os
 import pathlib
@@ -72,6 +79,7 @@ class DeviceWorker:
         self.wait = wait or self.stop_event.wait
         self.activate = activate or _activate_streams
         self.held: object | None = None
+        self.diagnostic: str | None = None
         self.display = "keyed"
         self.state: dict | None = None
         self._banner: tuple[str, float] | None = None
@@ -80,39 +88,40 @@ class DeviceWorker:
 
     @contextlib.contextmanager
     def session(self) -> Iterator[None]:
-        """Hold the device lock and the browser/CLI pairing lock for the worker's lifetime."""
-        from filelock import FileLock, Timeout
-
+        """Hold the device-pairing lock (single worker) for the worker's lifetime."""
         with pd.hold(self.directory) as held:
-            browser = FileLock(str(self.directory / BROWSER_LOCK), mode=0o600, thread_local=False)
-            while True:
-                try:
-                    browser.acquire(timeout=0)
-                    break
-                except Timeout:
-                    log.warning("Device pairing waits: browser or CLI pairing is in progress.")
-                    self.wait(STATUS_REFRESH_S)
-                    if self.stop_event.is_set():
-                        yield  # stopped before starting: ``held`` stays None
-                        return
             self.held = held
             try:
                 yield
             finally:
                 self.held = None
-                browser.release()
 
     def run(self) -> None:
-        """Run until enrolled or stopped. Never raises; never takes the server down."""
-        try:
-            with self.session():
-                if self.held is None:
+        """Run until enrolled or stopped. Never raises; never takes the server down.
+
+        A lock that is busy (another device worker) or a permission or
+        ownership problem at start-up is retried every STATUS_REFRESH_S
+        rather than ending the worker. The status file is left to whoever
+        actually holds the device lock.
+        """
+        from filelock import Timeout
+
+        while not self.stop_event.is_set():
+            try:
+                with self.session():
+                    self._loop()
                     return
-                self._loop()
-        except pd.UnsafeIdentityDirectoryError as exc:
-            log.error("Device pairing disabled: %s", exc)  # fixed, path-only message
-        except Exception as exc:
-            log.error("Device pairing stopped (%s).", type(exc).__name__)
+            except Timeout:
+                log.warning("Device pairing waits: another device-pairing worker holds the lock.")
+            except pd.UnsafeIdentityDirectoryError as exc:
+                log.error("Device pairing waits: %s", exc)  # fixed, path and uid only
+            except OSError as exc:
+                log.error(
+                    "Device pairing waits: identity directory error (%s).", type(exc).__name__
+                )
+            except Exception as exc:
+                log.error("Device pairing failed to start (%s).", type(exc).__name__)
+            self.wait(STATUS_REFRESH_S)
 
     def stop(self) -> None:
         """Ask ``run`` to finish at its next wait."""
@@ -143,12 +152,30 @@ class DeviceWorker:
     # -- one step -------------------------------------------------------------
 
     def step(self) -> float | None:
-        """Run one transition under the held lock; return the delay before the next one.
+        """Run one bounded step under ``.pairing.lock``; return the delay before the next.
 
         None means "stopped": the worker only re-checks for ``--new`` every
-        STATUS_REFRESH_S.
+        STATUS_REFRESH_S. A busy ``.pairing.lock`` (browser or CLI pairing)
+        changes nothing and returns STATUS_REFRESH_S.
         """
-        enrolled = identity.is_enrolled(self.directory)
+        from filelock import FileLock, Timeout
+
+        shared = FileLock(str(self.directory / BROWSER_LOCK), mode=0o600, thread_local=False)
+        try:
+            shared.acquire(timeout=0)
+        except Timeout:
+            self.diagnostic = "another pairing method is in progress"
+            self._write_status()
+            return STATUS_REFRESH_S
+        try:
+            pairing.clear_active(self.directory)  # a stale marker from a dead holder
+            self.diagnostic = None
+            return self._locked_step()
+        finally:
+            shared.release()
+
+    def _locked_step(self) -> float | None:
+        enrolled = identity.is_enrolled(self.directory)  # re-read once the lock is held
         with pd.transaction(self.directory, held=self.held) as box:
             state = self._apply_new_request(box[0])
             if state is None and not enrolled:
@@ -158,10 +185,12 @@ class DeviceWorker:
                 return None
             state, refused = self._same_service(state)
             if refused:
+                # Never offer the old code: stop (shown as denied, exit 5).
+                state = pd.stop_with_reason(state, pd.STOP_SERVICE_CHANGED)
                 box[0] = state
                 self.state = state
                 log.warning("Device pairing: the configured service changed during a pairing.")
-                self.display = _display(pd.Step(state, "stop"))
+                self.display = pd.STOPPED_DENIED
                 self._write_status()
                 return None
             step = pd.resume(state, self.clock(), enrolled)
@@ -169,6 +198,7 @@ class DeviceWorker:
             box[0] = step.state
         self.state = step.state
         if step.diagnostic:
+            self.diagnostic = step.diagnostic
             log.warning("Device pairing: %s.", step.diagnostic)
         if step.action == "install":
             return self._install(step)
@@ -200,8 +230,8 @@ class DeviceWorker:
             return state
         marker.unlink(missing_ok=True)
         if state is not None and state["state"] == pd.STOPPED_DENIED:
-            log.warning("Device pairing restarts with the same key (pair --new).")
-            return pd.deny_cleared(state).state
+            log.warning("Device pairing starts again (pair --new).")
+            return pd.clear_stop(state)
         return state
 
     def _dispatch(self, step: pd.Step) -> pd.Step:
@@ -214,6 +244,7 @@ class DeviceWorker:
             reply = http.post_poll(state["enroll_url"], pd.poll_request(state), **self.http_options)
             now = self.clock()
             outcome = pd.classify(reply.status, reply.body, reply.headers, now_wall=now.wall)
+            outcome = _with_reply_diagnostic(outcome, reply)
             return pd.after_poll(state, outcome, self.rng, now=now)
         return step
 
@@ -225,14 +256,16 @@ class DeviceWorker:
             reply.status, reply.body, reply.headers, now_wall=time.time()
         )
         if failure is not None:
-            return pd.start_failed(state, failure, self.rng)
+            return pd.start_failed(state, _with_reply_diagnostic(failure, reply), self.rng)
         sent = self.clock()  # read immediately before the start POST
         try:
             body = pd.start_request(state, nonce)
             reply = http.post_start(state["enroll_url"], body, **self.http_options)
-        except ValueError:  # over the start budget (incl. RequestTooLargeError)
-            stopped = pd.stop_for_budget(state)
-            return pd.Step(stopped, "stop", diagnostic="start budget exceeded")
+        except (pd.StartBudgetError, http.RequestTooLargeError):
+            return pd.Step(pd.stop_for_budget(state), "stop", diagnostic=pd.STOP_BUDGET)
+        except ValueError:  # anything else that stops the start being built
+            stopped = pd.stop_with_reason(state, pd.STOP_START_INVALID)
+            return pd.Step(stopped, "stop", diagnostic=pd.STOP_START_INVALID)
         return pd.after_start(state, reply.status, reply.body, reply.headers, sent, self.rng)
 
     def _install(self, step: pd.Step) -> float | None:
@@ -246,17 +279,22 @@ class DeviceWorker:
         for _ in range(10):
             if self.activate():
                 break
+            self._write_status()  # keep "installing" fresh during a slow reload
             self.wait(3)
         else:
             log.warning("Device pairing installed; restart Bagel to load the new identity.")
-        self._finish()
+        self._finish(installed=True)
         return None
 
-    def _finish(self) -> None:
+    def _finish(self, installed: bool = False) -> None:
+        """Stop for good once enrolled; never touch an identity another method installed."""
         self.display = pd.ENROLLED
         self._write_status()
         (self.directory / pd.STATE_FILE).unlink(missing_ok=True)  # held the key copy
-        log.warning("Device pairing complete: this robot is enrolled.")
+        if installed:
+            log.warning("Device pairing complete: this robot is enrolled.")
+        else:
+            log.warning("Device pairing stopped: this robot was enrolled by another method.")
 
     # -- display ----------------------------------------------------------------
 
@@ -264,7 +302,9 @@ class DeviceWorker:
         if self.state is None:
             return
         try:
-            pd.write_status(self.directory, self.state, time.time(), self.display, os.getpid())
+            pd.write_status(
+                self.directory, self.state, time.time(), self.display, os.getpid(), self.diagnostic
+            )
         except (OSError, ValueError, KeyError):
             log.warning("Device pairing status could not be written.")
 
@@ -295,9 +335,18 @@ def _display(step: pd.Step) -> str:
     state = step.state
     if state["state"] in (pd.STOPPED_DENIED, pd.STOPPED_CONFLICT, pd.ENROLLED):
         return state["state"]
-    if state.get("failures", 0) > 0:
-        return "backoff"
-    return state["state"]
+    if state["state"] == pd.WAITING:
+        # A pending code stays usable through poll backoff (until it expires).
+        # A conflict-recovery poll is for an already-approved request: no code.
+        return "backoff" if state.get("recovering") else pd.WAITING
+    return "backoff" if state.get("failures", 0) > 0 else state["state"]
+
+
+def _with_reply_diagnostic(outcome: pd.Outcome, reply: http.Reply) -> pd.Outcome:
+    """Carry the client's fixed diagnostic (e.g. a refused proxy) into the step."""
+    if outcome.diagnostic is None and reply.diagnostic is not None:
+        return dataclasses.replace(outcome, diagnostic=reply.diagnostic)
+    return outcome
 
 
 def _activate_streams() -> bool:
@@ -320,9 +369,11 @@ def start_background() -> DeviceWorker | None:
     if not settings.FLEET_ENROLL_URL:
         log.warning("Device pairing is enabled but FLEET_ENROLL_URL is not set.")
         return None
-    worker = DeviceWorker(
-        pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY), settings.FLEET_ENROLL_URL
-    )
+    directory = pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY)
+    if identity.is_enrolled(directory):
+        log.info("Device pairing not started: this robot is already enrolled.")
+        return None
+    worker = DeviceWorker(directory, settings.FLEET_ENROLL_URL)
     threading.Thread(target=worker.run, name="device-pairing", daemon=True).start()
     _WORKER = worker
     return worker

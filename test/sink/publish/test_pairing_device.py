@@ -1826,3 +1826,26 @@ def test_transaction_saves_nothing_when_the_caller_raises(tmp_path: Path, keyed:
         box[0] = {**box[0], "failures": 9}
         raise RuntimeError
     assert pd.load_state(tmp_path) == keyed
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("tenant", 7),
+        ("tenant", ""),
+        ("robot_id", ["r"]),
+        ("cert_pem", b"PEM"),
+        ("broker_url", {"u": 1}),
+        ("asset_id", 1.5),
+        ("installation_id", True),
+        ("expires_at", 2099),
+        ("ca_pem", ""),
+        ("renew_url", 443),
+    ],
+)
+def test_issued_fields_are_type_checked(waiting: dict, field: str, value: object) -> None:
+    issued = {**issued_fields(waiting), field: value}
+    with pytest.raises(pd.PairingProtocolError, match="wrong type"):
+        pd.validate_issued(issued)
+    step = pd.after_poll(waiting, pd.Outcome(pd.ISSUED, issued=issued), half)
+    assert (step.action, step.issued) == ("poll", None)

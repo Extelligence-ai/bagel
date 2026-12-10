@@ -209,10 +209,12 @@ def test_rate_limited_poll_keeps_the_request_and_backs_off(
         )
         delay = worker.step()
         assert delay >= 30
-        assert worker.display == "backoff"
         assert worker.state["pairing_id"] == pairing_id
+        assert worker.state["failures"] == 1
+        # The code is still valid during poll backoff: keep showing it.
         shown, code = pd.show(directory, time.time())
-        assert (shown["state"], code) == ("backoff", pd.EXIT_WORKING)
+        assert (shown["state"], code) == ("pending", pd.EXIT_CODE_SHOWN)
+        assert shown["user_code"] == worker.state["user_code"]
 
 
 def test_shared_nat_workers_keep_their_requests_and_both_pair(
@@ -230,7 +232,7 @@ def test_shared_nat_workers_keep_their_requests_and_both_pair(
     for worker in workers:
         with worker.session():
             worker.step()
-            assert worker.display == "backoff"
+            assert worker.state["failures"] == 1
     assert [worker.state["pairing_id"] for worker in workers] == ids
     for worker in workers:
         confirm(server, worker.state, tenant="lab")
@@ -353,43 +355,6 @@ def test_worker_pairs_through_an_https_proxy(
         assert len(proxy.requests) >= 3  # nonce, start, poll: all tunnelled
 
 
-def test_device_lock_is_held_for_the_whole_session(
-    server: FakeServer, vt: VirtualTime, directory: Path
-) -> None:
-    from filelock import Timeout
-
-    worker = make_worker(server, vt, directory)
-    with worker.session():
-        with pytest.raises(Timeout):
-            pd.acquire_lock(directory)
-        with pytest.raises(Timeout):
-            FileLock(str(directory / worker_mod.BROWSER_LOCK), thread_local=False).acquire(
-                timeout=0
-            )
-    pd.acquire_lock(directory).release()
-
-
-def test_browser_pairing_in_progress_keeps_the_worker_out(
-    server: FakeServer, vt: VirtualTime, directory: Path
-) -> None:
-    directory.mkdir(mode=0o700)
-    browser = FileLock(str(directory / worker_mod.BROWSER_LOCK), thread_local=False)
-    browser.acquire()
-    try:
-        worker = make_worker(server, vt, directory)
-
-        def stop_after_wait(seconds: float) -> bool:
-            worker.stop()
-            return True
-
-        worker.wait = stop_after_wait
-        worker.run()
-        assert not (directory / pd.STATE_FILE).exists()
-        assert server.fake.requests == []
-    finally:
-        browser.release()
-
-
 def test_unsafe_identity_directory_disables_the_worker(
     server: FakeServer,
     vt: VirtualTime,
@@ -401,10 +366,20 @@ def test_unsafe_identity_directory_disables_the_worker(
     directory.mkdir(mode=0o700)
     monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
     worker = make_worker(server, vt, directory)
+    attempts: list[float] = []
+
+    def stop_after_two(seconds: float) -> bool:
+        attempts.append(seconds)
+        if len(attempts) == 2:
+            worker.stop()
+        return False
+
+    worker.wait = stop_after_two
     with caplog.at_level(logging.ERROR):
-        worker.run()
-    assert "Device pairing disabled" in caplog.text
-    assert "not this process" in caplog.text
+        worker.run()  # retried on the 60 s cadence, never killed
+    assert attempts == [worker_mod.STATUS_REFRESH_S] * 2
+    assert caplog.text.count("Device pairing waits") == 2
+    assert "owned by uid" in caplog.text  # the parent is checked first
     assert server.fake.requests == []
 
 
@@ -415,8 +390,43 @@ def test_world_writable_parent_is_refused(tmp_path: Path) -> None:
     try:
         with pytest.raises(pd.UnsafeIdentityDirectoryError, match="world-writable"):
             pd.check_identity_directory(shared / "identity")
+        shared.chmod(0o1777)  # world-writable with the sticky bit, like /tmp
+        pd.check_identity_directory(shared / "identity")
     finally:
         shared.chmod(0o700)
+
+
+def test_symlinked_parent_is_judged_by_its_target(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    bagel = tmp_path / "bagel"
+    bagel.symlink_to(data)  # a symlink's own mode is 0777 on Linux
+    pd.check_identity_directory(bagel / "identity")
+    pd.acquire_lock(bagel / "identity").release()
+    data.chmod(0o777)
+    try:
+        with pytest.raises(pd.UnsafeIdentityDirectoryError, match="world-writable"):
+            pd.check_identity_directory(bagel / "identity")
+    finally:
+        data.chmod(0o700)
+
+
+def test_parent_owned_by_another_user_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)  # we are "someone else"
+    with pytest.raises(pd.UnsafeIdentityDirectoryError, match="parent .* owned by uid"):
+        pd.check_identity_directory(tmp_path / "identity")
+
+
+def test_directory_swapped_while_locking_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "identity"
+    directory.mkdir(mode=0o700)
+    monkeypatch.setattr(pd, "check_identity_directory", lambda _d: (0, 0))
+    with pytest.raises(pd.UnsafeIdentityDirectoryError, match="changed while locking"):
+        pd.acquire_lock(directory)
 
 
 def test_own_symlink_is_followed_and_checked(tmp_path: Path) -> None:
@@ -544,6 +554,34 @@ def test_service_change_never_sends_a_pending_request_elsewhere(
     assert pending["device_code"] not in caplog.text
     saved = pd.load_state(directory)
     assert (saved["pairing_id"], saved["enroll_url"]) == (pending["pairing_id"], server.url)
+    assert (saved["state"], saved["stop_reason"]) == (pd.STOPPED_DENIED, pd.STOP_SERVICE_CHANGED)
+    shown, code = pd.show(directory, time.time())
+    assert code == pd.EXIT_DENIED
+    assert shown["user_code"] is None  # the old code is never offered
+    status = json.loads((directory / pd.STATUS_FILE).read_text())
+    assert status["diagnostic"] == pd.STOP_SERVICE_CHANGED
+
+
+def test_pair_new_after_a_service_change_drops_the_old_request(
+    server: FakeServer, vt: VirtualTime, directory: Path
+) -> None:
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        old = worker.state
+    with FakeServer() as other:
+        other.fake.clock = lambda: vt.wall
+        moved = make_worker(other, vt, directory)
+        with moved.session():
+            moved.step()
+        message, code = pd.request_new(directory, time.time())
+        assert code == 0
+        assert "last_request" not in pd.load_state(directory)
+        with moved.session():
+            steps(moved, vt)
+        assert moved.display == "pending"
+        assert moved.state["enroll_url"] == other.url
+        assert moved.state["public_key_sha256"] != old["public_key_sha256"]  # new key
 
 
 def test_service_change_before_any_request_starts_over_for_the_new_service(
@@ -556,3 +594,241 @@ def test_service_change_before_any_request_starts_over_for_the_new_service(
         steps(worker, vt)
     assert worker.state["enroll_url"] == server.url
     assert worker.display == "pending"
+
+
+# -- round 2: the shared .pairing.lock is per step ---------------------------------------
+
+
+def _cli_install(directory: Path) -> None:
+    """Install an identity the way the CLI or browser flow would (its own key)."""
+    from bagel_mcp.sink.publish import pairing
+    from test.sink.publish.test_pairing import CODE, response
+
+    with FileLock(str(directory / worker_mod.BROWSER_LOCK), thread_local=False):
+        pending = pairing.prepare(directory, "https://fleet.example", CODE)
+        pairing.install(directory, pending, response(pending))
+
+
+def test_pairing_lock_is_free_between_steps(
+    server: FakeServer, vt: VirtualTime, directory: Path
+) -> None:
+    from filelock import Timeout
+
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        with pytest.raises(Timeout):
+            pd.acquire_lock(directory)  # the device lock stays for the lifetime
+        shared = FileLock(str(directory / worker_mod.BROWSER_LOCK), thread_local=False)
+        shared.acquire(timeout=0)  # .pairing.lock is free between steps
+        shared.release()
+
+
+def test_contention_waits_without_a_new_request_rekey_or_deadline_change(
+    server: FakeServer, vt: VirtualTime, directory: Path
+) -> None:
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        before = dict(worker.state)
+        requests = len(server.fake.requests)
+        shared = FileLock(str(directory / worker_mod.BROWSER_LOCK), thread_local=False)
+        shared.acquire()
+        try:
+            assert worker.step() == worker_mod.STATUS_REFRESH_S
+            assert pd.load_state(directory) == before
+            assert len(server.fake.requests) == requests
+            status = json.loads((directory / pd.STATUS_FILE).read_text())
+            assert status["diagnostic"] == "another pairing method is in progress"
+        finally:
+            shared.release()
+        steps(worker, vt)
+        assert worker.state["pairing_id"] == before["pairing_id"]
+        assert worker.state["deadline_mono"] == before["deadline_mono"]
+
+
+def test_cli_winning_between_polls_is_never_overwritten(
+    server: FakeServer, vt: VirtualTime, directory: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        device = worker.state
+        _cli_install(directory)  # between two device steps
+        confirm(server, device)  # the device request is approved too
+        cli_cert = (directory / "robot.crt").read_bytes()
+        with caplog.at_level(logging.WARNING):
+            assert worker.step() is None
+    assert worker.display == pd.ENROLLED
+    assert (directory / "robot.crt").read_bytes() == cli_cert
+    assert identity.load_identity(directory).tenant == "tenant"  # the CLI's identity
+    assert "enrolled by another method" in caplog.text
+    assert not (directory / pd.STATE_FILE).exists()
+
+
+def test_device_winning_first_blocks_the_cli(
+    server: FakeServer, vt: VirtualTime, directory: Path
+) -> None:
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        confirm(server, worker.state)
+        steps(worker, vt)
+    assert worker.display == pd.ENROLLED
+    device_cert = (directory / "robot.crt").read_bytes()
+    with pytest.raises(ValueError, match="already enrolled"):
+        _cli_install(directory)
+    assert (directory / "robot.crt").read_bytes() == device_cert
+
+
+def test_duplicate_device_worker_never_runs(
+    server: FakeServer, vt: VirtualTime, directory: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    first = make_worker(server, vt, directory)
+    with first.session():
+        steps(first, vt)
+        requests = len(server.fake.requests)
+        second = make_worker(server, vt, directory)
+
+        def stop_now(_seconds: float) -> bool:
+            second.stop()
+            return True
+
+        second.wait = stop_now
+        with caplog.at_level(logging.WARNING):
+            second.run()
+        assert len(server.fake.requests) == requests
+        assert "another device-pairing worker" in caplog.text
+
+
+def test_stale_issued_response_never_replaces_the_winner(
+    server: FakeServer,
+    vt: VirtualTime,
+    directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bagel_mcp.sink.publish import pairing
+
+    real_install = pairing.install
+
+    def token_enrolment_wins_first(*args: object, **kwargs: object) -> None:
+        # A first-boot token enrolment commits (enrollment_lock only) between
+        # the device poll and its install.
+        pending = pairing.prepare(
+            directory, "https://fleet.example", "pair_" + "c" * 32 + "." + "d" * 64
+        )
+        from test.sink.publish.test_pairing import response
+
+        real_install(directory, pending, response(pending))
+        real_install(*args, **kwargs)
+
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        confirm(server, worker.state)
+        monkeypatch.setattr(pairing, "install", token_enrolment_wins_first)
+        assert worker.step() == worker_mod.ERROR_BACKOFF_S  # install refused
+        monkeypatch.setattr(pairing, "install", real_install)
+        winner = (directory / "robot.crt").read_bytes()
+        assert worker.step() is None
+    assert worker.display == pd.ENROLLED
+    assert (directory / "robot.crt").read_bytes() == winner  # exactly one installation
+
+
+def test_recovery_poll_shows_no_code_and_no_banner(
+    server: FakeServer, vt: VirtualTime, directory: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        steps(worker, vt)
+        confirm(server, worker.state)
+        vt.wait(601)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            steps(worker, vt)  # refresh -> 409 -> one recovery poll scheduled
+        assert worker.state.get("recovering") is True
+        assert worker.display == "backoff"
+        assert "Pair this robot" not in caplog.text
+        assert pd.show(directory, time.time())[0]["user_code"] is None
+
+
+def test_other_start_errors_get_their_own_stop_reason(
+    server: FakeServer, vt: VirtualTime, directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("signing failed")
+
+    monkeypatch.setattr(pd, "start_request", broken)
+    worker = make_worker(server, vt, directory)
+    with worker.session():
+        assert worker.step() is None
+    assert pd.load_state(directory)["stop_reason"] == pd.STOP_START_INVALID
+
+
+def test_refused_proxy_is_named_in_the_status_file(
+    server: FakeServer, vt: VirtualTime, directory: Path, no_proxy_env: pytest.MonkeyPatch
+) -> None:
+    with FakeConnectProxy("refuse") as proxy:
+        no_proxy_env.setenv("HTTPS_PROXY", proxy.url)
+        worker = make_worker(server, vt, directory)
+        with worker.session():
+            worker.step()
+    status = json.loads((directory / pd.STATUS_FILE).read_text())
+    assert status["diagnostic"] == "proxy refused the tunnel"
+    assert status["state"] == "backoff"
+
+
+def test_start_background_skips_an_enrolled_robot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bagel_mcp.settings import settings
+
+    directory = tmp_path / "identity"
+    directory.mkdir(mode=0o700)
+    _cli_install(directory)
+    monkeypatch.setattr(settings, "FLEET_PAIRING_DEVICE_ENABLED", True)
+    monkeypatch.setattr(settings, "FLEET_ENROLL_URL", "https://fleet.example")
+    monkeypatch.setattr(settings, "FLEET_IDENTITY_DIRECTORY", str(directory))
+    monkeypatch.setattr(worker_mod, "_WORKER", None)
+    assert worker_mod.start_background() is None
+
+
+def test_main_with_the_flag_unset_starts_no_thread_and_touches_nothing(tmp_path: Path) -> None:
+    identity_dir = tmp_path / "identity"
+    probe = (
+        "import json, socket, sys, threading\n"
+        "connects = []\n"
+        "real_connect = socket.socket.connect\n"
+        "def spy(self, address):\n"
+        "    connects.append(str(address))\n"
+        "    return real_connect(self, address)\n"
+        "socket.socket.connect = spy\n"
+        "from bagel_mcp import mcp_compat, server\n"
+        "mcp_compat.run_server = lambda *a, **k: None\n"
+        "server.main([])\n"
+        "prefix = 'bagel_mcp.sink.publish.pairing_device'\n"
+        "print(json.dumps({\n"
+        "    'threads': sorted(t.name for t in threading.enumerate() if 'pairing' in t.name),\n"
+        "    'loaded': sorted(m for m in sys.modules if m.startswith(prefix)),\n"
+        "    'connects': connects,\n"
+        "}))\n"
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "FLEET_IDENTITY_DIRECTORY": str(identity_dir),
+        "FLEET_ENROLL_URL": "https://127.0.0.1:9",
+    }  # FLEET_PAIRING_DEVICE_ENABLED deliberately unset: the default
+    result = subprocess.run(  # noqa: S603 -- fixed interpreter and probe
+        [sys.executable, "-c", probe],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert report == {"threads": [], "loaded": [], "connects": []}
+    assert not identity_dir.exists()

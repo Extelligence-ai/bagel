@@ -1,6 +1,7 @@
 """HTTP client for device-code pairing (method A): bounded, deadline-limited, no retries.
 
-Dormant: nothing imports this module yet. The worker (slice 2e) calls these
+Used only by the device-pairing worker (``pairing_device_worker``), which
+runs only with FLEET_PAIRING_DEVICE_ENABLED. The worker calls these
 functions and hands each ``Reply`` to the pure transitions in
 ``pairing_device`` (``parse_nonce_response``, ``after_start``,
 ``classify`` + ``after_poll``). All retry, backoff and deadline policy lives
@@ -143,12 +144,8 @@ def _exchange(  # noqa: PLR0913 -- one request, its limits and test hooks
             return Reply(response.status, None, reply_headers, header_problem)
         raw, problem = _read_bounded(sockets, response, max_response, clock)
         clock.apply(sockets)
-    except _TruncatedError:
-        return Reply(0, diagnostic="truncated response")
-    except _HeadersTooLargeError:
-        return Reply(0, diagnostic="response headers too large")
-    except Exception:  # the contract: a fixed diagnostic, never an exception
-        return Reply(0, diagnostic="transport failure")
+    except Exception as exc:  # the contract: a fixed diagnostic, never an exception
+        return Reply(0, diagnostic=_FAILURES.get(type(exc), "transport failure"))
     finally:
         watchdog.cancel()
         for sock in sockets:
@@ -325,8 +322,9 @@ def _resolve(host: str, port: int, clock: _Budget) -> list:
     with _LOOKUPS_LOCK:
         lookup = _LOOKUPS.get((host, port))
         if lookup is None:
-            lookup = _LOOKUPS[(host, port)] = _Lookup(host, port)
-            lookup.thread.start()
+            lookup = _Lookup(host, port)
+            lookup.thread.start()  # registered only once it really runs
+            _LOOKUPS[(host, port)] = lookup
     if not lookup.done.wait(clock.remaining()):
         raise _DeadlineExceededError
     if not lookup.result:
@@ -368,14 +366,14 @@ def _tunnel(sock: socket.socket, target: _Target, clock: _Budget) -> None:
         sock.settimeout(clock.remaining())
         chunk = sock.recv(1024)
         if not chunk:
-            raise OSError("proxy closed the tunnel")
+            raise _ProxyRefusedError
         received += chunk
         if len(received) > MAX_HEADER_BYTES:
-            raise OSError("proxy response too large")
+            raise _ProxyRefusedError
     head, _, extra = received.partition(b"\r\n\r\n")
     status = head.split(b"\r\n", 1)[0].split()
     if len(status) < 2 or status[1] != b"200" or extra:  # noqa: PLR2004 -- "HTTP/x 200"
-        raise OSError("proxy refused the tunnel")
+        raise _ProxyRefusedError
 
 
 def _connect(
@@ -401,8 +399,8 @@ def _connect(
     wrapped = tls_context.wrap_socket(
         sock, server_hostname=target.host, do_handshake_on_connect=False
     )
-    sockets.remove(sock)  # wrapping detached it; the SSLSocket owns the descriptor now
     sockets.append(wrapped)  # registered with the watchdog BEFORE the handshake
+    sockets.remove(sock)  # wrapping detached it; the SSLSocket owns the descriptor now
     wrapped.settimeout(min(connect_timeout, clock.remaining()))
     wrapped.do_handshake()
     clock.remaining()
@@ -464,6 +462,10 @@ class _TruncatedError(Exception):
     """The body ended before its declared Content-Length."""
 
 
+class _ProxyRefusedError(Exception):
+    """The HTTPS proxy refused or broke the CONNECT tunnel (e.g. 407)."""
+
+
 class _HeadersTooLargeError(Exception):
     """More header lines than http.client accepts."""
 
@@ -508,3 +510,11 @@ def _encoding_problem(headers: Mapping[str, str]) -> str | None:
     if encoding not in ("", "identity"):
         return "compressed response refused"
     return None
+
+
+# Status-0 failures with their own fixed diagnostic; anything else is "transport failure".
+_FAILURES = {
+    _TruncatedError: "truncated response",
+    _ProxyRefusedError: "proxy refused the tunnel",
+    _HeadersTooLargeError: "response headers too large",
+}

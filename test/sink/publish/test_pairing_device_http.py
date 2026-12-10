@@ -558,13 +558,13 @@ def test_proxy_credentials_are_sent_on_connect(
         assert proxy.requests[0][1]["Proxy-Authorization"] == expected
 
 
-def test_refusing_proxy_is_a_transport_failure(
+def test_refusing_proxy_has_its_own_diagnostic(
     server: FakeServer, no_proxy_env: pytest.MonkeyPatch
 ) -> None:
     with FakeConnectProxy("refuse") as proxy:
         no_proxy_env.setenv("HTTPS_PROXY", proxy.url)
         reply = client.fetch_nonce(server.url, **opts(server))
-        assert (reply.status, reply.diagnostic) == (0, "transport failure")
+        assert (reply.status, reply.diagnostic) == (0, "proxy refused the tunnel")
 
 
 def test_stalling_proxy_is_bounded_by_the_total_deadline(
