@@ -186,6 +186,10 @@ def capture_once(  # noqa: PLR0913 -- the worker's per-release capture context
     return event
 
 
+# Reply code: this capture was prepared without recorder levels.
+NO_LEVELS = "no_levels"
+
+
 def plan_levels(spec: dict, config: dict, source: dict) -> tuple[dict | None, str | None]:
     """Return the usable recorder levels for this capture, or None and a reason code.
 
@@ -196,7 +200,8 @@ def plan_levels(spec: dict, config: dict, source: dict) -> tuple[dict | None, st
     """
     try:
         configured = recorder_levels.levels(config, source)
-    except ValueError:
+    except (ValueError, TypeError, AttributeError):
+        # Any malformed section degrades the same way, whatever it raises.
         return None, "recorder_levels_invalid_for_source"
     if configured is None:
         return None, None
@@ -262,7 +267,10 @@ def command(line: str, state: recorder_levels.Recorder | None, digest: str) -> d
             state.set_max_bytes(int(value))
         else:
             raise ValueError("Unknown recorder command.")
-    except (ValueError, recorder_levels.RecorderUnsupportedError) as exc:
+    except recorder_levels.RecorderUnsupportedError as exc:
+        # A distinct code, so the supervisor never matches on message text.
+        reply = {"type": "failed", "error": type(exc).__name__, "code": NO_LEVELS}
+    except ValueError as exc:
         reply = {"type": "failed", "error": type(exc).__name__}
     else:
         reply = {

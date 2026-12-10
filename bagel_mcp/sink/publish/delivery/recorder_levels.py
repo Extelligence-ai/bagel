@@ -51,8 +51,9 @@ def levels(config: dict, source: dict | None = None) -> dict | None:
         if (
             not isinstance(topics, list)
             or len(topics) > contract.MAX_TOPICS
-            or len(set(topics)) != len(topics)
+            # Types first: set() of an unhashable entry would raise TypeError.
             or any(not isinstance(t, str) or not contract.TOPIC.fullmatch(t) for t in topics)
+            or len(set(topics)) != len(topics)
         ):
             raise ValueError("Recorder level topics must be distinct explicit topic names.")
         if approved is not None and not set(topics) <= approved:

@@ -145,6 +145,7 @@ class FakeWorker:
         self.activated_with: tuple[str, ...] = ()
         self.fail_prefixes: tuple[str, ...] = ()
         self.failure = "Bagel did not acknowledge recorder"
+        self.failure_type = RuntimeFailureError
 
     def drain_truncations(self) -> list[dict]:
         events, self.truncations = self.truncations, []
@@ -153,7 +154,7 @@ class FakeWorker:
     def command(self, line: str) -> None:
         self.commands_sent = getattr(self, "commands_sent", 0) + 1  # as Worker.command
         if self.fail_commands or any(line.startswith(p) for p in self.fail_prefixes):
-            raise RuntimeFailureError(self.failure)
+            raise self.failure_type(self.failure)
         self.commands.append(line)
 
     def activate(self, recorder: tuple[str, ...] = ()) -> None:
@@ -666,7 +667,9 @@ def test_an_invalid_cap_holds_detailed_at_normal(tmp_path: Path) -> None:
     assert running.commands == ["level normal", "max_bytes 0"]
     keys = channel.reports[-1]["keys"]
     assert keys["recorder.max_bytes"]["status"] == "failed"
-    assert keys["recorder.level"] == {"status": "failed", "detail": desired.HELD_AT_NORMAL}
+    assert keys["recorder.level"]["status"] == "failed"
+    assert keys["recorder.level"]["detail"].startswith(desired.HELD_AT_NORMAL)
+    assert "2 GiB" in keys["recorder.level"]["detail"]  # the cap's reason is carried over
     assert value.recorder == {"level": None, "max_bytes": None}
 
 
@@ -802,12 +805,40 @@ def test_a_capture_without_levels_takes_reset_commands() -> None:
 
 
 def test_an_unsupported_reset_counts_as_done(tmp_path: Path) -> None:
+    from bagel_mcp.sink.publish.delivery.runtime import CaptureWithoutLevelsError
+
+    value, running = runtime(tmp_path)
+    value.set_level("detailed")
+    running.failure_type = CaptureWithoutLevelsError  # the worker's no_levels reply code
+    running.fail_prefixes = ("level normal",)
+    value.set_level(None)  # does not raise: a capture without levels is at normal
+    assert value.recorder["level"] is None
+
+
+def test_a_reset_is_not_matched_on_message_text(tmp_path: Path) -> None:
+    """Round 2, item 4: only the reply code counts, not the error text."""
     value, running = runtime(tmp_path)
     value.set_level("detailed")
     running.failure = "Bagel preparation or activation failed: RecorderUnsupportedError"
     running.fail_prefixes = ("level normal",)
-    value.set_level(None)  # does not raise: a capture without levels is at normal
-    assert value.recorder["level"] is None
+    with pytest.raises(RuntimeFailureError):
+        value.set_level(None)
+    assert value.recorder["level"] == "detailed"  # not reset: the capture did not confirm
+
+
+def test_a_capture_without_levels_replies_with_a_distinct_code() -> None:
+    import queue
+
+    from bagel_mcp.sink.publish.delivery.runtime import CaptureWithoutLevelsError
+
+    reply = worker.command("#4 level detailed", None, "d1")
+    assert reply["code"] == worker.NO_LEVELS and reply["id"] == "4"
+    assert "code" not in worker.command("#5 level turbo", recorder_levels.Recorder(LEVELS), "d1")
+    running = _live_worker()
+    running.events = queue.Queue()
+    running.events.put(reply)
+    with pytest.raises(CaptureWithoutLevelsError):
+        running.wait("recorder", timeout=2, command_id="4")
 
 
 def test_stop_waits_for_the_reader_before_draining() -> None:
@@ -829,3 +860,90 @@ def test_stop_waits_for_the_reader_before_draining() -> None:
     stopped._reader.start()
     stopped.stop()
     assert [e["window_bytes"] for e in stopped.drain_truncations()] == [9]
+
+
+# Round 2 (P3s on 3b3f6aa) -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "detailed",
+    [
+        {"topics": [{}], "min_interval_seconds": 5},  # an unhashable topic entry
+        {"topics": [["imu"]], "min_interval_seconds": 5},
+        ["topics", "min_interval_seconds"],  # a level that is not a mapping
+    ],
+)
+def test_a_malformed_recorder_section_degrades_instead_of_raising(detailed: object) -> None:
+    """Round 2, item 1: TypeError-shaped input degrades like the other P2-C cases."""
+    from bagel_mcp.sink.publish.delivery import contract
+
+    spec = {
+        "schema": contract.SCHEMA,
+        "name": "c",
+        "source": "sensors",
+        "topics": ["temp"],
+        "trigger": {"kind": "periodic", "topic": "temp", "every_seconds": 5},
+        "lookback_seconds": 5,
+        "output_format": "csv",
+    }
+    cfg = config({**LEVELS, "detailed": detailed})
+    assert worker.plan_levels(spec, cfg, SOURCE) == (None, "recorder_levels_invalid_for_source")
+
+
+def test_the_reason_code_reaches_both_keys(tmp_path: Path) -> None:
+    """Round 2, item 2: a degraded capture explains recorder.level too."""
+    value, running = runtime(tmp_path)
+    running.recorder_disabled = "recorder_level_topics_unavailable"
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    client(tmp_path, value, channel).tick()
+    keys = channel.reports[-1]["keys"]
+    for key in ("recorder.level", "recorder.max_bytes"):
+        assert keys[key]["status"] == "failed"
+        assert "recorder_level_topics_unavailable" in keys[key]["detail"], key
+    assert running.commands == []
+
+
+def test_both_keys_are_unsupported_without_a_recorder_section(tmp_path: Path) -> None:
+    """Round 2, item 3: an unsupported cap does not hold the level as failed."""
+    value, running = runtime(tmp_path, levels=None)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    client(tmp_path, value, channel).tick()
+    keys = channel.reports[-1]["keys"]
+    assert keys["recorder.level"]["status"] == "unsupported"
+    assert keys["recorder.max_bytes"]["status"] == "unsupported"
+    assert running.commands == []
+
+
+def test_a_refused_cap_reverts_the_level_before_the_cap(tmp_path: Path) -> None:
+    """Round 2, item 5: detailed under an older cap, then a valid cap is refused."""
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.commands.clear()
+    running.fail_prefixes = ("max_bytes 200",)  # the capture refuses the new cap
+    channel.response = fetched({"recorder.level": "detailed", "recorder.max_bytes": 200})
+    state.tick()
+    assert running.commands == ["level normal", "max_bytes 0"]  # never detailed and uncapped
+    assert value.recorder == {"level": None, "max_bytes": None}
+    keys = channel.reports[-1]["keys"]
+    assert keys["recorder.level"]["status"] == "failed"
+    assert keys["recorder.max_bytes"]["status"] == "failed"
+
+
+def test_the_old_cap_stays_while_the_level_reset_is_pending(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.commands.clear()
+    running.fail_prefixes = ("max_bytes 200", "level normal")  # nothing gets through
+    channel.response = fetched({"recorder.level": "detailed", "recorder.max_bytes": 200})
+    state.tick()
+    assert "max_bytes 0" not in running.commands  # still detailed, so the old cap stays
+    assert value.recorder["max_bytes"] == 100
+    assert "recorder.level" in state.state["pending_resets"]

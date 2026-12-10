@@ -24,6 +24,10 @@ class RuntimeFailureError(RuntimeError):
     pass
 
 
+class CaptureWithoutLevelsError(RuntimeFailureError):
+    """The capture was prepared without recorder levels (worker reply code no_levels)."""
+
+
 class Worker:
     """One isolated native capture runtime with an acknowledgment channel."""
 
@@ -120,6 +124,10 @@ class Worker:
                 continue
             if "id" in event and event["id"] != command_id:
                 continue  # the reply to another (timed-out) command
+            if event.get("type") == "failed" and event.get("code") == "no_levels":
+                raise CaptureWithoutLevelsError(
+                    "Bagel recorder command refused: this capture has no recorder levels"
+                )
             if event.get("type") == "failed":
                 raise RuntimeFailureError(
                     "Bagel preparation or activation failed: " + event.get("error", "unknown")
@@ -359,10 +367,8 @@ class BagelRuntime:
         if self._reset_needed(key) and not getattr(self.worker, "recorder_disabled", None):
             try:
                 self.worker.command(line)
-            except RuntimeFailureError as exc:
-                if "RecorderUnsupportedError" not in str(exc):
-                    raise
-                # A capture without levels is already at normal: the reset is done.
+            except CaptureWithoutLevelsError:
+                pass  # a capture without levels is already at normal: the reset is done
         self.recorder[key] = None
 
     def _check_capture_levels(self) -> None:
