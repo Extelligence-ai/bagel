@@ -62,10 +62,47 @@ def test_prefix_is_by_code_point_not_by_byte() -> None:
     assert pd.fit_discovery(discovery(hostname=value))["hostname"] == "x" * 188 + ASTRAL
 
 
-@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff", "ok\udc00"])
-def test_lone_surrogates_are_refused(surrogate: str) -> None:
-    with pytest.raises(ValueError, match="hostname"):
-        pd.fit_discovery(discovery(hostname=surrogate))
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("\ud800", "\ufffd"),
+        ("\udfff", "\ufffd"),
+        ("ok\udc00x", "ok\ufffdx"),
+        ("\ud83e\udd16", "\ufffd\ufffd"),  # an unpaired surrogate PAIR as two code points
+        (ASTRAL, ASTRAL),  # a valid astral character is unchanged
+    ],
+)
+def test_surrogates_are_replaced_with_u_fffd(raw: str, expected: str) -> None:
+    for key in pd.DISCOVERY_ESCAPED_BUDGETS:
+        assert pd.fit_discovery(discovery(**{key: raw}))[key] == expected
+
+
+def test_surrogate_replacement_happens_before_fitting() -> None:
+    # 33 surrogates: each would escape to 6 bytes as-is, and so does U+FFFD.
+    fitted = pd.fit_discovery(discovery(hostname="\ud800" * 40))["hostname"]
+    assert fitted == "\ufffd" * 33
+    assert pd.escaped_size(fitted) <= 200
+
+
+def test_controller_id_is_never_repaired() -> None:
+    with pytest.raises(ValueError, match="controller_id"):
+        pd.fit_discovery(discovery(controller_id="ctl_" + "a" * 31 + "\ud800"))
+
+
+def test_surrogates_are_replaced_before_signing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = discovery(hostname="robot-\ud800", controller_id="ctl_" + "c" * 32)
+    monkeypatch.setattr(pairing, "discover", lambda _directory: raw)
+    keyed = pd.new_attempt(tmp_path, "https://fleet.example")
+    assert keyed["discovery"]["hostname"] == "robot-\ufffd"
+    body = pd.start_request(keyed, "a.b")
+    assert "\\ufffd" in json.dumps(body["discovery"], ensure_ascii=True)
+    unsigned = {k: v for k, v in body.items() if k != "proof"}
+    from cryptography import x509
+
+    public_key = x509.load_pem_x509_csr(body["csr_pem"].encode()).public_key()
+    assert pd.verify(public_key, pd.start_envelope(unsigned), body["proof"])
 
 
 def test_hardware_nulls_stay_null_and_other_nulls_are_refused() -> None:

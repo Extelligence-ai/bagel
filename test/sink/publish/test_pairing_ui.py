@@ -562,3 +562,13 @@ def test_cli_follow_up_without_a_known_port_names_the_page_only(
     out = capsys.readouterr().out
     assert "/fleet/connect#pairing_id=" in out
     assert "localhost:" not in out
+
+
+def test_start_while_another_method_holds_the_lock_says_so(ui: tuple, tmp_path: Path) -> None:
+    client, _manager = ui
+    holder = FileLock(str(tmp_path / ".pairing.lock"), thread_local=False)
+    with holder.acquire(timeout=0):  # e.g. a device-pairing step or the CLI
+        reply = client.post("/fleet/connect/start", json={"code": CODE}, headers=headers())
+    assert reply.status_code == 409
+    assert reply.json() == {"error": pairing_ui.PAIRING_BUSY_MESSAGE}
+    assert not (tmp_path / "pairing-pending.json").exists()

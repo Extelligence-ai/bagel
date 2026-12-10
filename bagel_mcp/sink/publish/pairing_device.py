@@ -180,6 +180,7 @@ MAX_URI_LENGTH = 512
 STATE_FILE = "pairing-device.json"
 STATUS_FILE = "pairing-device-status.json"
 LOCK_FILE = ".pairing-device.lock"
+NEW_REQUEST_FILE = ".pairing-device-new"  # ``--new`` asks a running worker to clear
 
 BACKOFF_BASE_S = 10.0
 BACKOFF_CAP_S = 300.0
@@ -302,9 +303,17 @@ STATUS_KEYS = (
     "updated_at",
     "request_id",
     "pid",
+    "diagnostic",
 )
+_OPTIONAL_STATUS_KEYS = ("diagnostic",)
+_REQUIRED_STATUS_KEYS = set(STATUS_KEYS) - set(_OPTIONAL_STATUS_KEYS)
 STALE_AFTER_S = 180
+DIAGNOSTIC_MAX_LENGTH = 200
 STATUS_MAX_BYTES = 64 * 1024  # a larger status file is invalid
+
+
+class StartBudgetError(ValueError):
+    """The start request cannot fit its agreed byte budget (a non-retryable stop)."""
 
 
 class UnsafeIdentityDirectoryError(ValueError):
@@ -417,10 +426,16 @@ def escaped_size(value: str) -> int:
 
 
 _SURROGATES = range(0xD800, 0xE000)
+REPLACEMENT_CHARACTER = "\ufffd"
 
 
-def _has_lone_surrogate(value: str) -> bool:
-    return any(ord(char) in _SURROGATES for char in value)
+def _replace_surrogates(value: str) -> str:
+    """Replace each surrogate code point (U+D800-U+DFFF) with U+FFFD.
+
+    Local sanitization of descriptive discovery text only, before fitting and
+    signing; valid characters, astral ones included, are unchanged.
+    """
+    return "".join(REPLACEMENT_CHARACTER if ord(char) in _SURROGATES else char for char in value)
 
 
 def _escaped_prefix(value: str, budget: int) -> str:
@@ -437,9 +452,10 @@ def fit_discovery(discovery: Mapping) -> dict:
     """Bound discovery to the agreed serialization budget, before signing.
 
     Each descriptive string becomes its longest code-point prefix within its
-    escaped-content budget (``DISCOVERY_ESCAPED_BUDGETS``). Hardware fields
-    may stay null. ``controller_id`` must match its exact pattern and is
-    never truncated. Lone surrogates and unexpected types are refused.
+    escaped-content budget (``DISCOVERY_ESCAPED_BUDGETS``), after each
+    surrogate code point in it is replaced with U+FFFD. Hardware fields may
+    stay null. ``controller_id`` must match its exact pattern and is never
+    replaced or truncated. Unexpected types are refused.
     """
     if set(discovery) != {*DISCOVERY_ESCAPED_BUDGETS, "controller_id", "container"}:
         raise ValueError("discovery fields do not match the contract")
@@ -454,16 +470,16 @@ def fit_discovery(discovery: Mapping) -> dict:
         if value is None and key in NULLABLE_DISCOVERY:
             fitted[key] = None
             continue
-        if not isinstance(value, str) or _has_lone_surrogate(value):
+        if not isinstance(value, str):
             raise ValueError(f"invalid discovery field {key}")
-        fitted[key] = _escaped_prefix(value, budget)
+        fitted[key] = _escaped_prefix(_replace_surrogates(value), budget)
     return fitted
 
 
 def check_csr(csr_pem: str) -> None:
     """Refuse (never truncate) a CSR over 4096 characters or 4608 escaped bytes."""
     if len(csr_pem) > CSR_MAX_CHARS or escaped_size(csr_pem) > CSR_MAX_ESCAPED:
-        raise ValueError("CSR exceeds the start budget")
+        raise StartBudgetError("CSR exceeds the start budget")
 
 
 def new_attempt(directory: pathlib.Path, enroll_url: str, previous: dict | None = None) -> dict:
@@ -554,30 +570,90 @@ def hold(directory: pathlib.Path) -> Iterator[object]:
         lock.release()
 
 
+def check_identity_directory(directory: pathlib.Path) -> tuple[int, int] | None:
+    """Refuse an identity directory another user could control.
+
+    The parent is resolved first (a symlinked parent such as ``~/.bagel`` is
+    judged by its target, since a symlink's own mode is meaningless), then
+    refused if it is owned by anyone but this process's euid or root, or is
+    world-writable (with or without the sticky bit). An existing directory is examined
+    with ``lstat`` first, so a symlink owned by another user is never
+    followed, and the directory itself must be owned by this euid. Returns
+    the directory's (st_dev, st_ino) so the caller can confirm, once locked,
+    that it is still the same directory. Raises ``UnsafeIdentityDirectoryError``.
+    """
+    directory = pathlib.Path(os.path.abspath(directory))
+    euid = os.geteuid()
+    parent_path = os.path.realpath(directory.parent)
+    try:
+        parent = os.stat(parent_path)
+    except FileNotFoundError:
+        parent = None  # created with the directory, by this process
+    if parent is not None:
+        mode = stat.S_IMODE(parent.st_mode)
+        if parent.st_uid not in (euid, 0):
+            raise UnsafeIdentityDirectoryError(
+                f"The parent of identity directory {directory} is owned by uid "
+                f"{parent.st_uid}; it must belong to this process (uid {euid}) or root."
+            )
+        if mode & 0o002:  # world-writable, sticky or not: refused outright
+            raise UnsafeIdentityDirectoryError(
+                f"The parent of identity directory {directory} is world-writable; "
+                "move the identity directory somewhere only its owner can write."
+            )
+    try:
+        link = os.lstat(directory)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(link.st_mode) and link.st_uid != euid:
+        raise UnsafeIdentityDirectoryError(
+            f"Identity directory {directory} is a symlink owned by another user."
+        )
+    target = os.stat(directory)
+    if not stat.S_ISDIR(target.st_mode):
+        raise UnsafeIdentityDirectoryError(f"Identity directory {directory} is not a directory.")
+    if target.st_uid != euid:
+        raise UnsafeIdentityDirectoryError(
+            f"Identity directory {directory} is owned by uid {target.st_uid}, "
+            f"not this process (uid {euid})."
+        )
+    return target.st_dev, target.st_ino
+
+
 def acquire_lock(directory: pathlib.Path) -> object:
     """Take the per-identity-directory device-pairing lock without waiting.
 
     A directory created here is made 0700. An existing one is never chmodded:
     it holds the certificate, key and identity.yaml and may be a mount owned
-    by another uid. It is refused with ``UnsafeIdentityDirectoryError`` if
-    group or other can write it. The lock file is created 0600. Raises
-    ``filelock.Timeout`` when another holder has the lock; the caller
-    releases the returned lock.
+    by another uid. Whether this call created it or found it, the full
+    ownership and mode check runs again on the directory that now exists,
+    BEFORE the first write into it (the lock file): another user could have
+    created it between the first check and ``mkdir``. Once locked, its device
+    and inode must still match what was checked. The lock file is created
+    0600. Raises ``UnsafeIdentityDirectoryError``, or ``filelock.Timeout``
+    when another holder has the lock; the caller releases the returned lock.
     """
     from filelock import FileLock
 
+    check_identity_directory(directory)  # the parent, before creating anything
     try:
         directory.mkdir(parents=True, mode=0o700)
     except FileExistsError:
-        if stat.S_IMODE(directory.stat().st_mode) & 0o022:
-            raise UnsafeIdentityDirectoryError(
-                f"Identity directory {directory} is writable by group or other; "
-                "make it writable only by its owner before pairing."
-            ) from None
+        pass
     else:
         directory.chmod(0o700)  # we created it: undo any umask widening
+    checked = check_identity_directory(directory)  # the directory that now exists
+    if checked is None or stat.S_IMODE(os.stat(directory).st_mode) & 0o022:
+        raise UnsafeIdentityDirectoryError(
+            f"Identity directory {directory} is writable by group or other; "
+            "make it writable only by its owner before pairing."
+        )
     lock = FileLock(str(directory / LOCK_FILE), mode=0o600, thread_local=False)
     lock.acquire(timeout=0)
+    current = os.stat(directory)
+    if (current.st_dev, current.st_ino) != checked:
+        lock.release()
+        raise UnsafeIdentityDirectoryError(f"Identity directory {directory} changed while locking.")
     return lock
 
 
@@ -647,6 +723,8 @@ def _valid_state(state: object) -> bool:  # noqa: PLR0911 -- one check per field
         return False
     if "recovering" in state and state["recovering"] is not True:
         return False
+    if not _valid_stop_fields(state):
+        return False
     if any(
         key in state and not _is_number(state[key])
         for key in ("wall_high_water", "mono_high_water")
@@ -655,6 +733,19 @@ def _valid_state(state: object) -> bool:  # noqa: PLR0911 -- one check per field
     if state["state"] == WAITING and not _valid_pending(state):
         return False
     return "last_request" not in state or _valid_pending(state["last_request"])
+
+
+def _valid_stop_fields(state: dict) -> bool:
+    rejected = state.get("rejected_413")
+    if rejected is not None and not (
+        isinstance(rejected, dict)
+        and set(rejected) == {"operation", "payload_sha256"}
+        and rejected["operation"] in REJECTED_OPERATIONS
+        and isinstance(rejected["payload_sha256"], str)
+        and FINGERPRINT_RE.fullmatch(rejected["payload_sha256"])
+    ):
+        return False
+    return "stop_reason" not in state or isinstance(state["stop_reason"], str)
 
 
 def _valid_discovery(value: object) -> bool:
@@ -685,7 +776,11 @@ def _is_number(value: object) -> bool:
 
 
 def status_fields(
-    state: dict, now: float, display_state: str | None = None, pid: int | None = None
+    state: dict,
+    now: float,
+    display_state: str | None = None,
+    pid: int | None = None,
+    diagnostic: str | None = None,
 ) -> dict:
     """Public, displayable fields only: never ``device_code`` or the key."""
     shown = display_state or state["state"]
@@ -702,20 +797,23 @@ def status_fields(
         "updated_at": rfc3339(now),
         "request_id": state["request_id"],
         "pid": pid,
+        # A fixed diagnostic (never a body or secret); the stop reason if any.
+        "diagnostic": diagnostic or state.get("stop_reason"),
     }
 
 
-def write_status(
+def write_status(  # noqa: PLR0913 -- the status fields plus who writes them
     directory: pathlib.Path,
     state: dict,
     now: float,
     display_state: str | None = None,
     pid: int | None = None,
+    diagnostic: str | None = None,
 ) -> None:
     """Write the public status file read by display surfaces."""
     from bagel_mcp.sink.publish import identity
 
-    fields = status_fields(state, now, display_state, pid)
+    fields = status_fields(state, now, display_state, pid, diagnostic)
     identity._atomic_write(directory / STATUS_FILE, json.dumps(fields).encode(), mode=0o600)
 
 
@@ -739,8 +837,13 @@ def read_status(directory: pathlib.Path) -> dict | None:
         status = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(status, dict) or set(status) != set(STATUS_KEYS):
+    # Accept files written before newer optional keys existed (currently
+    # ``diagnostic``): every required key must be present, nothing unknown.
+    if not isinstance(status, dict) or not (
+        _REQUIRED_STATUS_KEYS <= set(status) <= set(STATUS_KEYS)
+    ):
         return None
+    status = {key: None for key in _OPTIONAL_STATUS_KEYS} | status
     fingerprint = status["public_key_sha256"]
     pending = status["state"] == WAITING
     if not (
@@ -749,6 +852,7 @@ def read_status(directory: pathlib.Path) -> dict | None:
         and FINGERPRINT_RE.fullmatch(fingerprint) is not None
         and status["fingerprint_display"] == format_fingerprint(fingerprint)
         and _parse_rfc3339(status["updated_at"]) is not None
+        and _valid_diagnostic(status["diagnostic"])
     ):
         return None
     if pending:
@@ -760,6 +864,12 @@ def read_status(directory: pathlib.Path) -> dict | None:
     else:
         valid = all(status[key] is None for key in ("user_code", "verification_uri", "expires_at"))
     return status if valid else None
+
+
+def _valid_diagnostic(value: object) -> bool:
+    return value is None or (
+        isinstance(value, str) and len(value) <= DIAGNOSTIC_MAX_LENGTH and value.isprintable()
+    )
 
 
 def is_stale(status: dict, now: float) -> bool:
@@ -830,7 +940,7 @@ def start_request(state: dict, nonce: str) -> dict:
     # Signed exactly as fitted: never truncate or normalize after signing.
     check_csr(state["csr_pem"])
     if fit_discovery(state["discovery"]) != state["discovery"]:
-        raise ValueError("discovery exceeds the start budget")
+        raise StartBudgetError("discovery exceeds the start budget")
     body = {
         "protocol_version": PROTOCOL_VERSION,
         "request_id": state["request_id"],
@@ -840,7 +950,7 @@ def start_request(state: dict, nonce: str) -> dict:
     }
     body["proof"] = sign(state["private_key_pem"], start_envelope(body))
     if len(body["proof"]) > PROOF_MAX_LENGTH:
-        raise ValueError("proof exceeds the start budget")
+        raise StartBudgetError("proof exceeds the start budget")
     return body
 
 
@@ -934,6 +1044,12 @@ def validate_issued(issued: Mapping) -> None:
     """Check the O7 field set; ``pairing.install`` does the certificate checks."""
     if any(issued.get(key) is None for key in ISSUED_REQUIRED_FIELDS):
         raise PairingProtocolError("Issued pairing response is incomplete.")
+    text_fields = [key for key in ISSUED_REQUIRED_FIELDS if key != "credential_generation"]
+    if any(not isinstance(issued[key], str) or not issued[key] for key in text_fields):
+        raise PairingProtocolError("Issued pairing response has a field of the wrong type.")
+    renew_url = issued.get("renew_url")
+    if renew_url is not None and not isinstance(renew_url, str):
+        raise PairingProtocolError("Issued pairing response has a field of the wrong type.")
     if not valid_credential_generation(issued["credential_generation"]):
         raise PairingProtocolError("Issued pairing response has an invalid credential generation.")
 
@@ -1214,9 +1330,9 @@ def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter sourc
             return recover_conflict(conflicted)
         return Step(conflicted, "stop")
     if outcome.kind == REQUEST_TOO_LARGE:
-        # Non-retryable for this request: stop automatic starts (no resend of
-        # the same-sized payload, no rekey). The state is kept unchanged.
-        return Step(state, "stop", diagnostic=outcome.diagnostic)
+        # Non-retryable for this request: persist the rejection so the same
+        # stable payload is never resent, even after a restart. No rekey.
+        return Step(record_413(state, "start"), "stop", diagnostic=outcome.diagnostic)
     return start_failed(state, outcome, rng)
 
 
@@ -1264,8 +1380,8 @@ def after_poll(  # noqa: C901, PLR0911 -- one branch per O5 outcome
             return Step({**installed, "failures": 0}, "install", issued=outcome.issued)
     if outcome.kind == REQUEST_TOO_LARGE:
         # A poll body is bounded below the limit; a 413 means the request
-        # cannot get through. Stop rather than resend it unchanged.
-        return Step(state, "stop", diagnostic=outcome.diagnostic)
+        # cannot get through. Persist the rejection rather than resend it.
+        return Step(record_413(state, "poll"), "stop", diagnostic=outcome.diagnostic)
     if outcome.kind == CONFLICT:
         # O5 has no 409 for poll: a retryable protocol error on the same
         # request, deadline untouched. Only a documented 409 on START leads to
@@ -1305,6 +1421,84 @@ def after_poll(  # noqa: C901, PLR0911 -- one branch per O5 outcome
     earliest = max(float(state["interval"]), retry_after)
     delay = earliest + _backoff(failures, cap, rng)
     return Step({**state, "failures": failures}, "poll", delay, diagnostic=outcome.diagnostic)
+
+
+REJECTED_OPERATIONS = ("start", "poll")
+
+
+def rejection_digest(operation: str, state: dict) -> str:
+    """SHA-256 over the parts of a request that do not change between retries.
+
+    start: csr_pem and discovery (nonce, request_id and proof are fresh each
+    attempt, so a digest of the whole body would never repeat). poll:
+    pairing_id.
+    """
+    if operation == "start":
+        stable = canonical_json({"csr_pem": state["csr_pem"], "discovery": state["discovery"]})
+    elif operation == "poll":
+        stable = state["pairing_id"].encode()
+    else:
+        raise ValueError("unknown operation")
+    return hashlib.sha256(stable).hexdigest()
+
+
+def record_413(state: dict, operation: str) -> dict:
+    """Stop persistently after a 413: shown as denied, cleared only by ``pair --new``."""
+    rejected = {"operation": operation, "payload_sha256": rejection_digest(operation, state)}
+    return {**state, "state": STOPPED_DENIED, "rejected_413": rejected}
+
+
+def rejected_before_dispatch(state: dict, operation: str) -> bool:
+    """Whether this stable payload was already refused with 413 (checked before every send)."""
+    rejected = state.get("rejected_413")
+    return (
+        isinstance(rejected, dict)
+        and rejected.get("operation") == operation
+        and rejected.get("payload_sha256") == rejection_digest(operation, state)
+    )
+
+
+STOP_BUDGET = "start budget exceeded"
+STOP_START_INVALID = "start request could not be built"
+STOP_SERVICE_CHANGED = "configured service changed"
+
+
+def stop_with_reason(state: dict, reason: str) -> dict:
+    """Stop (shown as denied, exit 5) with a fixed reason; ``pair --new`` clears it."""
+    return {**state, "state": STOPPED_DENIED, "stop_reason": reason}
+
+
+def stop_for_service_change(state: dict) -> dict:
+    """Stop when the configured service changed during a pairing.
+
+    A conflict, or a conflict-recovery poll, stays a CONFLICT and keeps its
+    ``last_request``: that is the evidence pin (b) requires, and only an
+    explicit owner-authorised replacement may discard it. The reason is
+    recorded alongside. Anything else becomes a denied stop.
+    """
+    if state.get("recovering"):
+        state = _stop_in_conflict(state)
+    if state["state"] == STOPPED_CONFLICT:
+        return {**state, "stop_reason": STOP_SERVICE_CHANGED}
+    return stop_with_reason(state, STOP_SERVICE_CHANGED)
+
+
+def stop_for_budget(state: dict) -> dict:
+    """Stop after a start that cannot fit its budget; ``pair --new`` clears it."""
+    return stop_with_reason(state, STOP_BUDGET)
+
+
+def clear_stop(state: dict) -> dict:
+    """Apply ``pair --new`` to a stopped (denied) state.
+
+    Starts again with the same key. After a refused service change it also
+    explicitly drops the old service's known request, so the next start goes
+    to the configured service (with a new key, via ``new_attempt``).
+    """
+    cleared = deny_cleared(state).state
+    if state.get("stop_reason") == STOP_SERVICE_CHANGED:
+        cleared.pop("last_request", None)
+    return cleared
 
 
 def deny_cleared(state: dict) -> Step:
@@ -1444,8 +1638,43 @@ def identity_directory() -> pathlib.Path:
     return pathlib.Path(_IdentitySetting().FLEET_IDENTITY_DIRECTORY)
 
 
+def request_new(directory: pathlib.Path, now: float) -> tuple[str, int]:
+    """Clear a denied or 413-rejected pairing so it starts again with the same key.
+
+    The only mutating command. With no worker running it applies the change
+    under the device-pairing lock; with one running (it holds the lock) it
+    leaves ``NEW_REQUEST_FILE`` for that worker to apply. A conflict is never
+    cleared here: it needs explicit recovery or replacement.
+    """
+    from filelock import Timeout
+
+    if not (directory / STATE_FILE).is_file():
+        return "No device pairing state to restart.", EXIT_ERROR
+    try:
+        with transaction(directory) as box:
+            state = box[0]
+            if state["state"] == STOPPED_CONFLICT:
+                return "Pairing conflict: use explicit recovery or replacement.", EXIT_ERROR
+            if state["state"] != STOPPED_DENIED:
+                return "Device pairing is not stopped; nothing to clear.", EXIT_CODE_SHOWN
+            box[0] = clear_stop(state)
+            write_status(directory, box[0], now, pid=None)
+            return "Cleared: device pairing starts again.", EXIT_CODE_SHOWN
+    except Timeout:
+        from bagel_mcp.sink.publish import identity
+
+        identity._atomic_write(directory / NEW_REQUEST_FILE, b"new\n", mode=0o600)
+        return (
+            "Queued for the running device-pairing worker; "
+            "it applies only if pairing is stopped (denied).",
+            EXIT_CODE_SHOWN,
+        )
+    except (ValueError, OSError):
+        return "Could not clear the device pairing state.", EXIT_ERROR
+
+
 def main(argv: list[str] | None = None) -> int:
-    """``python -m bagel_mcp.sink.publish.pairing_device --show [--json]``."""
+    """``python -m bagel_mcp.sink.publish.pairing_device (--show [--json] | --new)``."""
     import argparse
     import sys
     import time
@@ -1460,11 +1689,17 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = _Parser(
         prog="python -m bagel_mcp.sink.publish.pairing_device",
-        description="Show this robot's device-pairing code (read-only).",
+        description="Show this robot's device-pairing code (read-only), or clear a stop.",
     )
-    parser.add_argument("--show", action="store_true", required=True)
-    parser.add_argument("--json", action="store_true", help="print one JSON object")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--show", action="store_true", help="print the code (read-only)")
+    mode.add_argument("--new", action="store_true", help="clear a denied or rejected pairing")
+    parser.add_argument("--json", action="store_true", help="print one JSON object (--show)")
     args = parser.parse_args(argv)
+    if args.new:
+        message, code = request_new(identity_directory(), time.time())
+        sys.stdout.write(message + "\n")
+        return code
     shown, code = show(identity_directory(), time.time())
     if args.json:
         sys.stdout.write(json.dumps(shown) + "\n")
