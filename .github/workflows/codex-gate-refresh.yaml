@@ -8,6 +8,14 @@
 # required check. Instead this job re-runs the latest failed codex-gate run for
 # the PR's current head, which updates the check on that head.
 #
+# It matches the receipt wording "Reviewed commit". If Codex changes that
+# wording, this job stops firing and the gate fails safe: it stays red until a
+# manual `gh run rerun --failed`.
+#
+# If a gate run is still in flight after ~5 minutes of polling, this job FAILS
+# (rather than warning) so the miss is visible; the head stays red until a
+# manual re-run.
+#
 # Safe on a public repo: it fires only for comments by the Codex connector
 # (a login nobody else can post as), checks out nothing, and its only write
 # is a re-run of a read-only gate, which re-reads every receipt itself.
@@ -51,8 +59,8 @@ jobs:
             sleep 15
           done
           if [ "$status" != "completed" ]; then
-            echo "::warning::codex-gate run $id for $head is still $status; not re-running it."
-            exit 0
+            echo "::error::codex-gate run $id for $head is still $status after ~5 minutes; not re-running it. Re-run it by hand once it finishes."
+            exit 1
           fi
           if [ "$conclusion" = "success" ]; then
             echo "codex-gate already passed for $head."
