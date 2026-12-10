@@ -1156,3 +1156,20 @@ def test_the_supervisor_never_waits_long_for_a_recorder_reply() -> None:
     from bagel_mcp.sink.publish.delivery import runtime
 
     assert worker.BUSY_WAIT_SECONDS < runtime.COMMAND_TIMEOUT_SECONDS <= 10
+
+
+def test_each_event_reaches_stdout_in_one_locked_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Command replies and capture events come from two threads: lines never interleave."""
+    writes: list[str] = []
+
+    class Out:
+        def write(self, text: str) -> None:
+            assert worker._emit_lock.locked()
+            writes.append(text)
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(worker.sys, "stdout", Out())
+    worker.emit({"type": "recorder", "id": "1"})
+    assert writes == ['{"type": "recorder", "id": "1"}\n']

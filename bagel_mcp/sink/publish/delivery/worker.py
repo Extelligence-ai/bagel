@@ -19,10 +19,19 @@ from pathlib import Path
 
 from bagel_mcp.sink.publish.delivery import contract, recorder_levels
 
+_emit_lock = threading.Lock()
+
 
 def emit(value: object) -> None:
-    """Write one JSON supervisor event to stdout."""
-    print(json.dumps(value), flush=True)  # noqa: T201 -- structured supervisor protocol
+    """Write one JSON supervisor event to stdout as a single line.
+
+    Capture events and command replies come from different threads, so each
+    line is written in one call under a lock and never interleaves.
+    """
+    line = json.dumps(value) + "\n"
+    with _emit_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def artifact_bytes(releases: Path, exclude: Path | None = None) -> int:
