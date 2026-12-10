@@ -1134,3 +1134,72 @@ def test_a_new_document_starts_its_retries_at_the_shortest_wait(tmp_path: Path) 
     state.clock.now += desired.MIN_BACKOFF_SECONDS
     state.tick()
     assert running.commands == ["level detailed"]
+
+
+def test_a_command_during_a_capture_replies_busy_at_once() -> None:
+    import threading
+    import time
+
+    run_lock = threading.Lock()
+    state = recorder_levels.Recorder(LEVELS)
+    with run_lock:  # a long capture holds the lock
+        started = time.monotonic()
+        reply = worker.locked_command("#3 level detailed", state, "d1", run_lock, wait=0.05)
+        assert time.monotonic() - started < 1
+    assert reply == {"type": "failed", "error": "CaptureBusy", "code": "busy", "id": "3"}
+    assert state.level == "normal"  # not applied: a retry is safe
+    reply = worker.locked_command("#4 level detailed", state, "d1", run_lock, wait=0.05)
+    assert reply["type"] == "recorder" and reply["id"] == "4" and state.level == "detailed"
+
+
+def test_the_supervisor_never_waits_long_for_a_recorder_reply() -> None:
+    from bagel_mcp.sink.publish.delivery import runtime
+
+    assert worker.BUSY_WAIT_SECONDS < runtime.COMMAND_TIMEOUT_SECONDS <= 10
+
+
+def test_each_event_reaches_stdout_in_one_locked_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Command replies and capture events come from two threads: lines never interleave."""
+    writes: list[str] = []
+
+    class Out:
+        def write(self, text: str) -> None:
+            assert worker._emit_lock.locked()
+            writes.append(text)
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(worker.sys, "stdout", Out())
+    worker.emit({"type": "recorder", "id": "1"})
+    assert writes == ['{"type": "recorder", "id": "1"}\n']
+
+
+def test_a_busy_reply_is_its_own_error_with_a_clear_detail(tmp_path: Path) -> None:
+    import queue
+
+    from bagel_mcp.sink.publish.delivery.runtime import REFUSALS, CaptureBusyError, Worker
+
+    running = object.__new__(Worker)
+    running.job, running.process, running.events = {"digest": "d1"}, Process(), queue.Queue()
+    running.events.put(worker.locked_command("#1 level detailed", None, "d1", _held(), wait=0))
+    with pytest.raises(CaptureBusyError, match="not applied: a capture was running"):
+        running.wait("recorder", command_id="1")
+
+    value, fake = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    fake.failure_type, fake.failure = CaptureBusyError, REFUSALS["busy"][1]
+    fake.fail_counts = {"level detailed": 1}
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    client(tmp_path, value, channel).tick()
+    status = channel.reports[-1]["keys"]["recorder.level"]
+    assert status["status"] == "failed"
+    assert status["detail"].startswith("CaptureBusyError: Bagel recorder command not applied")
+
+
+def _held() -> object:
+    import threading
+
+    lock = threading.Lock()
+    lock.acquire()
+    return lock

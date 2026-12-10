@@ -16,6 +16,9 @@ import uuid
 from pathlib import Path
 
 log = logging.getLogger("fleet-agent")
+# A recorder command's reply deadline. The worker replies busy within its own
+# shorter wait when a capture runs, so only a wedged worker reaches this.
+COMMAND_TIMEOUT_SECONDS = 10
 
 
 class RuntimeFailureError(RuntimeError):
@@ -26,6 +29,23 @@ class RuntimeFailureError(RuntimeError):
 
 class CaptureWithoutLevelsError(RuntimeFailureError):
     """The capture was prepared without recorder levels (worker reply code no_levels)."""
+
+
+class CaptureBusyError(RuntimeFailureError):
+    """A capture held the worker's run lock, so the command was not applied (code busy)."""
+
+
+# Worker reply codes for a refused recorder command, with the error each raises.
+REFUSALS = {
+    "no_levels": (
+        CaptureWithoutLevelsError,
+        "Bagel recorder command refused: this capture has no recorder levels",
+    ),
+    "busy": (
+        CaptureBusyError,
+        "Bagel recorder command not applied: a capture was running; it is retried",
+    ),
+}
 
 
 class Worker:
@@ -124,10 +144,9 @@ class Worker:
                 continue
             if "id" in event and event["id"] != command_id:
                 continue  # the reply to another (timed-out) command
-            if event.get("type") == "failed" and event.get("code") == "no_levels":
-                raise CaptureWithoutLevelsError(
-                    "Bagel recorder command refused: this capture has no recorder levels"
-                )
+            if event.get("type") == "failed" and event.get("code") in REFUSALS:
+                error, message = REFUSALS[event["code"]]
+                raise error(message)
             if event.get("type") == "failed":
                 raise RuntimeFailureError(
                     "Bagel preparation or activation failed: " + event.get("error", "unknown")
@@ -183,8 +202,8 @@ class Worker:
         command_id = str(self.commands_sent)
         self.process.stdin.write(f"#{command_id} {line}\n")
         self.process.stdin.flush()
-        # A running capture holds the worker lock briefly.
-        self.wait("recorder", command_id=command_id)
+        # A running capture makes the worker reply busy (not applied) at once.
+        self.wait("recorder", timeout=COMMAND_TIMEOUT_SECONDS, command_id=command_id)
 
     def stop(self) -> None:
         """Stop the owned worker and wait for termination."""
