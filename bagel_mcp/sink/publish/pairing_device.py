@@ -1603,6 +1603,23 @@ def _printable(text: str) -> str:
     return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in text)
 
 
+def surface_status() -> dict | None:
+    """Return the one status every surface shows (MCP ``fleet_status``, the setup page).
+
+    None while FLEET_PAIRING_DEVICE_ENABLED is off; otherwise
+    ``public_status`` of the configured identity directory
+    (``settings.FLEET_IDENTITY_DIRECTORY``), so the surfaces cannot read
+    different directories. Reads only the status file.
+    """
+    import time
+
+    from bagel_mcp.settings import settings
+
+    if not settings.FLEET_PAIRING_DEVICE_ENABLED:
+        return None
+    return public_status(pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY), time.time())
+
+
 def public_status(directory: pathlib.Path, now: float) -> dict:
     """Return the ``--show --json`` object for other surfaces (MCP, setup page).
 

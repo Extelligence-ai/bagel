@@ -184,15 +184,10 @@ def fleet_status() -> dict:
 def _device_pairing_status() -> dict | None:
     """Return the device-pairing show object, or None (nothing read or imported) when off."""
     if not settings.FLEET_PAIRING_DEVICE_ENABLED:
-        return None
-    import pathlib
-    import time
-
+        return None  # checked here too, so the module is not even imported
     from bagel_mcp.sink.publish import pairing_device
 
-    return pairing_device.public_status(
-        pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY), time.time()
-    )
+    return pairing_device.surface_status()
 
 
 def pause_streaming(discard: bool = False) -> dict:

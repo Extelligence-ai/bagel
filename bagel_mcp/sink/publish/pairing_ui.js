@@ -62,7 +62,8 @@ function show(s) {
   // Device-code pairing (when enabled): show the code only while it is
   // usable (the server hides it once expired or while another method pairs).
   const d = s.device;
-  const code = d && d.state === "pending" && d.user_code ? d.user_code : "";
+  // A stale status means the worker has likely stopped: offer no code then.
+  const code = d && d.state === "pending" && !d.stale && d.user_code ? d.user_code : "";
   el("device").hidden = !code;
   el("device-code").textContent = code;
   el("device-link").textContent = code && d.verification_uri ? "Fleet page: " + d.verification_uri : "";

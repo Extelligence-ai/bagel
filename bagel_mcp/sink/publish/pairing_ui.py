@@ -80,7 +80,8 @@ class BrowserPairing:
         if settings.FLEET_PAIRING_DEVICE_ENABLED:
             from bagel_mcp.sink.publish import pairing_device
 
-            result["device"] = pairing_device.public_status(self.directory, time.time())
+            # The same source as fleet_status: the configured identity directory.
+            result["device"] = pairing_device.surface_status()
         return result
 
     def start(

@@ -148,3 +148,31 @@ def test_setup_page_hides_the_code_while_another_method_pairs(
     pd.write_status(directory, pending_state(directory, now), now, display_state="backoff")
     device = pairing_ui.BrowserPairing(directory, URL).status()["device"]
     assert (device["state"], device["user_code"]) == ("backoff", None)
+
+
+def test_stale_unexpired_pending_status_is_flagged_and_the_page_hides_it(
+    directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "FLEET_PAIRING_DEVICE_ENABLED", True)
+    started = time.time() - 300  # the code is still valid for 300 s
+    state = pending_state(directory, started)
+    pd.write_status(directory, state, started)  # but the status is 300 s old
+    block = control.fleet_status()["device_pairing"]
+    assert (block["state"], block["stale"]) == ("pending", True)
+    assert pd.show(directory, time.time())[1] == pd.EXIT_STALE
+    # The block carries the stale flag; the setup page hides the code on it.
+    assert pairing_ui.BrowserPairing(directory, URL).status()["device"]["stale"] is True
+
+
+def test_both_surfaces_read_the_configured_directory(
+    tmp_path: Path, directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "FLEET_PAIRING_DEVICE_ENABLED", True)
+    now = time.time()
+    pd.write_status(directory, pending_state(directory, now), now)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    # A page built for another directory still shows the configured one, like fleet_status.
+    page_device = pairing_ui.BrowserPairing(elsewhere, URL).status()["device"]
+    assert page_device == control.fleet_status()["device_pairing"]
+    assert page_device["user_code"] == "BCDF-GH23"

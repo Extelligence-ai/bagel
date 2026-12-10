@@ -167,3 +167,9 @@ def test_device_section_stays_hidden_without_a_usable_code(device: dict | None) 
     report = page("", status)
     assert report["view"].get("device", {"hidden": True})["hidden"] is True
     assert report["view"].get("device-code", {"text": ""})["text"] == ""
+
+
+def test_stale_device_status_shows_no_code() -> None:
+    report = page("", {"status": "ready", "device": {**DEVICE, "stale": True}})
+    assert report["view"]["device"]["hidden"] is True
+    assert report["view"]["device-code"]["text"] == ""
