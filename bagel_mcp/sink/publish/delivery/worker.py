@@ -251,6 +251,27 @@ def admit(state: recorder_levels.Recorder | None, digest: str) -> tuple[str, dic
     return state.level, ({"type": "skipped", "reason": skip} if skip else None)
 
 
+def accounted(
+    levels: recorder_levels.Recorder | None,
+    level: str,
+    artifacts: Path,
+    run: Callable[[], dict],
+) -> dict:
+    """Run one capture and count the bytes it left on disk against the level.
+
+    The bytes are measured on disk, not taken from the event, so a capture that
+    writes its output and then fails afterwards still counts toward
+    recorder.max_bytes.
+    """
+    if levels is None:
+        return run()
+    before = artifact_bytes(artifacts)
+    event = run()
+    levels.record(max(0, artifact_bytes(artifacts) - before))
+    event["level"] = level
+    return event
+
+
 def sink_budget(buffer_bytes: int, topic_count: int) -> int:
     """Return the sink's buffer budget: room for every level's subscriptions (at least 8)."""
     return buffer_bytes * max(8, topic_count)
@@ -353,21 +374,22 @@ def main() -> None:  # noqa: C901, PLR0915 -- one worker preparation/activation 
                     if skipped["type"] == "truncated":
                         emit(skipped)
                     return
-                event = capture_once(
-                    asof,
-                    pipeline=pipelines[level],
-                    original=originals[level],
-                    directory=directory,
-                    job=job,
-                    spec=spec,
-                    source=source,
-                    quota=quota,
-                    recorder=recorder,
+                event = accounted(
+                    levels,
+                    level,
+                    directory / "artifacts",
+                    lambda: capture_once(
+                        asof,
+                        pipeline=pipelines[level],
+                        original=originals[level],
+                        directory=directory,
+                        job=job,
+                        spec=spec,
+                        source=source,
+                        quota=quota,
+                        recorder=recorder,
+                    ),
                 )
-                if levels is not None:
-                    event["level"] = level
-                    if event["status"] == "completed":
-                        levels.record(sum(a["bytes"] for a in event.get("artifacts", [])))
                 emit(event)
 
         pipeline.run_at = capture

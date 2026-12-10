@@ -111,7 +111,7 @@ class Recorder:
         return None
 
     def record(self, written: int) -> None:
-        """Account one completed capture."""
+        """Account one capture attempt and the bytes it left on disk."""
         self.last = self.clock()
         if self.level == "detailed":
             self.window_bytes += written

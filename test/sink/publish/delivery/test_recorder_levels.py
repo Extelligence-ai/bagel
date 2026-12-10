@@ -574,3 +574,26 @@ def test_truncation_from_a_stopped_capture_reaches_the_report(tmp_path: Path) ->
     state.tick()
     [gap] = channel.reports[-1]["gaps"]
     assert gap["kind"] == "truncated_at_max_bytes" and cloud_accepts(channel.reports[-1])
+
+
+def test_bytes_of_a_failed_detailed_capture_count_toward_the_cap(tmp_path: Path) -> None:
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    state = recorder_levels.Recorder(LEVELS)
+    state.set_level("detailed")
+    state.set_max_bytes(100)
+
+    def failing_capture() -> dict:
+        (artifacts / "capture.csv").write_bytes(b"x" * 150)  # written, then a later step fails
+        return {"type": "execution", "status": "failed", "error": "OSError"}
+
+    event = worker.accounted(state, "detailed", artifacts, failing_capture)
+    assert event["status"] == "failed" and event["level"] == "detailed"
+    assert state.window_bytes == 150
+    assert worker.admit(state, "d1")[1]["type"] == "truncated"  # the cap now stops captures
+
+
+def test_accounting_is_a_passthrough_without_operator_levels(tmp_path: Path) -> None:
+    event = {"type": "execution", "status": "completed"}
+    assert worker.accounted(None, "normal", tmp_path, lambda: event) is event
+    assert "level" not in event
