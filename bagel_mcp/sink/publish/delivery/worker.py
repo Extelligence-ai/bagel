@@ -328,7 +328,7 @@ def admit(state: recorder_levels.Recorder | None, digest: str) -> tuple[str, dic
     """Choose the level for this capture; (level, None) runs it.
 
     A skipped capture returns its reason as an event: rate limits are silent,
-    and the first capture stopped by recorder.max_bytes in a detailed window
+    and the first capture stopped by recorder.max_bytes since a capture last ran
     emits one truncation event for the truncated_at_max_bytes gap.
     """
     if state is None:
