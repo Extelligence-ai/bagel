@@ -146,6 +146,7 @@ class FakeWorker:
         self.fail_prefixes: tuple[str, ...] = ()
         self.failure = "Bagel did not acknowledge recorder"
         self.failure_type = RuntimeFailureError
+        self.fail_counts: dict[str, int] = {}  # exact command -> times it still fails
 
     def drain_truncations(self) -> list[dict]:
         events, self.truncations = self.truncations, []
@@ -153,6 +154,9 @@ class FakeWorker:
 
     def command(self, line: str) -> None:
         self.commands_sent = getattr(self, "commands_sent", 0) + 1  # as Worker.command
+        if self.fail_counts.get(line, 0) > 0:
+            self.fail_counts[line] -= 1
+            raise self.failure_type(self.failure)
         if self.fail_commands or any(line.startswith(p) for p in self.fail_prefixes):
             raise self.failure_type(self.failure)
         self.commands.append(line)
@@ -947,3 +951,115 @@ def test_the_old_cap_stays_while_the_level_reset_is_pending(tmp_path: Path) -> N
     assert "max_bytes 0" not in running.commands  # still detailed, so the old cap stays
     assert value.recorder["max_bytes"] == 100
     assert "recorder.level" in state.state["pending_resets"]
+
+
+# Round 3 (5fc2947) ---------------------------------------------------------------------
+
+
+def test_withdrawing_both_keys_keeps_the_cap_while_the_level_is_stuck(tmp_path: Path) -> None:
+    """F3 mirror: the level revert fails, so the cap must not be lifted."""
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.commands.clear()
+    running.fail_prefixes = ("level normal",)  # the capture cannot leave detailed yet
+    channel.response = fetched({})
+    state.tick()
+    assert "max_bytes 0" not in running.commands  # still detailed, so still capped
+    assert value.recorder == {"level": "detailed", "max_bytes": 100}
+    assert set(state.state["pending_resets"]) == {"recorder.level", "recorder.max_bytes"}
+    assert desired.LEVEL_NOT_NORMAL in channel.reports[-1]["keys"]["recorder.max_bytes"]["detail"]
+    running.fail_prefixes = ()
+    state.tick()  # the level gets through first, then the cap is lifted
+    assert running.commands[-2:] == ["level normal", "max_bytes 0"]
+    assert state.state["pending_resets"] == []
+
+
+def test_explicit_normal_keeps_the_cap_while_the_level_is_stuck(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.commands.clear()
+    running.fail_prefixes = ("level normal",)
+    channel.response = fetched({"recorder.level": "normal"})  # cap withdrawn
+    state.tick()
+    assert "max_bytes 0" not in running.commands
+    assert value.recorder["max_bytes"] == 100
+
+
+def test_a_cap_refused_on_its_first_attempt_is_reverted(tmp_path: Path) -> None:
+    """N3: reverted like a later refusal, after the level is at normal."""
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    running.fail_prefixes = ("max_bytes 200",)  # refused the first time it appears
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 200}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    assert running.commands == ["level normal", "max_bytes 0"]
+    assert state.state["pending_resets"] == []
+
+
+def test_a_successful_cap_revert_leaves_the_pending_list(tmp_path: Path) -> None:
+    """Round-3 nit: the refused-cap path clears its own pending entry on success."""
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.fail_prefixes = ("max_bytes 200", "max_bytes 0")  # refused, revert fails too
+    channel.response = fetched({"recorder.level": "detailed", "recorder.max_bytes": 200})
+    state.tick()
+    assert "recorder.max_bytes" in state.state["pending_resets"]
+    # Next document: the start-of-tick retry still fails, the refused-cap revert works.
+    running.fail_prefixes = ("max_bytes 300",)
+    running.fail_counts = {"max_bytes 0": 1}
+    channel.response = fetched({"recorder.level": "detailed", "recorder.max_bytes": 300})
+    state.tick()
+    assert running.commands[-1] == "max_bytes 0"  # reverted by the refused-cap path
+    assert "recorder.max_bytes" not in state.state["pending_resets"]
+
+
+def test_a_failed_explicit_normal_is_retried_before_its_cap_is_lifted(tmp_path: Path) -> None:
+    """Codex on 5e3675d: the guard must hold across ticks, not only within one pass."""
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.commands.clear()
+    running.fail_prefixes = ("level normal",)
+    channel.response = fetched({"recorder.level": "normal"})  # cap withdrawn
+    state.tick()
+    state.tick()  # the unchanged document: retries run, the level is still stuck
+    assert "max_bytes 0" not in running.commands
+    assert value.recorder == {"level": "detailed", "max_bytes": 100}
+    assert state.state["pending_resets"][0] == "recorder.level"
+    running.fail_prefixes = ()
+    state.tick()  # the move to normal goes through first, then the cap is lifted
+    assert running.commands[-2:] == ["level normal", "max_bytes 0"]
+    assert state.state["pending_resets"] == []
+    assert state.state["keys"]["recorder.level"] == {"status": "applied"}
+    assert value.recorder == {"level": None, "max_bytes": None}
+
+
+def test_failed_resets_survive_a_credential_rotation(tmp_path: Path) -> None:
+    """Codex on 21cb672: re-pairing must not drop a revert the capture refused."""
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.fail_prefixes = ("level normal",)  # the capture cannot leave detailed yet
+    channel.response = fetched({}, generation=2)  # re-paired: an empty document
+    state.tick()
+    assert "recorder.level" in state.state["pending_resets"]
+    assert value.recorder == {"level": "detailed", "max_bytes": 100}  # the cap stays
+    running.fail_prefixes = ()
+    state.tick()  # retried under the new credential: normal first, then the cap
+    assert running.commands[-2:] == ["level normal", "max_bytes 0"]
+    assert value.recorder == {"level": None, "max_bytes": None}
+    assert state.state["pending_resets"] == []
