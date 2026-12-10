@@ -181,8 +181,9 @@ def test_maximum_length_ascii_start_fits_in_8192_bytes(keyed: dict) -> None:
 
 
 def test_oversized_start_is_refused_before_sending(server: FakeServer, keyed: dict) -> None:
-    # Astral characters escape to 12 bytes each under ensure_ascii.
-    body = pd.start_request({**keyed, "discovery": _max_discovery("\U0001f916")}, "a.b")
+    # The budget keeps a real start far below 8192; the client still checks
+    # the actual bytes of whatever it is handed.
+    body = {**pd.start_request(keyed, "a.b"), "csr_pem": "x" * 9000}
     with pytest.raises(client.RequestTooLargeError):
         client.post_start(server.url, body, **opts(server))
     assert not any(path.endswith(pd.START_PATH) for _, path, _, _ in server.fake.requests)

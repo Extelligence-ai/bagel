@@ -108,6 +108,25 @@ FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
 FINGERPRINT_GROUP = 4
 FINGERPRINT_SEPARATOR = " "
 
+# Discovery serialization budget: escaped-content bytes per string
+# (``escaped_size``: json.dumps(value, ensure_ascii=True) minus the quotes).
+DISCOVERY_ESCAPED_BUDGETS = {
+    "hostname": 200,
+    "platform": 200,
+    "architecture": 100,
+    "bagel_version": 100,
+    "build_id": 200,
+    "vcs_ref": 100,
+    "hardware_manufacturer": 200,
+    "hardware_serial": 200,
+}
+NULLABLE_DISCOVERY = ("hardware_manufacturer", "hardware_serial")
+CONTROLLER_ID_RE = re.compile(r"ctl_[a-f0-9]{32}")
+CSR_MAX_CHARS = 4096
+CSR_MAX_ESCAPED = 4608
+PROOF_MAX_LENGTH = 512
+START_BODY_MAX_AT_MAXIMA = 7264  # the complete compact start body at every maximum
+
 START_PATH = "/v1/pairing/device"
 NONCE_PATH = "/v1/pairing/device/nonce"
 
@@ -392,6 +411,61 @@ def rfc3339(epoch_s: float) -> str:
 _KEY_FIELDS = ("enroll_url", "private_key_pem", "csr_pem", "discovery", "public_key_sha256")
 
 
+def escaped_size(value: str) -> int:
+    """Escaped-content bytes: ``json.dumps(value, ensure_ascii=True)`` without its quotes."""
+    return len(json.dumps(value, ensure_ascii=True)) - 2
+
+
+_SURROGATES = range(0xD800, 0xE000)
+
+
+def _has_lone_surrogate(value: str) -> bool:
+    return any(ord(char) in _SURROGATES for char in value)
+
+
+def _escaped_prefix(value: str, budget: int) -> str:
+    """Return the longest code-point prefix of ``value`` whose escaped size fits ``budget``."""
+    used = 0
+    for index, char in enumerate(value):
+        used += escaped_size(char)
+        if used > budget:
+            return value[:index]
+    return value
+
+
+def fit_discovery(discovery: Mapping) -> dict:
+    """Bound discovery to the agreed serialization budget, before signing.
+
+    Each descriptive string becomes its longest code-point prefix within its
+    escaped-content budget (``DISCOVERY_ESCAPED_BUDGETS``). Hardware fields
+    may stay null. ``controller_id`` must match its exact pattern and is
+    never truncated. Lone surrogates and unexpected types are refused.
+    """
+    if set(discovery) != {*DISCOVERY_ESCAPED_BUDGETS, "controller_id", "container"}:
+        raise ValueError("discovery fields do not match the contract")
+    controller_id = discovery["controller_id"]
+    if not isinstance(controller_id, str) or not CONTROLLER_ID_RE.fullmatch(controller_id):
+        raise ValueError("invalid controller_id")
+    if type(discovery["container"]) is not bool:
+        raise ValueError("container must be a boolean")
+    fitted = {"controller_id": controller_id, "container": discovery["container"]}
+    for key, budget in DISCOVERY_ESCAPED_BUDGETS.items():
+        value = discovery[key]
+        if value is None and key in NULLABLE_DISCOVERY:
+            fitted[key] = None
+            continue
+        if not isinstance(value, str) or _has_lone_surrogate(value):
+            raise ValueError(f"invalid discovery field {key}")
+        fitted[key] = _escaped_prefix(value, budget)
+    return fitted
+
+
+def check_csr(csr_pem: str) -> None:
+    """Refuse (never truncate) a CSR over 4096 characters or 4608 escaped bytes."""
+    if len(csr_pem) > CSR_MAX_CHARS or escaped_size(csr_pem) > CSR_MAX_ESCAPED:
+        raise ValueError("CSR exceeds the start budget")
+
+
 def new_attempt(directory: pathlib.Path, enroll_url: str, previous: dict | None = None) -> dict:
     """Return a ``KEYED`` state with a fresh request_id.
 
@@ -417,12 +491,13 @@ def new_attempt(directory: pathlib.Path, enroll_url: str, previous: dict | None 
     from cryptography.hazmat.primitives import serialization
 
     key_pem, csr_pem = identity.generate_key_and_csr()
+    check_csr(csr_pem.decode())
     key = serialization.load_pem_private_key(key_pem, password=None)
     keep = {
         "enroll_url": enroll_url,
         "private_key_pem": key_pem.decode(),
         "csr_pem": csr_pem.decode(),
-        "discovery": pairing.discover(directory),
+        "discovery": fit_discovery(pairing.discover(directory)),
         "public_key_sha256": public_key_sha256(key.public_key()),
     }
     return {**keep, "state": KEYED, "request_id": secrets.token_hex(16), "failures": 0}
@@ -738,6 +813,10 @@ def start_request(state: dict, nonce: str) -> dict:
     """Build the start body: signed fields minus ``domain``, plus proof; no tenant or asset."""
     if not valid_nonce(nonce):
         raise ValueError("invalid nonce")
+    # Signed exactly as fitted: never truncate or normalize after signing.
+    check_csr(state["csr_pem"])
+    if fit_discovery(state["discovery"]) != state["discovery"]:
+        raise ValueError("discovery exceeds the start budget")
     body = {
         "protocol_version": PROTOCOL_VERSION,
         "request_id": state["request_id"],
@@ -746,6 +825,8 @@ def start_request(state: dict, nonce: str) -> dict:
         "discovery": state["discovery"],
     }
     body["proof"] = sign(state["private_key_pem"], start_envelope(body))
+    if len(body["proof"]) > PROOF_MAX_LENGTH:
+        raise ValueError("proof exceeds the start budget")
     return body
 
 
