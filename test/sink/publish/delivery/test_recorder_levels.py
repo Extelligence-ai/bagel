@@ -630,9 +630,17 @@ def test_no_truncation_is_lost_between_the_reader_and_a_drain() -> None:
     reader.start()
     assert appending.wait(5)
     drained: list[dict] = []
-    drainer = threading.Thread(target=lambda: drained.extend(list(running.drain_truncations())))
+    returned = threading.Event()
+
+    def drain() -> None:
+        drained.extend(list(running.drain_truncations()))
+        returned.set()
+
+    drainer = threading.Thread(target=drain)
     drainer.start()
-    drainer.join(0.5)  # without the lock, the drain returns here and misses the event
+    # Without the lock the drain returns at once, missing the event; with it,
+    # the drain blocks until the append ends, and this wait times out.
+    returned.wait(2)
     release.set()
     reader.join(5)
     drainer.join(5)
