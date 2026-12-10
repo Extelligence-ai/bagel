@@ -66,11 +66,23 @@ class BrowserPairing:
         self.pending: dict | None = None
 
     def status(self) -> dict:
-        """Expose only public state, never the pairing secret or private key."""
+        """Expose only public state, never the pairing secret or private key.
+
+        With FLEET_PAIRING_DEVICE_ENABLED, ``device`` carries the device-pairing
+        ``--show --json`` object (read from the status file only), so this
+        page can also show the code to enter on another computer.
+        """
         with self.mutex:
             if identity.is_enrolled(self.directory) and self.state["status"] != "connected":
-                return {"status": "enrolled", "fleet_service": urlsplit(self.enroll_url).hostname}
-            return {**self.state, "fleet_service": urlsplit(self.enroll_url).hostname}
+                result = {"status": "enrolled", "fleet_service": urlsplit(self.enroll_url).hostname}
+            else:
+                result = {**self.state, "fleet_service": urlsplit(self.enroll_url).hostname}
+        if settings.FLEET_PAIRING_DEVICE_ENABLED:
+            from bagel_mcp.sink.publish import pairing_device
+
+            # The same source as fleet_status: the configured identity directory.
+            result["device"] = pairing_device.surface_status()
+        return result
 
     def start(
         self, url: str | None = None, code: str | None = None, pairing_id: str | None = None

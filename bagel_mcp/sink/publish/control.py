@@ -129,6 +129,9 @@ def fleet_status() -> dict:
           "service": "running" | "paused" | "stopped",
           "channels": list[dict],  # resolved channel descriptors, [] if no service
           "events": list[str],     # configured event rule names, [] if no service
+          "device_pairing": dict | None,  # with FLEET_PAIRING_DEVICE_ENABLED, the
+                                    # read-only ``--show --json`` object (public
+                                    # fields only); None when the flag is off
           "status": dict | None,   # FleetService.status()'s §4 counters block, verbatim,
                                     # {"error": "<class>: <msg>"} if status() itself raised
                                     # (e.g. a corrupt spool segment -- Codex round 3, P2),
@@ -173,8 +176,18 @@ def fleet_status() -> dict:
         "service": service_state,
         "channels": service.channels if service is not None else [],
         "events": [rule.name for rule in service.streams.events] if service is not None else [],
+        "device_pairing": _device_pairing_status(),
         "status": _service_status(service),
     }
+
+
+def _device_pairing_status() -> dict | None:
+    """Return the device-pairing show object, or None (nothing read or imported) when off."""
+    if not settings.FLEET_PAIRING_DEVICE_ENABLED:
+        return None  # checked here too, so the module is not even imported
+    from bagel_mcp.sink.publish import pairing_device
+
+    return pairing_device.surface_status()
 
 
 def pause_streaming(discard: bool = False) -> dict:

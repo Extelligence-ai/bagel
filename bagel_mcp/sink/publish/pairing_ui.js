@@ -59,6 +59,15 @@ function show(s) {
   // hid it stalls (this link's code is already gone from the address bar).
   const idle = ["ready", "paused", "error"].includes(s.status);
   el("connect").hidden = el("review").hidden = !(handoff && idle) || (stalled && same);
+  // Device-code pairing (when enabled): show the code only while it is
+  // usable (the server hides it once expired or while another method pairs).
+  const d = s.device;
+  // A stale status means the worker has likely stopped: offer no code then.
+  const code = d && d.state === "pending" && !d.stale && d.user_code ? d.user_code : "";
+  el("device").hidden = !code;
+  el("device-code").textContent = code;
+  el("device-link").textContent = code && d.verification_uri ? "Fleet page: " + d.verification_uri : "";
+  el("device-fingerprint").textContent = code ? (d.fingerprint_display || "") : "";
   if (s.status === "connected") {
     handoff = null;
     el("intro").textContent = s.streams_reloaded ? "Existing data streams have been reloaded. Check your fleet page for live data." : "Your identity is ready. Data streaming still needs attention in the controller configuration.";
