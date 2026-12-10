@@ -2092,6 +2092,15 @@ if settings.FLEET_PAIRING_UI_ENABLED:
     _optional_fleet_action("pairing_ui", "register", server)
 
 
+def _start_device_pairing() -> None:
+    """Start the device-pairing worker only when FLEET_PAIRING_DEVICE_ENABLED (default off).
+
+    With the flag off nothing is imported or started, and boot is unchanged.
+    """
+    if settings.FLEET_PAIRING_DEVICE_ENABLED:
+        _optional_fleet_action("pairing_device_worker", "start_background")
+
+
 def main(argv: list[str] | None = None) -> None:
     """Start the MCP server: the `bagel-mcp` console script and `python -m bagel_mcp.server`.
 
@@ -2118,6 +2127,7 @@ def main(argv: list[str] | None = None) -> None:
     # No-op unless FLEET_ENROLL_TOKEN/_URL are set and unenrolled; before the
     # startup.start gate so its manifest's `streams:` wiring finds the identity.
     _optional_fleet_action("identity", "maybe_enroll_on_first_boot")
+    _start_device_pairing()
     if settings.STARTUP_PIPELINES_FILE and pathlib.Path(settings.STARTUP_PIPELINES_FILE).exists():
         # Standing pipelines: re-establish subscriptions (and their attached pipelines)
         # on boot, so they survive container restarts.

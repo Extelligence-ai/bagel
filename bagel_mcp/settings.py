@@ -157,6 +157,11 @@ class Settings(BaseSettings):
     # loopback only; requests from any other Host are refused.
     FLEET_PAIRING_UI_ENABLED: bool = False
 
+    # Device-code pairing worker (pair from your own computer by entering a
+    # code shown by the robot). Off by default; when on, it uses
+    # FLEET_ENROLL_URL and the identity directory above.
+    FLEET_PAIRING_DEVICE_ENABLED: bool = False
+
     # Dev-only escape hatch: allows an unencrypted mqtt:// fleet broker when
     # the host resolves to loopback or a private (RFC1918/RFC4193) address.
     # False in production -- mqtts:// with an enrolled identity is the only

@@ -130,20 +130,14 @@ def _exchange(  # noqa: PLR0913 -- one request, its limits and test hooks
     clock = _Budget(started, total_deadline, expired)
     try:
         sock = _connect(target, sockets, clock, connect_timeout, context)
-        connection = http.client.HTTPConnection(target.host, target.port)
-        connection.sock = sock  # already connected (and handshaken) within the budget
+        connection = _http_connection(target, sock, context)
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if data is not None:
             headers["Content-Type"] = "application/json"
         clock.apply(sockets)
         connection.request(method, target.path, body=data, headers=headers)
         clock.apply(sockets)
-        try:
-            response = connection.getresponse()
-        except (http.client.LineTooLong, http.client.HTTPException) as exc:
-            if "header" in str(exc):  # over 100 header lines, or an over-long line
-                raise _HeadersTooLargeError from None
-            raise
+        response = _get_response(connection)
         reply_headers, header_problem = _bounded_headers(response)
         if header_problem is not None:
             return Reply(response.status, None, reply_headers, header_problem)
@@ -163,12 +157,47 @@ def _exchange(  # noqa: PLR0913 -- one request, its limits and test hooks
     return _reply(response.status, reply_headers, raw, problem)
 
 
+def _get_response(connection: http.client.HTTPConnection) -> http.client.HTTPResponse:
+    """Read the status line and headers; header overflow is told apart by exception type."""
+    try:
+        return connection.getresponse()
+    except http.client.LineTooLong:  # an over-long status or header line
+        raise _HeadersTooLargeError from None
+    except http.client.HTTPException as exc:
+        # http.client raises the bare base class only for "more than 100
+        # header lines"; every other failure is a subclass. By type, never by
+        # message text.
+        if type(exc) is http.client.HTTPException:
+            raise _HeadersTooLargeError from None
+        raise
+
+
+def _http_connection(
+    target: _Target, sock: socket.socket, context: ssl.SSLContext | None
+) -> http.client.HTTPConnection:
+    """Wrap an already-connected socket; the class sets the Host header.
+
+    HTTPSConnection for https gives a Host header without ":443", and
+    HTTPConnection without ":80". connect() is never called: the socket is
+    already connected (through any proxy) and handshaken within the budget.
+    """
+    if target.scheme == "https":
+        connection: http.client.HTTPConnection = http.client.HTTPSConnection(
+            target.host, target.port, context=context
+        )
+    else:
+        connection = http.client.HTTPConnection(target.host, target.port)
+    connection.sock = sock
+    return connection
+
+
 @dataclasses.dataclass(frozen=True)
 class _Target:
     scheme: str
     host: str
     port: int
     path: str
+    proxy: _Proxy | None = None
 
 
 def _target(
@@ -201,7 +230,48 @@ def _target(
         return None, "unverified TLS context refused"
     default_port = 443 if parts.scheme == "https" else 80
     target_path = parts.path.rstrip("/") + path
-    return _Target(parts.scheme, parts.hostname, port or default_port, target_path), None
+    target = _Target(parts.scheme, parts.hostname, port or default_port, target_path)
+    try:
+        proxy = _proxy_for(target)
+    except ValueError:
+        return None, "unsupported proxy"
+    return dataclasses.replace(target, proxy=proxy), None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Proxy:
+    host: str
+    port: int
+    authorization: str | None = dataclasses.field(default=None, repr=False)
+
+
+def _proxy_for(target: _Target) -> _Proxy | None:
+    """Return the HTTPS_PROXY to tunnel through, unless NO_PROXY bypasses the target.
+
+    Environment only (``HTTPS_PROXY``/``https_proxy``, ``NO_PROXY``/
+    ``no_proxy``), never platform proxy settings. Only an ``http://`` proxy
+    is supported: the CONNECT tunnel is plain, and TLS runs end to end to
+    the origin inside it. Raises ValueError for an unusable proxy URL.
+    """
+    import urllib.request
+    from urllib.parse import unquote
+
+    if target.scheme != "https":
+        return None
+    proxy_url = urllib.request.getproxies_environment().get("https")
+    if not proxy_url or urllib.request.proxy_bypass_environment(target.host):
+        return None
+    parts = urlsplit(proxy_url if "://" in proxy_url else "http://" + proxy_url)
+    port = parts.port  # ValueError for an invalid port
+    if parts.scheme != "http" or not parts.hostname:
+        raise ValueError("unsupported proxy")
+    authorization = None
+    if parts.username is not None:
+        import base64
+
+        pair = f"{unquote(parts.username)}:{unquote(parts.password or '')}"
+        authorization = "Basic " + base64.b64encode(pair.encode()).decode()
+    return _Proxy(parts.hostname, port or 80, authorization)
 
 
 class _Budget:
@@ -222,22 +292,90 @@ class _Budget:
             sock.settimeout(left)
 
 
+class _Lookup:
+    """One getaddrinfo call in flight, shared by everyone waiting on that host."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self.result: list = []
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._run, args=(host, port), daemon=True)
+
+    def _run(self, host: str, port: int) -> None:
+        try:
+            with contextlib.suppress(OSError):
+                self.result.extend(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        finally:
+            self.done.set()
+            with _LOOKUPS_LOCK:
+                if _LOOKUPS.get((host, port)) is self:
+                    del _LOOKUPS[(host, port)]
+
+
+_LOOKUPS: dict[tuple[str, int], _Lookup] = {}
+_LOOKUPS_LOCK = threading.Lock()
+
+
 def _resolve(host: str, port: int, clock: _Budget) -> list:
-    """Run getaddrinfo in a worker thread, joined within the remaining budget."""
-    result: list = []
+    """Resolve within the remaining budget, with at most one resolver thread per host.
 
-    def lookup() -> None:
-        with contextlib.suppress(OSError):
-            result.extend(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
-
-    worker = threading.Thread(target=lookup, daemon=True)
-    worker.start()
-    worker.join(clock.remaining())
-    if worker.is_alive():
+    getaddrinfo cannot be cancelled, so it runs in a daemon thread. A lookup
+    still pending for the same host and port is reused rather than started
+    again, so a stuck resolver never piles up threads across retries.
+    """
+    with _LOOKUPS_LOCK:
+        lookup = _LOOKUPS.get((host, port))
+        if lookup is None:
+            lookup = _LOOKUPS[(host, port)] = _Lookup(host, port)
+            lookup.thread.start()
+    if not lookup.done.wait(clock.remaining()):
         raise _DeadlineExceededError
-    if not result:
+    if not lookup.result:
         raise OSError("name resolution failed")
-    return result
+    return list(lookup.result)
+
+
+def _open_tcp(
+    host: str, port: int, sockets: list, clock: _Budget, connect_timeout: float
+) -> socket.socket:
+    """Connect to each resolved address with min(connect timeout, remaining budget)."""
+    for family, kind, proto, _name, address in _resolve(host, port, clock):
+        sock = socket.socket(family, kind, proto)
+        sockets.append(sock)
+        try:
+            sock.settimeout(min(connect_timeout, clock.remaining()))
+            sock.connect(address)
+        except OSError:
+            with contextlib.suppress(OSError):
+                sock.close()
+            sockets.remove(sock)
+            clock.remaining()  # stop once the budget is spent
+        else:
+            return sock
+    raise OSError("no address connected")
+
+
+def _tunnel(sock: socket.socket, target: _Target, clock: _Budget) -> None:
+    """Open a CONNECT tunnel to the origin through an HTTP proxy, within the budget."""
+    host = f"[{target.host}]" if ":" in target.host else target.host
+    authority = f"{host}:{target.port}"
+    lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+    if target.proxy.authorization is not None:
+        lines.append(f"Proxy-Authorization: {target.proxy.authorization}")
+    sock.settimeout(clock.remaining())
+    sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+    received = b""
+    while b"\r\n\r\n" not in received:
+        sock.settimeout(clock.remaining())
+        chunk = sock.recv(1024)
+        if not chunk:
+            raise OSError("proxy closed the tunnel")
+        received += chunk
+        if len(received) > MAX_HEADER_BYTES:
+            raise OSError("proxy response too large")
+    head, _, extra = received.partition(b"\r\n\r\n")
+    status = head.split(b"\r\n", 1)[0].split()
+    if len(status) < 2 or status[1] != b"200" or extra:  # noqa: PLR2004 -- "HTTP/x 200"
+        raise OSError("proxy refused the tunnel")
 
 
 def _connect(
@@ -247,21 +385,16 @@ def _connect(
     connect_timeout: float,
     context: ssl.SSLContext | None,
 ) -> socket.socket:
-    """Connect to each resolved address with min(connect timeout, remaining), then TLS."""
-    for family, kind, proto, _name, address in _resolve(target.host, target.port, clock):
-        sock = socket.socket(family, kind, proto)
-        sockets.append(sock)
-        try:
-            sock.settimeout(min(connect_timeout, clock.remaining()))
-            sock.connect(address)
-            break
-        except OSError:
-            with contextlib.suppress(OSError):
-                sock.close()
-            sockets.remove(sock)
-            clock.remaining()  # stop once the budget is spent
+    """Connect (through the proxy's CONNECT tunnel, if any), then TLS to the ORIGIN.
+
+    The hostname check and certificate verification are always against the
+    origin, never the proxy.
+    """
+    if target.proxy is not None:
+        sock = _open_tcp(target.proxy.host, target.proxy.port, sockets, clock, connect_timeout)
+        _tunnel(sock, target, clock)
     else:
-        raise OSError("no address connected")
+        sock = _open_tcp(target.host, target.port, sockets, clock, connect_timeout)
     if target.scheme != "https":
         return sock
     tls_context = context or ssl.create_default_context()

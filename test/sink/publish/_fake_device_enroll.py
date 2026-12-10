@@ -21,6 +21,7 @@ whole flow with Bagel's real client and pure transitions:
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import datetime
 import hashlib
@@ -409,4 +410,75 @@ class SilentServer:
         return self
 
     def __exit__(self, *_exc: object) -> None:
+        self.sock.close()
+
+
+class FakeConnectProxy:
+    """TEST-ONLY HTTP CONNECT proxy on 127.0.0.1: tunnels bytes, or refuses or stalls.
+
+    ``mode`` is "tunnel", "refuse" (407) or "stall" (never answers). Every
+    CONNECT request line and its headers are recorded in ``requests``.
+    """
+
+    def __init__(self, mode: str = "tunnel") -> None:
+        self.mode = mode
+        self.requests: list[tuple[str, dict]] = []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+        self._closing = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def _serve(self) -> None:
+        while not self._closing.is_set():
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    def _handle(self, client: socket.socket) -> None:
+        received = b""
+        while b"\r\n\r\n" not in received:
+            chunk = client.recv(1024)
+            if not chunk:
+                client.close()
+                return
+            received += chunk
+        head = received.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+        headers = dict(line.split(": ", 1) for line in head[1:] if ": " in line)
+        self.requests.append((head[0], headers))
+        if self.mode == "stall":
+            self._closing.wait(30)
+            client.close()
+            return
+        if self.mode == "refuse":
+            client.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            client.close()
+            return
+        host, port = head[0].split()[1].rsplit(":", 1)
+        upstream = socket.create_connection((host.strip("[]"), int(port)))
+        client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        for source, sink in ((client, upstream), (upstream, client)):
+            threading.Thread(target=self._pipe, args=(source, sink), daemon=True).start()
+
+    @staticmethod
+    def _pipe(source: socket.socket, sink: socket.socket) -> None:
+        try:
+            while chunk := source.recv(4096):
+                sink.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            for sock in (source, sink):
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+    def __enter__(self) -> FakeConnectProxy:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._closing.set()
         self.sock.close()

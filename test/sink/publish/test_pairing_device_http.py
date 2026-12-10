@@ -13,7 +13,12 @@ import pytest
 from bagel_mcp.sink.publish import identity, pairing
 from bagel_mcp.sink.publish import pairing_device as pd
 from bagel_mcp.sink.publish import pairing_device_http as client
-from test.sink.publish._fake_device_enroll import FakeServer, Injected, SilentServer
+from test.sink.publish._fake_device_enroll import (
+    FakeConnectProxy,
+    FakeServer,
+    Injected,
+    SilentServer,
+)
 
 
 @pytest.fixture
@@ -198,7 +203,12 @@ def test_server_413_on_start_stops_without_resending(server: FakeServer, keyed: 
     server.fake.start_limit = 100
     step = start_once(server, keyed)
     assert (step.action, step.diagnostic) == ("stop", "request too large")
-    assert step.state == keyed  # no rekey, no new request_id
+    # No rekey, no new request_id; the rejection is persisted as denied.
+    assert step.state["state"] == pd.STOPPED_DENIED
+    assert step.state["request_id"] == keyed["request_id"]
+    assert step.state["public_key_sha256"] == keyed["public_key_sha256"]
+    assert step.state["rejected_413"]["operation"] == "start"
+    assert pd.rejected_before_dispatch(step.state, "start")
     starts = [r for r in server.fake.requests if r[1].endswith(pd.START_PATH)]
     assert len(starts) == 1
 
@@ -207,7 +217,12 @@ def test_server_413_on_poll_stops(server: FakeServer, keyed: dict) -> None:
     waiting = start_once(server, keyed).state
     server.fake.poll_limit = 10
     step = poll_once(server, waiting)
-    assert (step.action, step.state) == ("stop", waiting)
+    assert step.action == "stop"
+    assert step.state["rejected_413"] == {
+        "operation": "poll",
+        "payload_sha256": pd.rejection_digest("poll", waiting),
+    }
+    assert pd.rejected_before_dispatch(step.state, "poll")
 
 
 # -- response pins --------------------------------------------------------------------
@@ -486,3 +501,130 @@ def test_new_attempt_refits_discovery_on_the_same_service_path(tmp_path: Path, k
     assert again["public_key_sha256"] == keyed["public_key_sha256"]
     assert pd.escaped_size(again["discovery"]["hostname"]) <= 200
     assert pd.start_request(again, "a.b")["discovery"] == again["discovery"]
+
+
+# -- slice 2e: proxy, Host header, one resolver per host ------------------------------
+
+
+@pytest.fixture
+def no_proxy_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    for name in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def test_requests_tunnel_through_https_proxy(
+    server: FakeServer, no_proxy_env: pytest.MonkeyPatch
+) -> None:
+    with FakeConnectProxy() as proxy:
+        no_proxy_env.setenv("HTTPS_PROXY", proxy.url)
+        reply = client.fetch_nonce(server.url, **opts(server))
+        assert reply.status == 200
+        assert pd.valid_nonce(reply.body["nonce"])
+        port = server.url.rsplit(":", 1)[1]
+        assert proxy.requests[0][0] == f"CONNECT 127.0.0.1:{port} HTTP/1.1"
+        assert "Proxy-Authorization" not in proxy.requests[0][1]
+
+
+def test_tls_through_the_proxy_is_verified_against_the_origin(
+    server: FakeServer, no_proxy_env: pytest.MonkeyPatch
+) -> None:
+    with FakeConnectProxy() as proxy:
+        no_proxy_env.setenv("HTTPS_PROXY", proxy.url)
+        # The default context does not trust the fake origin's CA: refused
+        # even though the proxy tunnel itself succeeded.
+        reply = client.fetch_nonce(server.url)
+        assert (reply.status, reply.diagnostic) == (0, "transport failure")
+        assert len(proxy.requests) == 1
+
+
+def test_no_proxy_bypasses_the_proxy(server: FakeServer, no_proxy_env: pytest.MonkeyPatch) -> None:
+    with FakeConnectProxy() as proxy:
+        no_proxy_env.setenv("HTTPS_PROXY", proxy.url)
+        no_proxy_env.setenv("NO_PROXY", "127.0.0.1")
+        assert client.fetch_nonce(server.url, **opts(server)).status == 200
+        assert proxy.requests == []
+
+
+def test_proxy_credentials_are_sent_on_connect(
+    server: FakeServer, no_proxy_env: pytest.MonkeyPatch
+) -> None:
+    with FakeConnectProxy() as proxy:
+        no_proxy_env.setenv("HTTPS_PROXY", proxy.url.replace("http://", "http://u%40x:p@"))
+        assert client.fetch_nonce(server.url, **opts(server)).status == 200
+        import base64
+
+        expected = "Basic " + base64.b64encode(b"u@x:p").decode()
+        assert proxy.requests[0][1]["Proxy-Authorization"] == expected
+
+
+def test_refusing_proxy_is_a_transport_failure(
+    server: FakeServer, no_proxy_env: pytest.MonkeyPatch
+) -> None:
+    with FakeConnectProxy("refuse") as proxy:
+        no_proxy_env.setenv("HTTPS_PROXY", proxy.url)
+        reply = client.fetch_nonce(server.url, **opts(server))
+        assert (reply.status, reply.diagnostic) == (0, "transport failure")
+
+
+def test_stalling_proxy_is_bounded_by_the_total_deadline(
+    server: FakeServer, no_proxy_env: pytest.MonkeyPatch
+) -> None:
+    with FakeConnectProxy("stall") as proxy:
+        no_proxy_env.setenv("HTTPS_PROXY", proxy.url)
+        began = time.monotonic()
+        reply = client.fetch_nonce(server.url, total_deadline=0.5, **opts(server))
+        assert reply.status == 0
+        assert time.monotonic() - began < 1.5
+
+
+@pytest.mark.parametrize("proxy_url", ["https://proxy.example:3128", "http://proxy.example:99999"])
+def test_unsupported_proxy_urls_are_refused(
+    server: FakeServer, no_proxy_env: pytest.MonkeyPatch, proxy_url: str
+) -> None:
+    no_proxy_env.setenv("HTTPS_PROXY", proxy_url)
+    reply = client.fetch_nonce(server.url, **opts(server))
+    assert (reply.status, reply.diagnostic) == (0, "unsupported proxy")
+
+
+@pytest.mark.parametrize(("port", "host"), [(443, "fleet.example"), (8443, "fleet.example:8443")])
+def test_host_header_omits_only_the_default_port(port: int, host: str) -> None:
+    import ssl
+
+    left, right = socket.socketpair()
+    try:
+        target = client._Target("https", "fleet.example", port, "/v1/x")
+        connection = client._http_connection(target, left, ssl.create_default_context())
+        connection.request("GET", "/v1/x")
+        sent = right.recv(4096).decode()
+        assert f"\r\nHost: {host}\r\n" in sent
+    finally:
+        left.close()
+        right.close()
+
+
+def test_one_resolver_thread_per_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    release = threading.Event()
+    calls: list[str] = []
+
+    def stuck_lookup(host: str, *_args: object, **_kwargs: object) -> list:
+        calls.append(host)
+        release.wait(10)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", stuck_lookup)
+    try:
+        for _ in range(4):
+            reply = client.fetch_nonce("https://slow-dns.example", total_deadline=0.2)
+            assert reply.status == 0
+        assert calls == ["slow-dns.example"]  # the pending lookup was reused
+        client.fetch_nonce("https://other.example", total_deadline=0.2)
+        assert calls == ["slow-dns.example", "other.example"]
+    finally:
+        release.set()
+    deadline = time.monotonic() + 5
+    while client._LOOKUPS and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert client._LOOKUPS == {}  # finished lookups are dropped, not cached

@@ -1,0 +1,306 @@
+"""Device-code pairing worker: runs the pure transitions against the fleet service.
+
+Off by default: ``start_background`` does nothing unless
+``FLEET_PAIRING_DEVICE_ENABLED`` is true, and nothing imports this module
+otherwise. The worker:
+
+- checks the identity directory (``pairing_device.check_identity_directory``)
+  and holds the device-pairing lock for its whole lifetime, so the lock
+  covers every request including the start POST, plus ``.pairing.lock`` so
+  the browser and CLI pairing flows cannot run at the same time;
+- runs ``resume`` before every dispatch (the exact pending deadline), then one
+  nonce+start, poll or install, and saves the new state under the lock;
+- refuses to resend a payload the server rejected with 413
+  (``rejected_413``, also after a restart) and turns a start that cannot fit
+  its budget into a stopped state; both show as denied until ``--new``;
+- writes the public status file on every change and at least every
+  ``STATUS_REFRESH_S`` (60 s), with ``backoff`` and ``installing`` display
+  states, and logs a WARNING banner with the user code when a code appears,
+  changes, and every ``BANNER_EVERY_S``;
+- installs through ``pairing.install`` and reloads streaming with
+  ``pairing.activate``.
+
+It never logs a request or response body, the device_code, the nonce or the
+private key: diagnostics are fixed strings.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import pathlib
+import random
+import threading
+import time
+from collections.abc import Callable, Iterator
+
+from bagel_mcp.sink.publish import identity, pairing
+from bagel_mcp.sink.publish import pairing_device as pd
+from bagel_mcp.sink.publish import pairing_device_http as http
+
+log = logging.getLogger(__name__)
+
+STATUS_REFRESH_S = 60.0
+BANNER_EVERY_S = 120.0
+BROWSER_LOCK = ".pairing.lock"  # the browser setup and CLI pairing lock
+ERROR_BACKOFF_S = 60.0
+
+
+class DeviceWorker:
+    """One robot's device-pairing loop (see the module docstring)."""
+
+    def __init__(  # noqa: PLR0913 -- injectable seams for tests
+        self,
+        directory: pathlib.Path,
+        enroll_url: str,
+        *,
+        http_options: dict | None = None,
+        clock: Callable[[], pd.Clock] = pd.read_clock,
+        wait: Callable[[float], object] | None = None,
+        rng: Callable[[], float] = random.random,
+        activate: Callable[[], bool] | None = None,
+    ) -> None:
+        """Bind the worker to an identity directory and a fleet service base URL."""
+        self.directory = pathlib.Path(directory)
+        self.enroll_url = enroll_url
+        self.http_options = dict(http_options or {})
+        self.clock = clock
+        self.rng = rng
+        self.stop_event = threading.Event()
+        self.wait = wait or self.stop_event.wait
+        self.activate = activate or _activate_streams
+        self.held: object | None = None
+        self.display = "keyed"
+        self.state: dict | None = None
+        self._banner: tuple[str, float] | None = None
+
+    # -- lifetime -----------------------------------------------------------
+
+    @contextlib.contextmanager
+    def session(self) -> Iterator[None]:
+        """Hold the device lock and the browser/CLI pairing lock for the worker's lifetime."""
+        from filelock import FileLock, Timeout
+
+        with pd.hold(self.directory) as held:
+            browser = FileLock(str(self.directory / BROWSER_LOCK), mode=0o600, thread_local=False)
+            while True:
+                try:
+                    browser.acquire(timeout=0)
+                    break
+                except Timeout:
+                    log.warning("Device pairing waits: browser or CLI pairing is in progress.")
+                    self.wait(STATUS_REFRESH_S)
+                    if self.stop_event.is_set():
+                        yield  # stopped before starting: ``held`` stays None
+                        return
+            self.held = held
+            try:
+                yield
+            finally:
+                self.held = None
+                browser.release()
+
+    def run(self) -> None:
+        """Run until enrolled or stopped. Never raises; never takes the server down."""
+        try:
+            with self.session():
+                if self.held is None:
+                    return
+                self._loop()
+        except pd.UnsafeIdentityDirectoryError as exc:
+            log.error("Device pairing disabled: %s", exc)  # fixed, path-only message
+        except Exception as exc:
+            log.error("Device pairing stopped (%s).", type(exc).__name__)
+
+    def stop(self) -> None:
+        """Ask ``run`` to finish at its next wait."""
+        self.stop_event.set()
+
+    def _loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                delay = self.step()
+            except Exception as exc:  # one failed step never ends the worker
+                log.warning("Device pairing step failed (%s); retrying.", type(exc).__name__)
+                delay = ERROR_BACKOFF_S
+            if self.display == pd.ENROLLED:
+                return
+            self._sleep(STATUS_REFRESH_S if delay is None else delay)
+
+    def _sleep(self, seconds: float) -> None:
+        """Wait in slices of at most STATUS_REFRESH_S, refreshing the status file."""
+        remaining = max(seconds, 0.0)
+        while remaining > 0 and not self.stop_event.is_set():
+            chunk = min(remaining, STATUS_REFRESH_S)
+            self.wait(chunk)
+            remaining -= chunk
+            self._write_status()
+            if (self.directory / pd.NEW_REQUEST_FILE).exists():
+                return  # act on ``--new`` promptly
+
+    # -- one step -------------------------------------------------------------
+
+    def step(self) -> float | None:
+        """Run one transition under the held lock; return the delay before the next one.
+
+        None means "stopped": the worker only re-checks for ``--new`` every
+        STATUS_REFRESH_S.
+        """
+        enrolled = identity.is_enrolled(self.directory)
+        with pd.transaction(self.directory, held=self.held) as box:
+            state = self._apply_new_request(box[0])
+            if state is None and not enrolled:
+                state = pd.new_attempt(self.directory, self.enroll_url)
+            if state is None:  # enrolled by another path, nothing of ours on disk
+                self.display = pd.ENROLLED
+                return None
+            step = pd.resume(state, self.clock(), enrolled)
+            step = self._dispatch(step)
+            box[0] = step.state
+        self.state = step.state
+        if step.diagnostic:
+            log.warning("Device pairing: %s.", step.diagnostic)
+        if step.action == "install":
+            return self._install(step)
+        if step.state["state"] == pd.ENROLLED:
+            self._finish()
+            return None
+        self.display = _display(step)
+        self._write_status()
+        self._banner_if_due()
+        return None if step.action == "stop" else step.delay_s
+
+    def _apply_new_request(self, state: dict | None) -> dict | None:
+        marker = self.directory / pd.NEW_REQUEST_FILE
+        if not marker.exists():
+            return state
+        marker.unlink(missing_ok=True)
+        if state is not None and state["state"] == pd.STOPPED_DENIED:
+            log.warning("Device pairing restarts with the same key (pair --new).")
+            return pd.deny_cleared(state).state
+        return state
+
+    def _dispatch(self, step: pd.Step) -> pd.Step:
+        state = step.state
+        if step.action == "start":
+            return self._start(state)
+        if step.action == "poll":
+            if pd.rejected_before_dispatch(state, "poll"):
+                return pd.Step(state, "stop", diagnostic="request too large")
+            reply = http.post_poll(self.enroll_url, pd.poll_request(state), **self.http_options)
+            now = self.clock()
+            outcome = pd.classify(reply.status, reply.body, reply.headers, now_wall=now.wall)
+            return pd.after_poll(state, outcome, self.rng, now=now)
+        return step
+
+    def _start(self, state: dict) -> pd.Step:
+        if pd.rejected_before_dispatch(state, "start"):
+            return pd.Step(state, "stop", diagnostic="request too large")
+        reply = http.fetch_nonce(self.enroll_url, **self.http_options)
+        nonce, failure = pd.parse_nonce_response(
+            reply.status, reply.body, reply.headers, now_wall=time.time()
+        )
+        if failure is not None:
+            return pd.start_failed(state, failure, self.rng)
+        sent = self.clock()  # read immediately before the start POST
+        try:
+            body = pd.start_request(state, nonce)
+            reply = http.post_start(self.enroll_url, body, **self.http_options)
+        except ValueError:  # over the start budget (incl. RequestTooLargeError)
+            stopped = pd.stop_for_budget(state)
+            return pd.Step(stopped, "stop", diagnostic="start budget exceeded")
+        return pd.after_start(state, reply.status, reply.body, reply.headers, sent, self.rng)
+
+    def _install(self, step: pd.Step) -> float | None:
+        self.display = "installing"
+        self._write_status()
+        try:
+            pairing.install(self.directory, pd.install_pending(step.state), step.issued)
+        except (ValueError, OSError) as exc:
+            log.warning("Device pairing install refused (%s); retrying.", type(exc).__name__)
+            return ERROR_BACKOFF_S
+        for _ in range(10):
+            if self.activate():
+                break
+            self.wait(3)
+        else:
+            log.warning("Device pairing installed; restart Bagel to load the new identity.")
+        self._finish()
+        return None
+
+    def _finish(self) -> None:
+        self.display = pd.ENROLLED
+        self._write_status()
+        (self.directory / pd.STATE_FILE).unlink(missing_ok=True)  # held the key copy
+        log.warning("Device pairing complete: this robot is enrolled.")
+
+    # -- display ----------------------------------------------------------------
+
+    def _write_status(self) -> None:
+        if self.state is None:
+            return
+        try:
+            pd.write_status(self.directory, self.state, time.time(), self.display, os.getpid())
+        except (OSError, ValueError, KeyError):
+            log.warning("Device pairing status could not be written.")
+
+    def _banner_if_due(self) -> None:
+        state = self.state
+        if self.display != pd.WAITING or state is None:
+            return
+        now = time.monotonic()
+        code = state["user_code"]
+        if self._banner is not None:
+            last_code, last_at = self._banner
+            if last_code == code and now - last_at < BANNER_EVERY_S:
+                return
+        self._banner = (code, now)
+        minutes = max(int((state["deadline_mono"] - self.clock().mono) // 60), 0)
+        log.warning(
+            "Pair this robot: enter code %s at %s. Compare the key fingerprint: %s. "
+            "The code expires in %d min; a new one appears automatically.",
+            code,
+            state["verification_uri"],
+            pd.format_fingerprint(state["public_key_sha256"]),
+            minutes,
+        )
+
+
+def _display(step: pd.Step) -> str:
+    """Map a persisted state to its status-file display state."""
+    state = step.state
+    if state["state"] in (pd.STOPPED_DENIED, pd.STOPPED_CONFLICT, pd.ENROLLED):
+        return state["state"]
+    if state.get("failures", 0) > 0:
+        return "backoff"
+    return state["state"]
+
+
+def _activate_streams() -> bool:
+    try:
+        return asyncio.run(pairing.activate())
+    except Exception:
+        return False
+
+
+_WORKER: DeviceWorker | None = None
+
+
+def start_background() -> DeviceWorker | None:
+    """Start the worker thread when ``FLEET_PAIRING_DEVICE_ENABLED``; otherwise do nothing."""
+    global _WORKER  # noqa: PLW0603 -- one device-pairing worker per server process
+    from bagel_mcp.settings import settings
+
+    if not settings.FLEET_PAIRING_DEVICE_ENABLED or _WORKER is not None:
+        return _WORKER
+    if not settings.FLEET_ENROLL_URL:
+        log.warning("Device pairing is enabled but FLEET_ENROLL_URL is not set.")
+        return None
+    worker = DeviceWorker(
+        pathlib.Path(settings.FLEET_IDENTITY_DIRECTORY), settings.FLEET_ENROLL_URL
+    )
+    threading.Thread(target=worker.run, name="device-pairing", daemon=True).start()
+    _WORKER = worker
+    return worker

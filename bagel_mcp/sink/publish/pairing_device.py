@@ -180,6 +180,7 @@ MAX_URI_LENGTH = 512
 STATE_FILE = "pairing-device.json"
 STATUS_FILE = "pairing-device-status.json"
 LOCK_FILE = ".pairing-device.lock"
+NEW_REQUEST_FILE = ".pairing-device-new"  # ``--new`` asks a running worker to clear
 
 BACKOFF_BASE_S = 10.0
 BACKOFF_CAP_S = 300.0
@@ -417,10 +418,16 @@ def escaped_size(value: str) -> int:
 
 
 _SURROGATES = range(0xD800, 0xE000)
+REPLACEMENT_CHARACTER = "\ufffd"
 
 
-def _has_lone_surrogate(value: str) -> bool:
-    return any(ord(char) in _SURROGATES for char in value)
+def _replace_surrogates(value: str) -> str:
+    """Replace each surrogate code point (U+D800-U+DFFF) with U+FFFD.
+
+    Local sanitization of descriptive discovery text only, before fitting and
+    signing; valid characters, astral ones included, are unchanged.
+    """
+    return "".join(REPLACEMENT_CHARACTER if ord(char) in _SURROGATES else char for char in value)
 
 
 def _escaped_prefix(value: str, budget: int) -> str:
@@ -437,9 +444,10 @@ def fit_discovery(discovery: Mapping) -> dict:
     """Bound discovery to the agreed serialization budget, before signing.
 
     Each descriptive string becomes its longest code-point prefix within its
-    escaped-content budget (``DISCOVERY_ESCAPED_BUDGETS``). Hardware fields
-    may stay null. ``controller_id`` must match its exact pattern and is
-    never truncated. Lone surrogates and unexpected types are refused.
+    escaped-content budget (``DISCOVERY_ESCAPED_BUDGETS``), after each
+    surrogate code point in it is replaced with U+FFFD. Hardware fields may
+    stay null. ``controller_id`` must match its exact pattern and is never
+    replaced or truncated. Unexpected types are refused.
     """
     if set(discovery) != {*DISCOVERY_ESCAPED_BUDGETS, "controller_id", "container"}:
         raise ValueError("discovery fields do not match the contract")
@@ -454,9 +462,9 @@ def fit_discovery(discovery: Mapping) -> dict:
         if value is None and key in NULLABLE_DISCOVERY:
             fitted[key] = None
             continue
-        if not isinstance(value, str) or _has_lone_surrogate(value):
+        if not isinstance(value, str):
             raise ValueError(f"invalid discovery field {key}")
-        fitted[key] = _escaped_prefix(value, budget)
+        fitted[key] = _escaped_prefix(_replace_surrogates(value), budget)
     return fitted
 
 
@@ -554,6 +562,43 @@ def hold(directory: pathlib.Path) -> Iterator[object]:
         lock.release()
 
 
+def check_identity_directory(directory: pathlib.Path) -> None:
+    """Refuse an identity directory another user could control.
+
+    The parent must not be world-writable. An existing directory is examined
+    with ``lstat`` first, so a symlink owned by another user is never
+    followed; the directory itself must be owned by this process's
+    effective uid. Raises ``UnsafeIdentityDirectoryError``.
+    """
+    directory = pathlib.Path(os.path.abspath(directory))
+    euid = os.geteuid()
+    try:
+        parent = os.lstat(directory.parent)
+    except FileNotFoundError:
+        parent = None  # created with the directory below, by this process
+    if parent is not None and stat.S_IMODE(parent.st_mode) & 0o002:
+        raise UnsafeIdentityDirectoryError(
+            f"The parent of identity directory {directory} is world-writable; "
+            "move the identity directory somewhere only its owner can write."
+        )
+    try:
+        link = os.lstat(directory)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(link.st_mode) and link.st_uid != euid:
+        raise UnsafeIdentityDirectoryError(
+            f"Identity directory {directory} is a symlink owned by another user."
+        )
+    target = os.stat(directory)
+    if not stat.S_ISDIR(target.st_mode):
+        raise UnsafeIdentityDirectoryError(f"Identity directory {directory} is not a directory.")
+    if target.st_uid != euid:
+        raise UnsafeIdentityDirectoryError(
+            f"Identity directory {directory} is owned by uid {target.st_uid}, "
+            f"not this process (uid {euid})."
+        )
+
+
 def acquire_lock(directory: pathlib.Path) -> object:
     """Take the per-identity-directory device-pairing lock without waiting.
 
@@ -566,6 +611,7 @@ def acquire_lock(directory: pathlib.Path) -> object:
     """
     from filelock import FileLock
 
+    check_identity_directory(directory)
     try:
         directory.mkdir(parents=True, mode=0o700)
     except FileExistsError:
@@ -647,6 +693,8 @@ def _valid_state(state: object) -> bool:  # noqa: PLR0911 -- one check per field
         return False
     if "recovering" in state and state["recovering"] is not True:
         return False
+    if not _valid_stop_fields(state):
+        return False
     if any(
         key in state and not _is_number(state[key])
         for key in ("wall_high_water", "mono_high_water")
@@ -655,6 +703,19 @@ def _valid_state(state: object) -> bool:  # noqa: PLR0911 -- one check per field
     if state["state"] == WAITING and not _valid_pending(state):
         return False
     return "last_request" not in state or _valid_pending(state["last_request"])
+
+
+def _valid_stop_fields(state: dict) -> bool:
+    rejected = state.get("rejected_413")
+    if rejected is not None and not (
+        isinstance(rejected, dict)
+        and set(rejected) == {"operation", "payload_sha256"}
+        and rejected["operation"] in REJECTED_OPERATIONS
+        and isinstance(rejected["payload_sha256"], str)
+        and FINGERPRINT_RE.fullmatch(rejected["payload_sha256"])
+    ):
+        return False
+    return "stop_reason" not in state or isinstance(state["stop_reason"], str)
 
 
 def _valid_discovery(value: object) -> bool:
@@ -1214,9 +1275,9 @@ def after_start(  # noqa: PLR0913 -- the HTTP result plus clock and jitter sourc
             return recover_conflict(conflicted)
         return Step(conflicted, "stop")
     if outcome.kind == REQUEST_TOO_LARGE:
-        # Non-retryable for this request: stop automatic starts (no resend of
-        # the same-sized payload, no rekey). The state is kept unchanged.
-        return Step(state, "stop", diagnostic=outcome.diagnostic)
+        # Non-retryable for this request: persist the rejection so the same
+        # stable payload is never resent, even after a restart. No rekey.
+        return Step(record_413(state, "start"), "stop", diagnostic=outcome.diagnostic)
     return start_failed(state, outcome, rng)
 
 
@@ -1264,8 +1325,8 @@ def after_poll(  # noqa: C901, PLR0911 -- one branch per O5 outcome
             return Step({**installed, "failures": 0}, "install", issued=outcome.issued)
     if outcome.kind == REQUEST_TOO_LARGE:
         # A poll body is bounded below the limit; a 413 means the request
-        # cannot get through. Stop rather than resend it unchanged.
-        return Step(state, "stop", diagnostic=outcome.diagnostic)
+        # cannot get through. Persist the rejection rather than resend it.
+        return Step(record_413(state, "poll"), "stop", diagnostic=outcome.diagnostic)
     if outcome.kind == CONFLICT:
         # O5 has no 409 for poll: a retryable protocol error on the same
         # request, deadline untouched. Only a documented 409 on START leads to
@@ -1305,6 +1366,46 @@ def after_poll(  # noqa: C901, PLR0911 -- one branch per O5 outcome
     earliest = max(float(state["interval"]), retry_after)
     delay = earliest + _backoff(failures, cap, rng)
     return Step({**state, "failures": failures}, "poll", delay, diagnostic=outcome.diagnostic)
+
+
+REJECTED_OPERATIONS = ("start", "poll")
+
+
+def rejection_digest(operation: str, state: dict) -> str:
+    """SHA-256 over the parts of a request that do not change between retries.
+
+    start: csr_pem and discovery (nonce, request_id and proof are fresh each
+    attempt, so a digest of the whole body would never repeat). poll:
+    pairing_id.
+    """
+    if operation == "start":
+        stable = canonical_json({"csr_pem": state["csr_pem"], "discovery": state["discovery"]})
+    elif operation == "poll":
+        stable = state["pairing_id"].encode()
+    else:
+        raise ValueError("unknown operation")
+    return hashlib.sha256(stable).hexdigest()
+
+
+def record_413(state: dict, operation: str) -> dict:
+    """Stop persistently after a 413: shown as denied, cleared only by ``pair --new``."""
+    rejected = {"operation": operation, "payload_sha256": rejection_digest(operation, state)}
+    return {**state, "state": STOPPED_DENIED, "rejected_413": rejected}
+
+
+def rejected_before_dispatch(state: dict, operation: str) -> bool:
+    """Whether this stable payload was already refused with 413 (checked before every send)."""
+    rejected = state.get("rejected_413")
+    return (
+        isinstance(rejected, dict)
+        and rejected.get("operation") == operation
+        and rejected.get("payload_sha256") == rejection_digest(operation, state)
+    )
+
+
+def stop_for_budget(state: dict) -> dict:
+    """Stop after a start that cannot fit its budget; ``pair --new`` clears it."""
+    return {**state, "state": STOPPED_DENIED, "stop_reason": "start budget exceeded"}
 
 
 def deny_cleared(state: dict) -> Step:
@@ -1444,8 +1545,39 @@ def identity_directory() -> pathlib.Path:
     return pathlib.Path(_IdentitySetting().FLEET_IDENTITY_DIRECTORY)
 
 
+def request_new(directory: pathlib.Path, now: float) -> tuple[str, int]:
+    """Clear a denied or 413-rejected pairing so it starts again with the same key.
+
+    The only mutating command. With no worker running it applies the change
+    under the device-pairing lock; with one running (it holds the lock) it
+    leaves ``NEW_REQUEST_FILE`` for that worker to apply. A conflict is never
+    cleared here: it needs explicit recovery or replacement.
+    """
+    from filelock import Timeout
+
+    if not (directory / STATE_FILE).is_file():
+        return "No device pairing state to restart.", EXIT_ERROR
+    try:
+        with transaction(directory) as box:
+            state = box[0]
+            if state["state"] == STOPPED_CONFLICT:
+                return "Pairing conflict: use explicit recovery or replacement.", EXIT_ERROR
+            if state["state"] != STOPPED_DENIED:
+                return "Device pairing is not stopped; nothing to clear.", EXIT_CODE_SHOWN
+            box[0] = deny_cleared(state).state
+            write_status(directory, box[0], now, pid=None)
+            return "Cleared: device pairing starts again with the same key.", EXIT_CODE_SHOWN
+    except Timeout:
+        from bagel_mcp.sink.publish import identity
+
+        identity._atomic_write(directory / NEW_REQUEST_FILE, b"new\n", mode=0o600)
+        return "Queued: the running device-pairing worker will start again.", EXIT_CODE_SHOWN
+    except (ValueError, OSError):
+        return "Could not clear the device pairing state.", EXIT_ERROR
+
+
 def main(argv: list[str] | None = None) -> int:
-    """``python -m bagel_mcp.sink.publish.pairing_device --show [--json]``."""
+    """``python -m bagel_mcp.sink.publish.pairing_device (--show [--json] | --new)``."""
     import argparse
     import sys
     import time
@@ -1460,11 +1592,17 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = _Parser(
         prog="python -m bagel_mcp.sink.publish.pairing_device",
-        description="Show this robot's device-pairing code (read-only).",
+        description="Show this robot's device-pairing code (read-only), or clear a stop.",
     )
-    parser.add_argument("--show", action="store_true", required=True)
-    parser.add_argument("--json", action="store_true", help="print one JSON object")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--show", action="store_true", help="print the code (read-only)")
+    mode.add_argument("--new", action="store_true", help="clear a denied or rejected pairing")
+    parser.add_argument("--json", action="store_true", help="print one JSON object (--show)")
     args = parser.parse_args(argv)
+    if args.new:
+        message, code = request_new(identity_directory(), time.time())
+        sys.stdout.write(message + "\n")
+        return code
     shown, code = show(identity_directory(), time.time())
     if args.json:
         sys.stdout.write(json.dumps(shown) + "\n")
