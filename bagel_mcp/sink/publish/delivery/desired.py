@@ -217,17 +217,22 @@ class DesiredState:
         self.channel, self.local_identity = channel, local_identity
         self.appliers = APPLIERS if appliers is None else appliers
         self.clock = clock
-        # Polling and reporting back off independently, so a successful poll
-        # never resets the wait of a report endpoint that keeps failing.
-        self.backoff = {"poll": 0.0, "report": 0.0}
+        # Polling, reporting and retrying failed keys back off independently,
+        # so a successful poll never resets the wait of a lane that keeps failing.
+        self.backoff = {"poll": 0.0, "report": 0.0, "apply": 0.0}
         self.booted = False
         # True once, in this pass, the level could not be confirmed at normal:
         # until then no cap is lifted, so detailed never runs uncapped.
         self._level_unconfirmed = False
+        # True while a key's applier failed in the last pass: the document is
+        # applied again on a later tick, with backoff, until it goes through.
+        self.retry_apply = False
+        self._retrying = False
+        self._apply_failed = False
         # Set on any 403 and cleared by an accepted poll: while the credential
         # is refused, the report lane sends nothing.
         self.forbidden = False
-        self.retry_at = {"poll": 0.0, "report": 0.0}
+        self.retry_at = {"poll": 0.0, "report": 0.0, "apply": 0.0}
         self.state = self._load()
 
     @staticmethod
@@ -301,6 +306,7 @@ class DesiredState:
         if not self.booted:
             self.boot()
         self.retry_resets()
+        self.retry_failed()
         if self.clock() < self.retry_at["poll"]:
             self._flush_due()  # reports keep their own schedule during a poll outage
             return
@@ -409,6 +415,7 @@ class DesiredState:
         # a valid cap was refused by the capture.
         cap = {"cause": _cap_problem(effective), "refused": False}
         self._level_unconfirmed = False
+        self._apply_failed = False
         for key in sorted(set(effective) | attempted, key=_recorder_order(effective)):
             if key not in effective:
                 self._withdraw(key, keys)
@@ -442,7 +449,26 @@ class DesiredState:
         )
         if changed and report:
             self.state["report_due"] = True
+        self.retry_apply = self._apply_failed
+        self._back_off("apply", reset=not self._apply_failed)
         self.save()
+
+    def retry_failed(self) -> None:
+        """Apply the unchanged document again while one of its keys failed.
+
+        A key whose applier failed (for example a command that timed out, which
+        the capture may still have taken) is retried with backoff. The whole
+        document goes through _apply, so its ordering holds on every retry.
+        Only the first failure is a gap.
+        """
+        effective = self.state.get("effective")
+        if not self.retry_apply or effective is None or self.clock() < self.retry_at["apply"]:
+            return
+        self._retrying = True
+        try:
+            self._apply(effective, report=True)
+        finally:
+            self._retrying = False
 
     def _apply_one(self, key: str, value: object, cap: dict) -> dict | None:
         """Apply one key; None when applied, else its report status.
@@ -541,7 +567,7 @@ class DesiredState:
                 return None
             if error and key == "recorder.level":
                 self._level_unconfirmed = True
-        if error and first:
+        if error and first and not self._retrying:
             self.gap(key, "apply_failed", "not reverted: " + error)
         return error
 
@@ -600,10 +626,14 @@ class DesiredState:
             error = self._run(key, value)
         except KeyUnsupportedError:
             return {"status": "unsupported", "detail": "not configured on this robot"}
-        if error:
+        return self._failed(key, error) if error else None
+
+    def _failed(self, key: str, error: str) -> dict:
+        """Flag the document for a retry; only the first failure is a gap."""
+        self._apply_failed = True
+        if not self._retrying:
             self.gap(key, "apply_failed", error)
-            return {"status": "failed", "detail": error}
-        return None
+        return {"status": "failed", "detail": error}
 
     def _run(self, key: str, value: object) -> str | None:
         handler = self.appliers.get(key)

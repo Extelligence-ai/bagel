@@ -1063,3 +1063,41 @@ def test_failed_resets_survive_a_credential_rotation(tmp_path: Path) -> None:
     assert running.commands[-2:] == ["level normal", "max_bytes 0"]
     assert value.recorder == {"level": None, "max_bytes": None}
     assert state.state["pending_resets"] == []
+
+
+def test_a_timed_out_apply_is_retried_with_backoff(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    running.fail_counts = {"level detailed": 2}  # times out twice, then goes through
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    assert channel.reports[-1]["keys"]["recorder.level"]["status"] == "failed"
+    state.clock.now += desired.MIN_BACKOFF_SECONDS
+    state.tick()  # the same document: the failed key is retried, and fails again
+    assert running.fail_counts["level detailed"] == 0
+    state.tick()  # backing off: not retried yet
+    assert running.commands == []
+    state.clock.now += 2 * desired.MIN_BACKOFF_SECONDS
+    state.tick()
+    assert running.commands == ["level detailed"]
+    assert channel.reports[-1]["keys"]["recorder.level"] == {"status": "applied"}
+    assert sum(len(r["gaps"]) for r in channel.reports) == 1  # one gap, not one per retry
+    state.clock.now += desired.MAX_BACKOFF_SECONDS
+    state.tick()  # applied: nothing more is sent
+    assert running.commands == ["level detailed"]
+
+
+def test_a_retried_cap_is_installed_before_the_level(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    running.fail_counts = {"max_bytes 100": 1}  # the cap times out once
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    assert "level detailed" not in running.commands  # held at normal without its cap
+    state.clock.now += desired.MIN_BACKOFF_SECONDS
+    state.tick()
+    assert running.commands[-2:] == ["max_bytes 100", "level detailed"]
+    keys = channel.reports[-1]["keys"]
+    assert keys["recorder.level"] == keys["recorder.max_bytes"] == {"status": "applied"}
