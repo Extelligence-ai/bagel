@@ -389,6 +389,7 @@ class DesiredState:
                     self.state.pop(key, None)
                 self.state.update(previous)
                 raise
+            self._back_off("apply", reset=True)  # a new document's retries start short
             self._apply(effective, report=True)
         else:
             self.save()
@@ -459,7 +460,7 @@ class DesiredState:
         A key whose applier failed (for example a command that timed out, which
         the capture may still have taken) is retried with backoff. The whole
         document goes through _apply, so its ordering holds on every retry.
-        Only the first failure is a gap.
+        A key that fails again adds no gap; a first failure during a retry does.
         """
         effective = self.state.get("effective")
         if not self.retry_apply or effective is None or self.clock() < self.retry_at["apply"]:
@@ -567,7 +568,7 @@ class DesiredState:
                 return None
             if error and key == "recorder.level":
                 self._level_unconfirmed = True
-        if error and first and not self._retrying:
+        if error and first and not self._failed_before(key):
             self.gap(key, "apply_failed", "not reverted: " + error)
         return error
 
@@ -628,10 +629,17 @@ class DesiredState:
             return {"status": "unsupported", "detail": "not configured on this robot"}
         return self._failed(key, error) if error else None
 
+    def _failed_before(self, key: str) -> bool:
+        """Return True on a retry of a key that had already failed: no new gap.
+
+        state["keys"] still holds the previous pass's statuses until _apply ends.
+        """
+        return self._retrying and self.state["keys"].get(key, {}).get("status") == "failed"
+
     def _failed(self, key: str, error: str) -> dict:
         """Flag the document for a retry; only the first failure is a gap."""
         self._apply_failed = True
-        if not self._retrying:
+        if not self._failed_before(key):
             self.gap(key, "apply_failed", error)
         return {"status": "failed", "detail": error}
 

@@ -1101,3 +1101,36 @@ def test_a_retried_cap_is_installed_before_the_level(tmp_path: Path) -> None:
     assert running.commands[-2:] == ["max_bytes 100", "level detailed"]
     keys = channel.reports[-1]["keys"]
     assert keys["recorder.level"] == keys["recorder.max_bytes"] == {"status": "applied"}
+
+
+def test_a_key_that_first_fails_during_a_retry_is_a_gap(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    running.fail_counts = {"level detailed": 1}  # the level times out once
+    channel = Channel(fetched({"recorder.level": "detailed", "recorder.max_bytes": 100}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    running.fail_counts = {"max_bytes 100": 1}  # the retry is the cap's first failure
+    state.clock.now += desired.MIN_BACKOFF_SECONDS
+    state.tick()
+    gaps = [g["key"] for r in channel.reports for g in r["gaps"]]
+    assert gaps.count("recorder.level") == 1  # failed again: no second gap
+    assert gaps.count("recorder.max_bytes") == 1  # failed for the first time: a gap
+
+
+def test_a_new_document_starts_its_retries_at_the_shortest_wait(tmp_path: Path) -> None:
+    value, running = runtime(tmp_path)
+    (tmp_path / "state").mkdir()
+    running.fail_prefixes = ("level ",)
+    channel = Channel(fetched({"recorder.level": "detailed"}))
+    state = client(tmp_path, value, channel)
+    state.tick()
+    for _ in range(4):  # the waits grow to 160 s
+        state.clock.now += desired.MAX_BACKOFF_SECONDS
+        state.tick()
+    channel.response = fetched({"recorder.level": "detailed", "labels": ["site-b"]})
+    state.tick()  # a new document, applied now, still failing
+    running.fail_prefixes = ()
+    state.clock.now += desired.MIN_BACKOFF_SECONDS
+    state.tick()
+    assert running.commands == ["level detailed"]
