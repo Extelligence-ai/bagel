@@ -225,4 +225,7 @@ def test_refresh_reruns_the_gate_only_for_codex_receipt_comments() -> None:
     run = job["steps"][0]["run"]
     assert "codex-gate.yaml/runs?head_sha=" in run
     assert "rerun-failed-jobs" in run
+    # A gate run still in flight after polling fails the job visibly, not a warning.
+    assert "::warning::" not in run
+    assert "exit 1" in run
     assert "@codex" not in run

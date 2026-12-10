@@ -288,6 +288,8 @@ jobs:
           }
           # The author's own "@codex review", posted after the head commit. Bots
           # don't count: Codex ignores their requests, so they start no round.
+          # The committer date can be backdated by the author; that is harmless here
+          # because this only selects the notice text, never the gate's result.
           deciding_comment() {
             local head_date
             head_date="$(gh api "repos/$REPO/commits/$HEAD_SHA" --jq '.commit.committer.date' 2>/dev/null)" \
