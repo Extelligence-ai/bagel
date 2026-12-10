@@ -578,10 +578,18 @@ def _calibration_rows(produced: list[pathlib.Path]) -> dict[str, dict]:
     return {r["sensor_id"]: r for r in table.to_pylist()}
 
 
-def test_a_camera_calibration_stored_before_the_window_rule_is_recomputed_once(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize(
+    "old_rule",
+    [
+        None,  # 2.5.17: no window_rule, the stillest window
+        # pre-release 2.5.18 builds, including the run-5 benchmark store
+        "stillest_unless_it_differs_from_earliest_within_0.5_k4_on0.01",
+    ],
+)
+def test_a_camera_calibration_stored_by_an_older_window_rule_is_recomputed_once(
+    caplog: pytest.LogCaptureFixture, old_rule: str | None
 ) -> None:
-    """A 2.5.17 calibration (no ``window_rule``) took the stillest window: recompute it."""
+    """An older rule could take the stillest window, a held press: recompute it."""
     import json
 
     from bagel_mcp.tactile.calibration import VISION_WINDOW_RULE
@@ -591,12 +599,16 @@ def test_a_camera_calibration_stored_before_the_window_rule_is_recomputed_once(
     meta = json.loads(meta_path.read_text())
     window = meta["window_start_index"]
     assert meta["settings"]["window_rule"] == VISION_WINDOW_RULE
-    del meta["settings"]["window_rule"]  # as 2.5.17 stored it
+    if old_rule is None:
+        del meta["settings"]["window_rule"]  # as 2.5.17 stored it
+    else:
+        meta["settings"]["window_rule"] = old_rule
     meta_path.write_text(json.dumps(meta))
 
     with caplog.at_level("WARNING"):
         redone = _calibration_rows(_run())
-    assert "DIGIT-D20001 was made by an older window rule (stillest" in caplog.text
+    shown = old_rule or "stillest"
+    assert f"DIGIT-D20001 was made by an older window rule ({shown}" in caplog.text
     assert "recalibrating it" in caplog.text
     assert redone["DIGIT-D20001"]["created_at_ns"] > created["DIGIT-D20001"]["created_at_ns"]
     # The GelSight calibration had the rule: reused, not recomputed.
@@ -605,7 +617,7 @@ def test_a_camera_calibration_stored_before_the_window_rule_is_recomputed_once(
     meta = json.loads(meta_path.read_text())
     assert meta["window_start_index"] <= window
     kept = meta["settings"]["recomputed_from"]
-    assert kept["window_rule"] is None
+    assert kept["window_rule"] == old_rule
     assert kept["created_at_ns"] == created["DIGIT-D20001"]["created_at_ns"]
     assert f"The old one is kept at {kept['kept_at']}" in caplog.text
     assert json.loads(meta_path.read_text())["settings"]["window_rule"] == VISION_WINDOW_RULE
@@ -614,6 +626,38 @@ def test_a_camera_calibration_stored_before_the_window_rule_is_recomputed_once(
         reused = _calibration_rows(_run())
     assert "recalibrating" not in caplog.text
     assert reused["DIGIT-D20001"]["created_at_ns"] == redone["DIGIT-D20001"]["created_at_ns"]
+
+
+def test_a_retired_calibration_restored_with_the_current_rule_is_kept(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The runbook's restore: copy the retired copy back and set the current rule."""
+    import json
+    import shutil
+
+    from bagel_mcp.tactile.calibration import VISION_WINDOW_RULE
+
+    created = _calibration_rows(_run())
+    meta_path = _stored_digit_meta()
+    meta = json.loads(meta_path.read_text())
+    del meta["settings"]["window_rule"]  # a 2.5.17 calibration
+    meta_path.write_text(json.dumps(meta))
+    _run()  # recomputed; the old one goes to retired/
+    kept_at = pathlib.Path(
+        json.loads(meta_path.read_text())["settings"]["recomputed_from"]["kept_at"]
+    )
+
+    unit_dir = meta_path.parent
+    shutil.rmtree(unit_dir)
+    shutil.copytree(kept_at, unit_dir)
+    restored = json.loads(meta_path.read_text())
+    restored["settings"]["window_rule"] = VISION_WINDOW_RULE
+    meta_path.write_text(json.dumps(restored))
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        reused = _calibration_rows(_run())
+    assert "recalibrating" not in caplog.text
+    assert reused["DIGIT-D20001"]["created_at_ns"] == created["DIGIT-D20001"]["created_at_ns"]
 
 
 def test_a_camera_median_first_n_calibration_from_2_5_17_is_reused(

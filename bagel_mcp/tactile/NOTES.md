@@ -126,7 +126,13 @@ data behind it, and the time-local baseline is known to hurt slow, smooth contac
   `recomputed_from` (old rule, old `created_at_ns`, `kept_at`) in its settings.
   The copy is made under the unit's lock and only if the stored calibration is
   still the one loaded: if another run replaced it meanwhile, nothing is copied and
-  `kept_at` is null, and an existing archive is never overwritten. A
+  `kept_at` is null, and an existing archive is never overwritten. The rules written
+  by pre-release builds of 2.5.18 (camera `stillest_unless_it_differs_from_earliest_within_0.5`
+  with or without `_k4_on0.01`, which the run-5 benchmark store holds; taxel
+  `earliest_within_0.5_unless_it_differs_from_least_load_within_1`) are listed as
+  older. Any other unknown rule, including a typo or a hand edit, counts as newer
+  and is kept. Restoring a retired copy means setting its `window_rule` to the
+  current one (runbook). More than 10 retired copies of one unit log a WARNING. A
   rule this release does not know comes from a newer release and is reused, so a
   newer and an older Bagel sharing a store do not recompute back and forth. Bagel
   2.5.17 has no such ordering; see the runbook's upgrade note.

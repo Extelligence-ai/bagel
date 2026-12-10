@@ -383,6 +383,8 @@ def test_window_rule_ages() -> None:
     from bagel_mcp.tactile.calibration import (
         TAXEL_WINDOW_RULE,
         TAXEL_WINDOW_RULES,
+        VISION_WINDOW_RULE,
+        VISION_WINDOW_RULES,
         comparable_settings,
         window_rule_age,
     )
@@ -391,6 +393,16 @@ def test_window_rule_ages() -> None:
     assert window_rule_age("earliest_within_0.5", TAXEL_WINDOW_RULES) == -1
     assert window_rule_age(TAXEL_WINDOW_RULE, TAXEL_WINDOW_RULES) == 0
     assert window_rule_age("a_rule_from_2.5.19", TAXEL_WINDOW_RULES) == 1
+    # Written by pre-release 2.5.18 builds (the run-5 benchmark store): older, not newer.
+    pre_release_taxel = "earliest_within_0.5_unless_it_differs_from_least_load_within_1"
+    assert window_rule_age(pre_release_taxel, TAXEL_WINDOW_RULES) == -1
+    for rule in (
+        "stillest_unless_it_differs_from_earliest_within_0.5",
+        "stillest_unless_it_differs_from_earliest_within_0.5_k4_on0.01",
+    ):
+        assert window_rule_age(rule, VISION_WINDOW_RULES) == -1
+    assert window_rule_age(VISION_WINDOW_RULE, VISION_WINDOW_RULES) == 0
+    assert window_rule_age("a_rule_from_2.5.19", VISION_WINDOW_RULES) == 1
     newer = {"method": "lowest_variance_window", "window_rule": "a_rule_from_2.5.19"}
     record = {"recomputed_from": {"window_rule": None}}
     assert comparable_settings({**newer, **record}, TAXEL_WINDOW_RULES) == {
@@ -444,3 +456,15 @@ def test_keep_retired_never_overwrites_an_existing_archive(tmp_path: pathlib.Pat
     np.save(kept / "reference.npy", np.full((3,), 9.0))  # tell the archive apart
     assert store.keep_retired(old) == kept
     assert np.all(np.load(kept / "reference.npy") == 9.0)
+
+
+def test_many_retired_copies_of_one_unit_warn(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = CalibrationStore(tmp_path)
+    old = _stored_taxel(store, 1.0)
+    for i in range(10):
+        (tmp_path / "retired" / f"{store.directory('unit').name}-{i}").mkdir(parents=True)
+    with caplog.at_level("WARNING"):
+        assert store.keep_retired(old) is not None
+    assert "holds 11 retired calibrations of unit" in caplog.text

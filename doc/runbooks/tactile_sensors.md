@@ -156,7 +156,16 @@ same artifact directory) at once:
 - Bagel 2.5.17 and 2.5.18 recompute each other's taxel calibrations on alternate
   runs (each sees the other's rule as different). 2.5.18 keeps every one it
   replaces under `retired/`.
-- 2.5.18 itself never recomputes a calibration written by a newer release.
+- 2.5.18 itself never recomputes a calibration written by a newer release. It
+  tells a newer rule only by not knowing it, so a mistyped or hand-edited
+  `window_rule` in `calibration.json` is also treated as newer and kept as it is.
+- To restore a calibration that a recompute replaced (for example one you had
+  checked by hand), copy its directory from `<store>/retired/<unit dir>-<created_at_ns>`
+  back over `<store>/<unit dir>`, and set `settings.window_rule` in its
+  `calibration.json` to the current rule (the one in the recomputed calibration it
+  replaces). Copied back unchanged, it still names the old rule and is recomputed
+  again on the next run. Retired copies are never read and can be deleted; a WARNING
+  says when one unit has more than 10.
 
 How to spot a bad reference:
 

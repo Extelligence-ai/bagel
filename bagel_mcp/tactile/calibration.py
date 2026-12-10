@@ -172,13 +172,28 @@ TAXEL_WINDOW_RULE = (
     f"_k{TAXEL_WINDOW_K_SIGMA:g}_on{TAXEL_WINDOW_ON_THRESH:g}"
 )
 
-# Every window rule each path has shipped, oldest first (None: no ``window_rule`` key,
+# Every window rule each path has written, oldest first (None: no ``window_rule`` key,
 # the stillest window). A stored calibration is recomputed only when its rule is
 # older than this release's; a rule this release does not know comes from a newer
 # release and is reused, so two versions sharing a store do not recompute back and
-# forth.
-VISION_WINDOW_RULES: tuple[str | None, ...] = (None, VISION_WINDOW_RULE)
-TAXEL_WINDOW_RULES: tuple[str | None, ...] = (None, "earliest_within_0.5", TAXEL_WINDOW_RULE)
+# forth. The ``stillest_unless...`` camera rules and the taxel rule without ``_k``
+# were written only by pre-release builds of 2.5.18 (its branch, including the
+# run-5 benchmark store), and are older.
+VISION_WINDOW_RULES: tuple[str | None, ...] = (
+    None,
+    "stillest_unless_it_differs_from_earliest_within_0.5",
+    "stillest_unless_it_differs_from_earliest_within_0.5_k4_on0.01",
+    VISION_WINDOW_RULE,
+)
+TAXEL_WINDOW_RULES: tuple[str | None, ...] = (
+    None,
+    "earliest_within_0.5",
+    "earliest_within_0.5_unless_it_differs_from_least_load_within_1",
+    TAXEL_WINDOW_RULE,
+)
+# More retired copies than this for one unit get a WARNING: something recomputes it
+# over and over (for example two Bagel versions sharing a store).
+RETIRED_COPIES_WARNING = 10
 
 
 def window_rule_age(stored_rule: str | None, rules: tuple[str | None, ...]) -> int:
@@ -356,6 +371,16 @@ class CalibrationStore:
                 return target
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(source, target)
+        copies = len(list(target.parent.glob(f"{source.name}-*")))
+        if copies > RETIRED_COPIES_WARNING:
+            logging.warning(
+                "%s holds %d retired calibrations of %s; something keeps recomputing it "
+                "(two Bagel versions sharing this store?). They are never read again and "
+                "can be deleted.",
+                target.parent,
+                copies,
+                calibration.sensor_id,
+            )
         return target
 
     @staticmethod
