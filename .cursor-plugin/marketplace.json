@@ -4,7 +4,7 @@
     "name": "Extelligence"
   },
   "metadata": {
-    "description": "Bagel skills and local MCP connection for robot-data analysis."
+    "description": "Bagel skills for robot-data analysis."
   },
   "plugins": [
     {

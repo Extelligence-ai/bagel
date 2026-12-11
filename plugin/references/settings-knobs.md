@@ -1,6 +1,6 @@
-# Resource & behavior knobs (server environment variables)
+# Resource & behavior knobs (environment variables)
 
-Defined in `bagel_mcp/settings.py`; set in the server's environment or `.env`.
+Defined in `bagel_mcp/settings.py`; set in the environment or `.env`.
 
 | Knob | Default | Meaning |
 |---|---|---|

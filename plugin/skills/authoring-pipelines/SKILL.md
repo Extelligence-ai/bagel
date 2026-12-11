@@ -37,7 +37,7 @@ previewed.
    Show the user the YAML in a fenced code block alongside the preview summary.
 8. **Ask the user to confirm.** Keep the predicate and window exactly as
    previewed, so the run matches what they approved.
-9. **Run it through the MCP tools** once confirmed: `run_pipeline` with the
+9. **Run it with the bagel tools** once confirmed: `run_pipeline` with the
    config, or `run_pipeline_batch` with the config and a list of paths to apply
    it to many sources. To keep the config for later, `save_pipeline` writes it
    as YAML. Don't shell out to the host CLI (`bagel-run`); that is for users
