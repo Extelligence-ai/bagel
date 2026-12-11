@@ -9,7 +9,7 @@
     {
       "name": "bagel",
       "source": "./plugin",
-      "description": "Query robot logs and live data in plain language via the Bagel MCP server; includes skills for triage, pipelines, live sinks, and visualization export."
+      "description": "Query robot logs and live data in plain language with Bagel; includes skills for triage, pipelines, live sinks, and visualization export."
     }
   ]
 }

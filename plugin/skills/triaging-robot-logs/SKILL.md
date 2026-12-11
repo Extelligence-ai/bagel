@@ -1,16 +1,16 @@
 ---
 name: triaging-robot-logs
-description: Use when investigating a robot log or flight log with bagel — finding events, anomalies, or "what happened around X" in rosbags, MCAP, CAN, MDF4, ULog, or Betaflight files. Read-only triage through the bagel MCP tools.
+description: Use when investigating a robot log or flight log with bagel — finding events, anomalies, or "what happened around X" in rosbags, MCAP, CAN, MDF4, ULog, or Betaflight files. Read-only triage through the bagel tools.
 ---
 
 # Triaging robot logs
 
-Answer the user's question with the fewest, cheapest bagel MCP tool calls.
+Answer the user's question with the fewest, cheapest bagel tool calls.
 Every number comes from a bagel query, never from your own estimate.
 
 ## Boundaries
 
-- Use only the bagel MCP tools. Do not run shell commands or the repo's
+- Use only the bagel tools. Do not run shell commands or the repo's
   host CLI from this skill.
 - Triage is read-only: describe and query. Writing anything (snippets,
   GIFs, exports) goes through the `authoring-pipelines` skill, which previews
@@ -48,6 +48,6 @@ Every number comes from a bagel query, never from your own estimate.
 Findings first (what happened and when), then any evidence artifact paths,
 then the SQL queries you ran so the user can rerun or refine them.
 
-These skills need the Bagel MCP tools. If they aren't available in this
-session, say so and stop. references/formats.md lists the source arguments each
+If the bagel tools aren't available in this session, say so and stop.
+references/formats.md lists the source arguments each
 format needs (a CAN capture needs its DBC).
