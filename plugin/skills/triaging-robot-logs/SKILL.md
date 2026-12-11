@@ -48,6 +48,6 @@ Every number comes from a bagel query, never from your own estimate.
 Findings first (what happened and when), then any evidence artifact paths,
 then the SQL queries you ran so the user can rerun or refine them.
 
-These skills need the Bagel MCP tools. If they aren't available in this
-session, say so and stop. references/formats.md lists the source arguments each
+If the bagel tools aren't available in this session, say so and stop.
+references/formats.md lists the source arguments each
 format needs (a CAN capture needs its DBC).

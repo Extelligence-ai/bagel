@@ -43,6 +43,6 @@ previewed.
    as YAML. Don't shell out to the host CLI (`bagel-run`); that is for users
    working in a terminal, not plugin sessions.
 
-These skills need the Bagel MCP tools. If they aren't available in this
-session, say so and stop. references/formats.md lists the source arguments each
+If the bagel tools aren't available in this session, say so and stop.
+references/formats.md lists the source arguments each
 format needs (a CAN capture needs its DBC).
