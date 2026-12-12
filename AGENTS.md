@@ -72,6 +72,8 @@ Two paths. The data decides:
 - Every test file must be reachable by CI: `test/test_ci_reachability.py`
   fails the build otherwise (add new paths to `host-tests` or a Dockerfile).
 - Lint: `uv run ruff check` and `uv run ruff format` before committing.
+- Boundary rule: Bagel never names a specific fleet product; say "fleet
+  broker" / "fleet service". `scripts/check_boundary.sh` enforces it in CI.
 - Versioning: image tags and `server.json` follow `pyproject.toml`; published
   semver image tags are immutable (bump the version instead of retagging).
   This makes a bump MANDATORY whenever a change alters what an image *is* —
@@ -81,6 +83,10 @@ Two paths. The data decides:
   registry keeps serving the old one. (This is exactly what nearly sank the
   arm64 rollout: 2.4.0 was already published amd64-only, so the multi-arch
   manifest would have been skipped until 2.4.1.)
+  Integration branches that publish no images (for example
+  feat/fleet-delivery-dec9; publish.yaml runs only on main) do not bump per
+  PR. The PR that merges the branch into main bumps once, above main's
+  current version, and syncs image tags and server.json.
 - `ros2-kilted` publishes as a multi-arch (amd64 + arm64) manifest via the
   dedicated `kilted-amd64` / `publish-arm64` / `merge-manifests` jobs; the
   other services are amd64-only from the `docker` matrix. Those three jobs are

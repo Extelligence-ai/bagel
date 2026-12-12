@@ -6,7 +6,7 @@ that has the built wheel installed with every non-ROS extra::
     cd "$(mktemp -d)" && /path/to/venv/bin/python /path/to/bagel/scripts/smoke_pip_install.py \\
         --repo /path/to/bagel
 
-It proves four things a pip user depends on and the Docker-based test suite never
+It proves five things a pip user depends on and the Docker-based test suite never
 exercises:
 
 1. ``bagel_mcp`` resolves to the installed wheel, not the source tree.
@@ -20,6 +20,7 @@ exercises:
    extra's pure-Python backend, and a reduce pipeline writes a ``.db3`` bag that the
    same backend reopens. Without the extra, those sources fail with the error that
    names it and the Docker image, never with a traceback about a missing module.
+5. The version fleet pairing and heartbeats report is the installed package version.
 """
 
 from __future__ import annotations
@@ -256,14 +257,28 @@ async def _check_exports(session: ClientSession, samples: pathlib.Path) -> list[
     return ["Lichtblick MCAP readback: 21 rows", "Rerun recording readback: 21 rows per signal"]
 
 
-async def run(repo: pathlib.Path, scratch: pathlib.Path, *, without_git: bool = False) -> list[str]:
-    """Drive the installed server over stdio and return one line per check."""
+def _check_installed(repo: pathlib.Path) -> None:
+    """Bagel imports from the wheel, which reports its own version (fleet pairing sends it)."""
     installed = importlib.util.find_spec("bagel_mcp")
     assert installed and installed.origin, "bagel_mcp is not installed"
     origin = pathlib.Path(installed.origin).resolve()
     assert not origin.is_relative_to(repo.resolve()), (
         f"bagel_mcp imports from the checkout ({origin}), not from the wheel"
     )
+    from bagel_mcp.sink.publish.heartbeat import bagel_version
+
+    expected = re.search(
+        r'^version\s*=\s*"([^"]+)"', (repo / "pyproject.toml").read_text(), re.MULTILINE
+    )
+    assert expected, "no version in pyproject.toml"
+    assert bagel_version() == expected.group(1), (
+        f"installed Bagel reports version {bagel_version()!r}, expected {expected.group(1)!r}"
+    )
+
+
+async def run(repo: pathlib.Path, scratch: pathlib.Path, *, without_git: bool = False) -> list[str]:
+    """Drive the installed server over stdio and return one line per check."""
+    _check_installed(repo)
     console_script = shutil.which("bagel-mcp", path=str(pathlib.Path(sys.executable).parent))
     assert console_script, "bagel-mcp console script missing from the venv"
 

@@ -1,0 +1,42 @@
+{
+  "question_id": "unit-gps-speed-kmh",
+  "prompt_sha256": "63529963909bc26dadf76cc5cf604fc766a21fa07ec12aab2b9bd9061d23fdcf",
+  "agent": {
+    "kind": "claude-code",
+    "model": "claude-opus-5-5",
+    "claude_code_version": "2.1.332",
+    "mcp_servers": [
+      {
+        "name": "bagel",
+        "status": "connected",
+        "source": "dynamic"
+      }
+    ],
+    "num_turns": 3,
+    "is_error": false
+  },
+  "tool_calls": [
+    {
+      "name": "mcp__bagel__describe_topic",
+      "input": {
+        "path": "data/sample/ardupilot/sample.bin",
+        "topic": "GPS"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the topic in the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section (under 200 words) describing the purpose of the topic and the type of data it contains.\\n2. Create a \\\"DuckDB Schema\\\" section. Display the provided DuckDB schema as a code block without modification.\\n3. Create a \\\"Topic Definition\\\" section. Display the provided topic definition as a code block without modification.\\n\\n4. Create a \\\"Guidelines for DuckDB SQL Generation\\\" section with the these points: \\n\\n   - The table name in the `FROM` clause **MUST** be `GPS`.\\n   - The DuckDB schema is a JSON dictionary where keys are column names and values are DuckDB types as strings.\\n   - The `GPS` column is a DuckDB `STRUCT` containing the actual topic messages and their nested fields.\\n   - To interpret the nested structure and field meanings, refer to the \\\"Topic Definition\\\" section. Comments may provide context such as meaning and units.\\n   - When generating a SQL query from a user prompt, identify which fields inside `GPS` are required to answer it.\\n   - Use the DuckDB schema to form the `SELECT` clause and any required `WHERE`, `GROUP BY`, or `ORDER BY` clauses.\\n   - Ensure the SQL query is valid and free of syntax errors. For example, the `WINDOW` and `UNNEST` are not allowed in `FROM` or `WHERE` clauses.\"},{\"speaker\":\"human\",\"content\":\"# Topic Name\\n\\nGPS\\n\\n# Type Name\\n\\nGPS\\n\\n# Message Coun... [4275 chars cut]"
+    },
+    {
+      "name": "mcp__bagel__query_messages",
+      "input": {
+        "path": "data/sample/ardupilot/sample.bin",
+        "topic": "GPS",
+        "sql_statement": "SELECT max(GPS.Spd) AS max_mps, max(GPS.Spd)*3.6 AS max_kmh, arg_max(timestamp_seconds, GPS.Spd) AS t, min(timestamp_seconds) AS t0, count(DISTINCT GPS.I) AS inst FROM GPS"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"max_mps\":20.24138832092285,\"max_kmh\":72.8689956665039,\"t\":1754307119.397507,\"t0\":1754307092.6,\"inst\":1}]}"
+    }
+  ],
+  "final_text": "The top GPS ground speed was **20.24 m/s, which is about 72.87 km/h**.\n\nI ran this query on the `GPS` topic in `data/sample/ardupilot/sample.bin`:\n\n```sql\nSELECT max(GPS.Spd) AS max_mps, max(GPS.Spd)*3.6 AS max_kmh,\n       arg_max(timestamp_seconds, GPS.Spd) AS t, min(timestamp_seconds) AS t0\nFROM GPS\n```\n\n- The log's own field definition gives `Spd` in m/s, and multiplying by 3.6 converts it to km/h.\n- The log has only one GPS unit, so the maximum comes from a single receiver.\n- The peak happened about 26.8 s after the first GPS message.\n\n{\"answer\": 72.87}",
+  "error": null,
+  "elapsed_s": 8.3
+}

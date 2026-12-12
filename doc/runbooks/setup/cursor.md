@@ -17,7 +17,7 @@ full listing metadata as well as the nested skills.
 
 The plugin does not install or start Docker.
 Start the container for your data format using the Quickstart below before
-using the plugin. Bagel runs locally and requires no Matcha account.
+using the plugin. Bagel runs locally and requires no account.
 
 ## ✅ Verify Bagel Is Running
 
