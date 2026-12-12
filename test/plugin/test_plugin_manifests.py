@@ -165,3 +165,29 @@ def test_plugin_text_does_not_claim_data_never_leaves() -> None:
         text = path.read_text().lower()
         for claim in ("never leaves", "nothing leaves", "entirely local", "fully local"):
             assert claim not in text, (path, claim)
+
+
+def test_claude_manifest_declares_license() -> None:
+    # The directory lists a plugin only with a LICENSE in the plugin folder or a
+    # `license` field, and it reads only the plugin folder.
+    manifest = json.loads(pathlib.Path("plugin/.claude-plugin/plugin.json").read_text())
+    assert manifest["license"] == "Apache-2.0"
+
+
+def test_plugin_folder_has_a_listing_readme_with_example_prompts() -> None:
+    # The directory shows the plugin folder's README as the listing (at least
+    # 40 words outside code blocks), and its policy asks for three working
+    # example prompts.
+    text = pathlib.Path("plugin/README.md").read_text()
+    prose = re.sub(r"```.*?```", "", text, flags=re.S)
+    assert len(prose.split()) >= 40
+    examples = text.split("## Example prompts", 1)[1].split("\n## ", 1)[0]
+    prompts = re.findall(r"^\d+\. \"", examples, re.M)
+    assert len(prompts) >= 3
+
+
+def test_plugin_readme_names_every_skill() -> None:
+    # The listing must describe what the plugin ships, no more and no less.
+    text = pathlib.Path("plugin/README.md").read_text().lower()
+    for skill in pathlib.Path("plugin/skills").iterdir():
+        assert skill.name.replace("-", " ") in text, skill.name

@@ -1,10 +1,13 @@
 {
   "name": "bagel",
-  "description": "Skills for Bagel: query rosbags, MCAP, CAN, MDF4, PX4/ArduPilot/Betaflight logs and live robot data in plain language; author event-windowed data-reduction pipelines; export to Rerun, Lichtblick, PlotJuggler, and LeRobot.",
-  "version": "0.3.4",
+  "description": "Skills for Bagel: query rosbags, MCAP, CAN, MDF4, PX4/ArduPilot/Betaflight logs and live robot data in plain language; author event-windowed data-reduction pipelines; export to Rerun, Lichtblick, PlotJuggler, and LeRobot. Uses Bagel tools already available in the session.",
+  "version": "0.3.5",
   "author": {
     "name": "Extelligence",
     "url": "https://github.com/Extelligence-ai/bagel"
   },
+  "homepage": "https://github.com/Extelligence-ai/bagel",
+  "repository": "https://github.com/Extelligence-ai/bagel",
+  "license": "Apache-2.0",
   "privacyPolicyUrl": "https://trybagel.com/privacy/"
 }
