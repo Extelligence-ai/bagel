@@ -6,10 +6,9 @@ MDF4 captures, CSV, JSON and Parquet files, and live MQTT or rosbridge feeds.
 Every number comes from a DuckDB SQL query over the actual messages, and the
 query is shown so you can rerun or check it.
 
-This plugin adds four skills that teach Claude Bagel's own workflows. The skills
-call Bagel's tools, so they work in a session where those tools are already
-available. When a tool a workflow needs is missing, the skill says so and stops
-instead of guessing.
+This plugin adds four skills that teach Claude Bagel's own workflows. The table
+below lists the Bagel tools each skill calls. If one of them isn't available,
+the skill says so and stops instead of guessing.
 
 ## Install
 
@@ -55,15 +54,13 @@ Replace the paths with your own files.
 
 ## Data
 
-The skills have no network access of their own; they only call Bagel's tools
-in your session. Those tools send data off the computer they run on only
+The skills have no network access of their own; they only call Bagel's tools.
+Those tools send data off the computer they run on only
 through features you set up in Bagel, such as pipeline uploads to your own
 storage buckets or notifications. Privacy policy: https://trybagel.com/privacy/
 
 ## Troubleshooting
 
-- **"The bagel tools aren't available in this session"**: the skills need
-  Bagel's tools in the session and stop without them.
 - **A CAN capture won't decode**: it needs its DBC file, for example
   `args={"dbc": "./bus.dbc"}`. `references/formats.md` lists the arguments
   each format takes.

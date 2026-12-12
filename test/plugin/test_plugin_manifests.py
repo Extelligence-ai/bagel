@@ -191,3 +191,15 @@ def test_plugin_readme_names_every_skill() -> None:
     text = pathlib.Path("plugin/README.md").read_text().lower()
     for skill in pathlib.Path("plugin/skills").iterdir():
         assert skill.name.replace("-", " ") in text, skill.name
+
+
+def test_plugin_text_does_not_say_it_needs_the_server() -> None:
+    # The directory refused 0.3.3 because plugin text said the skills or
+    # plugin need the Bagel MCP server or tools, which reads as telling the
+    # user to add a server the plugin does not declare.
+    for path in pathlib.Path("plugin").rglob("*"):
+        if path.suffix not in {".md", ".json"}:
+            continue
+        text = path.read_text().lower()
+        assert not re.search(r"needs? (the )?bagel", text), path
+        assert "already available in the session" not in text, path
