@@ -312,7 +312,7 @@ LAUNCHER = re.compile(r"\b(?:npx|bunx|uvx|pnpm dlx|yarn dlx|pipx run)\s+(?:-\S+\
 class Finding:
     """One problem: where it is, which rule, how serious, and the text that matched."""
 
-    def __init__(  # noqa: PLR0913, PLR0917
+    def __init__(  # noqa: PLR0913
         self, level: str, path: str, line: int, rule: str, source: str, text: str
     ) -> None:
         """Store the finding."""
@@ -461,7 +461,7 @@ def scan_text(files: dict[str, bytes]) -> Iterator[Finding]:
             yield from _scan_line(files, path, n, line, readme, check_server)
 
 
-def _scan_line(  # noqa: C901, PLR0913, PLR0917 (one pass over a line, every rule)
+def _scan_line(  # noqa: C901, PLR0913 (one pass over a line, every rule)
     files: dict[str, bytes],
     path: str,
     n: int,
