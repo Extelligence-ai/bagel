@@ -16,7 +16,12 @@ def bundle(tmp_path: pathlib.Path) -> source.RungstoneBundle:
     return source.SourceFactory(path=str(path)).build()
 
 
-def _rows(bundle: source.RungstoneBundle, topics: list[str], start=None, end=None) -> list:
+def _rows(
+    bundle: source.RungstoneBundle,
+    topics: list[str],
+    start: float | None = None,
+    end: float | None = None,
+) -> list:
     return list(message.MessageDataset()._messages(bundle, topics, start, end))
 
 

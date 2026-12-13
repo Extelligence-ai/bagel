@@ -24,6 +24,7 @@ class DataSource(Enum):
     BETAFLIGHT_BFL = "betaflight.bfl"
     BAGEL_SINK = "bagel.sink"
     GANTRY_EVIDENCE = "gantry.evidence"
+    RUNGSTONE_BUNDLE = "rungstone.bundle"
     PYARROW_JSON = "pyarrow.json"
     PYARROW_CSV = "pyarrow.csv"
     POSTGRES = "postgres"
@@ -67,6 +68,8 @@ def resolve_file_based_data_source(path: str | pathlib.Path) -> DataSource:  # n
         return DataSource.BAGEL_SINK
     elif is_gantry_evidence_directory(path):
         return DataSource.GANTRY_EVIDENCE
+    elif is_rungstone_bundle_directory(path):
+        return DataSource.RUNGSTONE_BUNDLE
     elif is_ros1_bag_file(path):
         return DataSource.ROS1_BAG
     elif is_ros2_db3_file(path) or is_ros2_db3_zstd_file(path) or is_ros2_db3_directory(path):
@@ -290,6 +293,33 @@ def is_gantry_evidence_directory(path: pathlib.Path) -> bool:
         return False
 
     return isinstance(manifest, dict) and manifest.get("magic") == "GANTRY_EVIDENCE"
+
+
+def is_rungstone_bundle_directory(path: pathlib.Path) -> bool:
+    """Check if the given path is a Rungstone bundle directory.
+
+    Rungstone exports a PLC project's tags, logic citations and history
+    excerpts as a directory of CSV tables indexed by a manifest.json (see
+    doc/formats/rungstone_bundle.md). Any manifest that claims to come from
+    Rungstone is matched, including an unknown magic or a newer format
+    version, so the Rungstone reader can refuse it with a clear reason rather
+    than the directory being read as plain CSV.
+    """
+    if not path.is_dir():
+        return False
+
+    manifest_file = path / "manifest.json"
+    if not manifest_file.is_file():
+        return False
+
+    try:
+        manifest = json.loads(manifest_file.read_text())
+    except (OSError, ValueError):
+        return False
+
+    from bagel_mcp.source.rungstone.bundle import looks_like_rungstone
+
+    return looks_like_rungstone(manifest)
 
 
 def is_standard_json_file(path: pathlib.Path) -> bool:

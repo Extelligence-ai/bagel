@@ -260,7 +260,8 @@ def test_bundle_can_be_described_and_queried_through_server(tmp_path: pathlib.Pa
     from bagel_mcp import server
 
     path = str(rungstone_bundle.write_bundle(tmp_path / "bundle"))
-    assert "Line 3 packer" in server.describe_data_source(path)
+    description = server.describe_data_source(path)
+    assert any("Line 3 packer" in part["content"] for part in description)
     assert server.describe_topic(path, "logic_citations")
     result = server.query_messages(
         path=path,
