@@ -1,0 +1,23 @@
+tag,member,program,routine,kind,number,role,instruction,operand,source_file,logic
+SR_EStop_OK,,Pumps,P101_Control,rung,0,read,XIC,SR_EStop_OK,Pump_Station.L5X,XIC(SR_EStop_OK)XIO(P101_OL)XIO(PSH_102)XIO(P101_LowSuct_Trip)OTE(P101_Permissive);
+P101_OL,,Pumps,P101_Control,rung,0,read,XIO,P101_OL,Pump_Station.L5X,XIC(SR_EStop_OK)XIO(P101_OL)XIO(PSH_102)XIO(P101_LowSuct_Trip)OTE(P101_Permissive);
+PSH_102,,Pumps,P101_Control,rung,0,read,XIO,PSH_102,Pump_Station.L5X,XIC(SR_EStop_OK)XIO(P101_OL)XIO(PSH_102)XIO(P101_LowSuct_Trip)OTE(P101_Permissive);
+P101_LowSuct_Trip,,Pumps,P101_Control,rung,0,read,XIO,P101_LowSuct_Trip,Pump_Station.L5X,XIC(SR_EStop_OK)XIO(P101_OL)XIO(PSH_102)XIO(P101_LowSuct_Trip)OTE(P101_Permissive);
+P101_Permissive,,Pumps,P101_Control,rung,0,write,OTE,P101_Permissive,Pump_Station.L5X,XIC(SR_EStop_OK)XIO(P101_OL)XIO(PSH_102)XIO(P101_LowSuct_Trip)OTE(P101_Permissive);
+P101_Run,,Pumps,P101_Control,rung,1,read,XIC,P101_Run,Pump_Station.L5X,"XIC(P101_Run)XIO(PSL_101)TON(PSL_Debounce,?,?);"
+PSL_101,,Pumps,P101_Control,rung,1,read,XIO,PSL_101,Pump_Station.L5X,"XIC(P101_Run)XIO(PSL_101)TON(PSL_Debounce,?,?);"
+PSL_Debounce,,Pumps,P101_Control,rung,1,write,TON,PSL_Debounce,Pump_Station.L5X,"XIC(P101_Run)XIO(PSL_101)TON(PSL_Debounce,?,?);"
+PSL_Debounce,DN,Pumps,P101_Control,rung,2,read,XIC,PSL_Debounce.DN,Pump_Station.L5X,XIC(PSL_Debounce.DN)OTL(P101_LowSuct_Trip);
+P101_LowSuct_Trip,,Pumps,P101_Control,rung,2,write,OTL,P101_LowSuct_Trip,Pump_Station.L5X,XIC(PSL_Debounce.DN)OTL(P101_LowSuct_Trip);
+Fault_Reset,,Pumps,P101_Control,rung,3,read,XIC,Fault_Reset,Pump_Station.L5X,XIC(Fault_Reset)XIC(PSL_101)OTU(P101_LowSuct_Trip);
+PSL_101,,Pumps,P101_Control,rung,3,read,XIC,PSL_101,Pump_Station.L5X,XIC(Fault_Reset)XIC(PSL_101)OTU(P101_LowSuct_Trip);
+P101_LowSuct_Trip,,Pumps,P101_Control,rung,3,write,OTU,P101_LowSuct_Trip,Pump_Station.L5X,XIC(Fault_Reset)XIC(PSL_101)OTU(P101_LowSuct_Trip);
+HMI_Start_PB,,Pumps,P101_Control,rung,4,read,XIC,HMI_Start_PB,Pump_Station.L5X,"[XIC(HMI_Start_PB) ,XIC(P101_Run) ]XIO(HMI_Stop_PB)XIC(P101_Permissive)OTE(P101_Run);"
+P101_Run,,Pumps,P101_Control,rung,4,read,XIC,P101_Run,Pump_Station.L5X,"[XIC(HMI_Start_PB) ,XIC(P101_Run) ]XIO(HMI_Stop_PB)XIC(P101_Permissive)OTE(P101_Run);"
+HMI_Stop_PB,,Pumps,P101_Control,rung,4,read,XIO,HMI_Stop_PB,Pump_Station.L5X,"[XIC(HMI_Start_PB) ,XIC(P101_Run) ]XIO(HMI_Stop_PB)XIC(P101_Permissive)OTE(P101_Run);"
+P101_Permissive,,Pumps,P101_Control,rung,4,read,XIC,P101_Permissive,Pump_Station.L5X,"[XIC(HMI_Start_PB) ,XIC(P101_Run) ]XIO(HMI_Stop_PB)XIC(P101_Permissive)OTE(P101_Run);"
+P101_Run,,Pumps,P101_Control,rung,4,write,OTE,P101_Run,Pump_Station.L5X,"[XIC(HMI_Start_PB) ,XIC(P101_Run) ]XIO(HMI_Stop_PB)XIC(P101_Permissive)OTE(P101_Run);"
+P101_OL,,Pumps,P101_Control,rung,5,read,XIC,P101_OL,Pump_Station.L5X,"[XIC(P101_OL) ,XIC(P101_LowSuct_Trip) ,XIC(PSH_102) ]OTE(P101_Fault);"
+P101_LowSuct_Trip,,Pumps,P101_Control,rung,5,read,XIC,P101_LowSuct_Trip,Pump_Station.L5X,"[XIC(P101_OL) ,XIC(P101_LowSuct_Trip) ,XIC(PSH_102) ]OTE(P101_Fault);"
+PSH_102,,Pumps,P101_Control,rung,5,read,XIC,PSH_102,Pump_Station.L5X,"[XIC(P101_OL) ,XIC(P101_LowSuct_Trip) ,XIC(PSH_102) ]OTE(P101_Fault);"
+P101_Fault,,Pumps,P101_Control,rung,5,write,OTE,P101_Fault,Pump_Station.L5X,"[XIC(P101_OL) ,XIC(P101_LowSuct_Trip) ,XIC(PSH_102) ]OTE(P101_Fault);"

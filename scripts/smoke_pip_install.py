@@ -68,6 +68,9 @@ def _generated_inputs(repo: pathlib.Path, scratch: pathlib.Path) -> list[tuple[s
     gantry = _load_fixture_module(repo, "gantry_evidence")
     inputs.append((str(gantry.write_bundle(scratch / "gantry_evidence")), {}))
 
+    rungstone = _load_fixture_module(repo, "rungstone_bundle")
+    inputs.append((str(rungstone.write_bundle(scratch / "rungstone_bundle")), {}))
+
     # A CAN capture with its DBC and an MDF4 measurement, built the way
     # test/adversarial builds them (the `automotive` extra provides the writers).
     import can

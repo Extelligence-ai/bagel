@@ -1,0 +1,19 @@
+name,meaning,meaning_basis,units,data_type,scope,alias_for,source_file,safety,in_historian
+P101_Running,P-101 running feedback,comment,,,controller,Local:1:I.Data.0,Pump_Station.L5X,false,true
+P101_OL,P-101 overload tripped,comment,,,controller,Local:1:I.Data.1,Pump_Station.L5X,false,true
+PSL_101,"Suction pressure low switch, 1 = OK",comment,,,controller,Local:1:I.Data.2,Pump_Station.L5X,false,true
+PSH_102,"Discharge pressure high switch, 1 = high",comment,,,controller,Local:1:I.Data.3,Pump_Station.L5X,false,true
+SR_EStop_OK,E-stop circuit healthy (from safety relay),io_map,,,controller,Local:1:I.Data.4,Pump_Station.L5X,true,true
+P101_Run,P-101 run command to the MCC starter,confirmed,,,controller,Local:2:O.Data.0,Pump_Station.L5X,false,true
+PT_101,P-101 suction pressure,confirmed,kPa,REAL,controller,,Pump_Station.L5X,false,true
+HMI_Start_PB,HMI start command P-101 (momentary),comment,,BOOL,controller,,Pump_Station.L5X,false,true
+HMI_Stop_PB,HMI stop command P-101 (momentary),comment,,BOOL,controller,,Pump_Station.L5X,false,true
+Fault_Reset,HMI fault reset (momentary),comment,,BOOL,controller,,Pump_Station.L5X,false,true
+PSL_Debounce,"Low suction pressure debounce, 5 s",comment,,TIMER,controller,,Pump_Station.L5X,false,false
+P101_LowSuct_Trip,P-101 tripped on low suction pressure (latched),comment,,BOOL,controller,,Pump_Station.L5X,false,true
+P101_Permissive,All P-101 run permissives healthy,comment,,BOOL,controller,,Pump_Station.L5X,false,false
+P101_Fault,P-101 common fault for HMI,comment,,BOOL,controller,,Pump_Station.L5X,false,false
+PT_102,P-101 discharge pressure,inferred,kPa,,,,tagmap.json,false,true
+FT_101,P-101 discharge flow,inferred,m3/h,,,,tagmap.json,false,true
+P101_Amps,P-101 motor current,inferred,A,,,,tagmap.json,false,true
+LT_100,T-100 supply tank level,comment,%,,,,tagmap.json,false,true
