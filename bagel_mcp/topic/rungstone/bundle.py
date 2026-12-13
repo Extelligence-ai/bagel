@@ -8,41 +8,57 @@ from bagel_mcp.topic import base
 
 #: What each table is, in words an agent can act on.
 TABLE_DOCS = {
-    "tags": "One row per tag of the PLC project: its name, what it stands for, engineering "
-    "units, controller data type, and which source file it came from. Meaning and units "
-    "are as Rungstone extracted them from the project; check them against the plant before "
-    "relying on them.",
-    "logic_citations": "One row per place in the ladder logic that reads or writes a tag: "
-    "program, routine, rung number and role. Join to tags on tag = name; filter role = "
-    "'write' to find what drives a tag.",
-    "historian": "Recorded tag values in long form, one row per sample: tag, ts, value. "
-    "These are excerpts (windows around events of interest), not a continuous record, so "
-    "a gap between windows is missing data, not a flat signal.",
-    "alarms": "Alarm transitions: when, on which tag, which alarm, and the state it moved "
-    "to (e.g. active, cleared, acknowledged), with the alarm text.",
-    "trips": "Trips (automatic shutdowns or interlock actions): when, the tag that recorded "
-    "the trip, the recorded cause, and any free text. A window column, if present, names "
-    "the historian window recorded around the trip.",
+    "tags": "One row per signal: every tag of the PLC project, the tag map and the historian, "
+    "merged by name. meaning_basis says where the meaning came from (confirmed, comment, "
+    "io_map, inferred, unknown); treat anything but confirmed as a reading, and units or "
+    "data_type may be empty when unknown. safety=true marks safety-system signals, whose "
+    "logic Rungstone does not trace.",
+    "logic_citations": "One row per read or write of a tag in the PLC logic: program, routine, "
+    "kind (rung, line or network) and number, role, instruction, operand and the rung text. "
+    "role = 'unknown' means the instruction could do either; count it as a possible writer. "
+    "Join to tags on tag = name. This is the project file as supplied, which may differ from "
+    "what the controller was running.",
+    "historian": "Historian samples inside the manifest's windows, one row per tag per "
+    "timestamp, as recorded (no downsampling). value is numeric (booleans 0/1) and null for "
+    "text values, which are in value_text. Missing samples were left out, and time between "
+    "windows was not exported: a gap is missing data, not a flat signal.",
+    "alarms": "Alarm and event log rows: ts, source tag or alarm, message, priority and state "
+    "as written (e.g. ACT, ACK, RTN). window names the historian window the row falls in, or "
+    "is null when the bundle has no windows.",
+    "trips": "One row per trip found on the manifest's trip_search signal: when, the nearest "
+    "and earliest changes before it (dt_s in seconds, negative = before), and the full "
+    "simultaneous / before / after change lists as JSON. A change before a trip is evidence, "
+    "not proof of cause; changes in 'simultaneous' cannot be ordered at the sample rate.",
 }
 
 #: Column-level context, attached as Arrow field metadata for schema readers.
 COLUMN_DOCS = {
     "tags": {
-        "name": "tag name as it appears in the project",
-        "meaning": "what the tag stands for, from its description or Rungstone's reading",
-        "units": "engineering units; null when unitless or unknown",
-        "type": "controller data type, e.g. BOOL, DINT, REAL",
-        "source_file": "the manifest source the tag came from",
+        "name": "tag name as written in the PLC project, else the tag map, else the historian",
+        "meaning_basis": "confirmed, comment, io_map, inferred or unknown",
+        "units": "engineering units from the tag map; empty when unknown",
+        "data_type": "PLC data type, e.g. BOOL, REAL, TIMER; empty when unknown",
+        "safety": "belongs to safety logic, which Rungstone never traces",
+        "in_historian": "the historian file has this tag",
     },
     "logic_citations": {
-        "tag": "the tag's name",
-        "rung": "rung number within the routine, 0 first",
-        "role": "read if the rung reads the tag, write if it writes it",
+        "member": "member or bit, e.g. DN or 0, when the operand is Tag.DN",
+        "kind": "rung, line or network",
+        "number": "rung, line or network number as the source numbers it",
+        "role": "read, write, or unknown when the instruction could do either",
+        "logic": "the rung or line text",
     },
     "historian": {
-        "ts": "when the value was recorded, ISO 8601",
-        "value": "the recorded value; BOOL tags are 0 or 1",
-        "window": "groups the rows of one excerpt",
+        "window": "window id from the manifest's windows",
+        "ts": "sample time, ISO 8601, in the zone the manifest's time_note describes",
+        "value": "numeric value, booleans as 0 and 1; null when the value is text",
+        "value_text": "text of a non-numeric value; empty for numeric samples",
+    },
+    "trips": {
+        "nearest_precursor_dt_s": "seconds relative to the trip, negative = before",
+        "earliest_change_dt_s": "seconds relative to the trip, negative = before",
+        "earliest_analog_dt_s": "seconds relative to the trip, negative = before",
+        "simultaneous": "JSON: changes within one sample of the trip, order unresolved",
     },
 }
 
@@ -54,7 +70,11 @@ def _topic(bundle: RungstoneBundle, topic: str) -> pa.Table:
 
 
 class TopicRegistry(base.TopicRegistry):
-    """A topic registry for Rungstone bundles: each table of the bundle is one topic."""
+    """A topic registry for Rungstone bundles: each table of the bundle is one topic.
+
+    Descriptions end with the bundle's own time_note and notes, so the caveats
+    Rungstone attaches travel with every topic an agent reads.
+    """
 
     def available_topics(self, data_source: RungstoneBundle) -> list[str]:
         """Return a list of available topic names."""
@@ -87,7 +107,15 @@ class TopicRegistry(base.TopicRegistry):
     def describe(self, topic: str, data_source: RungstoneBundle) -> str:
         """Return a human-readable description of the given topic."""
         _topic(data_source, topic)
-        return TABLE_DOCS.get(topic, f"Table '{topic}' from a Rungstone bundle.")
+        text = TABLE_DOCS.get(topic, f"Table '{topic}' from a Rungstone bundle.")
+        # Rungstone asks readers to show these beside any answer from the bundle.
+        manifest = data_source.manifest
+        if manifest.get("time_note"):
+            text += f" Times: {manifest['time_note']}."
+        notes = manifest.get("notes") or []
+        if notes:
+            text += " Bundle notes: " + " ".join(notes)
+        return text
 
 
 def register() -> None:

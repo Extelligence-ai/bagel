@@ -7,7 +7,7 @@ from bagel_mcp.source.rungstone import bundle as source
 from test._fixtures import rungstone_bundle
 
 CREATED_AT = 1796115600.0  # 2026-12-01T09:00:00Z
-TRIP_AT = 1796047220.0  # 2026-11-30T14:00:20Z
+TRIP_AT = 1796047220.0  # 2026-11-30T14:00:20, zone-less in the bundle, placed as UTC
 
 
 @pytest.fixture()
@@ -34,7 +34,7 @@ def test_temporal_tables_use_their_own_ts(bundle: source.RungstoneBundle) -> Non
 def test_static_tables_carry_the_bundle_creation_time(bundle: source.RungstoneBundle) -> None:
     rows = _rows(bundle, ["tags", "logic_citations"])
 
-    assert len(rows) == 8
+    assert len(rows) == 6
     assert {r[1] for r in rows} == {CREATED_AT}
 
 
@@ -49,8 +49,8 @@ def test_topics_merge_in_time_order(bundle: source.RungstoneBundle) -> None:
 def test_time_windows_select_rows(bundle: source.RungstoneBundle) -> None:
     rows = _rows(bundle, ["historian"], TRIP_AT, TRIP_AT)
 
-    assert {r[2]["tag"] for r in rows} == {
-        "Program:Filler.TankTemp",
-        "Program:Safety.HighTempTrip",
-    }
-    assert {r[2]["value"] for r in rows} == {91.2, 1.0}
+    assert sorted((r[2]["tag"], r[2]["value"]) for r in rows) == [
+        ("Mode", None),
+        ("Pump_Run", 0.0),
+        ("TankTemp", 91.2),
+    ]

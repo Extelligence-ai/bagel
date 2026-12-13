@@ -22,7 +22,7 @@ def test_should_list_every_table_as_a_topic(bundle: source.RungstoneBundle) -> N
 
 
 def test_should_count_rows_as_messages(bundle: source.RungstoneBundle) -> None:
-    assert topic.TopicRegistry().message_count("historian", bundle) == 5
+    assert topic.TopicRegistry().message_count("historian", bundle) == 4
 
 
 def test_should_name_the_native_type(bundle: source.RungstoneBundle) -> None:
@@ -35,17 +35,20 @@ def test_should_attach_column_docs_to_the_struct(bundle: source.RungstoneBundle)
     assert b"write" in field.metadata[base.DESCRIPTION_KEY.encode()]
 
 
-def test_should_describe_every_known_table(bundle: source.RungstoneBundle) -> None:
+def test_descriptions_carry_the_bundles_time_note_and_notes(
+    bundle: source.RungstoneBundle,
+) -> None:
     registry = topic.TopicRegistry()
 
     for name in bundle.tables:
-        assert name in topic.TABLE_DOCS
-        assert registry.describe(name, bundle) == topic.TABLE_DOCS[name]
+        text = registry.describe(name, bundle)
+        assert text.startswith(topic.TABLE_DOCS[name])
+        assert bundle.manifest["time_note"] in text
+        assert bundle.manifest["notes"][0] in text
 
 
-def test_descriptions_make_no_verification_claims(bundle: source.RungstoneBundle) -> None:
-    registry = topic.TopicRegistry()
-    texts = [registry.describe(name, bundle) for name in bundle.tables]
+def test_descriptions_make_no_verification_claims() -> None:
+    texts = list(topic.TABLE_DOCS.values())
     texts += [doc for docs in topic.COLUMN_DOCS.values() for doc in docs.values()]
 
     for text in texts:

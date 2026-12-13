@@ -1,0 +1,6 @@
+window,ts,source,message,priority,state
+1,2025-06-12T02:28:08,PT_101,P-101 suction pressure low warning (<100 kPa),Medium,ACT
+1,2025-06-12T02:28:52,LT_100,T-100 supply tank level low (<30 %),Medium,ACT
+1,2025-06-12T02:29:38,PSL_101,P-101 suction pressure low (PSL-101),High,ACT
+1,2025-06-12T02:29:44,P101_FAULT,P-101 tripped: low suction pressure,High,ACT
+1,2025-06-12T02:29:44,P101_RUN,P-101 stopped,Event,EVT

@@ -1,9 +1,10 @@
 """Provide a data source factory for Rungstone bundles.
 
 A Rungstone bundle is an offline export about a PLC project: its tags, where
-the ladder logic reads and writes them, and excerpts of their history (historian
-windows, alarms, trips). It is a folder holding a ``manifest.json`` and one CSV
-per table; doc/formats/rungstone_bundle.md is the format.
+the PLC logic reads and writes them, and windows of their history (historian
+samples, alarms, trips). It is a folder holding a ``manifest.json`` and one CSV
+per table. Rungstone's docs/bagel-bundle.md defines the format;
+doc/formats/rungstone_bundle.md records how Bagel reads it.
 
 Each table becomes one Bagel topic. The adapter reads files only: it never
 connects to a controller, historian or any other device. The bundle records what
@@ -41,35 +42,73 @@ TYPE_MAP: dict[str, pa.DataType] = {
     "json": pa.string(),
 }
 
-#: Columns each known table must declare, with their types. A known table may
-#: be absent from a bundle; one that is present carries at least these.
+#: The tables of format 1, each with the columns it must declare and their
+#: types. Every bundle carries all five; a later Rungstone may append columns
+#: or add tables without a version change, and those are read as declared.
 REQUIRED_COLUMNS: dict[str, dict[str, str]] = {
     "tags": {
         "name": "string",
         "meaning": "string",
+        "meaning_basis": "string",
         "units": "string",
-        "type": "string",
+        "data_type": "string",
+        "scope": "string",
+        "alias_for": "string",
         "source_file": "string",
+        "safety": "bool",
+        "in_historian": "bool",
     },
     "logic_citations": {
         "tag": "string",
+        "member": "string",
         "program": "string",
         "routine": "string",
-        "rung": "int",
+        "kind": "string",
+        "number": "int",
         "role": "string",
+        "instruction": "string",
+        "operand": "string",
+        "source_file": "string",
+        "logic": "string",
     },
-    "historian": {"tag": "string", "ts": "timestamp", "value": "float"},
-    "alarms": {
+    "historian": {
+        "window": "int",
         "ts": "timestamp",
         "tag": "string",
-        "alarm": "string",
-        "state": "string",
-        "message": "string",
+        "value": "float",
+        "value_text": "string",
+        "quality": "string",
     },
-    "trips": {"ts": "timestamp", "tag": "string", "cause": "string", "message": "string"},
+    "alarms": {
+        "window": "int",
+        "ts": "timestamp",
+        "source": "string",
+        "message": "string",
+        "priority": "string",
+        "state": "string",
+    },
+    "trips": {
+        "trip": "int",
+        "signal": "string",
+        "direction": "string",
+        "ts": "timestamp",
+        "window": "int",
+        "nearest_precursor_tag": "string",
+        "nearest_precursor_dt_s": "float",
+        "nearest_precursor_detail": "string",
+        "earliest_change_tag": "string",
+        "earliest_change_dt_s": "float",
+        "earliest_analog_tag": "string",
+        "earliest_analog_dt_s": "float",
+        "simultaneous": "json",
+        "before": "json",
+        "after": "json",
+        "alarms_in_window": "int",
+    },
 }
 
-ROLES = ("read", "write")
+#: ``unknown``: the instruction could read or write; Rungstone's own trace treats it as a writer.
+ROLES = ("read", "write", "unknown")
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -132,15 +171,25 @@ class SourceFactory(base.FileBasedSourceFactory):
 
     @property
     def metadata(self) -> dict[str, Any]:
-        """Return the bundle header: what project, written by which Rungstone, from what."""
+        """Return the bundle header: what project, written by which Rungstone, from what.
+
+        ``time_note`` and ``notes`` are the caveats Rungstone asks a reader to
+        show beside any answer drawn from the bundle.
+        """
+        manifest = self._manifest
         return {
             **self._file_based_metadata,
-            "format_version": self._manifest.get("format_version"),
-            "rungstone_version": self._manifest.get("rungstone_version"),
-            "created_at": self._manifest.get("created_at"),
-            "project": self._manifest.get("project", {}),
-            "sources": self._manifest.get("sources", []),
-            "tables": sorted(self._manifest.get("tables", {})),
+            "format_version": manifest.get("format_version"),
+            "rungstone_version": manifest.get("rungstone_version"),
+            "generator": manifest.get("generator"),
+            "created_at": manifest.get("created_at"),
+            "project": manifest.get("project", {}),
+            "sources": manifest.get("sources", []),
+            "time_note": manifest.get("time_note"),
+            "windows": manifest.get("windows", []),
+            "trip_search": manifest.get("trip_search"),
+            "notes": manifest.get("notes", []),
+            "tables": sorted(manifest.get("tables", {})),
         }
 
     def build(self) -> RungstoneBundle:
@@ -165,7 +214,6 @@ class SourceFactory(base.FileBasedSourceFactory):
             columns = spec["columns"]
             convert = pacsv.ConvertOptions(
                 column_types={col: TYPE_MAP[kind] for col, kind in columns.items()},
-                strings_can_be_null=True,
             )
             try:
                 table = pacsv.read_csv(file, convert_options=convert)
@@ -192,7 +240,8 @@ class SourceFactory(base.FileBasedSourceFactory):
                 bad = sorted(str(role) for role in roles if role not in ROLES)
                 if bad:
                     raise errors.InvalidPathError(
-                        f"{file.name} has role values {bad}; each role must be 'read' or 'write'"
+                        f"{file.name} has role values {bad}; "
+                        f"each role must be one of {', '.join(ROLES)}"
                     )
             tables[name] = table
 
@@ -232,7 +281,7 @@ class SourceFactory(base.FileBasedSourceFactory):
             raise errors.InvalidPathError(
                 f"{self.path}: format_version must be a positive integer, got {version!r}."
             )
-        if version > FORMAT_VERSION:
+        if version != FORMAT_VERSION:
             raise errors.InvalidPathError(
                 f"{self.path} is a Rungstone bundle with format_version {version}, but this "
                 f"Bagel reads up to {FORMAT_VERSION}. Upgrade Bagel to read it."
@@ -244,8 +293,8 @@ class SourceFactory(base.FileBasedSourceFactory):
     def _validate_header(self) -> None:
         manifest = self._manifest
         rungstone_version = manifest.get("rungstone_version")
-        if not isinstance(rungstone_version, str) or not rungstone_version:
-            raise errors.InvalidPathError("Manifest rungstone_version must be a non-empty string")
+        if rungstone_version is not None and not isinstance(rungstone_version, str):
+            raise errors.InvalidPathError("Manifest rungstone_version must be a string or null")
         if not _is_iso8601(manifest.get("created_at")):
             raise errors.InvalidPathError("Manifest created_at must be an ISO 8601 timestamp")
         project = manifest.get("project")
@@ -255,17 +304,25 @@ class SourceFactory(base.FileBasedSourceFactory):
             or not project["name"]
         ):
             raise errors.InvalidPathError("Manifest project must be an object with a name")
+        time_note = manifest.get("time_note")
+        if time_note is not None and not isinstance(time_note, str):
+            raise errors.InvalidPathError("Manifest time_note must be a string")
+        notes = manifest.get("notes", [])
+        if not isinstance(notes, list) or any(not isinstance(note, str) for note in notes):
+            raise errors.InvalidPathError("Manifest notes must be a list of strings")
         sources = manifest.get("sources")
         if not isinstance(sources, list) or any(
             not isinstance(entry, dict)
-            or not isinstance(entry.get("file"), str)
-            or not entry["file"]
+            or not isinstance(entry.get("role"), str)
+            or not entry["role"]
+            or not isinstance(entry.get("path"), str)
+            or not entry["path"]
             or not isinstance(entry.get("sha256"), str)
             or not _SHA256.fullmatch(entry["sha256"])
             for entry in sources
         ):
             raise errors.InvalidPathError(
-                "Manifest sources must be a list of {file, sha256} objects, "
+                "Manifest sources must be a list of {role, path, sha256} objects, "
                 "sha256 as 64 lowercase hex digits"
             )
 
@@ -273,6 +330,12 @@ class SourceFactory(base.FileBasedSourceFactory):
         tables = self._manifest.get("tables")
         if not isinstance(tables, dict):
             raise errors.InvalidPathError("Manifest tables must be an object")
+        missing = sorted(set(REQUIRED_COLUMNS) - set(tables))
+        if missing:
+            raise errors.InvalidPathError(
+                f"Manifest tables lacks {', '.join(missing)}; a format 1 bundle carries all of "
+                f"{', '.join(REQUIRED_COLUMNS)}, an empty one as its header row alone"
+            )
         for name, spec in tables.items():
             if not name or not isinstance(spec, dict):
                 raise errors.InvalidPathError(f"Manifest tables: invalid spec for '{name}'")

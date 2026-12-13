@@ -1,0 +1,151 @@
+{
+  "magic": "rungstone-bundle",
+  "format_version": 1,
+  "rungstone_version": "0.1.10",
+  "generator": "rungstone/bagel_bundle",
+  "created_at": "2026-12-12T00:00:00+00:00",
+  "project": {
+    "name": "Pump Station",
+    "target": null
+  },
+  "sources": [
+    {
+      "role": "project",
+      "path": "rungstone_state/project.json",
+      "sha256": "2da2f0beb481d7372c12dc32e547e42f966bd77a8f31eaf170e43fdee1118c91"
+    },
+    {
+      "role": "tagmap",
+      "path": "rungstone_state/tagmap.json",
+      "sha256": "ca38931d73184574e13d0dcc80623ff4e9f864a5fc1affc7884b42bfa3ebee59"
+    },
+    {
+      "role": "plc",
+      "path": "Pump_Station.L5X",
+      "sha256": "dd343a300e7a7ccc364d60f4a1b1b2c151c105b7e15f570fcfed4850b7bcb1a5",
+      "recorded_sha256": "dd343a300e7a7ccc364d60f4a1b1b2c151c105b7e15f570fcfed4850b7bcb1a5",
+      "changed_since_recorded": false
+    },
+    {
+      "role": "historian",
+      "path": "historian_2025-06-12.csv",
+      "sha256": "cb020817255c621243ba7bad67d919fe06fef454a81ac8a2ab582653ac75b6db",
+      "recorded_sha256": "cb020817255c621243ba7bad67d919fe06fef454a81ac8a2ab582653ac75b6db",
+      "changed_since_recorded": false
+    },
+    {
+      "role": "alarms",
+      "path": "alarms_2025-06-12.csv",
+      "sha256": "12347e785dce87ee4c11d788adca0387df3a9b3bb986c7997e2df0424eff824a",
+      "recorded_sha256": "12347e785dce87ee4c11d788adca0387df3a9b3bb986c7997e2df0424eff824a",
+      "changed_since_recorded": false
+    }
+  ],
+  "time_note": "times are as written in the file (no time zone in the data; confirm site local time vs UTC)",
+  "windows": [
+    {
+      "window": 1,
+      "start": "2025-06-12T02:27:38",
+      "end": "2025-06-12T02:30:14",
+      "reasons": [
+        "requested",
+        "trip 1"
+      ]
+    }
+  ],
+  "trip_search": {
+    "signal": "P101_Run",
+    "direction": "falling",
+    "level": null,
+    "lookback_s": 120.0,
+    "baseline_s": 300.0,
+    "post_s": 30.0
+  },
+  "notes": [
+    "Written from files only; no controller, server or device was contacted.",
+    "Static read of the supplied PLC project; the controller may run a different version. Confirm the project matches what was running at the time of the event.",
+    "Safety logic is excluded from the PLC read and never traced; rows marked safety belong to the safety system and its documentation.",
+    "A change before a trip is evidence, not proof of cause. Changes within one sample of the trip cannot be ordered at the historian's sample rate; confirm against the logic and with the plant."
+  ],
+  "tables": {
+    "tags": {
+      "file": "tags.csv",
+      "rows": 18,
+      "columns": {
+        "name": "string",
+        "meaning": "string",
+        "meaning_basis": "string",
+        "units": "string",
+        "data_type": "string",
+        "scope": "string",
+        "alias_for": "string",
+        "source_file": "string",
+        "safety": "bool",
+        "in_historian": "bool"
+      }
+    },
+    "logic_citations": {
+      "file": "logic_citations.csv",
+      "rows": 22,
+      "columns": {
+        "tag": "string",
+        "member": "string",
+        "program": "string",
+        "routine": "string",
+        "kind": "string",
+        "number": "int",
+        "role": "string",
+        "instruction": "string",
+        "operand": "string",
+        "source_file": "string",
+        "logic": "string"
+      }
+    },
+    "historian": {
+      "file": "historian.csv",
+      "rows": 1185,
+      "columns": {
+        "window": "int",
+        "ts": "timestamp",
+        "tag": "string",
+        "value": "float",
+        "value_text": "string",
+        "quality": "string"
+      }
+    },
+    "alarms": {
+      "file": "alarms.csv",
+      "rows": 5,
+      "columns": {
+        "window": "int",
+        "ts": "timestamp",
+        "source": "string",
+        "message": "string",
+        "priority": "string",
+        "state": "string"
+      }
+    },
+    "trips": {
+      "file": "trips.csv",
+      "rows": 1,
+      "columns": {
+        "trip": "int",
+        "signal": "string",
+        "direction": "string",
+        "ts": "timestamp",
+        "window": "int",
+        "nearest_precursor_tag": "string",
+        "nearest_precursor_dt_s": "float",
+        "nearest_precursor_detail": "string",
+        "earliest_change_tag": "string",
+        "earliest_change_dt_s": "float",
+        "earliest_analog_tag": "string",
+        "earliest_analog_dt_s": "float",
+        "simultaneous": "json",
+        "before": "json",
+        "after": "json",
+        "alarms_in_window": "int"
+      }
+    }
+  }
+}
