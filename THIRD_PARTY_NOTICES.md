@@ -15,6 +15,19 @@ decoder at `bagel_mcp/pipeline/tasks/cloudini/vendor/LICENSE`.
 Upstream project: <https://github.com/facontidavide/cloudini>.
 The original copyright and license header remains in the decoder.
 
+## Rungstone golden bundle (test fixture)
+
+`test/_fixtures/rungstone_pump_station/`
+
+Copyright (c) 2026 Arun Venkatadri.
+
+Licensed under the MIT License. A copy is included beside the fixture at
+`test/_fixtures/rungstone_pump_station/LICENSE`.
+Upstream project: <https://github.com/arunvenkatadri/rungstone>, copied
+unchanged from `fixtures/ops/pump_station/bagel_bundle_golden` at commit
+`104af5709d374598677162f38d02892c5decf0f6`. `test/_fixtures` is copied into
+Bagel's Docker images, so this notice travels with them.
+
 ## Installed dependencies
 
 Python packages and operating-system packages carry their own license files

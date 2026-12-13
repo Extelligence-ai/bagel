@@ -12,8 +12,8 @@ exports. Bagel loads each table as one topic.
 
 Bagel reads the folder and nothing else. It never connects to a controller,
 an OPC server, a historian or any other device, and it writes nothing back.
-The bundle reports what the files say. Neither Rungstone nor Bagel verifies or
-certifies the PLC logic, the tag meanings or the recorded values. A change
+The bundle reports what the files say. Loading it does not verify or
+certify the PLC logic, the tag meanings or the recorded values. A change
 before a trip is evidence, not proof of cause.
 
 ## What Bagel checks
@@ -32,8 +32,11 @@ Bagel refuses a bundle, naming the reason, when:
   empty table is just its header row.
 - a table's `columns` does not declare the columns of format 1 with their
   types. Extra columns and extra tables are read with their declared types.
-- a table's CSV header differs from its `columns`, its row count differs from
-  `rows`, or its `file` leads outside the folder.
+- a table's CSV header differs from its `columns` in name or order, it has no
+  `rows` count or a different number of rows, or its `file` leads outside the
+  folder.
+- a `timestamp` cell is not ISO 8601 or a `json` cell is not JSON (empty
+  cells are allowed). Fractional seconds of any precision are accepted.
 - `logic_citations.role` holds a value other than `read`, `write` or `unknown`.
 
 Column types are `string`, `int`, `float`, `bool`, `timestamp` and `json`.
@@ -63,5 +66,5 @@ not for a full historian archive.
 
 They read a small generated bundle (`test/_fixtures/rungstone_bundle.py`). They
 also read Rungstone's golden pump-station bundle, copied unchanged into
-`test/_fixtures/rungstone_pump_station/` (MIT, from Rungstone). They do not run
+`test/_fixtures/rungstone_pump_station/` (MIT; its LICENSE sits beside it and in THIRD_PARTY_NOTICES.md). They do not run
 Rungstone or touch any controller.

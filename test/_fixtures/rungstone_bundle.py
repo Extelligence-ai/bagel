@@ -6,7 +6,8 @@ The project, tags and values are made up.
 
 ``GOLDEN`` is Rungstone's own golden pump-station bundle, copied unchanged from
 fixtures/ops/pump_station/bagel_bundle_golden at rungstone commit
-104af5709d374598677162f38d02892c5decf0f6 (MIT licensed).
+104af5709d374598677162f38d02892c5decf0f6. It is MIT licensed: the
+LICENSE beside it and THIRD_PARTY_NOTICES.md carry the notice.
 """
 
 import json

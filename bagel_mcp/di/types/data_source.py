@@ -313,7 +313,7 @@ def is_rungstone_bundle_directory(path: pathlib.Path) -> bool:
         return False
 
     try:
-        manifest = json.loads(manifest_file.read_text())
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
 

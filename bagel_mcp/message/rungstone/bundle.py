@@ -2,23 +2,23 @@
 
 import heapq
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import timezone
 from typing import Any
 
 import pyarrow as pa
 
 from bagel_mcp.di import module
 from bagel_mcp.message import base
-from bagel_mcp.source.rungstone.bundle import RungstoneBundle
+from bagel_mcp.source.rungstone.bundle import RungstoneBundle, parse_iso8601
 from bagel_mcp.topic.rungstone.bundle import _topic
 
 
 def _epoch(value: object) -> float | None:
     """ISO 8601 -> epoch seconds; timestamps without an offset are treated as UTC."""
-    if not value or not isinstance(value, str):
+    parsed = parse_iso8601(value)
+    if parsed is None:
         return None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.timestamp()

@@ -137,11 +137,57 @@ def looks_like_rungstone(manifest: object) -> bool:
     )
 
 
-def _is_iso8601(value: object) -> bool:
+_FRACTION = re.compile(r"(\.\d+)(?=[+-]\d\d:?\d\d$|$)")
+
+
+def parse_iso8601(value: object) -> datetime | None:
+    """Parse an ISO 8601 timestamp, or return None.
+
+    Python 3.10's ``fromisoformat`` takes only 3 or 6 fractional digits and no
+    ``Z``; Rungstone keeps whatever precision the source had, so the fraction
+    is normalised to microseconds first.
+    """
     if not isinstance(value, str) or not value:
-        return False
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    text = _FRACTION.sub(lambda m: (m.group(1) + "000000")[:7], text, count=1)
     try:
-        datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _is_iso8601(value: object) -> bool:
+    return parse_iso8601(value) is not None
+
+
+def _check_cells(filename: str, table: pa.Table, columns: dict[str, str]) -> None:
+    """Refuse timestamp cells that are not ISO 8601 and json cells that are not JSON.
+
+    Both load as strings, so without this a garbage ``ts`` would load and the
+    message timeline would quietly stamp its row with the bundle's created_at.
+    Empty cells are allowed. Distinct values are checked once each.
+    """
+    for column, kind in columns.items():
+        if kind == "timestamp":
+            ok = _is_iso8601
+        elif kind == "json":
+            ok = _is_json
+        else:
+            continue
+        for value in pc.unique(table[column]).to_pylist():
+            if value and not ok(value):
+                raise errors.InvalidPathError(
+                    f"{filename} column '{column}' holds {value[:80]!r}, "
+                    f"which is not a valid {kind}"
+                )
+
+
+def _is_json(value: str) -> bool:
+    try:
+        json.loads(value)
     except ValueError:
         return False
     return True
@@ -164,7 +210,7 @@ class SourceFactory(base.FileBasedSourceFactory):
     def _read_manifest(path: str) -> dict[str, Any]:
         manifest_file = pathlib.Path(path) / "manifest.json"
         try:
-            manifest = json.loads(manifest_file.read_text())
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
         return manifest if isinstance(manifest, dict) else {}
@@ -196,8 +242,8 @@ class SourceFactory(base.FileBasedSourceFactory):
         """Load every table the manifest declares and return the bundle.
 
         A declared table whose file is missing, whose header disagrees with
-        the manifest, or whose row count differs from the declared one raises
-        rather than loading partially.
+        the manifest, whose row count differs from the declared one, or whose
+        timestamp or json cells do not parse raises rather than loading partially.
         """
         tables: dict[str, pa.Table] = {}
         root = self.path.resolve()
@@ -216,21 +262,25 @@ class SourceFactory(base.FileBasedSourceFactory):
                 column_types={col: TYPE_MAP[kind] for col, kind in columns.items()},
             )
             try:
-                table = pacsv.read_csv(file, convert_options=convert)
+                # RFC 4180 lets a quoted cell hold a newline; without this Arrow's
+                # block chunker splits such a row once the file passes ~1 MB.
+                table = pacsv.read_csv(
+                    file,
+                    parse_options=pacsv.ParseOptions(newlines_in_values=True),
+                    convert_options=convert,
+                )
             except (pa.ArrowException, OSError) as exc:
                 raise errors.InvalidPathError(
                     f"{file} could not be parsed as CSV: {type(exc).__name__}: {exc}"
                 ) from exc
 
-            if len(set(table.column_names)) != table.num_columns or set(table.column_names) != set(
-                columns
-            ):
+            if table.column_names != list(columns):
                 raise errors.InvalidPathError(
-                    f"{file.name} columns do not match the manifest or contain duplicates"
+                    f"{file.name} columns do not match the manifest's columns in name and order"
                 )
 
-            declared = spec.get("rows")
-            if declared is not None and table.num_rows != declared:
+            declared = spec["rows"]
+            if table.num_rows != declared:
                 raise errors.InvalidPathError(
                     f"{file.name} holds {table.num_rows} rows but the manifest declares {declared}"
                 )
@@ -243,6 +293,7 @@ class SourceFactory(base.FileBasedSourceFactory):
                         f"{file.name} has role values {bad}; "
                         f"each role must be one of {', '.join(ROLES)}"
                     )
+            _check_cells(file.name, table, columns)
             tables[name] = table
 
         return RungstoneBundle(manifest=self._manifest, tables=tables)
@@ -355,7 +406,7 @@ class SourceFactory(base.FileBasedSourceFactory):
             ):
                 raise errors.InvalidPathError(f"Invalid columns for table '{name}'")
             rows = spec.get("rows")
-            if rows is not None and (type(rows) is not int or rows < 0):
+            if type(rows) is not int or rows < 0:
                 raise errors.InvalidPathError(f"Invalid row count for table '{name}'")
             for col, kind in REQUIRED_COLUMNS.get(name, {}).items():
                 if columns.get(col) != kind:

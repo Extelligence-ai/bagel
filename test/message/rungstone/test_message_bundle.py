@@ -54,3 +54,17 @@ def test_time_windows_select_rows(bundle: source.RungstoneBundle) -> None:
         ("Pump_Run", 0.0),
         ("TankTemp", 91.2),
     ]
+
+
+@pytest.mark.parametrize(
+    ("text", "seconds"),
+    [
+        ("2026-11-30T14:00:20.5", TRIP_AT + 0.5),
+        ("2026-11-30T14:00:20.1234567Z", TRIP_AT + 0.123456),
+        ("2026-11-30T14:00:20,TRAILING", None),
+        ("2026-11-30T15:00:20.25+01:00", TRIP_AT + 0.25),
+    ],
+)
+def test_any_fraction_precision_parses(text: str, seconds: float | None) -> None:
+    # Rungstone keeps the source's precision; 3.10's fromisoformat takes only 3 or 6 digits.
+    assert message._epoch(text) == (None if seconds is None else pytest.approx(seconds))

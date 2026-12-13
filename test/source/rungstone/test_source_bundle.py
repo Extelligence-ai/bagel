@@ -137,7 +137,7 @@ def test_an_extra_table_is_read_with_its_declared_types(tmp_path: pathlib.Path) 
     bundle = rungstone_bundle.write_bundle(tmp_path / "bundle")
     (bundle / "notes.csv").write_text("id,text\n001,first\n")
     manifest = json.loads((bundle / "manifest.json").read_text())
-    manifest["tables"]["notes"] = {"columns": {"id": "string", "text": "string"}}
+    manifest["tables"]["notes"] = {"rows": 1, "columns": {"id": "string", "text": "string"}}
     (bundle / "manifest.json").write_text(json.dumps(manifest))
 
     built = source.SourceFactory(path=str(bundle)).build()
@@ -319,3 +319,85 @@ def test_golden_bundle_answers_a_trip_question_through_server(tmp_path: pathlib.
         ),
     )
     assert result == [{"signal": "P101_Run", "precursor": "PSL_101"}]
+
+
+def test_a_large_table_with_quoted_newlines_loads(tmp_path: pathlib.Path) -> None:
+    # Arrow parses CSV in blocks of about 1 MB and, unless told otherwise, cannot
+    # tell a quoted newline from a row end once a cell straddles a block.
+    bundle = rungstone_bundle.write_bundle(tmp_path / "bundle")
+    header = "window,ts,source,message,priority,state\n"
+    row = (
+        '1,2026-11-30T14:00:10,TankTemp,"Tank temperature high\nCheck the cooling loop",High,ACT\n'
+    )
+    count = 40_000
+    (bundle / "alarms.csv").write_text(header + row * count)
+    assert (bundle / "alarms.csv").stat().st_size > 1_000_000
+    _edit_table(bundle, "alarms", rows=count)
+
+    alarms = source.SourceFactory(path=str(bundle)).build().tables["alarms"]
+
+    assert alarms.num_rows == count
+    assert alarms["message"][count - 1].as_py() == "Tank temperature high\nCheck the cooling loop"
+
+
+def test_header_order_must_match_the_manifest(tmp_path: pathlib.Path) -> None:
+    # The format declares columns in file order.
+    bundle = rungstone_bundle.write_bundle(tmp_path / "bundle")
+    csv = bundle / "alarms.csv"
+    lines = csv.read_text().splitlines()
+    swapped = [",".join([*cells[1::-1], *cells[2:]]) for cells in (ln.split(",") for ln in lines)]
+    csv.write_text("\n".join(swapped) + "\n")
+
+    with pytest.raises(errors.InvalidPathError, match="order"):
+        source.SourceFactory(path=str(bundle)).build()
+
+
+def test_every_table_declares_its_row_count(tmp_path: pathlib.Path) -> None:
+    bundle = rungstone_bundle.write_bundle(tmp_path / "bundle")
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    del manifest["tables"]["trips"]["rows"]
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+
+    with pytest.raises(errors.InvalidPathError, match="row count for table 'trips'"):
+        source.SourceFactory(path=str(bundle))
+
+
+@pytest.mark.parametrize(
+    ("table", "old", "new", "column"),
+    [
+        ("historian", "2026-11-30T14:00:20,TankTemp", "not a time,TankTemp", "ts"),
+        ("trips", ',[],"[{', ',[oops,"[{', "simultaneous"),
+    ],
+)
+def test_timestamp_and_json_cells_must_parse(
+    tmp_path: pathlib.Path, table: str, old: str, new: str, column: str
+) -> None:
+    # A garbage ts would otherwise load and be stamped silently with created_at.
+    bundle = rungstone_bundle.write_bundle(tmp_path / "bundle")
+    csv = bundle / f"{table}.csv"
+    assert old in csv.read_text()
+    csv.write_text(csv.read_text().replace(old, new, 1))
+
+    with pytest.raises(errors.InvalidPathError, match=column):
+        source.SourceFactory(path=str(bundle)).build()
+
+
+def test_manifest_is_read_as_utf8_whatever_the_locale(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = rungstone_bundle.write_bundle(tmp_path / "bundle")
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    manifest["project"]["name"] = "Pumpstation Süd"
+    (bundle / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), "utf-8")
+    real = pathlib.Path.read_text
+
+    def ascii_default(
+        self: pathlib.Path, encoding: str | None = None, errors: str | None = None
+    ) -> str:
+        return real(self, encoding=encoding or "ascii", errors=errors)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", ascii_default)
+
+    assert data_source.resolve(str(bundle)) == data_source.DataSource.RUNGSTONE_BUNDLE
+    metadata = source.SourceFactory(path=str(bundle)).metadata
+    assert metadata["project"]["name"] == "Pumpstation Süd"
