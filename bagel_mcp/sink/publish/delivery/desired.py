@@ -480,9 +480,7 @@ class DesiredState:
             elif overlay["overlay_id"] not in self._late:
                 self._late.add(overlay["overlay_id"])
                 self._overlay_gap(overlay, "expired_before_delivery", "expired before delivery")
-        self._adopt(base, live)
-        # Only once adopted: if saving failed, the old overlays keep their deadlines.
-        self.deadlines = deadlines
+        self._adopt(base, live, deadlines)
         return True
 
     # Overlays -----------------------------------------------------------
@@ -501,20 +499,24 @@ class DesiredState:
             return
         overlays = self.state.get("overlays") or []
         remaining = [o for o in overlays if o["overlay_id"] not in due]
-        self._adopt(self.state.get("base") or {}, remaining)
+        kept = {i: d for i, d in self.deadlines.items() if i not in due}
+        self._adopt(self.state.get("base") or {}, remaining, kept)
         for overlay in overlays:
             if overlay["overlay_id"] in due and self.offline:
                 self._overlay_gap(overlay, "reverted_offline", "expired while offline")
-        for overlay_id in due:  # kept until adopted, so a failed save is retried
-            del self.deadlines[overlay_id]
 
     def _overlay_gap(self, overlay: dict, kind: str, what: str) -> None:
         detail = f"overlay {overlay['overlay_id']} {what} ({overlay.get('expires_at')})"
         for key in sorted(k for k in overlay["document"] if k in KEYS):
             self.gap(key, kind, detail)
 
-    def _adopt(self, base: dict, overlays: list[dict]) -> None:
-        """Persist base and live overlays; apply their composition if it changed."""
+    def _adopt(self, base: dict, overlays: list[dict], deadlines: dict[str, float]) -> None:
+        """Persist base and live overlays; apply their composition if it changed.
+
+        The overlays' deadlines are installed as soon as the document is
+        durable: if that first save fails, the old overlays keep theirs, and a
+        later failure (while applying) cannot leave an overlay without one.
+        """
         effective = compose(base, overlays)
         effective_digest = digest(effective)
         if effective_digest != self.state.get("effective_digest"):
@@ -532,9 +534,11 @@ class DesiredState:
                     self.state.pop(key, None)
                 self.state.update(previous)
                 raise
+            self.deadlines = deadlines
             self._back_off("apply", reset=True)  # a new document's retries start short
             self._apply(effective, report=True)
         else:
+            self.deadlines = deadlines  # the same document is already in effect
             self.state.update(base=base, overlays=overlays)
             self.save()
 

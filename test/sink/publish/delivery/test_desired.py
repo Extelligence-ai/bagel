@@ -926,6 +926,32 @@ def test_expiry_is_retried_when_the_journal_cannot_be_saved(
     assert state.deadlines == {}
 
 
+def test_deadline_survives_a_save_failure_after_the_document_is_durable(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=1)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    save, calls = state.save, []
+
+    def second_save_fails() -> None:
+        calls.append(1)
+        if len(calls) == 2:  # the document is durable; the save after applying fails
+            raise OSError("disk full")
+        save()
+
+    monkeypatch.setattr(state, "save", second_save_fails)
+    with pytest.raises(OSError):
+        state.tick()
+    assert seen == ["detailed"]
+    assert state.deadlines == {"ovl_1": 1.0}
+    monkeypatch.setattr(state, "save", save)
+    clock.now = 1.0
+    state.expire()
+    assert seen == ["detailed", "normal"]
+
+
 def test_later_overlay_wins_and_each_expires_on_its_own(make: Make) -> None:
     clock = Clock()
     first = overlay("detailed", 60, "ovl_1")
