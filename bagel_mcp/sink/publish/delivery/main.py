@@ -474,6 +474,16 @@ def desired_tick(
     return desired
 
 
+def desired_expire(desired: object | None) -> None:
+    """Drop overlays whose deadline passed; called between ticks, never raises."""
+    if desired is None:
+        return
+    try:
+        desired.expire()
+    except Exception as exc:
+        log.warning("Desired state expiry unavailable: %s", type(exc).__name__)
+
+
 def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and recovery
     """Run the opt-in fleet capture process."""
     parser = argparse.ArgumentParser(
@@ -566,6 +576,8 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
             for _ in range(args.poll_seconds * 5):
                 if stopping:
                     break
+                # Overlay deadlines are not tied to the poll interval.
+                desired_expire(desired)
                 time.sleep(0.2)
     finally:
         upload_stop.set()

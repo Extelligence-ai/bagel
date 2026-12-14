@@ -851,6 +851,48 @@ def test_overlay_expires_during_a_failed_poll_and_reports_reverted_offline(
     assert seen == ["detailed", "normal"]  # the fetch changed nothing
 
 
+def test_overlay_expires_when_a_blocking_poll_fails_past_its_deadline(make: Make) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=1)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    state.tick()
+
+    class Blocking(Channel):
+        def request(self, method: str, route: str, *args: object, **kwargs: object) -> dict:
+            if method == "GET":
+                clock.now += 10  # the request blocks past the deadline, then fails
+                raise httpx.ConnectError("timed out")
+            return super().request(method, route, *args, **kwargs)
+
+    state.channel = Blocking()
+    clock.now = 0.5
+    state.tick()
+    assert seen == ["detailed", "normal"]
+    assert state.state["effective"] == BASE
+
+
+def test_main_loop_expires_overlays_between_ticks(make: Make) -> None:
+    from bagel_mcp.sink.publish.delivery.main import desired_expire
+
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=60)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    state.tick()
+    clock.now = 60.0
+    desired_expire(state)  # no tick, no poll
+    assert seen == ["detailed", "normal"]
+    assert channel.polls == 1
+    desired_expire(None)
+
+    class Broken:
+        def expire(self) -> None:
+            raise OSError("disk full")
+
+    desired_expire(Broken())  # never reaches the capture loop
+
+
 def test_online_expiry_reports_no_gap(make: Make) -> None:
     clock = Clock()
     channel = Channel(layered(BASE, [overlay(seconds=60)]))

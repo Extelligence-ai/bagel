@@ -400,12 +400,14 @@ class DesiredState:
             response = self.channel.request("GET", "next", prefix="desired", **extra)
         except httpx.HTTPStatusError as exc:
             self.offline = True
+            self.expire()  # a deadline may have passed while the request blocked
             self._refused(exc.response.status_code, "poll")
             self._flush_due()  # nothing goes out after a 403 (the forbidden flag)
             return
         except httpx.RequestError as exc:
             log.warning("Desired state unavailable: %s", type(exc).__name__)
             self.offline = True
+            self.expire()
             self._back_off("poll")
             self._flush_due()
             return
