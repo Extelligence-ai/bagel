@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Callable
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 
@@ -54,7 +56,62 @@ NEVER_RESEND = frozenset(
     }
 )
 
+# Declared on each GET /v1/desired/next when this agent can time overlays.
+OVERLAY_EXPIRY = "overlay_expiry.v1"
+
 log = logging.getLogger("fleet-desired")
+
+
+def suspend_aware_clock() -> Callable[[], float] | None:
+    """Return a monotonic clock that keeps counting through suspend, or None.
+
+    Overlay deadlines must survive a suspended machine (CLOCK_BOOTTIME on
+    Linux; CLOCK_MONOTONIC does not count suspend). Without such a clock the
+    agent never asks for overlays, so the cloud withholds them.
+    """
+    clock_id = getattr(time, "CLOCK_BOOTTIME", None)
+    return None if clock_id is None else partial(time.clock_gettime, clock_id)
+
+
+def compose(base: dict, overlays: list[dict]) -> dict:
+    """Return base with each overlay's document applied in order, later wins."""
+    effective = dict(base)
+    for overlay in overlays:
+        effective.update(overlay["document"])
+    return effective
+
+
+def _overlay_shape(overlay: object) -> bool:
+    seconds = overlay.get("expires_in_seconds") if isinstance(overlay, dict) else None
+    return (
+        isinstance(overlay, dict)
+        and isinstance(overlay.get("overlay_id"), str)
+        and isinstance(overlay.get("document"), dict)
+        and not isinstance(seconds, bool)
+        and isinstance(seconds, int | float)
+        and math.isfinite(seconds)
+        and seconds >= 0
+    )
+
+
+def _layers(response: dict) -> tuple[dict, list[dict]]:
+    """Return the response's base and overlays; raise ValueError if inconsistent.
+
+    A response without base (an older fleet service) is its effective document
+    with no overlays.
+    """
+    if "base" not in response:
+        return response["effective"], []
+    base, overlays = response["base"], response.get("overlays") or []
+    if (
+        not isinstance(base, dict)
+        or digest(base) != response.get("base_digest")
+        or not isinstance(overlays, list)
+        or not all(_overlay_shape(o) for o in overlays)
+        or digest(compose(base, overlays)) != response["effective_digest"]
+    ):
+        raise ValueError("inconsistent base and overlays")
+    return base, overlays
 
 
 def _level(value: object) -> object:
@@ -159,6 +216,9 @@ def _journal_shape(state: object) -> bool:
         and isinstance(state.get("gaps"), list)
         and all(isinstance(g, dict) for g in state["gaps"])
         and isinstance(state.get("effective", {}), dict)
+        and isinstance(state.get("base", {}), dict)
+        and isinstance(state.get("overlays", []), list)
+        and all(_overlay_shape(o) for o in state.get("overlays", []))
         and isinstance(state.get("effective_digest", ""), str)
         and isinstance(state.get("identity", {}), dict)
         and isinstance(state.get("pending_report", {}), dict)
@@ -203,7 +263,7 @@ def observed_digest(applied: dict) -> str | None:
 class DesiredState:
     """Poll, apply, persist and report fleet.desired.v1 on the delivery loop."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 -- injected clocks and appliers
         self,
         root: Path | str,
         channel: object,
@@ -211,12 +271,24 @@ class DesiredState:
         *,
         appliers: dict[str, Callable[[object], None]] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        expiry_clock: Callable[[], float] | None = None,
     ) -> None:
-        """Load the journal; local_identity returns tenant_id and installation_id."""
+        """Load the journal; local_identity returns tenant_id and installation_id.
+
+        expiry_clock times overlays and must count suspend; by default the
+        platform's suspend-aware clock, and without one overlays are not asked for.
+        """
         self.path = Path(root) / "desired.json"
         self.channel, self.local_identity = channel, local_identity
         self.appliers = APPLIERS if appliers is None else appliers
         self.clock = clock
+        self.expiry_clock = expiry_clock or suspend_aware_clock()
+        # Overlay deadlines on expiry_clock, by overlay_id. Never persisted: after
+        # a restart only base applies until a fresh fetch succeeds.
+        self.deadlines: dict[str, float] = {}
+        # True while the last poll failed, so an expiry then is reverted_offline.
+        self.offline = False
+        self._late: set[str] = set()  # expired_before_delivery already reported
         # Polling, reporting and retrying failed keys back off independently,
         # so a successful poll never resets the wait of a lane that keeps failing.
         self.backoff = {"poll": 0.0, "report": 0.0, "apply": 0.0}
@@ -296,6 +368,15 @@ class DesiredState:
             self.state = self._empty()
             self.save()
         else:
+            if "base" in self.state:
+                # Overlays are never re-applied on their own: base only, until
+                # a fresh fetch succeeds.
+                self.state["overlays"] = []
+                if digest(self.state["base"]) != self.state["effective_digest"]:
+                    self.state["effective"] = effective = self.state["base"]
+                    self.state["effective_digest"] = digest(effective)
+                    self.state["report_due"] = True
+                self.save()
             self._apply(effective, report=True)  # reported once the robot is online
         self.booted = True
 
@@ -305,24 +386,32 @@ class DesiredState:
         """One poll: fetch, apply a changed document, then send due reports."""
         if not self.booted:
             self.boot()
+        self.expire()
         self.retry_resets()
         self.retry_failed()
         if self.clock() < self.retry_at["poll"]:
             self._flush_due()  # reports keep their own schedule during a poll outage
             return
+        extra = {}
+        if self.expiry_clock is not None:
+            extra["params"] = {"capabilities": OVERLAY_EXPIRY}
+            t0 = self.expiry_clock()  # just before sending, never on receipt
         try:
-            response = self.channel.request("GET", "next", prefix="desired")
+            response = self.channel.request("GET", "next", prefix="desired", **extra)
         except httpx.HTTPStatusError as exc:
+            self.offline = True
             self._refused(exc.response.status_code, "poll")
             self._flush_due()  # nothing goes out after a 403 (the forbidden flag)
             return
         except httpx.RequestError as exc:
             log.warning("Desired state unavailable: %s", type(exc).__name__)
+            self.offline = True
             self._back_off("poll")
             self._flush_due()
             return
-        if not self._accept(response):
+        if not self._accept(response, t0 if extra else None):
             return
+        self.offline = False
         self._back_off("poll", reset=True)
         self.forbidden = False
         self._flush_due()
@@ -340,8 +429,12 @@ class DesiredState:
             return  # the journal belongs to an enrollment this robot no longer holds
         self.flush()
 
-    def _accept(self, response: object) -> bool:
-        """Validate a response and apply its document if it changed."""
+    def _accept(self, response: object, t0: float | None) -> bool:
+        """Validate a response and apply its document if it changed.
+
+        t0 is the expiry clock just before the request was sent, or None when
+        overlays were not asked for.
+        """
         try:
             identity, effective = response["identity"], response["effective"]
             ok = (
@@ -350,7 +443,8 @@ class DesiredState:
                 and digest(effective) == response["effective_digest"]
                 and isinstance(identity["credential_generation"], int)
             )
-        except (KeyError, TypeError, ValueError):
+            base, overlays = _layers(response) if ok else ({}, [])
+        except (KeyError, TypeError, ValueError, AttributeError):
             ok = False
         mine = self.local_identity() or {}
         if not ok or (identity.get("tenant_id"), identity.get("installation_id")) != (
@@ -375,11 +469,58 @@ class DesiredState:
                 self.state["pending_resets"] = outstanding
         self.state["identity"] = enrollment
         self._resume(response.get("last_accepted_sequence"))
-        if response["effective_digest"] != self.state.get("effective_digest"):
-            fields = ("effective", "effective_digest", "report_due")
+        live, deadlines = [], {}
+        for overlay in overlays if t0 is not None else []:
+            deadline = t0 + overlay["expires_in_seconds"]
+            if self.expiry_clock() < deadline:
+                live.append(overlay)
+                deadlines[overlay["overlay_id"]] = deadline
+            elif overlay["overlay_id"] not in self._late:
+                self._late.add(overlay["overlay_id"])
+                self._overlay_gap(overlay, "expired_before_delivery", "expired before delivery")
+        self._adopt(base, live)
+        # Only once adopted: if saving failed, the old overlays keep their deadlines.
+        self.deadlines = deadlines
+        return True
+
+    # Overlays -----------------------------------------------------------
+
+    def expire(self) -> None:
+        """Drop overlays past their deadline and apply base plus the rest.
+
+        The recomputed document's digest is what the cloud expects, so the next
+        report is in sync without another fetch.
+        """
+        if not self.deadlines:
+            return
+        now = self.expiry_clock()
+        due = {i for i, deadline in self.deadlines.items() if deadline <= now}
+        if not due:
+            return
+        overlays = self.state.get("overlays") or []
+        remaining = [o for o in overlays if o["overlay_id"] not in due]
+        self._adopt(self.state.get("base") or {}, remaining)
+        for overlay in overlays:
+            if overlay["overlay_id"] in due and self.offline:
+                self._overlay_gap(overlay, "reverted_offline", "expired while offline")
+        for overlay_id in due:  # kept until adopted, so a failed save is retried
+            del self.deadlines[overlay_id]
+
+    def _overlay_gap(self, overlay: dict, kind: str, what: str) -> None:
+        detail = f"overlay {overlay['overlay_id']} {what} ({overlay.get('expires_at')})"
+        for key in sorted(k for k in overlay["document"] if k in KEYS):
+            self.gap(key, kind, detail)
+
+    def _adopt(self, base: dict, overlays: list[dict]) -> None:
+        """Persist base and live overlays; apply their composition if it changed."""
+        effective = compose(base, overlays)
+        effective_digest = digest(effective)
+        if effective_digest != self.state.get("effective_digest"):
+            fields = ("effective", "effective_digest", "report_due", "base", "overlays")
             previous = {k: self.state[k] for k in fields if k in self.state}
+            self.state.update(base=base, overlays=overlays)
             self.state["effective"] = effective
-            self.state["effective_digest"] = response["effective_digest"]
+            self.state["effective_digest"] = effective_digest
             self.state["report_due"] = True  # every new document is acknowledged
             try:
                 self.save()  # the document is durable before any effect
@@ -392,8 +533,8 @@ class DesiredState:
             self._back_off("apply", reset=True)  # a new document's retries start short
             self._apply(effective, report=True)
         else:
+            self.state.update(base=base, overlays=overlays)
             self.save()
-        return True
 
     # Applying -----------------------------------------------------------
 
