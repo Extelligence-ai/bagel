@@ -1108,11 +1108,18 @@ def journal_gaps(state: DesiredState) -> list[dict]:
     return json.loads(state.path.read_text())["gaps"]
 
 
-def test_overlay_equal_to_base_expiring_offline_records_no_gap(make: Make) -> None:
+def reported_gaps(channel: Channel, state: DesiredState) -> list[tuple[str, str, str]]:
+    gaps = [g for r in channel.reports for g in r["gaps"]] + state.state["gaps"]
+    return [(g["key"], g["kind"], g["detail"].split()[1]) for g in gaps]
+
+
+def test_overlay_equal_to_base_expiring_offline_is_still_reported(make: Make) -> None:
     clock = Clock()
     channel = Channel(layered(BASE, [overlay("normal", seconds=60)]))
-    state = make(channel, appliers=levels()[1], clock=clock)
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
     state.tick()
+    reports = len(channel.reports)
     channel.get_error = httpx.ConnectError("offline")
     clock.now = 30.0
     state.tick()
@@ -1120,5 +1127,26 @@ def test_overlay_equal_to_base_expiring_offline_records_no_gap(make: Make) -> No
     clock.now = 61.0
     state.tick()
     assert state.deadlines == {}
-    assert state.state["gaps"] == []
-    assert all(not r["gaps"] for r in channel.reports)
+    assert seen == ["normal"]  # nothing changed, so nothing is applied again
+    assert reported_gaps(channel, state) == [("recorder.level", "reverted_offline", "ovl_1")]
+    assert len(channel.reports) == reports + 1  # only the gap's report
+
+
+def test_masked_overlay_expiring_offline_is_still_reported(make: Make) -> None:
+    clock = Clock()
+    masked = overlay("normal", seconds=30, overlay_id="masked")
+    later = overlay("detailed", seconds=600, overlay_id="later")
+    channel = Channel(layered(BASE, [masked, later]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    state.tick()
+    assert seen == ["detailed"]
+    channel.get_error = httpx.ConnectError("offline")
+    clock.now = 10.0
+    state.tick()
+    clock.now = 31.0
+    state.tick()  # the masked overlay expires; the later one still wins
+    assert seen == ["detailed"]
+    assert state.state["effective"]["recorder.level"] == "detailed"
+    assert reported_gaps(channel, state) == [("recorder.level", "reverted_offline", "masked")]
+    assert list(state.deadlines) == ["later"]

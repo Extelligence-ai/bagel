@@ -507,25 +507,24 @@ class DesiredState:
         overlays = self.state.get("overlays") or []
         base = self.state.get("base") or {}
         remaining = [o for o in overlays if o["overlay_id"] not in due]
-        before, after = self.state.get("effective") or {}, compose(base, remaining)
         for overlay in overlays:
             overlay_id = overlay["overlay_id"]
             if overlay_id not in due or overlay_id in self._late:
                 continue  # gaps once per overlay, even if adopting is retried
             self._late.add(overlay_id)  # never re-applied from a later fetch
-            changed = [k for k in overlay["document"] if before.get(k) != after.get(k)]
-            if self.offline and changed:
-                # In memory first: a failing save loses none of them.
-                self._overlay_gap(overlay, "reverted_offline", "expired while offline", changed)
+            if self.offline:
+                # Every offline expiry is reported, even one that changes no
+                # value (equal to base or masked by a later overlay); applying
+                # is skipped when nothing changed. In memory first: a failing
+                # save loses none of them.
+                self._overlay_gap(overlay, "reverted_offline", "expired while offline")
         kept = {i: d for i, d in self.deadlines.items() if i not in due}
         self._adopt(base, remaining, kept)  # saves the gaps too
 
-    def _overlay_gap(
-        self, overlay: dict, kind: str, what: str, keys: list[str] | None = None
-    ) -> None:
+    def _overlay_gap(self, overlay: dict, kind: str, what: str) -> None:
         """Journal a gap per known key; saved by the caller's next save."""
         detail = f"overlay {overlay['overlay_id']} {what} ({overlay.get('expires_at')})"
-        for key in sorted(k for k in keys or overlay["document"] if k in KEYS):
+        for key in sorted(k for k in overlay["document"] if k in KEYS):
             self.gap(key, kind, detail, save=False)
 
     def _adopt(self, base: dict, overlays: list[dict], deadlines: dict[str, float]) -> None:
