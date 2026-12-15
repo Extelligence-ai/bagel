@@ -1031,3 +1031,94 @@ def test_expiry_clock_is_monotonic_and_counts_suspend(tmp_path: Path) -> None:
 def test_expiry_clock_is_unavailable_without_boottime(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(time, "CLOCK_BOOTTIME", raising=False)
     assert desired.suspend_aware_clock() is None
+
+
+def test_overlay_expired_locally_is_not_reapplied_from_a_lagging_cloud(make: Make) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=60)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    state.tick()
+    clock.now = 60.0
+    # The cloud is behind by the round trip and still serves the overlay.
+    channel.response = layered(BASE, [overlay(seconds=0.3)])
+    state.tick()  # expires locally, then polls
+    state.tick()  # polls again while the cloud still serves it
+    assert seen == ["detailed", "normal"]  # no brief re-apply
+    assert state.state["effective"] == BASE
+    assert state.deadlines == {}
+    assert len(channel.reports) == 2  # the overlay, then its expiry; nothing more
+    assert all(not r["gaps"] for r in channel.reports)
+
+
+def test_any_answered_poll_clears_offline(make: Make) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=60)]))
+    state = make(channel, appliers=levels()[1], clock=clock)
+    state.tick()
+    channel.get_error = httpx.ConnectError("offline")
+    clock.now = 10.0
+    state.tick()
+    assert state.offline
+    channel.get_error = None
+    channel.response = {"schema": "something else"}  # answered, then refused
+    clock.now = 400.0  # past the poll backoff, before the deadline is checked again
+    state.deadlines["ovl_1"] = 500.0
+    state.tick()
+    assert not state.offline
+    clock.now = 500.0
+    state.expire()
+    gaps = [g for r in channel.reports for g in r["gaps"]] + state.state["gaps"]
+    assert not [g for g in gaps if g["kind"] == "reverted_offline"]
+
+
+def test_failing_save_in_expiry_keeps_poll_backoff_and_every_gap(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    channel = Channel(
+        layered(BASE, [overlay(seconds=60, overlay_id="a"), overlay(seconds=60, overlay_id="b")])
+    )
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    state.tick()
+
+    class Blocking(Channel):
+        def request(self, method: str, route: str, *args: object, **kwargs: object) -> dict:
+            if method == "GET":
+                clock.now = 61.0  # the deadline passes while the request blocks
+                raise httpx.ConnectError("timed out")
+            return super().request(method, route, *args, **kwargs)
+
+    state.channel = Blocking()
+    clock.now = 59.0
+    save = state.save
+    monkeypatch.setattr(state, "save", lambda: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        state.tick()  # the poll fails, then expiry cannot save
+    assert state.retry_at["poll"] > clock.now  # the poll lane still backed off
+    assert sorted(g["detail"].split()[1] for g in state.state["gaps"]) == ["a", "b"]
+    monkeypatch.setattr(state, "save", save)
+    state.expire()  # retried once storage recovers: no duplicate gaps
+    assert seen == ["detailed", "normal"]
+    assert [g["kind"] for g in journal_gaps(state)] == ["reverted_offline"] * 2
+
+
+def journal_gaps(state: DesiredState) -> list[dict]:
+    return json.loads(state.path.read_text())["gaps"]
+
+
+def test_overlay_equal_to_base_expiring_offline_records_no_gap(make: Make) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay("normal", seconds=60)]))
+    state = make(channel, appliers=levels()[1], clock=clock)
+    state.tick()
+    channel.get_error = httpx.ConnectError("offline")
+    clock.now = 30.0
+    state.tick()
+    assert state.offline
+    clock.now = 61.0
+    state.tick()
+    assert state.deadlines == {}
+    assert state.state["gaps"] == []
+    assert all(not r["gaps"] for r in channel.reports)
