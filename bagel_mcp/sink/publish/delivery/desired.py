@@ -288,7 +288,12 @@ class DesiredState:
         self.deadlines: dict[str, float] = {}
         # True while the last poll failed, so an expiry then is reverted_offline.
         self.offline = False
-        self._late: set[str] = set()  # expired_before_delivery already reported
+        # Overlay ids already expired here, whether on arrival or at their
+        # deadline: never applied again, and their gap is journaled once. Trimmed
+        # to the ids the cloud still serves after each accepted fetch. The
+        # contract never revives a finished overlay (a replay is "ended"), so an
+        # expired id does not come back as live.
+        self._late: set[str] = set()
         # Polling, reporting and retrying failed keys back off independently,
         # so a successful poll never resets the wait of a lane that keeps failing.
         self.backoff = {"poll": 0.0, "report": 0.0, "apply": 0.0}
@@ -471,6 +476,7 @@ class DesiredState:
             self.state = self._empty()
             if outstanding:
                 self.state["pending_resets"] = outstanding
+            self._late = set()  # ids of the old enrollment
         self.state["identity"] = enrollment
         self._resume(response.get("last_accepted_sequence"))
         live, deadlines = [], {}
@@ -479,6 +485,7 @@ class DesiredState:
             if overlay_id in self._late:
                 # Already expired here. The local deadline runs ahead of the
                 # cloud by the round trip, so the cloud may still serve it.
+                log.info("Desired overlay %s already expired locally; not applied", overlay_id)
                 continue
             deadline = t0 + overlay["expires_in_seconds"]
             if self.expiry_clock() < deadline:
@@ -488,6 +495,7 @@ class DesiredState:
                 self._late.add(overlay_id)
                 self._overlay_gap(overlay, "expired_before_delivery", "expired before delivery")
         self._adopt(base, live, deadlines)
+        self._late &= {o["overlay_id"] for o in overlays if t0 is not None}
         return True
 
     # Overlays -----------------------------------------------------------

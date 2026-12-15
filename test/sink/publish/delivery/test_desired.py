@@ -1033,7 +1033,9 @@ def test_expiry_clock_is_unavailable_without_boottime(monkeypatch: pytest.Monkey
     assert desired.suspend_aware_clock() is None
 
 
-def test_overlay_expired_locally_is_not_reapplied_from_a_lagging_cloud(make: Make) -> None:
+def test_overlay_expired_locally_is_not_reapplied_from_a_lagging_cloud(
+    make: Make, caplog: pytest.LogCaptureFixture
+) -> None:
     clock = Clock()
     channel = Channel(layered(BASE, [overlay(seconds=60)]))
     seen, appliers = levels()
@@ -1042,32 +1044,68 @@ def test_overlay_expired_locally_is_not_reapplied_from_a_lagging_cloud(make: Mak
     clock.now = 60.0
     # The cloud is behind by the round trip and still serves the overlay.
     channel.response = layered(BASE, [overlay(seconds=0.3)])
-    state.tick()  # expires locally, then polls
-    state.tick()  # polls again while the cloud still serves it
+    with caplog.at_level("INFO", logger="fleet-desired"):
+        state.tick()  # expires locally, then polls
+        state.tick()  # polls again while the cloud still serves it
     assert seen == ["detailed", "normal"]  # no brief re-apply
     assert state.state["effective"] == BASE
     assert state.deadlines == {}
     assert len(channel.reports) == 2  # the overlay, then its expiry; nothing more
     assert all(not r["gaps"] for r in channel.reports)
+    assert "ovl_1 already expired locally" in caplog.text
+    assert state._late == {"ovl_1"}
+    channel.response = layered(BASE, [])  # the cloud has caught up
+    state.tick()
+    assert state._late == set()  # trimmed to the ids still served
 
 
-def test_any_answered_poll_clears_offline(make: Make) -> None:
+def test_repairing_clears_locally_expired_overlays(make: Make) -> None:
     clock = Clock()
-    channel = Channel(layered(BASE, [overlay(seconds=60)]))
+    channel = Channel(layered(BASE, [overlay(seconds=0)]))
     state = make(channel, appliers=levels()[1], clock=clock)
+    state.tick()
+    assert state._late == {"ovl_1"}
+    channel.response = {
+        **layered(BASE, [overlay(seconds=60)]),
+        "identity": {**MINE, "asset_id": "a1", "credential_generation": 2},
+    }
+    state.tick()  # re-paired: the old enrollment's expiries do not carry over
+    assert state._late == set()
+    assert state.deadlines == {"ovl_1": 60.0}
+
+
+@pytest.mark.parametrize(
+    "refused_answer",
+    [
+        {"schema": "something else"},
+        {
+            **layered(BASE, []),
+            "identity": {"tenant_id": "t2", "installation_id": "i9", "credential_generation": 1},
+        },
+    ],
+    ids=["malformed", "other-enrollment"],
+)
+def test_expiry_after_a_refused_answer_is_not_offline(make: Make, refused_answer: dict) -> None:
+    # A poll the cloud answered is the liveness signal, even if this agent
+    # refuses the body, so a later expiry is not reverted_offline.
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=600)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
     state.tick()
     channel.get_error = httpx.ConnectError("offline")
     clock.now = 10.0
     state.tick()
     assert state.offline
     channel.get_error = None
-    channel.response = {"schema": "something else"}  # answered, then refused
-    clock.now = 400.0  # past the poll backoff, before the deadline is checked again
-    state.deadlines["ovl_1"] = 500.0
+    channel.response = refused_answer
+    clock.now = 400.0  # past the poll backoff
     state.tick()
     assert not state.offline
-    clock.now = 500.0
+    assert state.state["effective"]["recorder.level"] == "detailed"  # nothing applied
+    clock.now = 600.0
     state.expire()
+    assert seen == ["detailed", "normal"]
     gaps = [g for r in channel.reports for g in r["gaps"]] + state.state["gaps"]
     assert not [g for g in gaps if g["kind"] == "reverted_offline"]
 
