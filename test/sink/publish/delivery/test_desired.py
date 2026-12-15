@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
@@ -64,12 +65,21 @@ class Channel:
         self.get_error: Exception | None = None
         self.post_errors: list[Exception] = []
         self.polls = 0
+        self.params: list[dict | None] = []
 
-    def request(self, method: str, route: str, body: dict | None = None, prefix: str = "") -> dict:
+    def request(
+        self,
+        method: str,
+        route: str,
+        body: dict | None = None,
+        prefix: str = "",
+        params: dict | None = None,
+    ) -> dict:
         assert prefix == "desired"
         if method == "GET":
             assert route == "next"
             self.polls += 1
+            self.params.append(params)
             if self.get_error:
                 raise self.get_error
             return deepcopy(self.response)
@@ -97,10 +107,19 @@ Make = Callable[..., DesiredState]
 @pytest.fixture
 def make(tmp_path: Path) -> Make:
     def build(
-        channel: Channel, appliers: dict | None = None, clock: Clock | None = None
+        channel: Channel,
+        appliers: dict | None = None,
+        clock: Clock | None = None,
+        expiry_clock: Callable[[], float] | None = None,
     ) -> DesiredState:
+        clock = clock or Clock()
         return DesiredState(
-            tmp_path, channel, lambda: dict(MINE), appliers=appliers, clock=clock or Clock()
+            tmp_path,
+            channel,
+            lambda: dict(MINE),
+            appliers=appliers,
+            clock=clock,
+            expiry_clock=expiry_clock or clock,
         )
 
     return build
@@ -719,3 +738,296 @@ def test_no_report_while_the_credential_is_refused(make: Make, refused_on: str) 
     clock.now += desired.MAX_BACKOFF_SECONDS
     state.tick()  # an accepted poll clears the flag; the gap goes out
     assert channel.reports[-1]["gaps"][0]["detail"] == "while refused"
+
+
+# Temporary overlays and offline expiry (overlay_expiry.v1) ------------------
+
+
+def overlay(level: str = "detailed", seconds: float = 3600.0, overlay_id: str = "ovl_1") -> dict:
+    return {
+        "overlay_id": overlay_id,
+        "document": {"recorder.level": level},
+        "digest": contract.digest({"recorder.level": level}),
+        "source_kind": "triage_issue",
+        "source_id": "issue-1",
+        "expires_at": "2026-12-08T14:00:00.000000+00:00",
+        "expires_in_seconds": seconds,
+    }
+
+
+def layered(base: dict, overlays: list[dict]) -> dict:
+    effective = desired.compose(base, overlays)
+    return fetched(effective, base=base, base_digest=contract.digest(base), overlays=overlays)
+
+
+BASE = {"recorder.level": "normal", "labels": ["site-b"]}
+
+
+def levels() -> tuple[list, dict]:
+    seen: list = []
+    return seen, {"recorder.level": seen.append, "labels": lambda value: None}
+
+
+def test_overlay_applies_until_a_fractional_deadline_from_t0(make: Make) -> None:
+    clock = Clock()
+    clock.now = 100.0
+    channel = Channel(layered(BASE, [overlay(seconds=0.5)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    state.tick()
+    assert channel.params == [{"capabilities": "overlay_expiry.v1"}]
+    assert seen == ["detailed"]
+    assert channel.reports[-1]["effective_digest"] == contract.digest(
+        {**BASE, "recorder.level": "detailed"}
+    )
+    channel.get_error = httpx.ConnectError("offline")  # no fetch needed to expire
+    clock.now = 100.49
+    state.tick()
+    assert seen == ["detailed"]
+    clock.now = 100.5  # T0 + 0.5, not receipt time or expires_at
+    state.tick()
+    assert seen == ["detailed", "normal"]
+    assert state.state["effective"] == BASE
+    assert state.state["effective_digest"] == contract.digest(BASE)
+
+
+def test_deadline_is_taken_before_the_request_is_sent(make: Make) -> None:
+    clock = Clock()
+
+    class Slow(Channel):
+        def request(self, method: str, route: str, *args: object, **kwargs: object) -> dict:
+            if method == "GET":
+                clock.now += 5  # transit time after T0
+            return super().request(method, route, *args, **kwargs)
+
+    channel = Slow(layered(BASE, [overlay(seconds=10)]))
+    state = make(channel, appliers=levels()[1], clock=clock)
+    state.tick()
+    assert state.deadlines == {"ovl_1": 10.0}
+
+
+def test_zero_seconds_overlay_is_never_applied(make: Make) -> None:
+    channel = Channel(layered(BASE, [overlay(seconds=0)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers)
+    state.tick()
+    assert seen == ["normal"]
+    [report] = channel.reports
+    assert report["effective_digest"] == contract.digest(BASE)
+    assert [(g["key"], g["kind"]) for g in report["gaps"]] == [
+        ("recorder.level", "expired_before_delivery")
+    ]
+    state.tick()  # the same late overlay again: no second gap
+    assert all(not r["gaps"] for r in channel.reports[1:])
+
+
+def test_overlay_expires_during_a_failed_poll_and_reports_reverted_offline(
+    make: Make,
+) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=60)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    state.tick()
+    channel.get_error = httpx.ConnectError("offline")
+    clock.now = 30.0
+    state.tick()  # failed poll: the deadline is kept
+    assert state.deadlines == {"ovl_1": 60.0}
+    assert seen == ["detailed"]
+    clock.now = 61.0
+    channel.post_errors = [httpx.ConnectError("offline")]
+    state.tick()  # expires while offline, before any fresh fetch
+    assert seen == ["detailed", "normal"]
+    assert state.deadlines == {}
+    channel.get_error = None
+    channel.response = layered(BASE, [])
+    clock.now = 400.0
+    state.tick()  # back online: base is what the cloud expects
+    report = channel.reports[-1]
+    assert report["effective_digest"] == contract.digest(BASE)
+    assert [(g["key"], g["kind"]) for g in report["gaps"]] == [
+        ("recorder.level", "reverted_offline")
+    ]
+    assert seen == ["detailed", "normal"]  # the fetch changed nothing
+
+
+def test_overlay_expires_when_a_blocking_poll_fails_past_its_deadline(make: Make) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=1)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    state.tick()
+
+    class Blocking(Channel):
+        def request(self, method: str, route: str, *args: object, **kwargs: object) -> dict:
+            if method == "GET":
+                clock.now += 10  # the request blocks past the deadline, then fails
+                raise httpx.ConnectError("timed out")
+            return super().request(method, route, *args, **kwargs)
+
+    state.channel = Blocking()
+    clock.now = 0.5
+    state.tick()
+    assert seen == ["detailed", "normal"]
+    assert state.state["effective"] == BASE
+
+
+def test_main_loop_expires_overlays_between_ticks(make: Make) -> None:
+    from bagel_mcp.sink.publish.delivery.main import desired_expire
+
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=60)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    state.tick()
+    clock.now = 60.0
+    desired_expire(state)  # no tick, no poll
+    assert seen == ["detailed", "normal"]
+    assert channel.polls == 1
+    desired_expire(None)
+
+    class Broken:
+        def expire(self) -> None:
+            raise OSError("disk full")
+
+    desired_expire(Broken())  # never reaches the capture loop
+
+
+def test_online_expiry_reports_no_gap(make: Make) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=60)]))
+    state = make(channel, appliers=levels()[1], clock=clock)
+    state.tick()
+    channel.response = layered(BASE, [])
+    clock.now = 61.0
+    state.tick()
+    assert channel.reports[-1]["effective_digest"] == contract.digest(BASE)
+    assert channel.reports[-1]["gaps"] == []
+
+
+def test_expiry_is_retried_when_the_journal_cannot_be_saved(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=60)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    state.tick()
+    clock.now = 61.0
+    save = state.save
+    monkeypatch.setattr(state, "save", lambda: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        state.expire()
+    assert seen == ["detailed"]
+    assert state.deadlines == {"ovl_1": 60.0}  # kept, so the next tick retries
+    monkeypatch.setattr(state, "save", save)
+    state.expire()
+    assert seen == ["detailed", "normal"]
+    assert state.deadlines == {}
+
+
+def test_deadline_survives_a_save_failure_after_the_document_is_durable(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=1)]))
+    seen, appliers = levels()
+    state = make(channel, appliers=appliers, clock=clock)
+    save, calls = state.save, []
+
+    def second_save_fails() -> None:
+        calls.append(1)
+        if len(calls) == 2:  # the document is durable; the save after applying fails
+            raise OSError("disk full")
+        save()
+
+    monkeypatch.setattr(state, "save", second_save_fails)
+    with pytest.raises(OSError):
+        state.tick()
+    assert seen == ["detailed"]
+    assert state.deadlines == {"ovl_1": 1.0}
+    monkeypatch.setattr(state, "save", save)
+    clock.now = 1.0
+    state.expire()
+    assert seen == ["detailed", "normal"]
+
+
+def test_later_overlay_wins_and_each_expires_on_its_own(make: Make) -> None:
+    clock = Clock()
+    first = overlay("detailed", 60, "ovl_1")
+    second = overlay("normal", 30, "ovl_2")
+    channel = Channel(layered(BASE, [first, second]))
+    state = make(channel, appliers=levels()[1], clock=clock)
+    state.tick()
+    assert state.state["effective"]["recorder.level"] == "normal"
+    channel.get_error = httpx.ConnectError("offline")
+    clock.now = 31.0
+    state.tick()
+    assert state.state["effective"]["recorder.level"] == "detailed"
+    clock.now = 61.0
+    state.tick()
+    assert state.state["effective"] == BASE
+
+
+def test_restart_applies_base_only_until_a_fresh_fetch(make: Make) -> None:
+    clock = Clock()
+    channel = Channel(layered(BASE, [overlay(seconds=3600)]))
+    state = make(channel, appliers=levels()[1], clock=clock)
+    state.tick()
+    assert state.state["effective"]["recorder.level"] == "detailed"
+    seen, appliers = levels()
+    channel.get_error = httpx.ConnectError("offline")
+    restarted = make(channel, appliers=appliers, clock=clock)
+    restarted.tick()  # boots without network
+    assert seen == ["normal"]
+    assert restarted.state["effective"] == BASE
+    assert restarted.state["overlays"] == []
+    assert restarted.deadlines == {}
+    channel.get_error = None
+    clock.now = 20.0
+    restarted.tick()  # the fresh fetch brings the overlay back with a new T0
+    assert seen == ["normal", "detailed"]
+    assert restarted.deadlines == {"ovl_1": 3620.0}
+
+
+def test_inconsistent_overlays_are_refused(make: Make) -> None:
+    bad = layered(BASE, [overlay(seconds=60)])
+    bad["overlays"][0]["expires_in_seconds"] = -1
+    channel = Channel(bad)
+    state = make(channel, appliers=levels()[1])
+    state.tick()
+    assert "effective" not in state.state
+    lying = layered(BASE, [overlay(seconds=60)])
+    lying["effective"] = BASE  # effective is not base plus the overlays
+    lying["effective_digest"] = contract.digest(BASE)
+    channel.response = lying
+    state.tick()
+    assert "effective" not in state.state
+
+
+def test_without_a_suspend_aware_clock_overlays_are_not_asked_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(desired, "suspend_aware_clock", lambda: None)
+    channel = Channel(fetched(BASE, base=BASE, base_digest=contract.digest(BASE), overlays=[]))
+    state = DesiredState(tmp_path, channel, lambda: dict(MINE), clock=Clock())
+    state.tick()
+    assert channel.params == [None]
+    assert state.state["effective"] == BASE
+
+
+@pytest.mark.skipif(not hasattr(time, "CLOCK_BOOTTIME"), reason="Linux CLOCK_BOOTTIME only")
+def test_expiry_clock_is_monotonic_and_counts_suspend(tmp_path: Path) -> None:
+    clock = desired.suspend_aware_clock()
+    assert clock.func is time.clock_gettime
+    assert clock.args == (time.CLOCK_BOOTTIME,)  # not CLOCK_MONOTONIC: counts suspend
+    assert time.CLOCK_BOOTTIME != time.CLOCK_MONOTONIC
+    readings = [clock() for _ in range(1000)]
+    assert readings == sorted(readings)
+    state = DesiredState(tmp_path, Channel(), lambda: dict(MINE))
+    assert state.expiry_clock.args == (time.CLOCK_BOOTTIME,)
+
+
+def test_expiry_clock_is_unavailable_without_boottime(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(time, "CLOCK_BOOTTIME", raising=False)
+    assert desired.suspend_aware_clock() is None

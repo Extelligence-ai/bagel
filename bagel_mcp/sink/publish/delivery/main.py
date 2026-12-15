@@ -81,13 +81,14 @@ class Channel:
         context.load_cert_chain(paths[1], paths[2])
         return identity, url, context
 
-    def request(
+    def request(  # noqa: PLR0913 -- one bounded exchange on either channel
         self,
         method: str,
         route: str,
         body: dict | None = None,
         timeout: float = 10,
         prefix: str = "control",
+        params: dict | None = None,
     ) -> dict:
         """Exchange one bounded request (control or desired) on the current certificate."""
         if prefix not in ("control", "desired"):
@@ -98,6 +99,7 @@ class Channel:
                 method,
                 f"{url}/v1/{prefix}/{route}",
                 json=body,
+                params=params,
                 headers={"X-Capture-Protocol": "2"},
             )
             response.raise_for_status()
@@ -472,6 +474,16 @@ def desired_tick(
     return desired
 
 
+def desired_expire(desired: object | None) -> None:
+    """Drop overlays whose deadline passed; called between ticks, never raises."""
+    if desired is None:
+        return
+    try:
+        desired.expire()
+    except Exception as exc:
+        log.warning("Desired state expiry unavailable: %s", type(exc).__name__)
+
+
 def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and recovery
     """Run the opt-in fleet capture process."""
     parser = argparse.ArgumentParser(
@@ -564,6 +576,8 @@ def main() -> None:  # noqa: C901, PLR0915 -- bounded process lifecycle and reco
             for _ in range(args.poll_seconds * 5):
                 if stopping:
                     break
+                # Overlay deadlines are not tied to the poll interval.
+                desired_expire(desired)
                 time.sleep(0.2)
     finally:
         upload_stop.set()

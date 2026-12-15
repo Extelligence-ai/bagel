@@ -59,7 +59,14 @@ class DesiredCloud:
         """Return the local enrollment the robot would read from its identity file."""
         return dict(IDENTITY)
 
-    def request(self, method: str, route: str, body: dict | None = None, prefix: str = "") -> dict:
+    def request(
+        self,
+        method: str,
+        route: str,
+        body: dict | None = None,
+        prefix: str = "",
+        params: dict | None = None,
+    ) -> dict:
         """Answer GET desired/next and POST desired/report."""
         if prefix != "desired":
             raise AssertionError("only the desired channel is served")
