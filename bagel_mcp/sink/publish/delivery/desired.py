@@ -288,7 +288,12 @@ class DesiredState:
         self.deadlines: dict[str, float] = {}
         # True while the last poll failed, so an expiry then is reverted_offline.
         self.offline = False
-        self._late: set[str] = set()  # expired_before_delivery already reported
+        # Overlay ids already expired here, whether on arrival or at their
+        # deadline: never applied again, and their gap is journaled once. Trimmed
+        # to the ids the cloud still serves after each accepted fetch. The
+        # contract never revives a finished overlay (a replay is "ended"), so an
+        # expired id does not come back as live.
+        self._late: set[str] = set()
         # Polling, reporting and retrying failed keys back off independently,
         # so a successful poll never resets the wait of a lane that keeps failing.
         self.backoff = {"poll": 0.0, "report": 0.0, "apply": 0.0}
@@ -398,22 +403,24 @@ class DesiredState:
             t0 = self.expiry_clock()  # just before sending, never on receipt
         try:
             response = self.channel.request("GET", "next", prefix="desired", **extra)
+            self.offline = False  # the cloud answered, whatever the body says
         except httpx.HTTPStatusError as exc:
             self.offline = True
-            self.expire()  # a deadline may have passed while the request blocked
             self._refused(exc.response.status_code, "poll")
+            # A deadline may have passed while the request blocked. After the
+            # backoff, so a failing save cannot skip it.
+            self.expire()
             self._flush_due()  # nothing goes out after a 403 (the forbidden flag)
             return
         except httpx.RequestError as exc:
             log.warning("Desired state unavailable: %s", type(exc).__name__)
             self.offline = True
-            self.expire()
             self._back_off("poll")
+            self.expire()
             self._flush_due()
             return
         if not self._accept(response, t0 if extra else None):
             return
-        self.offline = False
         self._back_off("poll", reset=True)
         self.forbidden = False
         self._flush_due()
@@ -469,18 +476,26 @@ class DesiredState:
             self.state = self._empty()
             if outstanding:
                 self.state["pending_resets"] = outstanding
+            self._late = set()  # ids of the old enrollment
         self.state["identity"] = enrollment
         self._resume(response.get("last_accepted_sequence"))
         live, deadlines = [], {}
         for overlay in overlays if t0 is not None else []:
+            overlay_id = overlay["overlay_id"]
+            if overlay_id in self._late:
+                # Already expired here. The local deadline runs ahead of the
+                # cloud by the round trip, so the cloud may still serve it.
+                log.info("Desired overlay %s already expired locally; not applied", overlay_id)
+                continue
             deadline = t0 + overlay["expires_in_seconds"]
             if self.expiry_clock() < deadline:
                 live.append(overlay)
-                deadlines[overlay["overlay_id"]] = deadline
-            elif overlay["overlay_id"] not in self._late:
-                self._late.add(overlay["overlay_id"])
+                deadlines[overlay_id] = deadline
+            else:
+                self._late.add(overlay_id)
                 self._overlay_gap(overlay, "expired_before_delivery", "expired before delivery")
         self._adopt(base, live, deadlines)
+        self._late &= {o["overlay_id"] for o in overlays if t0 is not None}
         return True
 
     # Overlays -----------------------------------------------------------
@@ -498,17 +513,27 @@ class DesiredState:
         if not due:
             return
         overlays = self.state.get("overlays") or []
+        base = self.state.get("base") or {}
         remaining = [o for o in overlays if o["overlay_id"] not in due]
-        kept = {i: d for i, d in self.deadlines.items() if i not in due}
-        self._adopt(self.state.get("base") or {}, remaining, kept)
         for overlay in overlays:
-            if overlay["overlay_id"] in due and self.offline:
+            overlay_id = overlay["overlay_id"]
+            if overlay_id not in due or overlay_id in self._late:
+                continue  # gaps once per overlay, even if adopting is retried
+            self._late.add(overlay_id)  # never re-applied from a later fetch
+            if self.offline:
+                # Every offline expiry is reported, even one that changes no
+                # value (equal to base or masked by a later overlay); applying
+                # is skipped when nothing changed. In memory first: a failing
+                # save loses none of them.
                 self._overlay_gap(overlay, "reverted_offline", "expired while offline")
+        kept = {i: d for i, d in self.deadlines.items() if i not in due}
+        self._adopt(base, remaining, kept)  # saves the gaps too
 
     def _overlay_gap(self, overlay: dict, kind: str, what: str) -> None:
+        """Journal a gap per known key; saved by the caller's next save."""
         detail = f"overlay {overlay['overlay_id']} {what} ({overlay.get('expires_at')})"
         for key in sorted(k for k in overlay["document"] if k in KEYS):
-            self.gap(key, kind, detail)
+            self.gap(key, kind, detail, save=False)
 
     def _adopt(self, base: dict, overlays: list[dict], deadlines: dict[str, float]) -> None:
         """Persist base and live overlays; apply their composition if it changed.
@@ -805,7 +830,7 @@ class DesiredState:
 
     # Reporting ----------------------------------------------------------
 
-    def gap(self, key: str, kind: str, detail: str = "") -> None:
+    def gap(self, key: str, kind: str, detail: str = "", *, save: bool = True) -> None:
         """Journal a gap about a known key; it rides the next report."""
         if kind not in GAP_KINDS or key not in KEYS:
             raise ValueError("unknown gap kind or key")
@@ -824,7 +849,8 @@ class DesiredState:
         self.state["dropped_gaps"] = self.state.get("dropped_gaps", 0) + len(lost)
         self.state["gaps"] = gaps[-MAX_GAPS:]
         self.state["report_due"] = True
-        self.save()
+        if save:
+            self.save()
 
     def _build(self, detail_limit: int = MAX_DETAIL) -> dict:
         def short(entry: dict) -> dict:
