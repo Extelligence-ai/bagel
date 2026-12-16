@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pydantic
 import pytest
+import zstandard
 from mcap.reader import make_reader
 from mcap.summary import Summary
 from mcap.writer import IndexType, Writer
@@ -17,6 +18,7 @@ from bagel_mcp.bags.base import TopicInfo
 from bagel_mcp.nav import NavConfig, RecordingError, RecordingTooLargeError, read
 from bagel_mcp.nav.read import ROLES
 from bagel_mcp.nav.scores import Plans, Window, goal_windows, published_goal
+from bagel_mcp.settings import settings
 from scripts import build_nav_fixtures as fixtures
 
 CONFIG = NavConfig(robot_radius=0.2)
@@ -415,6 +417,33 @@ def test_a_spent_time_budget_leaves_scores_unavailable() -> None:
     for name in ("path_dev_max_m", "collision_stop_count", "min_obstacle_distance_m"):
         assert report["scores"][name]["value"] is None, name
         assert "time budget" in report["scores"][name]["note"], name
+
+
+@pytest.fixture
+def cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = tmp_path / "cache"
+    monkeypatch.setattr(settings, "CACHE_DIRECTORY", str(directory))
+    return directory
+
+
+def _compressed(path: Path, content: bytes) -> Path:
+    path.write_bytes(zstandard.ZstdCompressor().compress(content))
+    return path
+
+
+def test_a_compressed_recording_scores_like_the_plain_one(tmp_path: Path, cache: Path) -> None:
+    content = (fixtures.FIXTURES / "run_01.mcap").read_bytes()
+    report = nav.score(_compressed(tmp_path / "run.mcap.zstd", content), CONFIG)
+    _check(report, fixtures.TRUTH["run_01"])
+
+
+@pytest.mark.parametrize("name", ["run.mcap.zstd", "run.db3.zstd", "bag/run_0.mcap.zstd"])
+def test_nothing_is_expanded_past_max_bytes(tmp_path: Path, cache: Path, name: str) -> None:
+    (tmp_path / "bag").mkdir()
+    path = _compressed(tmp_path / name, bytes(10_000_000))
+    with pytest.raises(RecordingTooLargeError):
+        nav.score(path.parent if path.parent.name == "bag" else path, NavConfig(max_bytes=10_000))
+    assert not cache.exists()
 
 
 def _unindexed(tmp_path: Path) -> Path:

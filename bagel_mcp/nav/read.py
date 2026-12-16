@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterator
 from typing import IO
 
 import numpy as np
+import zstandard
 from mcap.reader import make_reader
 from mcap.records import Channel, Chunk, Schema
 from mcap.stream_reader import StreamReader
@@ -277,11 +278,29 @@ def _bag_version(path: pathlib.Path) -> int | None:
     return None
 
 
+def _check_expanded_size(path: pathlib.Path, max_bytes: int) -> None:
+    """Refuse compressed files that expand past ``max_bytes``, before anything expands them.
+
+    The shared decompressors write the whole result to disk with no limit of their own.
+    """
+    left = max_bytes
+    for file in sorted(path.glob("*.zstd")) if path.is_dir() else [path]:
+        if file.suffix != ".zstd":
+            continue
+        with open(file, "rb") as stream:
+            reader = zstandard.ZstdDecompressor().stream_reader(stream, read_across_frames=True)
+            while block := reader.read(1024 * 1024):
+                left -= len(block)
+                if left < 0:
+                    raise RecordingTooLargeError(f"{path.name} expands to more than max_bytes.")
+
+
 def _open(path: pathlib.Path, budget: _Budget) -> "_McapSource | _BagSource":
     if not path.exists():
         raise RecordingError(f"No such recording: {path}")
     version = _bag_version(path)
     try:
+        _check_expanded_size(path, budget.bytes)
         return _McapSource(path, budget) if version is None else _BagSource(path, version)
     except (RecordingError, ImportError):
         raise
