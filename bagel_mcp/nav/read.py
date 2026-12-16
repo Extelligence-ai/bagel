@@ -117,7 +117,7 @@ class Recording:
     clock: str
     series: dict[str, list[tuple]]  # key -> [(t, ...)], sorted by t
     edges: dict[str, list[tuple]]  # odom child frame -> [(t, pose)]
-    notes: list[str]
+    unreadable: set[str]  # topics with at least one message that could not be decoded
 
     def get(self, key: str) -> list[tuple]:
         """Return a series, empty if nothing was read for it."""
@@ -554,6 +554,7 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
         roles_of.setdefault(topic, []).append(role)
     collector = _Collector(options.map_frame, options.odom_frame)
     unreadable: set[str] = set()
+    decoded: set[str] = set()  # roles with at least one readable message
     try:
         budget = _Budget(options.max_messages, options.max_bytes)
         for topic, log_ns, message in source.messages(sorted(roles_of), budget) if roles_of else ():
@@ -563,6 +564,7 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
                         raise ValueError("undecodable")
                     for key, stamp, payload in EXTRACTORS[role](message):
                         collector.add(key, stamp, log_ns / 1e9, payload)
+                    decoded.add(role)
                 except (AttributeError, TypeError, ValueError, OverflowError):
                     unreadable.add(topic)
     except RecordingError:
@@ -571,15 +573,17 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
         raise RecordingError(f"Cannot read {path}: {error}") from error
     series, edges, duration = _timeline(collector.rows, options.max_duration_s)
     stamps = [stamp for _, stamp, _, _ in collector.rows if stamp is not None]
+    # A topic nothing could be read from is as good as absent: fallbacks then apply.
+    usable = {r: t for r, t in found.items() if t not in unreadable or r in decoded}
     return Recording(
-        topics=found,
+        topics=usable,
         wanted=wanted,
         sha256=_digest(source.files),
         duration_s=duration,
         clock="sim" if stamps and max(stamps) < SIM_CLOCK_BELOW_S else "wall",
         series=series,
         edges=edges,
-        notes=[f"{topic}: some messages could not be decoded" for topic in sorted(unreadable)],
+        unreadable=unreadable,
     )
 
 

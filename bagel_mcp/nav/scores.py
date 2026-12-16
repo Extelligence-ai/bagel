@@ -18,6 +18,7 @@ from bagel_mcp.nav import frames
 from bagel_mcp.nav.read import ROLES, ReadOptions, Recording, read
 
 SCHEMA = "bagel.nav.scores.v1"
+UNDECODABLE = "some messages could not be decoded"
 
 SCORE_NAMES = (
     "goal_reached",
@@ -791,6 +792,8 @@ def _arrivals(
     for index, window in enumerate(ctx.windows):
         clock.check()
         goal = _goal_of(ctx, planned, index, source)
+        if goal is not None and len(ctx.truth) and goal[0] != ctx.config.frames.map:
+            source.fallback(f"believed pose used for a goal in '{goal[0]}': truth is in map")
         if not window.inferred:
             arrivals.append(_reported_arrival(ctx, pose, goal, window))
             continue
@@ -811,7 +814,9 @@ def _judging_pose(ctx: Context) -> tuple[Where | None, Source]:
     if len(ctx.truth):
 
         def true_pose(frame: str, t: float) -> frames.Pose | None:
-            return ctx.truth.interpolate(t) if frame == ctx.config.frames.map else None
+            if frame == ctx.config.frames.map:
+                return ctx.truth.interpolate(t)
+            return ctx.pose_in(frame, t)  # truth is in map coordinates only
 
         return true_pose, Source(used=[ctx.topic("truth")])
     if len(ctx.odom_base):
@@ -870,7 +875,8 @@ def _reported_arrival(
     miss = frames.distance(where, goal[1])
     if miss <= ctx.config.goal_tolerance:
         return Arrival(reached=True, seconds=seconds, verified=True)
-    kind = "believed_success" if len(ctx.truth) else "success_outside_tolerance"
+    true_miss = len(ctx.truth) and goal[0] == ctx.config.frames.map
+    kind = "believed_success" if true_miss else "success_outside_tolerance"
     ctx.events.append({"kind": kind, "t0": window.end, "t1": window.end, "distance_m": miss})
     return Arrival(reached=False, seconds=None, verified=True)
 
@@ -928,6 +934,15 @@ def _within_budget(config: NavConfig, names: Iterable[str], family: Callable) ->
         return _unavailable(names, note="exceeded the per-score time budget")
 
 
+def _mark_unreadable(entry: dict, unreadable: set[str]) -> None:
+    """Degrade a score computed from a topic that was only partly readable."""
+    partial = sorted(unreadable.intersection(entry["used"]))
+    if partial and entry["value"] is not None:
+        entry["status"] = "degraded"
+        notes = [entry.get("note"), f"{', '.join(partial)}: {UNDECODABLE}"]
+        entry["note"] = "; ".join(filter(None, notes))
+
+
 def score(path: str | pathlib.Path, config: NavConfig | None = None) -> dict:
     """Return the ``bagel.nav.scores.v1`` report for the recording at ``path``.
 
@@ -965,6 +980,8 @@ def score(path: str | pathlib.Path, config: NavConfig | None = None) -> dict:
     results: dict = {}
     for names, family in families:
         results |= _within_budget(config, names, family)
+    for entry in results.values():
+        _mark_unreadable(entry, rec.unreadable)
     events = [
         {k: round(v, 3) if isinstance(v, float) else v for k, v in event.items()}
         for event in sorted(ctx.events, key=lambda e: (e["t0"], e["kind"]))
@@ -977,6 +994,6 @@ def score(path: str | pathlib.Path, config: NavConfig | None = None) -> dict:
         "events": events,
         "config": config.model_dump(mode="json"),
     }
-    if rec.notes:
-        report["notes"] = rec.notes
+    if rec.unreadable:
+        report["notes"] = [f"{topic}: {UNDECODABLE}" for topic in sorted(rec.unreadable)]
     return report

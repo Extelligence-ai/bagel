@@ -160,6 +160,7 @@ class Run:
     amcl_pose: bool = False
     truth: bool = True
     plan_topic: str = "/plan"
+    odom_plan: bool = False  # the plan, and so the goal, in odometry coordinates
     plan_once: bool = False  # publish only when the goal starts
     base_plan: bool = False  # a plan in the base frame, across the direction of travel
     frames: tuple[str, str] = ("map", "odom")  # names of the map and odometry frames
@@ -420,9 +421,11 @@ def _goal(run: Run, write: _Writer, t: float, tick: int) -> None:
 
 def _plan(run: Run, write: _Writer, t: float) -> None:
     now = START_S + t
-    frame = "base_footprint" if run.base_plan else "map"
+    frame = "base_footprint" if run.base_plan else "odom" if run.odom_plan else "map"
     if run.base_plan:
         points = [(0.0, -1.0), (0.0, 1.0)]
+    elif run.odom_plan:
+        points = [(GOAL_X * i / 40, 0.0) for i in range(41)]
     else:
         points = [(OFFSET[0] + GOAL_X * i / 40, OFFSET[1]) for i in range(41)]
     poses = [{"header": _header(now, frame), "pose": _pose(x, y)} for x, y in points]

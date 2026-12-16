@@ -56,6 +56,7 @@ def _filtered(
     tmp_path: Path,
     *topics: str,
     rename: dict[str, str] | None = None,
+    corrupt: tuple[str, int] | None = None,  # (topic, how many of its messages to break)
     config: NavConfig = CONFIG,
 ) -> dict:
     path = tmp_path / "filtered.mcap"
@@ -64,7 +65,11 @@ def _filtered(
         writer.start(profile="ros2")
         schemas: dict[int, int] = {}
         channels: dict[int, int] = {}
+        broken = 0
         for schema, channel, message in make_reader(source).iter_messages():
+            data = message.data
+            if corrupt and channel.topic == corrupt[0] and broken < corrupt[1]:
+                data, broken = b"\x00\x01", broken + 1
             if channel.topic in topics:
                 continue
             if schema.id not in schemas:
@@ -76,9 +81,7 @@ def _filtered(
                 channels[channel.id] = writer.register_channel(
                     topic, channel.message_encoding, schemas[schema.id]
                 )
-            writer.add_message(
-                channels[channel.id], message.log_time, message.data, message.publish_time
-            )
+            writer.add_message(channels[channel.id], message.log_time, data, message.publish_time)
         writer.finish()
     return nav.score(path, config)
 
@@ -154,6 +157,23 @@ def test_stops_inferred_from_the_monitor_log(tmp_path: Path) -> None:
     assert score["status"] == "degraded"
     assert "/rosout" in score["used"]
     assert score["value"] == pytest.approx(3.0, abs=0.25)
+
+
+def test_an_undecodable_state_topic_falls_back_to_the_velocities(tmp_path: Path) -> None:
+    original = fixtures.FIXTURES / "run_04.mcap"
+    report = _filtered(original, tmp_path, corrupt=("/collision_monitor_state", 99))
+    score = report["scores"]["collision_stop_count"]
+    assert (score["value"], score["status"]) == (2.0, "degraded")
+    assert "/collision_monitor_state" in score["missing"]
+
+
+def test_a_partly_undecodable_topic_degrades_what_was_read_from_it(tmp_path: Path) -> None:
+    original = fixtures.FIXTURES / "run_04.mcap"
+    report = _filtered(original, tmp_path, corrupt=("/collision_monitor_state", 1))
+    score = report["scores"]["collision_stop_count"]
+    assert score["status"] == "degraded"
+    assert "could not be decoded" in score["note"]
+    assert report["scores"]["time_to_goal_s"]["status"] == "ok"
 
 
 def test_no_collision_source_leaves_stops_unavailable_and_freezes_counted(tmp_path: Path) -> None:
@@ -326,6 +346,18 @@ def test_a_recovery_that_ended_before_the_recording_is_not_counted(tmp_path: Pat
 def test_a_goal_no_pose_could_be_compared_with_is_unknown_not_missed(tmp_path: Path) -> None:
     report = _built(tmp_path, map_tf=False, truth=False, action_status=False)
     _check(report, {"goal_reached": None, "goals_reached_fraction": None})
+
+
+@pytest.mark.parametrize(("distance", "reached"), [(4.0, 1.0), (2.0, 0.0)])
+def test_a_goal_in_odometry_coordinates_is_judged_with_ground_truth_recorded(
+    tmp_path: Path, distance: float, reached: float
+) -> None:
+    report = _built(tmp_path, odom_plan=True, distance=distance)
+    _check(report, {"goal_reached": reached})
+    assert report["scores"]["goal_reached"]["status"] == "degraded"
+    assert "believed pose" in report["scores"]["goal_reached"]["note"]
+    kinds = [e["kind"] for e in report["events"]]
+    assert kinds == ([] if reached else ["success_outside_tolerance"])
 
 
 def test_a_goal_published_for_the_next_window_is_not_taken() -> None:
