@@ -123,7 +123,8 @@ jobs:
         # ros: the pure-Python bag backend, so the ROS 1/2 bag suites run here too
         # (the service images run them again on the native backend's parity tests).
         # tactile: the tactile suite (headless OpenCV) runs here as well as in its image.
-        run: uv sync --locked --extra iot --extra automotive --extra upload --extra viz --extra px4 --extra ros --extra tactile
+        # biscuit: ONNX Runtime for the biscuit_surprise gate suite (beta).
+        run: uv sync --locked --extra iot --extra automotive --extra upload --extra viz --extra px4 --extra ros --extra tactile --extra biscuit
       - name: Run host-side tests
         env:
           COVERAGE_FILE: .coverage.host-${{ matrix.python }}

@@ -45,6 +45,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         "test/sink/test_mqtt.py",
         "test/pipeline/test_upload_clouds.py",
         "test/pipeline/test_rerun_export.py",
+        "test/pipeline/test_biscuit_surprise_gate.py",
     }
     collected = {item.nodeid.split("::")[0] for item in session.items}
     if missing := required - collected:

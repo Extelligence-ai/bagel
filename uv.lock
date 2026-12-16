@@ -402,7 +402,7 @@ wheels = [
 
 [[package]]
 name = "bagel-mcp"
-version = "2.5.18"
+version = "2.5.19"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
@@ -438,6 +438,14 @@ automotive = [
 ]
 betaflight = [
     { name = "orangebox" },
+]
+biscuit = [
+    { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile') or (extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (extra != 'extra-9-bagel-mcp-cv' and extra == 'group-9-bagel-mcp-ros1')" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version < '3.11' and extra != 'extra-9-bagel-mcp-cv' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version == '3.11.*' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version >= '3.12' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "onnxruntime", version = "1.24.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "onnxruntime", version = "1.32.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
 ]
 cloudini = [
     { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile') or (extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (extra != 'extra-9-bagel-mcp-cv' and extra == 'group-9-bagel-mcp-ros1')" },
@@ -490,6 +498,7 @@ dev = [
     { name = "ipython" },
     { name = "jupyterlab" },
     { name = "matplotlib" },
+    { name = "onnx" },
     { name = "pre-commit" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -536,8 +545,10 @@ requires-dist = [
     { name = "mcap-ros1-support", specifier = ">=0.7.0,<1.0.0" },
     { name = "mcap-ros2-support", specifier = ">=0.5.0,<1.0.0" },
     { name = "mcp", specifier = ">=1.11.0,<2.0.0" },
+    { name = "numpy", marker = "extra == 'biscuit'", specifier = ">=1.24.0,<3.0.0" },
     { name = "numpy", marker = "extra == 'cloudini'", specifier = ">=1.24.0,<3.0.0" },
     { name = "numpy", marker = "extra == 'tactile'", specifier = ">=1.24.0,<3.0.0" },
+    { name = "onnxruntime", marker = "extra == 'biscuit'", specifier = ">=1.18.0,<2.0.0" },
     { name = "opencv-python", marker = "extra == 'cv'", specifier = ">=4.0.0,<5.0.0" },
     { name = "opencv-python-headless", marker = "extra == 'tactile'", specifier = "==4.10.0.84" },
     { name = "orangebox", marker = "extra == 'betaflight'", specifier = ">=0.4.0,<0.5.0" },
@@ -562,7 +573,7 @@ requires-dist = [
     { name = "wasmtime", marker = "extra == 'cloudini'", specifier = ">=26.0.0" },
     { name = "zstandard", specifier = ">=0.23.0,<1.0.0" },
 ]
-provides-extras = ["ros", "px4", "ardupilot", "betaflight", "automotive", "iot", "viz", "upload", "cloudini", "cv", "tactile", "jev"]
+provides-extras = ["ros", "px4", "ardupilot", "betaflight", "automotive", "iot", "viz", "upload", "cloudini", "cv", "tactile", "jev", "biscuit"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -571,6 +582,7 @@ dev = [
     { name = "ipython", specifier = ">=8.0.0,<9.0.0" },
     { name = "jupyterlab", specifier = ">=4.4.0,<5.0.0" },
     { name = "matplotlib", specifier = ">=3.10.0,<4.0.0" },
+    { name = "onnx", specifier = ">=1.16.0,<2.0.0" },
     { name = "pre-commit", specifier = ">=4.2.0,<5.0.0" },
     { name = "pytest", specifier = ">=8.4.0,<9.0.0" },
     { name = "pytest-cov", specifier = ">=5.0.0,<7.0.0" },
@@ -1399,6 +1411,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/40/bb/0ab3e58d22305b6f5440629d20683af28959bf793d98d11950e305c1c326/filelock-3.19.1.tar.gz", hash = "sha256:66eda1888b0171c998b35be2bcc0f6d75c388a7ce20c3f3f37aa8e96c2dddf58", size = 17687, upload-time = "2025-08-14T16:56:03.016Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/42/14/42b2651a2f46b022ccd948bca9f2d5af0fd8929c4eec235b8d6d844fbe67/filelock-3.19.1-py3-none-any.whl", hash = "sha256:d38e30481def20772f5baf097c122c3babc4fcdb7e14e57049eb9d88c6dc017d", size = 15988, upload-time = "2025-08-14T16:56:01.633Z" },
+]
+
+[[package]]
+name = "flatbuffers"
+version = "26.12.11"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/16/5e/b88b67bff5f878109d34db3b2c01054aea23d1934524e618ea57e546ff13/flatbuffers-26.12.11.tar.gz", hash = "sha256:9b2ec241bf7e98b82efd06f422308af4a47e5dbe920997caa4debc7318d532ca", size = 25925, upload-time = "2026-12-12T03:56:22.95Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e6/7f/bcc7654037a71c703a330be75a85a76b0b548c8d0edbfe092a662d268724/flatbuffers-26.12.11-py3-none-any.whl", hash = "sha256:d66fbef33012bcb895eed8254f91ced8c3d5ef4ed6019ae3fe96195edd53e6b3", size = 30962, upload-time = "2026-12-12T03:56:21.984Z" },
 ]
 
 [[package]]
@@ -2572,6 +2593,34 @@ wheels = [
 ]
 
 [[package]]
+name = "ml-dtypes"
+version = "0.5.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile') or (extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (extra != 'extra-9-bagel-mcp-cv' and extra == 'group-9-bagel-mcp-ros1')" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version < '3.11' and extra != 'extra-9-bagel-mcp-cv' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version == '3.11.*' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version >= '3.12' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/0e/4a/c27b42ed9b1c7d13d9ba8b6905dece787d6259152f2309338aed29b2447b/ml_dtypes-0.5.4.tar.gz", hash = "sha256:8ab06a50fb9bf9666dd0fe5dfb4676fa2b0ac0f31ecff72a6c3af8e22c063453", size = 692314, upload-time = "2025-11-17T22:32:31.031Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fe/3a/c5b855752a70267ff729c349e650263adb3c206c29d28cc8ea7ace30a1d5/ml_dtypes-0.5.4-cp310-cp310-macosx_10_9_universal2.whl", hash = "sha256:b95e97e470fe60ed493fd9ae3911d8da4ebac16bd21f87ffa2b7c588bf22ea2c", size = 679735, upload-time = "2025-11-17T22:31:31.367Z" },
+    { url = "https://files.pythonhosted.org/packages/41/79/7433f30ee04bd4faa303844048f55e1eb939131c8e5195a00a96a0939b64/ml_dtypes-0.5.4-cp310-cp310-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b4b801ebe0b477be666696bda493a9be8356f1f0057a57f1e35cd26928823e5a", size = 5051883, upload-time = "2025-11-17T22:31:33.658Z" },
+    { url = "https://files.pythonhosted.org/packages/10/b1/8938e8830b0ee2e167fc75a094dea766a1152bde46752cd9bfc57ee78a82/ml_dtypes-0.5.4-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:388d399a2152dd79a3f0456a952284a99ee5c93d3e2f8dfe25977511e0515270", size = 5030369, upload-time = "2025-11-17T22:31:35.595Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/a3/51886727bd16e2f47587997b802dd56398692ce8c6c03c2e5bb32ecafe26/ml_dtypes-0.5.4-cp310-cp310-win_amd64.whl", hash = "sha256:4ff7f3e7ca2972e7de850e7b8fcbb355304271e2933dd90814c1cb847414d6e2", size = 210738, upload-time = "2025-11-17T22:31:37.43Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/5e/712092cfe7e5eb667b8ad9ca7c54442f21ed7ca8979745f1000e24cf8737/ml_dtypes-0.5.4-cp311-cp311-macosx_10_9_universal2.whl", hash = "sha256:6c7ecb74c4bd71db68a6bea1edf8da8c34f3d9fe218f038814fd1d310ac76c90", size = 679734, upload-time = "2025-11-17T22:31:39.223Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/cf/912146dfd4b5c0eea956836c01dcd2fce6c9c844b2691f5152aca196ce4f/ml_dtypes-0.5.4-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:bc11d7e8c44a65115d05e2ab9989d1e045125d7be8e05a071a48bc76eb6d6040", size = 5056165, upload-time = "2025-11-17T22:31:41.071Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/80/19189ea605017473660e43762dc853d2797984b3c7bf30ce656099add30c/ml_dtypes-0.5.4-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:19b9a53598f21e453ea2fbda8aa783c20faff8e1eeb0d7ab899309a0053f1483", size = 5034975, upload-time = "2025-11-17T22:31:42.758Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/24/70bd59276883fdd91600ca20040b41efd4902a923283c4d6edcb1de128d2/ml_dtypes-0.5.4-cp311-cp311-win_amd64.whl", hash = "sha256:7c23c54a00ae43edf48d44066a7ec31e05fdc2eee0be2b8b50dd1903a1db94bb", size = 210742, upload-time = "2025-11-17T22:31:44.068Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/c9/64230ef14e40aa3f1cb254ef623bf812735e6bec7772848d19131111ac0d/ml_dtypes-0.5.4-cp311-cp311-win_arm64.whl", hash = "sha256:557a31a390b7e9439056644cb80ed0735a6e3e3bb09d67fd5687e4b04238d1de", size = 160709, upload-time = "2025-11-17T22:31:46.557Z" },
+    { url = "https://files.pythonhosted.org/packages/a8/b8/3c70881695e056f8a32f8b941126cf78775d9a4d7feba8abcb52cb7b04f2/ml_dtypes-0.5.4-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:a174837a64f5b16cab6f368171a1a03a27936b31699d167684073ff1c4237dac", size = 676927, upload-time = "2025-11-17T22:31:48.182Z" },
+    { url = "https://files.pythonhosted.org/packages/54/0f/428ef6881782e5ebb7eca459689448c0394fa0a80bea3aa9262cba5445ea/ml_dtypes-0.5.4-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a7f7c643e8b1320fd958bf098aa7ecf70623a42ec5154e3be3be673f4c34d900", size = 5028464, upload-time = "2025-11-17T22:31:50.135Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/cb/28ce52eb94390dda42599c98ea0204d74799e4d8047a0eb559b6fd648056/ml_dtypes-0.5.4-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9ad459e99793fa6e13bd5b7e6792c8f9190b4e5a1b45c63aba14a4d0a7f1d5ff", size = 5009002, upload-time = "2025-11-17T22:31:52.001Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/f0/0cfadd537c5470378b1b32bd859cf2824972174b51b873c9d95cfd7475a5/ml_dtypes-0.5.4-cp312-cp312-win_amd64.whl", hash = "sha256:c1a953995cccb9e25a4ae19e34316671e4e2edaebe4cf538229b1fc7109087b7", size = 212222, upload-time = "2025-11-17T22:31:53.742Z" },
+    { url = "https://files.pythonhosted.org/packages/16/2e/9acc86985bfad8f2c2d30291b27cd2bb4c74cea08695bd540906ed744249/ml_dtypes-0.5.4-cp312-cp312-win_arm64.whl", hash = "sha256:9bad06436568442575beb2d03389aa7456c690a5b05892c471215bfd8cf39460", size = 160793, upload-time = "2025-11-17T22:31:55.358Z" },
+]
+
+[[package]]
 name = "mpmath"
 version = "1.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3250,6 +3299,158 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/10/c0/1b303feea90d296f6176f32a2a70b5ef230f9bdeb3a72bddb0dc922dc137/nvidia_nvtx_cu12-12.8.90-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d7ad891da111ebafbf7e015d34879f7112832fc239ff0d7d776b6cb685274615", size = 91161, upload-time = "2025-03-07T01:42:23.922Z" },
     { url = "https://files.pythonhosted.org/packages/a2/eb/86626c1bbc2edb86323022371c39aa48df6fd8b0a1647bc274577f72e90b/nvidia_nvtx_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:5b17e2001cc0d751a5bc2c6ec6d26ad95913324a4adb86788c944f8ce9ba441f", size = 89954, upload-time = "2025-03-07T01:42:44.131Z" },
     { url = "https://files.pythonhosted.org/packages/9f/99/4c9c0c329bf9fc125008c3b54c7c94c0023518d06fc025ae36431375e1fe/nvidia_nvtx_cu12-12.8.90-py3-none-win_amd64.whl", hash = "sha256:619c8304aedc69f02ea82dd244541a83c3d9d40993381b3b590f1adaed3db41e", size = 56492, upload-time = "2025-03-07T01:52:24.69Z" },
+]
+
+[[package]]
+name = "onnx"
+version = "1.23.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "ml-dtypes" },
+    { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile') or (extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (extra != 'extra-9-bagel-mcp-cv' and extra == 'group-9-bagel-mcp-ros1')" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version < '3.11' and extra != 'extra-9-bagel-mcp-cv' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version == '3.11.*' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version >= '3.12' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "protobuf" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/3f/62/bc2dfadb63ecf04cb2d65a6b17751863039d36c65de51d6a3128ab35f1e7/onnx-1.23.2.tar.gz", hash = "sha256:008cb0467b2bbee41448acc7da8b6f4e704624cb0d327a2d5adafc7ce19bc5b8", size = 6023090, upload-time = "2026-10-06T04:25:58.681Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/87/de/891c47041bfee534710591e1b993468adbcef03afc94bb81d076c9ef0670/onnx-1.23.2-cp310-cp310-macosx_13_0_universal2.whl", hash = "sha256:fcbbd53e3482434dbf2c27f4a8727ad4865e21bbc0b5530e7557669f8d8f587b", size = 9725172, upload-time = "2026-10-06T04:25:10.717Z" },
+    { url = "https://files.pythonhosted.org/packages/50/97/1bd118d030ec888b1fb820613da54325a36b85a9f090a58316f33527124d/onnx-1.23.2-cp310-cp310-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:612f5dccea6d53c5517309c52496b6dae1115757e3b79f31be24d4c40fa45ca3", size = 8644570, upload-time = "2026-10-06T04:25:13.301Z" },
+    { url = "https://files.pythonhosted.org/packages/f4/d5/2f0fd67282eb297769097c1c5daf974498d4a828bafb81da19fc9045d6a0/onnx-1.23.2-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:03334d6c834767c7acd37c7db51c98e98c8ceb61a964f6df96386e13272d2870", size = 8886659, upload-time = "2026-10-06T04:25:15.317Z" },
+    { url = "https://files.pythonhosted.org/packages/25/f5/9b2a8f11852cb6a273cfbee6fedc3fcc9f1042073505dbd3c65f6a1210dc/onnx-1.23.2-cp310-cp310-win32.whl", hash = "sha256:fb3e892f19f3a793b9722587349941b074f74091ad33e794a7798fe03fdc0c9c", size = 7738100, upload-time = "2026-10-06T04:25:17.561Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/3e/22cb5797df2aef3d6243ed2c40a3807e7ee3d313b9e22386fc1638b794e5/onnx-1.23.2-cp310-cp310-win_amd64.whl", hash = "sha256:0100e6c3f30db8ff10876d8cfd0cb27296166d5a612ab37c3998e07e83b3fde8", size = 7875310, upload-time = "2026-10-06T04:25:19.367Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/27/b8793ea89e16ce16beb0e662d29ee8f4e100e9e95202968d08f1c08795d3/onnx-1.23.2-cp311-cp311-macosx_13_0_universal2.whl", hash = "sha256:419bbbe3fbdf45a7658ee0aa1a54cd170ea15f3e5a60ace6e8d94f1577b3674b", size = 9725398, upload-time = "2026-10-06T04:25:21.31Z" },
+    { url = "https://files.pythonhosted.org/packages/8a/2c/f9a5f186da571c396b660f97cc0e1aa85c5b76249abacda3de01b9f2e049/onnx-1.23.2-cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:83b3fc8321303c9da62824730457ba2f7ae0970f0e2f7fc0117912df7f8a4826", size = 8644597, upload-time = "2026-10-06T04:25:23.451Z" },
+    { url = "https://files.pythonhosted.org/packages/12/4d/e8cafd5fbe5f5fde043676838a4754e6ff4cd00323ecc81b3345eca6f185/onnx-1.23.2-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c03ecf6b835d136108eeaeeafbd0026fc7b3cf98661409fbc6b63d5a29361348", size = 8886609, upload-time = "2026-10-06T04:25:25.379Z" },
+    { url = "https://files.pythonhosted.org/packages/de/56/cfc3ee63efc13dc112e29a79cfb77efecec50378fc4e2bd8f1b1ccd04fe8/onnx-1.23.2-cp311-cp311-win32.whl", hash = "sha256:a2b88d7e3634662f8d030117a7b02d864cfc965800547089ba62d3a9ceab3564", size = 7738192, upload-time = "2026-10-06T04:25:28.45Z" },
+    { url = "https://files.pythonhosted.org/packages/81/0d/3aaf8f1fea3430282bd65acb3808d80fbdfeb90f20cfecb4072604e37ca6/onnx-1.23.2-cp311-cp311-win_amd64.whl", hash = "sha256:a40265d62b7a614041593e11370d316880f9628eb5a0d49d9028c9c0e7f1cc08", size = 7875390, upload-time = "2026-10-06T04:25:30.432Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/99/88c439dd84db6abc7d87e9d39584bdc29d4cbf5a1ae26015fcabf6679d36/onnx-1.23.2-cp311-cp311-win_arm64.whl", hash = "sha256:f8b9a5e25a390cc291600e5fd619f4b79708287a6bbc41a37209f364e08a63da", size = 8050663, upload-time = "2026-10-06T04:25:32.401Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/d9/967d6f6838ad60964de912a5e7d01915282899b254460705d952f5d14c1a/onnx-1.23.2-cp312-abi3-macosx_13_0_universal2.whl", hash = "sha256:1b8680ce1e6a9a4736374a9dce4de14ea8ee05e0dccf0784a78a6e5646bdc1f6", size = 9725612, upload-time = "2026-10-06T04:25:34.299Z" },
+    { url = "https://files.pythonhosted.org/packages/f9/50/2e156ef2cae1c9f4ff01a41dffa43fc1eb7b969755055436bf6df1805d54/onnx-1.23.2-cp312-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a203efdbaabbbe8f25e854e2b2921382d6fcf4c67895656f939044b0632974e8", size = 8640515, upload-time = "2026-10-06T04:25:36.727Z" },
+    { url = "https://files.pythonhosted.org/packages/87/56/21509a657f9a73ab0ca307d325043f49ca6c4ff6bf79edeb9e159190d44d/onnx-1.23.2-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7abf381d278f31ac62487fddedc9dd42da842dce94d5d43536836ee3efdf4a2b", size = 8881633, upload-time = "2026-10-06T04:25:38.868Z" },
+    { url = "https://files.pythonhosted.org/packages/ec/ef/0a69093ffa0b999747b373c75d07182a812722a0e595d21f763a8d406260/onnx-1.23.2-cp312-abi3-pyemscripten_2026_0_wasm32.whl", hash = "sha256:e79e35e152d3095c6910ae81013bbc68679e32bfc0ca76f840968d4b6fdfb864", size = 7314844, upload-time = "2026-10-06T04:25:41.088Z" },
+    { url = "https://files.pythonhosted.org/packages/97/a3/e4d4aedd0cc6820de416bb99623fc12b9a22a387d00596bb98505de9a805/onnx-1.23.2-cp312-abi3-win32.whl", hash = "sha256:b0b8dae0d33dd8606370bc264b0b1d6e64cfdf8b83d7c676fab8eff6b88ca409", size = 7736405, upload-time = "2026-10-06T04:25:42.893Z" },
+    { url = "https://files.pythonhosted.org/packages/38/ce/102fd4a0b2a6d111a9c86745e084c4c68c0ee020eaa359a03a8d43e4646f/onnx-1.23.2-cp312-abi3-win_amd64.whl", hash = "sha256:9b382ba898a7c142a0801d03cf04ecabced96c1543c7b643a86f0928143802de", size = 7872489, upload-time = "2026-10-06T04:25:44.802Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/1d/37f2c7f821f79ceed3c976bd087d16abdd2b0bba6c19475322e7a31bae59/onnx-1.23.2-cp312-abi3-win_arm64.whl", hash = "sha256:80cef0fad59524d02c21ec93f4fbccdcc6223f1c33339d597519a2d27cac19a7", size = 8047076, upload-time = "2026-10-06T04:25:46.93Z" },
+]
+
+[[package]]
+name = "onnxruntime"
+version = "1.24.3"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version < '3.11' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "python_full_version < '3.11' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "(python_full_version < '3.11' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1')",
+    "python_full_version < '3.11' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "python_full_version < '3.11' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "(python_full_version < '3.11' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1')",
+    "python_full_version < '3.11' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "python_full_version < '3.11' and sys_platform == 'darwin' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version < '3.11' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version < '3.11' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version < '3.11' and sys_platform == 'darwin' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version < '3.11' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version < '3.11' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version < '3.11' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version < '3.11' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version < '3.11' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version < '3.11' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version < '3.11' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version < '3.11' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version < '3.11' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version < '3.11' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+]
+dependencies = [
+    { name = "flatbuffers", marker = "python_full_version < '3.11' or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and extra != 'extra-9-bagel-mcp-cv' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version < '3.11' and extra != 'extra-9-bagel-mcp-cv' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version < '3.11' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "packaging", marker = "python_full_version < '3.11' or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "protobuf", marker = "python_full_version < '3.11' or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "sympy", marker = "python_full_version < '3.11' or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/41/3253db975a90c3ce1d475e2a230773a21cd7998537f0657947df6fb79861/onnxruntime-1.24.3-cp311-cp311-macosx_14_0_arm64.whl", hash = "sha256:3e6456801c66b095c5cd68e690ca25db970ea5202bd0c5b84a2c3ef7731c5a3c", size = 17332766, upload-time = "2026-03-05T17:18:59.714Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/c5/3af6b325f1492d691b23844d88ed26844c1164620860c5efe95c0e22782d/onnxruntime-1.24.3-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:8b2ebc54c6d8281dccff78d4b06e47d4cf07535937584ab759448390a70f4978", size = 15130330, upload-time = "2026-03-05T16:34:53.831Z" },
+    { url = "https://files.pythonhosted.org/packages/03/4b/f96b46c1866a293ed23ca2cf5e5a63d413ad3a951da60dd877e3c56cbbca/onnxruntime-1.24.3-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:fb56575d7794bf0781156955610c9e651c9504c64d42ec880784b6106244882d", size = 17213247, upload-time = "2026-03-05T17:17:59.812Z" },
+    { url = "https://files.pythonhosted.org/packages/36/13/27cf4d8df2578747584e8758aeb0b673b60274048510257f1f084b15e80e/onnxruntime-1.24.3-cp311-cp311-win_amd64.whl", hash = "sha256:c958222ef9eff54018332beecd32d5d94a3ab079d8821937b333811bf4da0d39", size = 12595530, upload-time = "2026-03-05T17:18:49.356Z" },
+    { url = "https://files.pythonhosted.org/packages/19/8c/6d9f31e6bae72a8079be12ed8ba36c4126a571fad38ded0a1b96f60f6896/onnxruntime-1.24.3-cp311-cp311-win_arm64.whl", hash = "sha256:a8f761857ebaf58a85b9e42422d03207f1d39e6bb8fecfdbf613bac5b9710723", size = 12261715, upload-time = "2026-03-05T17:18:39.699Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/7f/dfdc4e52600fde4c02d59bfe98c4b057931c1114b701e175aee311a9bc11/onnxruntime-1.24.3-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:0d244227dc5e00a9ae15a7ac1eba4c4460d7876dfecafe73fb00db9f1d914d91", size = 17342578, upload-time = "2026-03-05T17:19:02.403Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/dc/1f5489f7b21817d4ad352bf7a92a252bd5b438bcbaa7ad20ea50814edc79/onnxruntime-1.24.3-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0a9847b870b6cb462652b547bc98c49e0efb67553410a082fde1918a38707452", size = 15150105, upload-time = "2026-03-05T16:34:56.897Z" },
+    { url = "https://files.pythonhosted.org/packages/28/7c/fd253da53594ab8efbefdc85b3638620ab1a6aab6eb7028a513c853559ce/onnxruntime-1.24.3-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b354afce3333f2859c7e8706d84b6c552beac39233bcd3141ce7ab77b4cabb5d", size = 17237101, upload-time = "2026-03-05T17:18:02.561Z" },
+    { url = "https://files.pythonhosted.org/packages/71/5f/eaabc5699eeed6a9188c5c055ac1948ae50138697a0428d562ac970d7db5/onnxruntime-1.24.3-cp312-cp312-win_amd64.whl", hash = "sha256:44ea708c34965439170d811267c51281d3897ecfc4aa0087fa25d4a4c3eb2e4a", size = 12597638, upload-time = "2026-03-05T17:18:52.141Z" },
+    { url = "https://files.pythonhosted.org/packages/cc/5c/d8066c320b90610dbeb489a483b132c3b3879b2f93f949fb5d30cfa9b119/onnxruntime-1.24.3-cp312-cp312-win_arm64.whl", hash = "sha256:48d1092b44ca2ba6f9543892e7c422c15a568481403c10440945685faf27a8d8", size = 12270943, upload-time = "2026-03-05T17:18:42.006Z" },
+]
+
+[[package]]
+name = "onnxruntime"
+version = "1.32.0"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version >= '3.12' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "(python_full_version >= '3.12' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1')",
+    "python_full_version == '3.11.*' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "python_full_version == '3.11.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "(python_full_version == '3.11.*' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1')",
+    "python_full_version >= '3.12' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "(python_full_version >= '3.12' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1')",
+    "python_full_version == '3.11.*' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "python_full_version == '3.11.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "(python_full_version == '3.11.*' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1')",
+    "python_full_version >= '3.12' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "python_full_version == '3.11.*' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1'",
+    "python_full_version >= '3.12' and sys_platform == 'darwin' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version >= '3.12' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version == '3.11.*' and sys_platform == 'darwin' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version == '3.11.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version == '3.11.*' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version >= '3.12' and sys_platform == 'darwin' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version >= '3.12' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version == '3.11.*' and sys_platform == 'darwin' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version == '3.11.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version == '3.11.*' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version >= '3.12' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version == '3.11.*' and extra == 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version >= '3.12' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version >= '3.12' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version == '3.11.*' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version == '3.11.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version == '3.11.*' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version >= '3.12' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version >= '3.12' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version == '3.11.*' and sys_platform == 'darwin' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version == '3.11.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "(python_full_version == '3.11.*' and platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-9-bagel-mcp-automotive' and extra == 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1')",
+    "python_full_version >= '3.12' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+    "python_full_version == '3.11.*' and extra != 'extra-9-bagel-mcp-automotive' and extra != 'extra-9-bagel-mcp-cv' and extra != 'extra-9-bagel-mcp-tactile' and extra != 'group-9-bagel-mcp-ros1'",
+]
+dependencies = [
+    { name = "flatbuffers", marker = "python_full_version >= '3.11' or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and extra != 'extra-9-bagel-mcp-tactile' and extra == 'group-9-bagel-mcp-ros1') or (python_full_version >= '3.11' and extra != 'extra-9-bagel-mcp-cv' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version == '3.11.*' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-9-bagel-mcp-automotive') or (python_full_version >= '3.12' and extra != 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "packaging", marker = "python_full_version >= '3.11' or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+    { name = "protobuf", marker = "python_full_version >= '3.11' or (extra == 'extra-9-bagel-mcp-automotive' and extra == 'group-9-bagel-mcp-ros1') or (extra == 'extra-9-bagel-mcp-cv' and extra == 'extra-9-bagel-mcp-tactile')" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b7/5d/50be370b540a6cb9ea173503f5418e8315dfe5757400ad7720542d348b94/onnxruntime-1.32.0-cp311-cp311-macosx_14_0_arm64.whl", hash = "sha256:366b9e53d07812cc5c92822cecf7563b76a8a0f32ba3bb8dd232a206ac3bcb6c", size = 22506162, upload-time = "2026-11-13T11:05:56.87Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/30/103820b32e9dc1d1fcfc5b519fd2de5bd699d25a25895caf5d726350d1b5/onnxruntime-1.32.0-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:2303372a85299b6757b0e11e1cbf13e410ddf7e10c37f4b37e99d1c90e7daf7c", size = 23195070, upload-time = "2026-11-13T11:06:00.34Z" },
+    { url = "https://files.pythonhosted.org/packages/1d/46/e6f356c9539d2eed44126de3421a81e217da2ad91b22dc11b379cb1e384f/onnxruntime-1.32.0-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:5a34fc4dfeb5a7b4a74c95dcba1e773d722abda720b474edf1b0c419dc6d163d", size = 27773237, upload-time = "2026-11-13T11:06:03.754Z" },
+    { url = "https://files.pythonhosted.org/packages/07/ff/c797464da311c580ec477077a5c65d7841599a46c35392b5978c0a5ae9a4/onnxruntime-1.32.0-cp311-cp311-win_amd64.whl", hash = "sha256:d7e0c45cc5f456ad7805e6dd256a7662736cda9c2fd17becae194eb3c2f6df72", size = 16695880, upload-time = "2026-11-13T11:06:06.877Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/ff/e14181a5315745007f06612d963c6f739b371452b089b5b8109c2379bd32/onnxruntime-1.32.0-cp311-cp311-win_arm64.whl", hash = "sha256:23361cdf98afac352d10aa7d9e0a10ceaeb02d38430fb693c6eff370196db62d", size = 16027290, upload-time = "2026-11-13T11:06:10.172Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/a4/480cd367bc135dd9951c89d461cc6af6be9302cd2ce91e231f6cb0e7ee1b/onnxruntime-1.32.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:d52510bbbcc880c13b826f7d75cdf33ac5cf0bb864d960000fc29ce73f0cb83e", size = 22519308, upload-time = "2026-11-13T11:06:13.395Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/8f/1e43fb994513c7c7a9c6965272ef89d963c1bd4080993a6267bf913701d1/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:e36c187006e7a7c8b8d6d57f1a209dd63f52430dca6c282b177718ad6b841054", size = 23196724, upload-time = "2026-11-13T11:06:16.67Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/81/55845186c20cba59f614991f4065dea148e48eeb9749893768c85ce64327/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:99e1074c4b2197accd5073052a465361be17b89c093b8ffb6e6bd8f986c52df8", size = 27780211, upload-time = "2026-11-13T11:06:19.734Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl", hash = "sha256:efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40", size = 16698767, upload-time = "2026-11-13T11:06:22.618Z" },
+    { url = "https://files.pythonhosted.org/packages/5d/e1/2ee4e15cebe7c2868e1d9ef391450db0951e6bbb2f01b2eb926722e19397/onnxruntime-1.32.0-cp312-cp312-win_arm64.whl", hash = "sha256:64d394c69d561af3efd4d4f49dcac8f11d0ce135a20701c16d53b74056cd4cf8", size = 16030610, upload-time = "2026-11-13T11:06:25.786Z" },
 ]
 
 [[package]]

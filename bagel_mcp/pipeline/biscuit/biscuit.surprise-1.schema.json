@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Extelligence-ai/biscuit/schemas/biscuit.surprise-1.schema.json",
+  "title": "biscuit.surprise/1",
+  "description": "One record per feature step (default every 50 ms of data time) from Biscuit's command-aware surprise check. Research preview. Status 'alarm' means 'look here', never 'stop'. No natural-language text. Frozen 2026-12-16: any change to required fields, types or enums needs biscuit.surprise/2.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "t", "status", "score", "per_joint", "likely_joint", "ood", "epistemic", "provenance"],
+  "properties": {
+    "schema": {"const": "biscuit.surprise/1"},
+    "t": {
+      "type": "number",
+      "description": "Data time of the feature step in seconds (the stream's own clock: the timestamp of the newest reading the step could see)."
+    },
+    "status": {
+      "enum": ["ok", "alarm", "ood", "abstain"],
+      "description": "Precedence: ood (input unlike the training data; no alarm decision) > abstain (ensemble members disagree; no alarm decision) > alarm (k-of-n rule on score fired at this step) > ok."
+    },
+    "score": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "P(fault started) from the classifier head at this step. Reported for every status; null only when the head could not run (no usable features yet)."
+    },
+    "per_joint": {
+      "type": "array",
+      "description": "One entry per watched joint, in the model's joint order.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["joint", "z", "band_ratio"],
+        "properties": {
+          "joint": {"type": "string", "description": "Joint name as declared in the model's dataset manifest."},
+          "z": {"type": ["number", "null"], "description": "Mean signed (reading - forecast mean) / forecast std over the fresh readings this step scored; null when the joint had no fresh reading."},
+          "band_ratio": {"type": ["number", "null"], "description": "Mean signed residual / conformal band half-width over the same readings; |band_ratio| > 1 is outside the calibrated band. Null when no fresh reading or no usable band."}
+        }
+      }
+    },
+    "likely_joint": {
+      "type": ["string", "null"],
+      "description": "The joint with the largest |z| at this step (null when no joint had a fresh reading). A pointer for review, not a diagnosis."
+    },
+    "ood": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["embedding", "command_novelty", "threshold"],
+      "properties": {
+        "embedding": {"type": ["number", "null"], "description": "Mahalanobis distance of the forecaster's pooled embedding to the training embeddings, divided by its median on calibration normal data (about 1 is typical)."},
+        "command_novelty": {"type": ["number", "null"], "description": "Distance of the upcoming command chunk to its nearest training chunk, divided by its median on calibration normal data (about 1 is typical)."},
+        "threshold": {"type": "number", "description": "Status is ood when either score is above this (both share the scale)."}
+      }
+    },
+    "epistemic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["disagreement", "threshold", "members"],
+      "properties": {
+        "disagreement": {"type": ["number", "null"], "description": "Largest over joints of the spread of the ensemble members' forecast means divided by their mean forecast std."},
+        "threshold": {"type": "number", "description": "Status is abstain when disagreement is above this."},
+        "members": {"type": "integer", "minimum": 1, "description": "Ensemble size (1 means no epistemic check: disagreement is null)."}
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model_sha256", "calibration_sha256", "dataset_manifest_sha256", "code_commit"],
+      "properties": {
+        "model_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "sha256 of the exported model bundle manifest (which pins every ONNX file by hash)."},
+        "calibration_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "sha256 of the calibration file (bands, OOD, abstain and alarm settings)."},
+        "dataset_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "sha256 of the training dataset manifest."},
+        "code_commit": {"type": ["string", "null"], "description": "git commit of the Biscuit code that exported the model; null when unknown."}
+      }
+    }
+  }
+}
