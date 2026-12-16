@@ -4,8 +4,8 @@ A Biscuit model, trained on this robot's own recordings, forecasts what each joi
 reads shortly after each command. Every feature step (e.g. 50 ms) the gate compares the
 forecast with the actual readings and gets back a `biscuit.surprise/1` record whose
 status is ``ok``, ``alarm``, ``ood`` (the command or state lies outside what the model
-was trained on, so it makes no alarm decision) or ``abstain`` (the ensemble disagrees,
-or readings are missing or stale).
+was trained on, so it makes no alarm decision) or ``abstain`` (readings are missing or
+stale, or the ensemble disagrees), with a ``reason`` for every ``ood`` and ``abstain``.
 
 The gate passes a window when any step is ``alarm``, and hands the strongest alarm
 record to downstream tasks as the window's label (`write_annotations`), so slicing,
@@ -18,6 +18,7 @@ The gate only observes; ``alarm`` means "look here", never "stop". Needs the
 been measured on real incidents yet.
 """
 
+import collections
 import json
 import logging
 import math
@@ -224,20 +225,28 @@ class BiscuitSurprise(base.ArtifactMixin, messages.TopicMessageMixin, base.Gate)
         counts = {status: 0 for status in ("ok", "alarm", *REVIEW)}
         for record in records:
             counts[record["status"]] += 1
+        reasons = dict(sorted(collections.Counter(r["reason"] for r in review).items()))
         path = self.artifact_path(asof_seconds, ".json")
         path.write_text(
             json.dumps(
-                {"asof_seconds": asof_seconds, "counts": counts, "records": review, "beta": True},
+                {
+                    "asof_seconds": asof_seconds,
+                    "counts": counts,
+                    "reasons": reasons,
+                    "records": review,
+                    "beta": True,
+                },
                 indent=2,
             ),
             encoding="utf-8",
         )
         logging.warning(
-            "biscuit_surprise gate %s: %d ood and %d abstain steps in the window ending %s; "
-            "records kept for review at %s",
+            "biscuit_surprise gate %s: %d ood and %d abstain steps (%s) in the window ending "
+            "%s; records kept for review at %s",
             self.name,
             counts["ood"],
             counts["abstain"],
+            ", ".join(f"{reason}: {n}" for reason, n in reasons.items()),
             asof_seconds,
             path,
         )

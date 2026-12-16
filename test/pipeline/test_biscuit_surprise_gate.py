@@ -106,6 +106,7 @@ def test_bump_against_the_command_alarms_and_is_sliced_with_its_record(
     record = labels[30.0]
     assert record["schema"] == "biscuit.surprise/1"
     assert record["status"] == "alarm"
+    assert record["reason"] is None
     assert record["likely_joint"] == "shoulder_lift"
     assert fixture.EPOCH + fixture.BUMP[0] <= record["t"] <= fixture.EPOCH + fixture.BUMP[1] + 1
     lift = {j["joint"]: j for j in record["per_joint"]}["shoulder_lift"]
@@ -135,7 +136,9 @@ def test_command_outside_training_range_comes_back_ood_and_is_kept_for_review(
     assert review["counts"]["ood"] > 0
     assert review["counts"]["alarm"] == 0
     assert review["beta"] is True
-    assert {r["status"] for r in review["records"]} == {"ood"}
+    assert {(r["status"], r["reason"]) for r in review["records"]} == {("ood", "ood_command")}
+    assert review["reasons"] == {"ood_command": review["counts"]["ood"]}
+    assert all(r["score"] is not None for r in review["records"])
     assert all(r["ood"]["command_novelty"] > 3.0 for r in review["records"])
     times = [r["t"] - fixture.EPOCH for r in review["records"]]
     assert min(times) >= fixture.FAR_COMMAND[0] - 0.2
@@ -152,7 +155,10 @@ def test_silent_state_topic_abstains_instead_of_alarming(
     reviews = _reviews(artifacts)
     assert sorted(reviews) == [20.0, 50.0]
     assert reviews[20.0]["counts"]["abstain"] > 0
-    assert {r["status"] for r in reviews[20.0]["records"]} == {"abstain"}
+    stale = reviews[20.0]["records"]
+    assert {(r["status"], r["reason"]) for r in stale} == {("abstain", "stale_input")}
+    assert all(r["score"] is None for r in stale)
+    assert all(j["z"] is None for r in stale for j in r["per_joint"])  # one topic, all joints
 
 
 def test_a_clean_log_passes_nothing_and_records_nothing(
@@ -182,9 +188,12 @@ def test_disagreeing_ensemble_abstains(tmp_path: pathlib.Path) -> None:
     records = scorer.score(
         0, readings[rows], np.zeros_like(readings[rows]), commands[rows], score_from=0
     )
-    statuses = {r["status"] for r in records}
-    assert "abstain" in statuses
-    assert "alarm" not in statuses
+    statuses = {(r["status"], r["reason"]) for r in records}
+    assert ("abstain", "disagreement") in statuses
+    assert "alarm" not in {status for status, _ in statuses}
+    disagreeing = [r for r in records if r["reason"] == "disagreement"]
+    assert all(r["score"] is not None for r in disagreeing)
+    assert all(r["epistemic"]["disagreement"] > 1.0 for r in disagreeing)
 
 
 def test_alarm_needs_k_of_n_surprising_steps(tmp_path: pathlib.Path, model: tuple) -> None:
@@ -302,9 +311,20 @@ def test_every_record_matches_the_vendored_schema(tmp_path: pathlib.Path) -> Non
     scorer = runtime.load(onnx_path, fixture.write_settings(tmp_path / "s.json", onnx_path))
     _, commands, readings = fixture.simulate()
     ages = np.zeros_like(readings)
-    ages[300:320] = 1.0  # stale readings: abstain with a null score
+    ages[300:320, 1] = 1.0  # one joint stale: abstain, null score, null z for that joint
+    ages[880:890] = 1.0  # stale input during the far command outranks ood
     records = scorer.score(0, readings, ages, commands, score_from=0)
-    assert {r["status"] for r in records} == {"ok", "alarm", "ood", "abstain"}
+    assert {(r["status"], r["reason"]) for r in records} == {
+        ("ok", None),
+        ("alarm", None),
+        ("ood", "ood_command"),
+        ("abstain", "stale_input"),
+        ("abstain", "disagreement"),
+    }
+    by_t = {round(r["t"] * fixture.RATE_HZ): r for r in records}
+    assert by_t[310]["per_joint"][0]["z"] is not None
+    assert by_t[310]["per_joint"][1]["z"] is None and by_t[310]["score"] is None
+    assert by_t[885]["reason"] == "stale_input"  # inside the far command (860..920)
     validator = jsonschema.Draft202012Validator(schema)
     for record in records:
         validator.validate(record)

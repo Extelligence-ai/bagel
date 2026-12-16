@@ -19,12 +19,13 @@ The stand-in reads two files:
   and abstain thresholds, and provenance hashes.
 
 Records follow ``biscuit.surprise-1.schema.json`` next to this file, vendored from
-Extelligence-ai/biscuit ``src/biscuit/surprise/biscuit.surprise-1.schema.json`` at commit
-48932f4402cd9995e8892fb90956e32f35887165 (frozen 2026-12-16). Two stand-ins differ from
-what Biscuit will emit: ``score`` is the two-sided normal probability of the largest
-per-joint |z|, not the classifier head's P(fault), and ``model_sha256`` hashes the ONNX
-file, not a model bundle manifest. A step with missing or stale readings is ``abstain``
-with a null score, so a silent sensor never raises an alarm.
+Extelligence-ai/biscuit ``src/biscuit/surprise/biscuit.surprise-1.schema.json`` at
+commit 11b37ab88656a3426075288559b906b9ff080461 (frozen 2026-12-16, with ``reason``).
+Two stand-ins differ from what Biscuit will emit: ``score`` is the two-sided normal
+probability of the largest per-joint |z|, not the classifier head's P(fault), and
+``model_sha256`` hashes the ONNX file, not a model bundle manifest. A step with a
+missing or stale reading in its window is ``abstain`` (reason ``stale_input``) with a
+null score, so a silent sensor never raises an alarm.
 
 Only ONNX Runtime and NumPy are imported: never PyTorch or MuJoCo.
 """
@@ -220,9 +221,9 @@ class OnnxScorer:
         origin = rows - horizon
         past = origin[:, None] + np.arange(-history + 1, 1)
         future = origin[:, None] + np.arange(1, horizon + 1)
-        history_ok = np.isfinite(readings[past]).all(axis=(1, 2)) & (
+        history_ok = np.isfinite(readings[past]).all(axis=1) & (
             reading_age[past] <= self._max_age
-        ).all(axis=(1, 2))
+        ).all(axis=1)  # [batch, joints]
         feeds = {
             "readings": np.nan_to_num(readings[past]).astype(np.float32),
             "commands": np.nan_to_num(commands[past]).astype(np.float32),
@@ -244,8 +245,9 @@ class OnnxScorer:
             "std": std,
             "embedding": out.get("embedding"),
             "actual": actual,
-            "fresh": np.isfinite(actual) & (reading_age[future] <= fresh_limit),
-            "history_ok": history_ok,
+            # A joint is usable at a step when its whole window holds valid readings.
+            "usable": history_ok
+            & (np.isfinite(actual) & (reading_age[future] <= fresh_limit)).all(axis=1),
             "future_commands": commands[future],
         }
 
@@ -283,14 +285,13 @@ class OnnxScorer:
         center = f["mean"].mean(axis=1)
         spread = f["mean"].std(axis=1)
         sigma = np.sqrt((f["std"] ** 2).mean(axis=1) + spread**2)
-        residual = np.where(f["fresh"], f["actual"] - center, 0.0)
-        fresh_count = f["fresh"].sum(axis=1)  # [batch, joints]
+        residual = f["actual"] - center
+        usable = f["usable"]  # [batch, joints]
         with np.errstate(invalid="ignore", divide="ignore"):
-            # Mean signed values over the fresh readings each step scored (schema 4.4).
-            z = np.where(fresh_count > 0, (residual / sigma).sum(axis=1) / fresh_count, np.nan)
-            band_ratio = np.where(
-                fresh_count > 0, residual.sum(axis=1) / fresh_count / self._half_width, np.nan
-            )
+            # Mean signed values over the readings each step scored; null (NaN here) for
+            # joints with a missing or stale reading in the window.
+            z = np.where(usable, (residual / sigma).mean(axis=1), np.nan)
+            band_ratio = np.where(usable, residual.mean(axis=1) / self._half_width, np.nan)
             disagreement = np.nan_to_num(
                 (spread / f["std"].mean(axis=1)).max(axis=(1, 2)), nan=np.inf
             )
@@ -305,18 +306,28 @@ class OnnxScorer:
                 self._recent.clear()  # a gap: k-of-n only counts consecutive steps
             self._last_step = step
             distance = None if embedding is None else float(embedding[i])
-            usable = bool(f["history_ok"][i]) and bool(np.isfinite(z[i]).all())
+            stale = not usable[i].all()
             # Stand-in for the classifier head's P(fault): the two-sided normal
-            # probability of the largest |z|. Null when a joint has no usable reading.
-            score = math.erf(float(np.abs(z[i]).max()) / math.sqrt(2)) if usable else None
-            if novelty[i] > self._ood_threshold or (
-                distance is not None and distance > self._ood_threshold
-            ):
+            # probability of the largest |z|. Null exactly when the input is stale.
+            score = None if stale else math.erf(float(np.abs(z[i]).max()) / math.sqrt(2))
+            ood_command = bool(novelty[i] > self._ood_threshold)
+            ood_embedding = distance is not None and distance > self._ood_threshold
+            # Precedence (schema): stale input > ood > disagreement > alarm > ok.
+            if stale:
+                status, reason = "abstain", "stale_input"
+            elif ood_command or ood_embedding:
                 status = "ood"
-            elif (members > 1 and disagreement[i] > self._disagreement) or score is None:
-                status = "abstain"
+                reason = (
+                    "ood_both"
+                    if ood_command and ood_embedding
+                    else "ood_command"
+                    if ood_command
+                    else "ood_embedding"
+                )
+            elif members > 1 and disagreement[i] > self._disagreement:
+                status, reason = "abstain", "disagreement"
             else:
-                status = "ok"
+                status, reason = "ok", None
             candidate = status == "ok" and score is not None and score >= self._threshold
             self._recent.append(candidate)
             if candidate and sum(self._recent) >= self._k:
@@ -324,7 +335,7 @@ class OnnxScorer:
             records.append(
                 self._record(
                     step,
-                    status,
+                    (status, reason),
                     score,
                     z[i],
                     band_ratio[i],
@@ -338,7 +349,7 @@ class OnnxScorer:
     def _record(  # noqa: PLR0913
         self,
         step: int,
-        status: str,
+        status: tuple[str, str | None],
         score: float | None,
         z: np.ndarray,
         band_ratio: np.ndarray,
@@ -355,7 +366,8 @@ class OnnxScorer:
         return {
             "schema": SCHEMA,
             "t": round(step / self.spec.rate_hz, 6),
-            "status": status,
+            "status": status[0],
+            "reason": status[1],
             "score": number(score, 6),
             "per_joint": [
                 {"joint": joint, "z": number(z[j]), "band_ratio": number(band_ratio[j])}

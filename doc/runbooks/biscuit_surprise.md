@@ -39,12 +39,16 @@ every window (e.g. 10 s)
   │
   ├─ score ──────── per joint: z = (reading - forecast) / forecast std,
   │                  band_ratio = |residual| / calibrated band
-  │                  → one biscuit.surprise/1 record per step, with a status:
-  │                    ok       within the calibrated bands
-  │                    alarm    beyond them for k of the last n steps
+  │                  → one biscuit.surprise/1 record per step, with a status
+  │                    (first match wins):
+  │                    abstain  a reading in the window is missing or stale
+  │                             (reason: stale_input)
   │                    ood      the command (or state) is outside what the model was
-  │                             trained on: no alarm decision
-  │                    abstain  the ensemble disagrees, or readings are missing or stale
+  │                             trained on: no alarm decision (reason: ood_command,
+  │                             ood_embedding or ood_both)
+  │                    abstain  the ensemble disagrees (reason: disagreement)
+  │                    alarm    beyond the calibrated bands for k of the last n steps
+  │                    ok       within them
   │
   └─ pass? ──────── yes if any step is alarm
         │
@@ -133,6 +137,7 @@ name, as a `biscuit.surprise/1` record. From the synthetic test log (a 0.3 rad b
     "schema": "biscuit.surprise/1",
     "t": 1700000023.05,
     "status": "alarm",
+    "reason": null,
     "score": 1.0,
     "per_joint": [
       {"joint": "shoulder_pan", "z": -0.14, "band_ratio": -0.07},
@@ -151,16 +156,17 @@ name, as a `biscuit.surprise/1` record. From the synthetic test log (a 0.3 rad b
 }
 ```
 
-The record follows Biscuit's frozen `biscuit.surprise/1` JSON Schema, vendored in
+The record follows Biscuit's frozen `biscuit.surprise/1` JSON Schema (with the `reason` field), vendored in
 `bagel_mcp/pipeline/biscuit/biscuit.surprise-1.schema.json` with its source commit.
 There is no natural-language text in it.
 
 | Field | Meaning |
 | --- | --- |
 | `t` | Data time of the feature step, on the log's clock. |
-| `status` | `ood` > `abstain` > `alarm` > `ok`, in that order of precedence. |
-| `score` | P(fault) in [0, 1]; null when the step had no usable readings. |
-| `per_joint` | Per joint, the mean signed `z` and `band_ratio` over the fresh readings the step scored; `abs(band_ratio) > 1` is outside the calibrated band. |
+| `status` | Precedence: stale-input `abstain` > `ood` > disagreement `abstain` > `alarm` > `ok`. |
+| `reason` | Why there is no alarm decision: `stale_input` or `disagreement` for `abstain`; `ood_command`, `ood_embedding` or `ood_both` for `ood`; null for `ok` and `alarm`. |
+| `score` | P(fault) in [0, 1]; null exactly when `reason` is `stale_input`. |
+| `per_joint` | Per joint, the mean signed `z` and `band_ratio` over the readings the step scored; `abs(band_ratio) > 1` is outside the calibrated band. Null for a joint with a missing or stale reading. |
 | `likely_joint` | The joint with the largest `abs(z)`. A pointer for review, not a diagnosis. |
 | `ood` | Embedding distance and command novelty, both in units of their median on calibration data (about 1 is typical); `ood` when either is above `threshold`. |
 | `epistemic` | Ensemble disagreement; `abstain` when above `threshold`. Null for a single model. |
@@ -169,23 +175,26 @@ There is no natural-language text in it.
 > **Until Biscuit's runtime ships, two fields come from a Bagel-side stand-in.**
 > `score` is the two-sided normal probability of the largest `abs(z)`, not Biscuit's
 > classifier head, so it saturates at 1.0 for any clear deviation; `model_sha256` hashes
-> the ONNX file rather than Biscuit's model bundle manifest. A step with missing or stale
-> readings is `abstain` with a null score.
+> the ONNX file rather than Biscuit's model bundle manifest.
 
 ## Review files
 
 Windows with any `ood` or `abstain` step write their records to
 `pipeline=<name>/task=biscuit_surprise/.../<timestamp>.json`, whether or not the window
-also alarmed, with a count per status:
+also alarmed, with a count per status and per reason. The gate also logs a warning
+naming the counts and reasons:
 
 ```json
 {"asof_seconds": 1700000050.0, "counts": {"ok": 139, "alarm": 0, "ood": 61, "abstain": 0},
- "records": [{"schema": "biscuit.surprise/1", "status": "ood", "...": "..."}], "beta": true}
+ "reasons": {"ood_command": 61},
+ "records": [{"schema": "biscuit.surprise/1", "status": "ood", "reason": "ood_command", "...": "..."}],
+ "beta": true}
 ```
 
 Many `ood` steps mean the robot is doing something the model never saw (a new task, a
-new range of motion): retrain on recordings that include it. Many `abstain` steps mean
-missing or stale readings or an ensemble that does not agree. Upload tasks pick these
+new range of motion): retrain on recordings that include it. `stale_input` means a
+topic stopped publishing or publishes slower than the model's rate; `disagreement`
+means the ensemble's members do not agree on this input. Upload tasks pick these
 files up with the rest of the pipeline's artifacts.
 
 ## Limits
@@ -196,7 +205,9 @@ files up with the rest of the pipeline's artifacts.
 - **One model per robot.** Train and calibrate on this robot's own recordings; a model
   from another robot or another task will mostly answer `ood`.
 - **Readings must be fresh.** A reading compared with the forecast must be a new sample
-  (no more than 1.5 model steps old); a topic slower than the model's rate abstains.
+  (no more than 1.5 model steps old); a topic slower than the model's rate abstains
+  with `stale_input`. Nothing is scored until both topics have published for a full
+  model window.
 - **Teleoperated data** has a long command-to-response lag (about 130 ms seen on
   SO-101); the model learns it from the recordings, so record with the same setup you
   run with.

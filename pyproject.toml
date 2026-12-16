@@ -108,7 +108,9 @@ jev = [
 # Biscuit surprise gate (beta): an exported Biscuit forecaster run with ONNX Runtime
 # and NumPy on the robot's CPU. Never PyTorch or MuJoCo.
 biscuit = [
-    "onnxruntime >=1.18.0,<2.0.0",
+    # 1.24 dropped the cp310 wheels but still declares Python >=3.10.
+    "onnxruntime >=1.18.0,<1.24.0; python_version < '3.11'",
+    "onnxruntime >=1.18.0,<2.0.0; python_version >= '3.11'",
     "numpy >=1.24.0,<3.0.0",
 ]
 
