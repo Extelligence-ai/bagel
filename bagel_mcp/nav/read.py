@@ -1,0 +1,565 @@
+"""Read what navigation scoring needs from a recording, within bounds.
+
+MCAP files are read with the core ``mcap`` library; ROS 1 ``.bag`` and ROS 2 ``.db3``
+bags go through :mod:`bagel_mcp.bags` (the ``ros`` extra). Each needed message is
+reduced to a few numbers as it is read, and every time ends up on one clock: header
+stamps where the message has one, the recorder's log time (shifted onto the header
+clock) where it does not.
+
+The recording may come from an untrusted run, so message count, decoded bytes, chunk
+size and time span are all capped.
+"""
+
+import dataclasses
+import hashlib
+import math
+import pathlib
+from collections.abc import Callable, Iterator
+
+import numpy as np
+from mcap.reader import make_reader
+from mcap.records import Channel, Schema
+
+from bagel_mcp import bags
+from bagel_mcp.message.mcap import decoder_for
+from bagel_mcp.nav import frames
+from bagel_mcp.source.mcap import McapBag
+
+SIM_CLOCK_BELOW_S = 1e8  # header stamps under three years since zero are a simulated clock
+CLOCKS_AGREE_WITHIN_S = 1.0
+POSE_SPACING_S = 0.019  # keep at most about 50 poses a second
+MAX_CHUNK_BYTES = 256 * 1024 * 1024
+MAX_PLAN_POINTS = 1000
+
+
+class RecordingError(Exception):
+    """The path is not a recording that can be read."""
+
+
+class RecordingTooLargeError(RecordingError):
+    """The recording exceeds a configured bound."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Role:
+    """One kind of input: its usual topic name and the message types it accepts."""
+
+    topic: str
+    types: tuple[str, ...]
+    by_type: bool = False  # take the only topic of this type when the name is absent
+
+
+_STATUS = ("action_msgs/GoalStatusArray",)
+_PATH = ("nav_msgs/Path",)
+_ODOMETRY = ("nav_msgs/Odometry",)
+_TWIST = ("geometry_msgs/Twist", "geometry_msgs/TwistStamped")
+_POSE_COV = ("geometry_msgs/PoseWithCovarianceStamped",)
+
+ROLES: dict[str, Role] = {
+    "tf": Role("/tf", ("tf2_msgs/TFMessage",), by_type=True),
+    "odom": Role("/odom", _ODOMETRY, by_type=True),
+    "truth": Role("/ground_truth/odom", _ODOMETRY),
+    "cmd_vel": Role("/cmd_vel", _TWIST, by_type=True),
+    "cmd_vel_smoothed": Role("/cmd_vel_smoothed", _TWIST),
+    "nav_status": Role("/navigate_to_pose/_action/status", _STATUS),
+    "nav_through_status": Role("/navigate_through_poses/_action/status", _STATUS),
+    "nav_feedback": Role(
+        "/navigate_to_pose/_action/feedback", ("nav2_msgs/NavigateToPose_FeedbackMessage",)
+    ),
+    "nav_through_feedback": Role(
+        "/navigate_through_poses/_action/feedback",
+        ("nav2_msgs/NavigateThroughPoses_FeedbackMessage",),
+    ),
+    "plan": Role("/plan", _PATH),
+    "received_plan": Role("/received_global_plan", _PATH),
+    "transformed_plan": Role("/transformed_global_plan", _PATH),
+    "amcl_pose": Role("/amcl_pose", _POSE_COV),
+    "rtabmap_pose": Role("/rtabmap/localization_pose", _POSE_COV),
+    "goal_pose": Role("/goal_pose", ("geometry_msgs/PoseStamped",)),
+    "collision_state": Role(
+        "/collision_monitor_state", ("nav2_msgs/CollisionMonitorState",), by_type=True
+    ),
+    "rosout": Role("/rosout", ("rcl_interfaces/Log",), by_type=True),
+    "scan": Role("/scan", ("sensor_msgs/LaserScan",), by_type=True),
+    "bt_log": Role("/behavior_tree_log", ("nav2_msgs/BehaviorTreeLog",), by_type=True),
+    "spin_status": Role("/spin/_action/status", _STATUS),
+    "backup_status": Role("/backup/_action/status", _STATUS),
+    "wait_status": Role("/wait/_action/status", _STATUS),
+}
+# Never taken by type: they share a type with a role but mean something else.
+_OTHER_TOPICS = ("/tf_static", "/cmd_vel_nav")
+
+
+@dataclasses.dataclass(frozen=True)
+class ReadOptions:
+    """What to read, and the bounds on reading it."""
+
+    max_messages: int
+    max_bytes: int
+    max_duration_s: float
+    topics: dict[str, str] = dataclasses.field(default_factory=dict)
+    namespace: str = ""
+    map_frame: str = "map"
+    odom_frame: str = "odom"
+
+
+@dataclasses.dataclass
+class Recording:
+    """The compact series scoring works on. Times are seconds from the first message."""
+
+    topics: dict[str, str]  # role -> the topic read for it
+    wanted: dict[str, str]  # role -> the topic that would be read
+    sha256: str
+    duration_s: float
+    clock: str
+    series: dict[str, list[tuple]]  # key -> [(t, ...)], sorted by t
+    edges: dict[str, list[tuple]]  # odom child frame -> [(t, pose)]
+    notes: list[str]
+
+    def get(self, key: str) -> list[tuple]:
+        """Return a series, empty if nothing was read for it."""
+        return self.series.get(key, [])
+
+
+def _short_type(name: str) -> str:
+    """``nav_msgs/msg/Odometry`` -> ``nav_msgs/Odometry``."""
+    parts = name.split("/")
+    return f"{parts[0]}/{parts[-1]}"
+
+
+def resolve(
+    available: dict[str, str], overrides: dict[str, str], namespace: str
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (role -> topic found, role -> topic wanted).
+
+    Exact name first; an overridden name is never replaced. Otherwise, for roles that
+    allow it, the only topic of an accepted type.
+    """
+    prefix = namespace.rstrip("/")
+    defaults = {prefix + role.topic for role in ROLES.values()}
+    defaults |= {prefix + topic for topic in _OTHER_TOPICS}
+    found: dict[str, str] = {}
+    wanted: dict[str, str] = {}
+    for name, role in ROLES.items():
+        wanted[name] = overrides.get(name, prefix + role.topic)
+        accepted = [t for t, kind in available.items() if _short_type(kind) in role.types]
+        if wanted[name] in accepted:
+            found[name] = wanted[name]
+        elif role.by_type and name not in overrides:
+            others = [
+                t
+                for t in accepted
+                if t.startswith(prefix + "/") and t not in defaults and "/_action/" not in t
+            ]
+            if len(others) == 1:
+                found[name] = others[0]
+    return found, wanted
+
+
+# -- sources ------------------------------------------------------------------------
+
+
+def _decoder(schema: Schema | None, channel: Channel) -> Callable[[bytes], object]:
+    """Return a decoder, working around type names the ROS 2 parser rejects.
+
+    Action feedback types (``NavigateToPose_FeedbackMessage``) have an underscore the
+    MCAP ROS 2 schema parser refuses; renaming them leaves the byte layout unchanged.
+    """
+    if schema is not None and schema.encoding == "ros2msg" and "_Feedback" in schema.name:
+        schema = dataclasses.replace(
+            schema,
+            name=schema.name.replace("_Feedback", "Feedback"),
+            data=schema.data.replace(b"_Feedback", b"Feedback"),
+        )
+    return decoder_for(schema, channel)
+
+
+class _Budget:
+    """Messages and bytes left to read."""
+
+    def __init__(self, max_messages: int, max_bytes: int) -> None:
+        self.messages = max_messages
+        self.bytes = max_bytes
+
+    def spend(self, size: int, messages: int = 1) -> None:
+        self.messages -= messages
+        self.bytes -= size
+        if self.messages < 0:
+            raise RecordingTooLargeError("The recording has more messages than max_messages.")
+        if self.bytes < 0:
+            raise RecordingTooLargeError("The recording has more data than max_bytes.")
+
+
+class _McapSource:
+    def __init__(self, path: pathlib.Path) -> None:
+        self.files = McapBag(path=path).mcap_files
+        if not self.files:
+            raise RecordingError(f"No .mcap files found at {path}")
+        self.topics: dict[str, str] = {}
+        for file in self.files:
+            self._index(file)
+
+    def _index(self, file: pathlib.Path) -> None:
+        with open(file, "rb") as stream:
+            summary = make_reader(stream).get_summary()
+            if summary is not None and summary.channels:
+                if any(c.uncompressed_size > MAX_CHUNK_BYTES for c in summary.chunk_indexes):
+                    raise RecordingTooLargeError(f"{file.name} has an oversized chunk.")
+                pairs = [(summary.schemas.get(c.schema_id), c) for c in summary.channels.values()]
+            else:  # unindexed: collect the channels by reading
+                stream.seek(0)
+                pairs = [(s, c) for s, c, _ in make_reader(stream).iter_messages()]
+        for schema, channel in pairs:
+            self.topics[channel.topic] = schema.name if schema else ""
+
+    def messages(self, topics: list[str], budget: _Budget) -> Iterator[tuple[str, int, object]]:
+        """Yield ``(topic, log_ns, message)``; the message is None if it cannot be decoded."""
+        for file in self.files:
+            decoders: dict[int, Callable[[bytes], object]] = {}
+            with open(file, "rb") as stream:
+                reader = make_reader(stream)
+                for schema, channel, message in reader.iter_messages(topics, log_time_order=False):
+                    budget.spend(len(message.data))
+                    try:
+                        if channel.id not in decoders:
+                            decoders[channel.id] = _decoder(schema, channel)
+                        decoded = decoders[channel.id](message.data)
+                    except Exception:
+                        decoded = None
+                    yield channel.topic, message.log_time, decoded
+
+
+class _BagSource:
+    def __init__(self, path: pathlib.Path, ros_version: int) -> None:
+        self.reader = bags.open_reader(path, ros_version)
+        info = self.reader.info
+        self.files = [path] if path.is_file() else sorted(p for p in path.iterdir() if p.is_file())
+        self.topics = {topic.name: topic.type_name for topic in info.topics}
+
+    def messages(self, topics: list[str], budget: _Budget) -> Iterator[tuple[str, int, object]]:
+        """Yield ``(topic, log_ns, message)``, one topic at a time."""
+        budget.spend(self.reader.info.size_bytes, messages=0)
+        for topic in topics:
+            budget.spend(0, self.reader.info.topic(topic).message_count)
+            try:
+                yield from self.reader.messages([topic], None, None)
+            except Exception:
+                yield topic, 0, None
+
+
+def _bag_version(path: pathlib.Path) -> int | None:
+    if path.suffix == ".bag":
+        return 1
+    if ".db3" in path.suffixes or (path.is_dir() and any(path.glob("*.db3*"))):
+        return 2
+    return None
+
+
+def _open(path: pathlib.Path) -> "_McapSource | _BagSource":
+    if not path.exists():
+        raise RecordingError(f"No such recording: {path}")
+    version = _bag_version(path)
+    try:
+        return _McapSource(path) if version is None else _BagSource(path, version)
+    except (RecordingError, ImportError):
+        raise
+    except Exception as error:
+        raise RecordingError(f"Cannot read {path}: {error}") from error
+
+
+def _digest(files: list[pathlib.Path]) -> str:
+    digests = []
+    for file in files:
+        digest = hashlib.sha256()
+        with open(file, "rb") as stream:
+            while block := stream.read(1024 * 1024):
+                digest.update(block)
+        digests.append(digest.hexdigest())
+    return (
+        digests[0] if len(digests) == 1 else hashlib.sha256("".join(digests).encode()).hexdigest()
+    )
+
+
+# -- message -> numbers ---------------------------------------------------------------
+
+
+def _seconds(stamp: object) -> float | None:
+    """Return a header stamp in seconds; a zero stamp means unstamped."""
+    sec = getattr(stamp, "sec", getattr(stamp, "secs", 0))
+    nanosec = getattr(stamp, "nanosec", getattr(stamp, "nsecs", 0))
+    return sec + nanosec / 1e9 if sec or nanosec else None
+
+
+def _frame(name: str) -> str:
+    return name.lstrip("/")
+
+
+def _pose(position: object, rotation: object) -> frames.Pose:
+    pose = (
+        float(position.x),
+        float(position.y),
+        frames.yaw_of(rotation.x, rotation.y, rotation.z, rotation.w),
+    )
+    if not all(map(math.isfinite, pose)):
+        raise ValueError("non-finite pose")
+    return pose
+
+
+def _goal_id(uuid: object) -> bytes:
+    return bytes(bytearray(uuid))
+
+
+# Each extractor yields (series key, header stamp or None, payload tuple).
+Rows = Iterator[tuple[str, float | None, tuple]]
+
+
+def _tf(message: object) -> Rows:
+    for item in message.transforms:
+        parent, child = _frame(item.header.frame_id), _frame(item.child_frame_id)
+        pose = _pose(item.transform.translation, item.transform.rotation)
+        yield "tf", _seconds(item.header.stamp), (parent, child, pose)
+
+
+def _odometry(message: object) -> tuple:
+    twist = message.twist.twist
+    pose = _pose(message.pose.pose.position, message.pose.pose.orientation)
+    speed = math.hypot(twist.linear.x, twist.linear.y)
+    return pose, speed, float(twist.angular.z)
+
+
+def _odom(message: object) -> Rows:
+    yield "odom", _seconds(message.header.stamp), _odometry(message)
+
+
+def _truth(message: object) -> Rows:
+    yield "truth", _seconds(message.header.stamp), _odometry(message)[:1]
+
+
+def _velocity(key: str) -> Callable[[object], Rows]:
+    def extract(message: object) -> Rows:
+        stamped = hasattr(message, "twist")
+        twist = message.twist if stamped else message
+        stamp = _seconds(message.header.stamp) if stamped else None
+        speed = math.hypot(twist.linear.x, twist.linear.y)
+        yield key, stamp, (speed, float(twist.angular.z))
+
+    return extract
+
+
+def _status(key: str) -> Callable[[object], Rows]:
+    def extract(message: object) -> Rows:
+        for item in message.status_list:
+            info = item.goal_info
+            payload = (_goal_id(info.goal_id.uuid), int(item.status), _seconds(info.stamp))
+            yield key, None, payload
+
+    return extract
+
+
+def _feedback(message: object) -> Rows:
+    count = int(message.feedback.number_of_recoveries)
+    yield "feedback", None, (_goal_id(message.goal_id.uuid), count)
+
+
+def _plan(key: str) -> Callable[[object], Rows]:
+    def extract(message: object) -> Rows:
+        poses = message.poses
+        step = max(1, math.ceil(len(poses) / MAX_PLAN_POINTS))
+        kept = list(range(0, len(poses), step))
+        if poses and kept[-1] != len(poses) - 1:
+            kept.append(len(poses) - 1)
+        points = [(float(poses[i].pose.position.x), float(poses[i].pose.position.y)) for i in kept]
+        if points and np.isfinite(points).all():
+            yield key, _seconds(message.header.stamp), (_frame(message.header.frame_id), points)
+
+    return extract
+
+
+def _located(key: str) -> Callable[[object], Rows]:
+    def extract(message: object) -> Rows:
+        pose = message.pose.pose
+        payload = (_pose(pose.position, pose.orientation),)
+        yield key, _seconds(message.header.stamp), payload
+
+    return extract
+
+
+def _goal(message: object) -> Rows:
+    pose = _pose(message.pose.position, message.pose.orientation)
+    yield "goal_pose", _seconds(message.header.stamp), (_frame(message.header.frame_id), pose[:2])
+
+
+def _collision(message: object) -> Rows:
+    yield "collision", None, (int(message.action_type), str(message.polygon_name))
+
+
+def _rosout(message: object) -> Rows:
+    if "collision_monitor" in message.name:
+        yield "rosout", _seconds(message.stamp), (str(message.msg),)
+
+
+def _scan(message: object) -> Rows:
+    ranges = np.asarray(message.ranges, dtype=float)
+    valid = ranges[
+        np.isfinite(ranges) & (ranges >= message.range_min) & (ranges <= message.range_max)
+    ]
+    if valid.size:
+        yield "scan", _seconds(message.header.stamp), (float(valid.min()),)
+
+
+def _behavior_tree(message: object) -> Rows:
+    for change in message.event_log:
+        payload = (str(change.node_name), str(change.previous_status), str(change.current_status))
+        yield "bt_log", _seconds(message.timestamp), payload
+
+
+EXTRACTORS: dict[str, Callable[[object], Rows]] = {
+    "tf": _tf,
+    "odom": _odom,
+    "truth": _truth,
+    "cmd_vel": _velocity("cmd"),
+    "cmd_vel_smoothed": _velocity("cmd_smoothed"),
+    "nav_status": _status("status"),
+    "nav_through_status": _status("status"),
+    "nav_feedback": _feedback,
+    "nav_through_feedback": _feedback,
+    "plan": _plan("plan"),
+    "received_plan": _plan("received_plan"),
+    "transformed_plan": _plan("transformed_plan"),
+    "amcl_pose": _located("amcl_pose"),
+    "rtabmap_pose": _located("rtabmap_pose"),
+    "goal_pose": _goal,
+    "collision_state": _collision,
+    "rosout": _rosout,
+    "scan": _scan,
+    "bt_log": _behavior_tree,
+    "spin_status": _status("spin_status"),
+    "backup_status": _status("backup_status"),
+    "wait_status": _status("wait_status"),
+}
+
+
+# -- reading --------------------------------------------------------------------------
+
+
+class _Collector:
+    """Rows as read, still with their two clocks, thinned where the rate is high."""
+
+    def __init__(self, map_frame: str, odom_frame: str) -> None:
+        self.frames = (map_frame, odom_frame)
+        self.rows: list[tuple[str, float | None, float, tuple]] = []
+        self._last: dict[object, float] = {}
+        self._map_odom: frames.Pose | None = None
+
+    def add(self, key: str, stamp: float | None, log: float, payload: tuple) -> None:
+        when = stamp if stamp is not None else log
+        if key == "tf":
+            parent, child, pose = payload
+            if (parent, child) == self.frames:
+                if pose != self._map_odom:  # republished unchanged at a high rate
+                    self._map_odom = pose
+                    self.rows.append(("map_odom", stamp, log, (pose,)))
+                return
+            if parent != self.frames[1] or self._too_soon((key, child), when):
+                return
+        elif key in ("odom", "truth") and self._too_soon(key, when):
+            return
+        self.rows.append((key, stamp, log, payload))
+
+    def _too_soon(self, key: object, when: float) -> bool:
+        if abs(when - self._last.get(key, -math.inf)) < POSE_SPACING_S:
+            return True
+        self._last[key] = when
+        return False
+
+
+def _log_to_stamp(rows: list[tuple]) -> Callable[[float], float]:
+    """Return the function taking a log time onto the header stamps' clock."""
+    pairs = sorted(
+        (log, stamp - log)
+        for key, stamp, log, _ in rows
+        if stamp is not None and key != "map_odom"  # AMCL future-dates map -> odom
+    )
+    if not pairs or max(abs(offset) for _, offset in pairs) < CLOCKS_AGREE_WITHIN_S:
+        return lambda log: log
+    logs, offsets = map(np.asarray, zip(*pairs, strict=True))
+    return lambda log: log + float(np.interp(log, logs, offsets))
+
+
+def _on_one_clock(rows: list[tuple]) -> list[tuple[str, float, tuple]]:
+    convert = _log_to_stamp(rows)
+    timed = []
+    for key, stamp, log, payload in rows:
+        when = convert(log) if stamp is None else stamp
+        if key == "map_odom" and stamp is not None:
+            when = min(stamp, convert(log))  # it applies from when it was published
+        timed.append((key, when, payload))
+    return timed
+
+
+def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
+    """Read the recording at ``path`` into a :class:`Recording`.
+
+    Raises:
+        RecordingError: If ``path`` is not a readable recording.
+        RecordingTooLargeError: If it exceeds a bound.
+
+    """
+    path = pathlib.Path(path)
+    source = _open(path)
+    found, wanted = resolve(source.topics, options.topics, options.namespace)
+    roles_of: dict[str, list[str]] = {}
+    for role, topic in found.items():
+        roles_of.setdefault(topic, []).append(role)
+    collector = _Collector(options.map_frame, options.odom_frame)
+    unreadable: set[str] = set()
+    try:
+        budget = _Budget(options.max_messages, options.max_bytes)
+        for topic, log_ns, message in source.messages(sorted(roles_of), budget) if roles_of else ():
+            for role in roles_of[topic]:
+                try:
+                    if message is None:
+                        raise ValueError("undecodable")
+                    for key, stamp, payload in EXTRACTORS[role](message):
+                        collector.add(key, stamp, log_ns / 1e9, payload)
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    unreadable.add(topic)
+    except RecordingError:
+        raise
+    except Exception as error:
+        raise RecordingError(f"Cannot read {path}: {error}") from error
+    series, edges, duration = _timeline(collector.rows, options.max_duration_s)
+    stamps = [stamp for _, stamp, _, _ in collector.rows if stamp is not None]
+    return Recording(
+        topics=found,
+        wanted=wanted,
+        sha256=_digest(source.files),
+        duration_s=duration,
+        clock="sim" if stamps and max(stamps) < SIM_CLOCK_BELOW_S else "wall",
+        series=series,
+        edges=edges,
+        notes=[f"{topic}: some messages could not be decoded" for topic in sorted(unreadable)],
+    )
+
+
+def _timeline(
+    rows: list[tuple], max_duration_s: float
+) -> tuple[dict[str, list[tuple]], dict[str, list[tuple]], float]:
+    """Sort the rows on one clock, from zero: (series, odom edges, duration)."""
+    timed = sorted(_on_one_clock(rows), key=lambda row: row[1])
+    start = timed[0][1] if timed else 0.0
+    duration = timed[-1][1] - start if timed else 0.0
+    if duration > max_duration_s:
+        raise RecordingTooLargeError("The recording spans more time than max_duration_s.")
+    series: dict[str, list[tuple]] = {}
+    edges: dict[str, list[tuple]] = {}
+    for key, when, payload in timed:
+        t = round(when - start, 6)
+        if key == "tf":
+            edges.setdefault(payload[1], []).append((t, payload[2]))
+            continue
+        row = (t, *payload)
+        if key == "status" and payload[2] is not None:  # the accept stamp, same origin
+            row = (*row[:3], round(payload[2] - start, 6))
+        series.setdefault(key, []).append(row)
+    return series, edges, round(duration, 6)

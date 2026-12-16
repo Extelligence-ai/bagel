@@ -138,6 +138,7 @@ jobs:
             test/agent \
             test/plugin \
             test/pipeline \
+            test/nav \
             test/sink \
             test/tactile \
             test/adversarial \

@@ -1,0 +1,406 @@
+"""Navigation scores on synthetic recordings with exact ground truth."""
+
+import dataclasses
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pydantic
+import pytest
+from mcap.reader import make_reader
+from mcap.writer import Writer
+
+from bagel_mcp import bags, nav
+from bagel_mcp.bags.base import TopicInfo
+from bagel_mcp.nav import NavConfig, RecordingError, RecordingTooLargeError
+from bagel_mcp.nav.scores import goal_windows
+from scripts import build_nav_fixtures as fixtures
+
+CONFIG = NavConfig(robot_radius=0.2)
+# Sampling is 10 Hz over 50 ms messages, so durations are good to about two samples.
+TOLERANCE = {
+    "time_to_goal_s": 0.11,
+    "freeze_seconds": 0.25,
+    "collision_stop_seconds": 0.25,
+    "path_length_ratio": 0.02,
+    "loc_correction_per_m": 0.002,
+}
+EVERY_SCORE = set(fixtures.TRUTH["run_01"])
+
+
+def _config(name: str) -> NavConfig:
+    return CONFIG.model_copy(update={"namespace": fixtures.RUNS[name].namespace})
+
+
+def _report(name: str, config: NavConfig | None = None) -> dict:
+    return nav.score(fixtures.FIXTURES / f"{name}.mcap", config or _config(name))
+
+
+def _built(tmp_path: Path, config: NavConfig = CONFIG, **changes: object) -> dict:
+    run = dataclasses.replace(fixtures.Run(), **changes)
+    return nav.score(fixtures.build(run, tmp_path / "run.mcap"), config)
+
+
+def _without(tmp_path: Path, *topics: str, name: str = "run_01") -> dict:
+    """Score a copy of a fixture with ``topics`` removed."""
+    return _filtered(fixtures.FIXTURES / f"{name}.mcap", tmp_path, *topics)
+
+
+def _filtered(
+    original: Path,
+    tmp_path: Path,
+    *topics: str,
+    rename: dict[str, str] | None = None,
+    config: NavConfig = CONFIG,
+) -> dict:
+    path = tmp_path / "filtered.mcap"
+    with open(original, "rb") as source, open(path, "wb") as sink:
+        writer = Writer(sink)
+        writer.start(profile="ros2")
+        schemas: dict[int, int] = {}
+        channels: dict[int, int] = {}
+        for schema, channel, message in make_reader(source).iter_messages():
+            if channel.topic in topics:
+                continue
+            if schema.id not in schemas:
+                schemas[schema.id] = writer.register_schema(
+                    schema.name, schema.encoding, schema.data
+                )
+            if channel.id not in channels:
+                topic = (rename or {}).get(channel.topic, channel.topic)
+                channels[channel.id] = writer.register_channel(
+                    topic, channel.message_encoding, schemas[schema.id]
+                )
+            writer.add_message(
+                channels[channel.id], message.log_time, message.data, message.publish_time
+            )
+        writer.finish()
+    return nav.score(path, config)
+
+
+def _check(report: dict, expected: dict[str, float | None]) -> None:
+    for name, want in expected.items():
+        got = report["scores"][name]
+        if want is None:
+            assert got["value"] is None, (name, got)
+            assert got["status"] == "unavailable", (name, got)
+        else:
+            assert got["value"] == pytest.approx(want, abs=TOLERANCE.get(name, 0.005)), (name, got)
+
+
+def _statuses(report: dict, prefix: str = "") -> set[str]:
+    return {v["status"] for k, v in report["scores"].items() if k.startswith(prefix)}
+
+
+@pytest.mark.parametrize("name", sorted(fixtures.TRUTH))
+def test_scores_match_the_generator_ground_truth(name: str) -> None:
+    _check(_report(name), fixtures.TRUTH[name])
+
+
+def test_a_clean_run_is_ok_on_every_score() -> None:
+    report = _report("run_01")
+    assert report["schema"] == "bagel.nav.scores.v1"
+    assert set(report["scores"]) == EVERY_SCORE
+    assert _statuses(report) == {"ok"}
+    assert report["source"]["clock"] == "sim"
+    assert report["source"]["duration_s"] == pytest.approx(19.0, abs=0.1)
+    assert len(report["source"]["sha256"]) == 64
+    assert report["frames"] == {"map": "map", "odom": "odom", "base": "base_footprint"}
+    assert report["config"]["robot_radius"] == 0.2
+    assert report["events"] == []
+
+
+def test_a_map_jump_is_an_event_with_its_caveat() -> None:
+    report = _report("run_02")
+    (event,) = [e for e in report["events"] if e["kind"] == "loc_jump"]
+    assert event["t0"] == pytest.approx(8.2, abs=0.1)
+    assert event["step_m"] == pytest.approx(0.4, abs=0.001)
+    assert "correction" in report["scores"]["loc_jump_count"]["note"]
+
+
+def test_collision_stops_name_their_polygon_and_explain_the_freezes() -> None:
+    events = _report("run_04")["events"]
+    stops = [e for e in events if e["kind"] == "collision_stop"]
+    assert [e["polygon"] for e in stops] == ["PolygonStop", "PolygonStop"]
+    assert [e["t0"] for e in stops] == pytest.approx([5.0, 12.0], abs=0.1)
+    assert {e["cause"] for e in events if e["kind"] == "freeze"} == {"collision_monitor"}
+
+
+def test_stops_inferred_from_velocities_are_degraded_but_agree() -> None:
+    twin, degraded = _report("run_04"), _report("run_05")
+    for name in ("collision_stop_count", "collision_stop_seconds"):
+        score = degraded["scores"][name]
+        assert score["status"] == "degraded"
+        assert "/collision_monitor_state" in score["missing"]
+        assert score["value"] == pytest.approx(twin["scores"][name]["value"], abs=0.3)
+    assert degraded["scores"]["freeze_seconds"]["status"] == "degraded"
+
+
+def test_stops_inferred_from_the_monitor_log(tmp_path: Path) -> None:
+    _built(tmp_path, stops=((5.0, 3.0),), collision_state=False, rosout=True)
+    report = _filtered(tmp_path / "run.mcap", tmp_path, "/cmd_vel_smoothed")
+    score = report["scores"]["collision_stop_seconds"]
+    assert score["status"] == "degraded"
+    assert "/rosout" in score["used"]
+    assert score["value"] == pytest.approx(3.0, abs=0.25)
+
+
+def test_no_collision_source_leaves_stops_unavailable_and_freezes_counted(tmp_path: Path) -> None:
+    report = _without(tmp_path, "/collision_monitor_state", "/cmd_vel_smoothed", name="run_04")
+    _check(report, {"collision_stop_count": None, "freeze_count": 2})
+    assert report["scores"]["freeze_count"]["status"] == "ok"
+    assert {e["cause"] for e in report["events"] if e["kind"] == "freeze"} == {"unknown"}
+
+
+def test_recovery_overlapping_a_freeze_and_behaviour_tree_fallback(tmp_path: Path) -> None:
+    changes = {"recovery": (6.0, 3.0, 4.0), "feedback": False}
+    for source, topic in (
+        ("bt_log", "/behavior_tree_log"),
+        ("spin_status", "/spin/_action/status"),
+    ):
+        score = _built(tmp_path, **changes, **{source: True})["scores"]["recovery_count"]
+        assert (score["value"], score["status"], score["used"]) == (1, "degraded", [topic])
+    _check(_built(tmp_path, **changes), {"recovery_count": None})
+
+
+def test_a_robot_that_only_believes_it_arrived_did_not_reach_the_goal() -> None:
+    (event,) = [e for e in _report("run_08")["events"] if e["kind"] == "believed_success"]
+    assert event["distance_m"] == pytest.approx(1.0, abs=0.01)
+
+
+def test_stamped_commands_and_namespaces_score_like_the_clean_run() -> None:
+    clean = {k: v["value"] for k, v in _report("run_01")["scores"].items()}
+    for name in ("run_09", "run_10"):
+        report = _report(name)
+        assert {k: v["value"] for k, v in report["scores"].items()} == pytest.approx(clean)
+    assert _report("run_10")["scores"]["freeze_count"]["used"][0].startswith("/robot1/")
+
+
+def test_header_stamps_win_over_a_recorder_clock_that_disagrees(tmp_path: Path) -> None:
+    report = _built(tmp_path, wall_log_offset_s=1_700_000_000.0, stops=((5.0, 3.0),))
+    assert report["source"]["clock"] == "sim"
+    assert report["source"]["duration_s"] == pytest.approx(22.0, abs=0.1)
+    _check(report, {"time_to_goal_s": 20.0, "collision_stop_seconds": 3.0, "goal_reached": 1.0})
+
+
+def test_a_future_dated_map_correction_takes_effect_when_it_was_published(tmp_path: Path) -> None:
+    report = _built(tmp_path, tf_future_s=1.0, jump=0.4, distance=3.6)
+    (event,) = [e for e in report["events"] if e["kind"] == "loc_jump"]
+    assert event["t0"] == pytest.approx(8.2, abs=0.1)
+    assert report["source"]["duration_s"] == pytest.approx(17.4, abs=0.1)
+
+
+def test_only_odometry_scores_nothing_that_needs_more() -> None:
+    report = _report("run_11")
+    assert _statuses(report) == {"unavailable"}
+    assert all(v["value"] is None and v["missing"] for v in report["scores"].values())
+
+
+def test_an_empty_recording_is_all_unavailable_not_an_error() -> None:
+    report = _report("run_12")
+    assert set(report["scores"]) == EVERY_SCORE
+    assert _statuses(report) == {"unavailable"}
+    assert report["source"]["duration_s"] == 0.0
+    assert all(v["value"] is None for v in report["scores"].values())
+
+
+# -- design table 1.3: what each missing input does ---------------------------------
+
+
+def test_without_action_status_windows_are_inferred(tmp_path: Path) -> None:
+    report = _without(tmp_path, "/navigate_to_pose/_action/status")
+    for prefix in ("freeze", "path_", "time_to_goal", "goal", "collision"):
+        assert _statuses(report, prefix) == {"degraded"}, prefix
+    _check(report, {"goal_reached": 1.0, "time_to_goal_s": 16.0, "path_dev_max_m": fixtures.LANE})
+
+
+def test_without_status_or_goal_source_the_goal_is_unavailable(tmp_path: Path) -> None:
+    report = _without(tmp_path, "/navigate_to_pose/_action/status", "/plan")
+    _check(report, {"goal_reached": None, "time_to_goal_s": None})
+
+
+def test_without_a_plan_the_goal_position_is_not_verified(tmp_path: Path) -> None:
+    report = _without(tmp_path, "/plan")
+    _check(report, {"path_dev_max_m": None, "path_length_ratio": None, "goal_reached": 1.0})
+    assert report["scores"]["goal_reached"]["status"] == "degraded"
+    assert "/plan" in report["scores"]["path_dev_max_m"]["missing"]
+
+
+@pytest.mark.parametrize("topic", ["/received_global_plan", "/transformed_global_plan"])
+def test_fallback_plan_topics_are_degraded(tmp_path: Path, topic: str) -> None:
+    score = _built(tmp_path, plan_topic=topic)["scores"]["path_dev_p95_m"]
+    assert score["status"] == "degraded"
+    assert topic in score["used"]
+    assert score["value"] == pytest.approx(fixtures.LANE, abs=0.001)
+
+
+def test_without_map_to_odom_localization_falls_back_to_pose_messages(tmp_path: Path) -> None:
+    report = _built(tmp_path, map_tf=False, amcl_pose=True, jump=0.4, distance=3.6)
+    assert _statuses(report, "loc_") == {"degraded"}
+    _check(report, {"loc_jump_count": 1, "loc_jump_max_m": 0.4})
+
+
+def test_without_map_to_odom_or_pose_messages(tmp_path: Path) -> None:
+    report = _built(tmp_path, map_tf=False)
+    _check(report, {"loc_jump_count": None, "loc_error_max_m": None, "path_dev_max_m": None})
+    assert "/tf map->odom" in report["scores"]["loc_jump_count"]["missing"]
+
+
+def test_without_odom_speed_comes_from_tf(tmp_path: Path) -> None:
+    report = _without(tmp_path, "/odom", name="run_04")
+    _check(report, {"freeze_count": 2, "loc_correction_per_m": 0.0, "path_length_ratio": 1.0})
+
+
+def test_without_odom_or_tf_nothing_moves(tmp_path: Path) -> None:
+    report = _without(tmp_path, "/odom", "/tf")
+    _check(report, {"freeze_count": None, "loc_correction_per_m": None, "loc_jump_count": None})
+
+
+def test_without_ground_truth_the_believed_pose_judges_the_goal(tmp_path: Path) -> None:
+    report = _without(tmp_path, "/ground_truth/odom", name="run_08")
+    _check(report, {"loc_error_rmse_m": None, "goal_reached": 1.0})
+    assert report["scores"]["goal_reached"]["status"] == "ok"
+
+
+def test_obstacle_distance_needs_a_scan_and_a_radius(tmp_path: Path) -> None:
+    _check(_without(tmp_path, "/scan"), {"min_obstacle_distance_m": None})
+    score = _report("run_01", NavConfig())["scores"]["min_obstacle_distance_m"]
+    assert (score["value"], score["missing"]) == (None, ["config robot_radius"])
+
+
+def test_configured_frame_names_are_followed(tmp_path: Path) -> None:
+    config = NavConfig(frames={"map": "world", "odom": "wheel_odom"})
+    report = _built(tmp_path, config, frames=("world", "wheel_odom"), jump=0.4, distance=3.6)
+    _check(report, {"loc_jump_count": 1, "loc_correction_per_m": 0.4 / 3.6})
+    assert report["frames"] == {"map": "world", "odom": "wheel_odom", "base": "base_footprint"}
+
+
+def test_each_goal_gets_its_own_window() -> None:
+    rows = [
+        (0.0, b"old", 4, -30.0),  # finished before the recording began
+        (1.0, b"a", 2, 1.0),
+        (5.0, b"a", 4, 1.0),
+        (6.0, b"b", 2, 6.0),
+        (6.0, b"a", 4, 1.0),
+        (9.0, b"b", 6, 6.0),
+        (10.0, b"c", 2, 10.0),  # still running when the recording ends
+    ]
+    windows = goal_windows(rows, 12.0)
+    assert [(w.start, w.end, w.outcome) for w in windows] == [
+        (1.0, 5.0, 4),
+        (6.0, 9.0, 6),
+        (10.0, 12.0, None),
+    ]
+
+
+def test_a_ros2_sqlite_bag_scores_like_the_mcap(tmp_path: Path) -> None:
+    pytest.importorskip("rosbags")
+    target = tmp_path / "bag"
+    with (
+        open(fixtures.FIXTURES / "run_04.mcap", "rb") as source,
+        bags.open_writer(target, 2) as writer,
+    ):
+        added: set[str] = set()
+        for schema, channel, message in make_reader(source).iter_messages():
+            if "_Feedback" in schema.name:  # the test writer cannot declare action types
+                continue
+            if channel.topic not in added:
+                writer.add_topic(
+                    TopicInfo(channel.topic, schema.name, 0, "cdr", schema.data.decode())
+                )
+                added.add(channel.topic)
+            writer.write(channel.topic, message.log_time, message.data)
+    report = nav.score(target, CONFIG)
+    assert "notes" not in report
+    _check(report, fixtures.TRUTH["run_04"])
+    _check(nav.score(next(target.glob("*.db3")), CONFIG), {"freeze_count": 2})
+
+
+# -- configuration, bounds, determinism ----------------------------------------------
+
+
+def test_topic_names_can_be_overridden(tmp_path: Path) -> None:
+    config = NavConfig(topics={"plan": "/my_plan"})
+    _check(_built(tmp_path, config, plan_topic="/my_plan"), {"path_dev_max_m": fixtures.LANE})
+
+
+def test_the_only_topic_of_a_type_is_found_under_another_name(tmp_path: Path) -> None:
+    original = fixtures.FIXTURES / "run_01.mcap"
+    report = _filtered(original, tmp_path, rename={"/scan": "/front_scan"})
+    assert "/front_scan" in report["scores"]["min_obstacle_distance_m"]["used"]
+
+
+def test_an_overridden_topic_that_is_missing_is_not_replaced(tmp_path: Path) -> None:
+    config = NavConfig(topics={"scan": "/no_such_scan"}, robot_radius=0.2)
+    score = _report("run_01", config)["scores"]["min_obstacle_distance_m"]
+    assert (score["value"], score["missing"]) == (None, ["/no_such_scan"])
+
+
+@pytest.mark.parametrize(
+    "bad", [{"jump_meters": 1.0}, {"topics": {"lidar": "/scan"}}, {"sample_hz": 0}]
+)
+def test_the_config_is_closed(bad: dict) -> None:
+    with pytest.raises(pydantic.ValidationError):
+        NavConfig.model_validate(bad)
+
+
+@pytest.mark.parametrize(
+    "limit", [{"max_messages": 100}, {"max_bytes": 1000}, {"max_duration_s": 5}]
+)
+def test_an_oversized_recording_stops_with_a_typed_error(limit: dict) -> None:
+    with pytest.raises(RecordingTooLargeError):
+        _report("run_01", NavConfig(**limit))
+
+
+def test_a_spent_time_budget_leaves_scores_unavailable() -> None:
+    report = _report("run_04", NavConfig(time_budget_s=0, robot_radius=0.2))
+    for name in ("path_dev_max_m", "collision_stop_count", "min_obstacle_distance_m"):
+        assert report["scores"][name]["value"] is None, name
+        assert "time budget" in report["scores"][name]["note"], name
+
+
+@pytest.mark.parametrize("content", [None, b"not a recording"])
+def test_an_unreadable_recording_is_a_typed_error(tmp_path: Path, content: bytes | None) -> None:
+    path = tmp_path / "bad.mcap"
+    if content is not None:
+        path.write_bytes(content)
+    with pytest.raises(RecordingError):
+        nav.score(path, CONFIG)
+
+
+def test_the_same_bytes_give_the_same_report() -> None:
+    assert json.dumps(_report("run_04")) == json.dumps(_report("run_04"))
+
+
+def test_the_library_does_not_import_the_sinks() -> None:
+    code = (
+        "import sys, bagel_mcp.nav, bagel_mcp.nav.__main__;"
+        "assert not [m for m in sys.modules if m.startswith('bagel_mcp.sink')]"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)  # noqa: S603
+
+
+def test_cli_prints_the_report_after_a_recording_hint() -> None:
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "bagel_mcp.nav", "score", str(fixtures.FIXTURES / "run_05.mcap")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(done.stdout)["schema"] == "bagel.nav.scores.v1"
+    assert "record next time" in done.stderr
+    assert "/collision_monitor_state" in done.stderr
+
+
+def test_cli_reports_a_bad_config_without_a_traceback(tmp_path: Path) -> None:
+    config = tmp_path / "c.yaml"
+    config.write_text("nope: 1\n")
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "bagel_mcp.nav", "score", "x.mcap", "--config", str(config)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 2
+    assert "Traceback" not in done.stderr
