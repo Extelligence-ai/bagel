@@ -147,7 +147,9 @@ class Objective(_Closed):
         known = {
             name: float(scores[name])
             for name in self.score_names()
-            if type(scores.get(name)) in (int, float) and math.isfinite(scores[name])
+            if isinstance(scores.get(name), int | float)
+            and not isinstance(scores[name], bool)
+            and math.isfinite(scores[name])
         }
         violations = [
             Violation(name, "missing") for name in sorted(self.score_names() - set(known))

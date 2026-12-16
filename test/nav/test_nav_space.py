@@ -246,6 +246,24 @@ def test_catalogue_mismatch_refused(break_it: Callable) -> None:
         make().check_catalogue(schema, entries)
 
 
+@pytest.mark.parametrize(
+    "break_it",
+    [
+        lambda s: s.pop("properties"),
+        lambda s: s["properties"]["max_vel_x"].pop("type"),
+    ],
+)
+def test_incomplete_catalogue_schema_refused_naming_the_knob(break_it: Callable) -> None:
+    schema, entries = catalogue()
+    break_it(schema)
+    with pytest.raises(ValueError, match="max_vel_x"):
+        make().check_catalogue(schema, entries)
+
+
+def test_r7_words_match_the_runners() -> None:
+    assert nav_space._R7 == contract.R7_NAME_PARTS
+
+
 def test_grid_size_and_order() -> None:
     space = grid_space()
     assert space.grid_size() == 6

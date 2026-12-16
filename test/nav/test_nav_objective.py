@@ -2,6 +2,7 @@
 
 import pathlib
 
+import numpy as np
 import pytest
 import yaml
 
@@ -77,6 +78,13 @@ def test_a_missing_score_is_unscored_never_zero(bad: object) -> None:
     assert not result.feasible
     assert result.missing == ("time_to_goal_s",)
     assert [(v.score, v.kind) for v in result.violations] == [("time_to_goal_s", "missing")]
+
+
+def test_numpy_floats_are_scores() -> None:
+    given = {name: np.float64(value) for name, value in scores().items()}
+    result = example().evaluate(given)
+    assert result.missing == ()
+    assert result.value == example().evaluate(scores()).value
 
 
 def test_a_missing_required_score_is_unscored() -> None:

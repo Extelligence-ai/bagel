@@ -256,14 +256,14 @@ class Space(BaseModel):
         kinds = {"float": "number", "int": "integer", "bool": "boolean", "enum": "string"}
         for name, knob in self.knobs.items():
             entry = catalogue.get(name)
-            declared = schema["properties"].get(name)
+            declared = schema.get("properties", {}).get(name)
             if entry is None or declared is None:
                 raise ValueError(f"knob {name} is not in the driver's catalogue.")
             if (
                 entry.get("type") != knob.type
                 or entry.get("render") != knob.render
                 or sorted(entry.get("paths", ())) != sorted(knob.yaml_paths)
-                or declared["type"] != kinds[knob.type]
+                or declared.get("type") != kinds[knob.type]
             ):
                 raise ValueError(f"knob {name}: type, render or paths differ from the catalogue.")
             if knob.range is not None and not (
