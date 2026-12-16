@@ -51,6 +51,8 @@ MOVING = 1e-3  # a command above this is non-zero
 MIN_TRAVEL_M = 0.1
 EPSILON_S = 1e-6
 ACCEPT_SLACK_S = 0.5
+STAMP_SLACK_S = 0.1  # header stamps and the recorder's clock may differ this much
+INFERRED_PLAN_LEAD_S = 1.0
 JUMP_NOTE = (
     "A jump is a correction: a correct loop closure after odometry drift also jumps. "
     "Only loc_error_* separates localization breaking from localization fixing itself."
@@ -135,7 +137,8 @@ class Source:
         """Return the report entry for a value computed from this source."""
         notes = self.notes + ([note] if note else [])
         entry: dict = {
-            "value": round(value, 6) if isinstance(value, float) else value,
+            # Always a plain float: consumers reject NumPy scalar types.
+            "value": None if value is None else round(float(value), 6),
             "status": "degraded" if self.degraded else "ok",
             "used": list(self.used),
         }
@@ -377,14 +380,19 @@ def localization(ctx: Context, clock: _Clock) -> dict:
         return _unavailable(names, *ctx.map_source.missing)
     source = ctx.map_source.plus(ctx.odom_source)
     largest_m = largest_deg = total = 0.0
-    jumps = 0
+    jumps = unplaced = 0
     track = ctx.map_odom
     for i in range(1, len(track)):
         clock.check()
         t, old, new = track.times[i], track.poses[i - 1], track.poses[i]
         # The step is how far the update moved the robot, not the odom frame's origin.
-        robot = ctx.odom_base.interpolate(t) or frames.ORIGIN
-        step = frames.distance(frames.compose(new, robot), frames.compose(old, robot))
+        robot = ctx.odom_base.interpolate(t)
+        unplaced += robot is None
+        step = (
+            0.0
+            if robot is None
+            else frames.distance(frames.compose(new, robot), frames.compose(old, robot))
+        )
         turn = abs(math.degrees(frames.wrap_angle(new[2] - old[2])))
         total += step
         largest_m, largest_deg = max(largest_m, step), max(largest_deg, turn)
@@ -404,6 +412,10 @@ def localization(ctx: Context, clock: _Clock) -> dict:
         )
     else:
         result["loc_correction_per_m"] = source.score(total / travel)
+    if unplaced:
+        names = ("loc_jump_count", "loc_jump_max_m", "loc_correction_per_m")
+        note = f"no robot pose at {unplaced} map->odom updates"
+        result |= _unavailable(names, ctx.wanted("odom"), note=note)
     return result | _localization_error(ctx, source, clock)
 
 
@@ -628,9 +640,14 @@ class Plans:
     role: str | None
     rows: list[tuple]  # (t, frame, points)
 
-    def between(self, start: float, end: float) -> list[tuple]:
-        """Return the plans published during a window."""
-        return [row for row in self.rows if start - 1.0 <= row[0] <= end]
+    def between(self, window: Window) -> list[tuple]:
+        """Return the plans published for a window's goal.
+
+        A reported goal is planned after it starts; an inferred window starts at the
+        first command, which the plan precedes.
+        """
+        early = INFERRED_PLAN_LEAD_S if window.inferred else STAMP_SLACK_S
+        return [row for row in self.rows if window.start - early <= row[0] <= window.end]
 
 
 def plans(ctx: Context) -> Plans:
@@ -655,7 +672,7 @@ def path_following(ctx: Context, planned: Plans, clock: _Clock) -> dict:
     ratios: list[float] = []
     used_frames: set[str] = set()
     for window in ctx.windows:
-        current = _in_fixed_frame(ctx, planned.between(window.start, window.end))
+        current = _in_fixed_frame(ctx, planned.between(window))
         if not current:
             continue
         for frame, distance in _deviations(ctx, current, window, clock):
@@ -737,7 +754,7 @@ def goals(ctx: Context, planned: Plans, clock: _Clock) -> dict:
     unknown = 0  # windows with no goal, or no pose, to judge them by
     for index, window in enumerate(ctx.windows):
         clock.check()
-        goal = _goal_of(ctx, planned, window, source)
+        goal = _goal_of(ctx, planned, index, source)
         if window.inferred:
             later = ctx.windows[index + 1 :]
             until = later[0].start if later else ctx.rec.duration_s
@@ -790,17 +807,38 @@ def _judging_pose(ctx: Context) -> tuple[Where | None, Source]:
     return None, Source()
 
 
+def published_goal(
+    rows: list[tuple], window: Window, previous: Window | None
+) -> tuple[str, tuple[float, float]] | None:
+    """Return the (frame, point) published for ``window``'s goal, if one was.
+
+    A goal is normally published just before it starts, so the last publication up to
+    the start wins; failing that, the first one while the window runs. Anything up to
+    the previous window's start belongs to an earlier goal.
+    """
+    after = previous.start if previous else -math.inf
+    near = [
+        row
+        for row in rows
+        if max(window.start - 2, after + EPSILON_S) <= row[0]
+        and row[0] <= min(window.start + 1, window.end)
+    ]
+    before = [row for row in near if row[0] <= window.start + STAMP_SLACK_S]
+    chosen = before[-1] if before else near[0] if near else None
+    return None if chosen is None else (chosen[1], chosen[2])
+
+
 def _goal_of(
-    ctx: Context, planned: Plans, window: Window, source: Source
+    ctx: Context, planned: Plans, index: int, source: Source
 ) -> tuple[str, tuple[float, float]] | None:
     """Return (frame, point): the published goal, else the end of the first plan."""
-    published = [
-        row for row in ctx.rec.get("goal_pose") if window.start - 2 <= row[0] <= window.start + 1
-    ]
+    window = ctx.windows[index]
+    previous = ctx.windows[index - 1] if index else None
+    published = published_goal(ctx.rec.get("goal_pose"), window, previous)
     if published:
         source.use(ctx.topic("goal_pose"))
-        return published[-1][1], published[-1][2]
-    current = planned.between(window.start, window.end)
+        return published
+    current = planned.between(window)
     if planned.role in ("plan", "received_plan") and current and current[0][2]:
         source.use(ctx.topic(planned.role))
         return current[0][1], current[0][2][-1]

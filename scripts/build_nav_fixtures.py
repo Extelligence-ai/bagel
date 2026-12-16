@@ -147,6 +147,7 @@ class Run:
     stamped_cmd: bool = False
     namespace: str = ""
     only_odom: bool = False
+    odometry: bool = True  # False: neither /odom nor odom -> base is recorded
     empty: bool = False
     collision_state: bool = True
     rosout: bool = False
@@ -488,12 +489,14 @@ def _tick(run: Run, write: _Writer, tick: int) -> None:
     state = _State(run, t)
     twist = _twist(state.v, state.w)
     in_odom = (state.odom_x, LANE, state.yaw)
-    write(t, "/odom", "odom", _odometry(now, "odom", in_odom, twist))
+    if run.odometry:
+        write(t, "/odom", "odom", _odometry(now, "odom", in_odom, twist))
     if run.only_odom:
         return
     map_frame, odom_frame = run.frames
     transform = _transform(now, (odom_frame, "base_footprint"), in_odom)
-    write(t, "/tf", "tf", {"transforms": [transform]})
+    if run.odometry:
+        write(t, "/tf", "tf", {"transforms": [transform]})
     if run.map_tf:
         offset = (state.offset_x, OFFSET[1], 0.0)
         correction = _transform(now + run.tf_future_s, run.frames, offset)

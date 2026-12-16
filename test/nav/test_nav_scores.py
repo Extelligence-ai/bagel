@@ -16,7 +16,7 @@ from bagel_mcp import bags, nav
 from bagel_mcp.bags.base import TopicInfo
 from bagel_mcp.nav import NavConfig, RecordingError, RecordingTooLargeError, read
 from bagel_mcp.nav.read import ROLES
-from bagel_mcp.nav.scores import goal_windows
+from bagel_mcp.nav.scores import Plans, Window, goal_windows, published_goal
 from scripts import build_nav_fixtures as fixtures
 
 CONFIG = NavConfig(robot_radius=0.2)
@@ -111,6 +111,12 @@ def test_a_clean_run_is_ok_on_every_score() -> None:
     assert report["frames"] == {"map": "map", "odom": "odom", "base": "base_footprint"}
     assert report["config"]["robot_radius"] == 0.2
     assert report["events"] == []
+
+
+@pytest.mark.parametrize("name", sorted(fixtures.RUNS))
+def test_every_score_is_a_plain_float_or_none(name: str) -> None:
+    for score_name, entry in _report(name)["scores"].items():
+        assert entry["value"] is None or type(entry["value"]) is float, (score_name, entry)
 
 
 def test_a_map_jump_is_an_event_with_its_caveat() -> None:
@@ -306,6 +312,31 @@ def test_each_goal_gets_its_own_window() -> None:
         (6.0, 9.0, 6),
         (10.0, 12.0, None),
     ]
+
+
+def test_a_goal_published_for_the_next_window_is_not_taken() -> None:
+    rows = [(9.9, "map", (1.0, 0.0)), (10.5, "map", (9.0, 0.0))]
+    first, second = Window(10.0, 10.4), Window(10.5, 14.0)
+    assert published_goal(rows, first, None) == ("map", (1.0, 0.0))
+    assert published_goal(rows, second, first) == ("map", (9.0, 0.0))
+
+
+def test_an_earlier_goals_publication_does_not_serve_a_goal_without_one() -> None:
+    rows = [(9.9, "map", (1.0, 0.0))]
+    assert published_goal(rows, Window(10.5, 14.0), Window(10.0, 10.4)) is None
+
+
+def test_the_previous_goals_plan_is_not_the_next_goals_plan() -> None:
+    plans = Plans("plan", [(9.8, "map", []), (10.6, "map", [])])
+    assert [row[0] for row in plans.between(Window(10.5, 14.0))] == [10.6]
+    assert [row[0] for row in plans.between(Window(10.5, 14.0, inferred=True))] == [9.8, 10.6]
+
+
+def test_without_a_robot_pose_a_correction_has_no_distance(tmp_path: Path) -> None:
+    report = _built(tmp_path, odometry=False, jump=0.4, distance=3.6)
+    names = ("loc_jump_count", "loc_jump_max_m", "loc_correction_per_m")
+    _check(report, dict.fromkeys(names) | {"loc_jump_max_deg": 0.0})
+    assert "/odom" in report["scores"]["loc_jump_count"]["missing"]
 
 
 def test_a_ros2_sqlite_bag_scores_like_the_mcap(tmp_path: Path) -> None:
