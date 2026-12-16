@@ -623,7 +623,8 @@ def recovery(ctx: Context) -> dict:
     if roles:
         source.use(*(ctx.topic(r) for r in roles))
         source.fallback("counted from the recovery actions' goals", wanted)
-        goals = sum(len({row[1] for row in rec.get(r)}) for r in roles)
+        # goal_windows leaves out goals that finished before the recording began.
+        goals = sum(len(goal_windows(rec.get(r), rec.duration_s)) for r in roles)
         return {"recovery_count": source.score(goals)}
     return _unavailable(("recovery_count",), wanted)
 
@@ -750,23 +751,10 @@ def goals(ctx: Context, planned: Plans, clock: _Clock) -> dict:
         return _unavailable(names, *ctx.window_source.missing)
     source = Source().plus(ctx.window_source)
     pose, pose_source = _judging_pose(ctx)
-    arrivals: list[Arrival] = []
-    unknown = 0  # windows with no goal, or no pose, to judge them by
-    for index, window in enumerate(ctx.windows):
-        clock.check()
-        goal = _goal_of(ctx, planned, index, source)
-        if window.inferred:
-            later = ctx.windows[index + 1 :]
-            until = later[0].start if later else ctx.rec.duration_s
-            if goal is None or pose is None:
-                unknown += 1
-                continue
-            span = (window.start, until)
-            arrivals.append(_inferred_arrival(ctx, pose, goal, span, clock))
-        else:
-            arrivals.append(_reported_arrival(ctx, pose, goal, window))
+    arrivals, unknown = _arrivals(ctx, planned, pose, source, clock)
     if not arrivals:
-        return _unavailable(names, *ctx.window_source.missing, ctx.wanted("goal_pose"))
+        missing = [*ctx.window_source.missing, ctx.wanted("goal_pose"), *pose_source.missing]
+        return _unavailable(names, *missing)
     if any(a.verified for a in arrivals):
         source = source.plus(pose_source)
     if not all(a.verified for a in arrivals):
@@ -792,6 +780,30 @@ def goals(ctx: Context, planned: Plans, clock: _Clock) -> dict:
 
 
 Where = Callable[[str, float], frames.Pose | None]
+
+
+def _arrivals(
+    ctx: Context, planned: Plans, pose: "Where | None", source: Source, clock: _Clock
+) -> tuple[list[Arrival], int]:
+    """Judge each window; return the arrivals and how many could not be judged."""
+    arrivals: list[Arrival] = []
+    unknown = 0  # windows with no goal, or no pose, to judge them by
+    for index, window in enumerate(ctx.windows):
+        clock.check()
+        goal = _goal_of(ctx, planned, index, source)
+        if not window.inferred:
+            arrivals.append(_reported_arrival(ctx, pose, goal, window))
+            continue
+        later = ctx.windows[index + 1 :]
+        until = later[0].start if later else ctx.rec.duration_s
+        arrival = None
+        if goal is not None and pose is not None:
+            arrival = _inferred_arrival(ctx, pose, goal, (window.start, until), clock)
+        if arrival is None:
+            unknown += 1
+        else:
+            arrivals.append(arrival)
+    return arrivals, unknown
 
 
 def _judging_pose(ctx: Context) -> tuple[Where | None, Source]:
@@ -865,17 +877,22 @@ def _reported_arrival(
 
 def _inferred_arrival(
     ctx: Context, pose: Where, goal: tuple, span: tuple[float, float], clock: _Clock
-) -> Arrival:
-    """Reached at the first moment the robot stands still within tolerance of the goal."""
+) -> Arrival | None:
+    """Reached at the first moment the robot stands still within tolerance of the goal.
+
+    None if at no moment there was a pose and a speed to judge by.
+    """
+    compared = False
     for t in ctx.samples(*span):
         clock.check()
         where, twist = pose(goal[0], t), ctx.speed(t)
         if where is None or twist is None:
             continue
+        compared = True
         near = frames.distance(where, goal[1]) <= ctx.config.goal_tolerance
         if near and abs(twist[0]) < ctx.config.freeze_speed:
             return Arrival(reached=True, seconds=t - span[0], verified=True)
-    return Arrival(reached=False, seconds=None, verified=True)
+    return Arrival(reached=False, seconds=None, verified=True) if compared else None
 
 
 # -- supporting: obstacle distance ------------------------------------------------------

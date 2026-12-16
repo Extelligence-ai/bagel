@@ -314,6 +314,18 @@ def test_each_goal_gets_its_own_window() -> None:
     ]
 
 
+def test_a_recovery_that_ended_before_the_recording_is_not_counted(tmp_path: Path) -> None:
+    changes = {"feedback": False, "old_spin": True}
+    _check(_built(tmp_path, **changes), {"recovery_count": 0})
+    spun = _built(tmp_path, recovery=(6.0, 3.0, 4.0), spin_status=True, **changes)
+    _check(spun, {"recovery_count": 1})
+
+
+def test_a_goal_no_pose_could_be_compared_with_is_unknown_not_missed(tmp_path: Path) -> None:
+    report = _built(tmp_path, map_tf=False, truth=False, action_status=False)
+    _check(report, {"goal_reached": None, "goals_reached_fraction": None})
+
+
 def test_a_goal_published_for_the_next_window_is_not_taken() -> None:
     rows = [(9.9, "map", (1.0, 0.0)), (10.5, "map", (9.0, 0.0))]
     first, second = Window(10.0, 10.4), Window(10.5, 14.0)

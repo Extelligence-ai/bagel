@@ -581,7 +581,7 @@ def _timeline(
             edges.setdefault(payload[1], []).append((t, payload[2]))
             continue
         row = (t, *payload)
-        if key == "status" and payload[2] is not None:  # the accept stamp, same origin
+        if key.endswith("status") and payload[2] is not None:  # the accept stamp, same origin
             row = (*row[:3], round(payload[2] - start, 6))
         series.setdefault(key, []).append(row)
     return series, edges, round(duration, 6)

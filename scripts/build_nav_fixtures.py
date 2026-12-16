@@ -154,6 +154,7 @@ class Run:
     feedback: bool = True
     bt_log: bool = False
     spin_status: bool = False
+    old_spin: bool = False  # a spin that finished before the recording, still listed
     action_status: bool = True
     map_tf: bool = True
     amcl_pose: bool = False
@@ -391,8 +392,8 @@ class _Writer:
         )
 
 
-def _status(code: int) -> dict:
-    info = {"goal_id": {"uuid": GOAL_ID}, "stamp": _stamp(START_S + GOAL_AT)}
+def _status(code: int, goal_id: list[int] = GOAL_ID, accepted: float = GOAL_AT) -> dict:
+    info = {"goal_id": {"uuid": goal_id}, "stamp": _stamp(START_S + accepted)}
     return {"status_list": [{"goal_info": info, "status": code}]}
 
 
@@ -448,6 +449,8 @@ def _collisions(run: Run, write: _Writer, t: float) -> None:
 
 def _recovery(run: Run, write: _Writer, t: float) -> None:
     """Write the behaviour tree log and spin status around the recovery spin."""
+    if run.old_spin and _at(t, 0.0):
+        write(t, "/spin/_action/status", "status", _status(4, goal_id=[9] * 16, accepted=-9.0))
     if not run.recovery:
         return
     start = run.recovery[0] + run.recovery[1]
