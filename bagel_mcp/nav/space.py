@@ -58,8 +58,8 @@ def number(value: float) -> int | float:
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"{value} is not a finite number.")
-        if value.is_integer() and abs(value) < 2**53:
-            return int(value)
+        if value.is_integer():
+            return number(int(value))
         if "e" in repr(value):
             raise ValueError(f"{value!r} is outside 0.0001 to 1e16; rescale the parameter.")
     elif abs(value) >= 2**53:
@@ -333,7 +333,7 @@ def _fits(knob: Knob, value: object) -> bool:
         except ValueError:
             return False
     if knob.type == "float":
-        return type(value) in (int, float)
+        return type(value) is float
     if knob.type == "int":
         return type(value) is int
     return type(value) is (bool if knob.type == "bool" else str)

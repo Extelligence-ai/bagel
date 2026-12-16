@@ -171,6 +171,22 @@ def test_baseline_mismatch_refused_naming_the_path(baseline: dict, spec: dict) -
     assert spec["path"] in str(error.value)
 
 
+def test_a_float_knob_never_changes_an_integer_param(baseline: dict) -> None:
+    # ROS 2 parameters are typed: an integer leaf is an integer parameter.
+    path = "amcl.ros__parameters.max_particles"
+    space = one("knob", {"path": path, "type": "float", "range": [500, 3000]})
+    with pytest.raises(ValueError) as error:
+        space.check_baseline(baseline)
+    assert path in str(error.value)
+
+
+@pytest.mark.parametrize("value", [2.0**53, -(2.0**53), 2**53])
+def test_numbers_past_the_runners_safe_range_refused(value: float) -> None:
+    with pytest.raises(ValueError):
+        nav_space.number(value)
+    assert nav_space.number(2.0**53 - 1) == 2**53 - 1
+
+
 def test_two_knobs_on_one_value_refused(baseline: dict) -> None:
     spec = {"path": f"{FOLLOW}.visualize", "type": "bool"}
     with pytest.raises(ValueError, match="visualize"):
