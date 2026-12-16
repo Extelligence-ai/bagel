@@ -9,11 +9,13 @@ from pathlib import Path
 import pydantic
 import pytest
 from mcap.reader import make_reader
-from mcap.writer import Writer
+from mcap.summary import Summary
+from mcap.writer import IndexType, Writer
 
 from bagel_mcp import bags, nav
 from bagel_mcp.bags.base import TopicInfo
-from bagel_mcp.nav import NavConfig, RecordingError, RecordingTooLargeError
+from bagel_mcp.nav import NavConfig, RecordingError, RecordingTooLargeError, read
+from bagel_mcp.nav.read import ROLES
 from bagel_mcp.nav.scores import goal_windows
 from scripts import build_nav_fixtures as fixtures
 
@@ -235,6 +237,18 @@ def test_fallback_plan_topics_are_degraded(tmp_path: Path, topic: str) -> None:
     assert score["value"] == pytest.approx(fixtures.LANE, abs=0.001)
 
 
+def test_a_plan_in_the_base_frame_stays_where_it_was_published(tmp_path: Path) -> None:
+    report = _built(tmp_path, plan_topic="/transformed_global_plan", base_plan=True, plan_once=True)
+    # The plan is a line across the start: the robot ends 4 m beyond it.
+    assert report["scores"]["path_dev_max_m"]["value"] == pytest.approx(4.0, abs=0.01)
+
+
+def test_a_goal_window_with_nothing_to_judge_it_leaves_the_goals_unknown(tmp_path: Path) -> None:
+    report = _built(tmp_path, action_status=False, plan_once=True, stops=((5.0, 7.0),))
+    _check(report, {"goal_reached": None, "goals_reached_fraction": None})
+    assert "1 of 2" in report["scores"]["goals_reached_fraction"]["note"]
+
+
 def test_without_map_to_odom_localization_falls_back_to_pose_messages(tmp_path: Path) -> None:
     report = _built(tmp_path, map_tf=False, amcl_pose=True, jump=0.4, distance=3.6)
     assert _statuses(report, "loc_") == {"degraded"}
@@ -358,6 +372,55 @@ def test_a_spent_time_budget_leaves_scores_unavailable() -> None:
     for name in ("path_dev_max_m", "collision_stop_count", "min_obstacle_distance_m"):
         assert report["scores"][name]["value"] is None, name
         assert "time budget" in report["scores"][name]["note"], name
+
+
+def _unindexed(tmp_path: Path) -> Path:
+    """Copy run_01 without a summary section, as a recorder that crashed leaves it."""
+    path = tmp_path / "unindexed.mcap"
+    with open(fixtures.FIXTURES / "run_01.mcap", "rb") as source, open(path, "wb") as sink:
+        writer = Writer(
+            sink,
+            index_types=IndexType.NONE,
+            repeat_schemas=False,
+            repeat_channels=False,
+            use_statistics=False,
+            use_summary_offsets=False,
+        )
+        writer.start(profile="ros2")
+        channels: dict[int, int] = {}
+        for schema, channel, message in make_reader(source).iter_messages():
+            if channel.id not in channels:
+                schema_id = writer.register_schema(schema.name, schema.encoding, schema.data)
+                channels[channel.id] = writer.register_channel(channel.topic, "cdr", schema_id)
+            writer.add_message(
+                channels[channel.id], message.log_time, message.data, message.publish_time
+            )
+        writer.finish()
+    with open(path, "rb") as stream:
+        assert not (make_reader(stream).get_summary() or Summary()).channels
+    return path
+
+
+def test_an_unindexed_recording_scores_like_the_indexed_one(tmp_path: Path) -> None:
+    report = nav.score(_unindexed(tmp_path), CONFIG)
+    _check(report, {"time_to_goal_s": 17.0, "path_dev_max_m": fixtures.LANE})
+
+
+@pytest.mark.parametrize("limit", [{"max_messages": 100}, {"max_bytes": 1000}])
+def test_finding_the_topics_of_an_unindexed_recording_is_bounded(
+    tmp_path: Path, limit: dict
+) -> None:
+    config = NavConfig(topics={role: "/absent" for role in ROLES}, **limit)
+    with pytest.raises(RecordingTooLargeError):
+        nav.score(_unindexed(tmp_path), config)
+
+
+def test_an_oversized_chunk_of_an_unindexed_recording_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(read, "MAX_CHUNK_BYTES", 1000)
+    with pytest.raises(RecordingTooLargeError):
+        nav.score(_unindexed(tmp_path), CONFIG)
 
 
 @pytest.mark.parametrize("content", [None, b"not a recording"])

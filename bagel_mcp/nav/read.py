@@ -15,10 +15,12 @@ import hashlib
 import math
 import pathlib
 from collections.abc import Callable, Iterator
+from typing import IO
 
 import numpy as np
 from mcap.reader import make_reader
-from mcap.records import Channel, Schema
+from mcap.records import Channel, Chunk, Schema
+from mcap.stream_reader import StreamReader
 
 from bagel_mcp import bags
 from bagel_mcp.message.mcap import decoder_for
@@ -190,25 +192,45 @@ class _Budget:
             raise RecordingTooLargeError("The recording has more data than max_bytes.")
 
 
+def _check_chunk(file: pathlib.Path, uncompressed_size: int) -> None:
+    if uncompressed_size > MAX_CHUNK_BYTES:
+        raise RecordingTooLargeError(f"{file.name} has an oversized chunk.")
+
+
+def _channels_by_reading(
+    file: pathlib.Path, stream: IO[bytes], budget: _Budget
+) -> list[tuple[Schema | None, Channel]]:
+    """Return the channels of an unindexed file, reading it within the same bounds."""
+    stream.seek(0)
+    for record in StreamReader(stream, emit_chunks=True).records:  # nothing is decompressed
+        if isinstance(record, Chunk):
+            _check_chunk(file, record.uncompressed_size)
+    stream.seek(0)
+    channels: dict[int, tuple[Schema | None, Channel]] = {}
+    for schema, channel, message in make_reader(stream).iter_messages(log_time_order=False):
+        budget.spend(len(message.data))
+        channels[channel.id] = (schema, channel)
+    return list(channels.values())
+
+
 class _McapSource:
-    def __init__(self, path: pathlib.Path) -> None:
+    def __init__(self, path: pathlib.Path, budget: _Budget) -> None:
         self.files = McapBag(path=path).mcap_files
         if not self.files:
             raise RecordingError(f"No .mcap files found at {path}")
         self.topics: dict[str, str] = {}
         for file in self.files:
-            self._index(file)
+            self._index(file, budget)
 
-    def _index(self, file: pathlib.Path) -> None:
+    def _index(self, file: pathlib.Path, budget: _Budget) -> None:
         with open(file, "rb") as stream:
             summary = make_reader(stream).get_summary()
             if summary is not None and summary.channels:
-                if any(c.uncompressed_size > MAX_CHUNK_BYTES for c in summary.chunk_indexes):
-                    raise RecordingTooLargeError(f"{file.name} has an oversized chunk.")
+                for chunk in summary.chunk_indexes:
+                    _check_chunk(file, chunk.uncompressed_size)
                 pairs = [(summary.schemas.get(c.schema_id), c) for c in summary.channels.values()]
-            else:  # unindexed: collect the channels by reading
-                stream.seek(0)
-                pairs = [(s, c) for s, c, _ in make_reader(stream).iter_messages()]
+            else:
+                pairs = _channels_by_reading(file, stream, budget)
         for schema, channel in pairs:
             self.topics[channel.topic] = schema.name if schema else ""
 
@@ -255,12 +277,12 @@ def _bag_version(path: pathlib.Path) -> int | None:
     return None
 
 
-def _open(path: pathlib.Path) -> "_McapSource | _BagSource":
+def _open(path: pathlib.Path, budget: _Budget) -> "_McapSource | _BagSource":
     if not path.exists():
         raise RecordingError(f"No such recording: {path}")
     version = _bag_version(path)
     try:
-        return _McapSource(path) if version is None else _BagSource(path, version)
+        return _McapSource(path, budget) if version is None else _BagSource(path, version)
     except (RecordingError, ImportError):
         raise
     except Exception as error:
@@ -506,7 +528,7 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
 
     """
     path = pathlib.Path(path)
-    source = _open(path)
+    source = _open(path, _Budget(options.max_messages, options.max_bytes))
     found, wanted = resolve(source.topics, options.topics, options.namespace)
     roles_of: dict[str, list[str]] = {}
     for role, topic in found.items():

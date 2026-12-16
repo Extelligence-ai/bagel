@@ -271,8 +271,6 @@ class Context:
             return self.pose_map(t)
         if frame == self.config.frames.odom:
             return self.odom_base.interpolate(t)
-        if frame == self.base or frame in BASE_FRAMES:
-            return frames.ORIGIN
         return None
 
     def speed(self, t: float) -> tuple[float, float] | None:
@@ -657,7 +655,7 @@ def path_following(ctx: Context, planned: Plans, clock: _Clock) -> dict:
     ratios: list[float] = []
     used_frames: set[str] = set()
     for window in ctx.windows:
-        current = planned.between(window.start, window.end)
+        current = _in_fixed_frame(ctx, planned.between(window.start, window.end))
         if not current:
             continue
         for frame, distance in _deviations(ctx, current, window, clock):
@@ -681,6 +679,18 @@ def path_following(ctx: Context, planned: Plans, clock: _Clock) -> dict:
     else:
         result["path_length_ratio"] = source.score(float(np.mean(ratios)))
     return result
+
+
+def _in_fixed_frame(ctx: Context, rows: list[tuple]) -> list[tuple]:
+    """Move plans given in the base frame to odom, where the robot was when each was sent."""
+    fixed = []
+    for t, frame, points in rows:
+        if frame != ctx.base and frame not in BASE_FRAMES:
+            fixed.append((t, frame, points))
+        elif (pose := ctx.odom_base.interpolate(t)) is not None:
+            moved = [frames.compose(pose, (x, y, 0.0))[:2] for x, y in points]
+            fixed.append((t, ctx.config.frames.odom, moved))
+    return fixed
 
 
 def _deviations(
@@ -724,15 +734,18 @@ def goals(ctx: Context, planned: Plans, clock: _Clock) -> dict:
     source = Source().plus(ctx.window_source)
     pose, pose_source = _judging_pose(ctx)
     arrivals: list[Arrival] = []
+    unknown = 0  # windows with no goal, or no pose, to judge them by
     for index, window in enumerate(ctx.windows):
         clock.check()
         goal = _goal_of(ctx, planned, window, source)
         if window.inferred:
             later = ctx.windows[index + 1 :]
             until = later[0].start if later else ctx.rec.duration_s
-            if goal is not None and pose is not None:
-                span = (window.start, until)
-                arrivals.append(_inferred_arrival(ctx, pose, goal, span, clock))
+            if goal is None or pose is None:
+                unknown += 1
+                continue
+            span = (window.start, until)
+            arrivals.append(_inferred_arrival(ctx, pose, goal, span, clock))
         else:
             arrivals.append(_reported_arrival(ctx, pose, goal, window))
     if not arrivals:
@@ -741,16 +754,22 @@ def goals(ctx: Context, planned: Plans, clock: _Clock) -> dict:
         source = source.plus(pose_source)
     if not all(a.verified for a in arrivals):
         source.fallback("goal position not verified: no goal or pose to compare")
-    fraction = sum(a.reached for a in arrivals) / len(arrivals)
-    result = {
-        "goal_reached": source.score(float(fraction == 1.0)),
-        "goals_reached_fraction": source.score(float(fraction)),
-    }
+    if unknown:
+        total = unknown + len(arrivals)
+        note = f"{unknown} of {total} goal windows have no goal or pose to judge them"
+        result = _unavailable(GOALS, ctx.wanted("goal_pose"), note=note)
+    else:
+        fraction = sum(a.reached for a in arrivals) / len(arrivals)
+        result = {
+            "goal_reached": source.score(float(fraction == 1.0)),
+            "goals_reached_fraction": source.score(float(fraction)),
+        }
     times = [a.seconds for a in arrivals if a.reached and a.seconds is not None]
     if not times:
         result |= _unavailable(("time_to_goal_s",), note="no goal was reached")
     else:
-        partial = "mean over the goals reached" if len(times) < len(arrivals) else None
+        all_timed = len(times) == len(arrivals) and not unknown
+        partial = None if all_timed else "mean over the goals known to be reached"
         result["time_to_goal_s"] = source.score(float(np.mean(times)), partial)
     return result
 

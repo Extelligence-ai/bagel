@@ -158,6 +158,8 @@ class Run:
     amcl_pose: bool = False
     truth: bool = True
     plan_topic: str = "/plan"
+    plan_once: bool = False  # publish only when the goal starts
+    base_plan: bool = False  # a plan in the base frame, across the direction of travel
     frames: tuple[str, str] = ("map", "odom")  # names of the map and odometry frames
     tf_future_s: float = 0.0  # how far map -> odom is future-dated, as AMCL does
     wall_log_offset_s: float = 0.0  # recorder log clock minus the header clock
@@ -406,16 +408,23 @@ def _goal(run: Run, write: _Writer, t: float, tick: int) -> None:
             write(t, "/navigate_to_pose/_action/status", "status", _status(run.outcome))
     if tick % 20 or not GOAL_AT - 1e-9 <= t < run.finish:
         return
-    now = START_S + t
-    poses = [
-        {"header": _header(now, "map"), "pose": _pose(OFFSET[0] + GOAL_X * i / 40, OFFSET[1])}
-        for i in range(41)
-    ]
-    write(t, run.plan_topic, "path", {"header": _header(now, "map"), "poses": poses})
+    if not run.plan_once or _at(t, GOAL_AT):
+        _plan(run, write, t)
     if run.feedback:
         recoveries = int(bool(run.recovery) and t >= run.recovery[0] + run.recovery[1])
         message = {"goal_id": {"uuid": GOAL_ID}, "feedback": {"number_of_recoveries": recoveries}}
         write(t, "/navigate_to_pose/_action/feedback", "feedback", message)
+
+
+def _plan(run: Run, write: _Writer, t: float) -> None:
+    now = START_S + t
+    frame = "base_footprint" if run.base_plan else "map"
+    if run.base_plan:
+        points = [(0.0, -1.0), (0.0, 1.0)]
+    else:
+        points = [(OFFSET[0] + GOAL_X * i / 40, OFFSET[1]) for i in range(41)]
+    poses = [{"header": _header(now, frame), "pose": _pose(x, y)} for x, y in points]
+    write(t, run.plan_topic, "path", {"header": _header(now, frame), "poses": poses})
 
 
 def _collisions(run: Run, write: _Writer, t: float) -> None:
