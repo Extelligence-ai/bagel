@@ -113,6 +113,8 @@ def test_load_from_file(tmp_path: pathlib.Path) -> None:
         {"path": "a", "type": "enum", "values": []},
         {"path": "a", "type": "enum", "values": ["x", "x"]},
         {"path": "a", "type": "enum", "values": [1, 2]},  # driver schema enums are strings
+        {"path": "a", "type": "enum", "values": ["a\tb"]},
+        {"path": "a", "type": "float", "range": [0.1, 0.5], "step": 0.00001},
         {"path": "a", "type": "float", "range": [0.1, 0.5], "extra": 1},
     ],
 )
@@ -234,6 +236,7 @@ def test_catalogue_check_passes() -> None:
         lambda s, k: s["properties"]["max_vel_x"].update(minimum=0.2),
         lambda s, k: s["properties"]["max_vel_x"].update(type="integer"),
         lambda s, k: s["properties"]["motion_model"].update(enum=["DiffDrive"]),
+        lambda s, k: s["properties"]["motion_model"].update(maxLength=4),
     ],
 )
 def test_catalogue_mismatch_refused(break_it: Callable) -> None:

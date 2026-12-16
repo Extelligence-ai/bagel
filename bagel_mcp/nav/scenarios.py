@@ -12,7 +12,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
 
-from bagel_mcp.nav.space import SCENARIO_PARAMS, check_name, number
+from bagel_mcp.nav.space import SCENARIO_PARAMS, check_name, is_text, number
 
 SCHEMA = "bagel.nav.scenarios.v1"
 MAX_ROUTE = 256
@@ -52,12 +52,10 @@ class Scenario(BaseModel):
             check_name(name)
             if name in SCENARIO_PARAMS:
                 raise ValueError(f"scenario {self.id}: {name} cannot be set here.")
-            if type(value) not in (int, float, bool) and not (
-                isinstance(value, str) and len(value) <= MAX_ROUTE
-            ):
-                raise ValueError(f"scenario {self.id}: {name} must be a single value.")
-            if type(value) is float:
+            if type(value) in (int, float):
                 number(value)
+            elif type(value) is not bool and not is_text(value):
+                raise ValueError(f"scenario {self.id}: {name} must be a number or short text.")
         number(self.time_limit), number(self.goal_tolerance)
         encode_route(self.start, self.goals)
 

@@ -37,6 +37,8 @@ _MAX_VALUES = 64
 _MAX_STRING = 256
 # Below this, Python writes a float with an exponent, which the runner refuses.
 _SMALLEST = 1e-4
+# Control characters and anything past the Basic Multilingual Plane, as the runner refuses.
+_UNPRINTABLE = re.compile("[\x00-\x1f\x7f-\x9f\ud800-\udfff\U00010000-\U0010ffff]")
 
 _Number = StrictInt | StrictFloat
 
@@ -65,6 +67,11 @@ def number(value: float) -> int | float:
     elif abs(value) >= 2**53:
         raise ValueError(f"{value} is too large.")
     return value
+
+
+def is_text(value: object) -> bool:
+    """Whether ``value`` is a string the runner accepts as a param."""
+    return isinstance(value, str) and len(value) <= _MAX_STRING and not _UNPRINTABLE.search(value)
 
 
 def _tidy(value: float, low: float, high: float) -> int | float:
@@ -105,7 +112,7 @@ class Knob(BaseModel):
         if self.values is not None and (
             not 1 <= len(self.values) <= _MAX_VALUES
             or len(set(self.values)) != len(self.values)
-            or any(len(v) > _MAX_STRING for v in self.values)
+            or not all(is_text(v) for v in self.values)
         ):
             raise ValueError("values lists 1 to 64 distinct short strings.")
 
@@ -116,6 +123,8 @@ class Knob(BaseModel):
         if low > high:
             raise ValueError("range is [low, high].")
         number(low), number(high)
+        if self.step is not None:
+            number(self.step)
         if self.scale == "log" and low <= 0:
             raise ValueError("A log scale needs a range above zero.")
         given = (low, high) if self.step is None else (low, high, self.step)
@@ -262,8 +271,9 @@ class Space(BaseModel):
                 and knob.range[1] <= declared.get("maximum", math.inf)
             ):
                 raise ValueError(f"knob {name}: range is outside the catalogue's.")
-            if knob.values is not None and not set(knob.values) <= set(
-                declared.get("enum", knob.values)
+            if knob.values is not None and not (
+                set(knob.values) <= set(declared.get("enum", knob.values))
+                and max(map(len, knob.values)) <= declared.get("maxLength", _MAX_STRING)
             ):
                 raise ValueError(f"knob {name}: values are outside the catalogue's.")
 

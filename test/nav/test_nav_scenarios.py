@@ -70,6 +70,9 @@ def test_declared_perturbations_pass_through() -> None:
         {"goal_tolerance": 0.00001},
         {"id": "Door Run"},
         {"odom_noise": [1]},
+        {"odom_noise": 2**53},
+        {"odom_noise": "a\nb"},  # the runner refuses control characters
+        {"odom_noise": "\U0001f916"},  # and anything past the Basic Multilingual Plane
         {"split_noise": 0.1},  # R7
         {"route": "1,2,3"},  # reserved: built from start and goals
         {"world": "other"},
