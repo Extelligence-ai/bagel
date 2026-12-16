@@ -18,12 +18,12 @@ so an intended fast move and an unintended bump can look alike. This gate compar
 reading with what the command implies.
 
 > **Beta prototype. Detection quality has not been measured on real incidents.** The
-> gate has only run on a synthetic command/response log in Bagel's tests, with a stub
-> model. Biscuit's evaluation on real recordings with known fault onsets (injected
+> gate has only run on synthetic command/response logs: in Bagel's tests with a stub
+> scorer, and with a Biscuit bundle trained on synthetic data. Biscuit's evaluation on real recordings with known fault onsets (injected
 > faults on public SO-100 data and physical faults on a DOFBOT arm, against this
 > `anomaly` gate as the comparator) is pre-registered but not yet scored; until it
-> passes, treat every alarm as "worth a look", not as a measured detector. The model
-> export, the alarm settings format and the record fields may change between releases.
+> passes, treat every alarm as "worth a look", not as a measured detector. The bundle
+> format and the record fields may change between releases.
 
 ## How it works
 
@@ -65,17 +65,24 @@ or Jev for that.
 
 ## Set it up
 
-1. Install the extra. It brings ONNX Runtime and NumPy, nothing else: no PyTorch, no
-   MuJoCo.
+1. Install the extra and Biscuit's runtime. Together they bring ONNX Runtime, NumPy and
+   Biscuit's scorer, nothing else: no PyTorch, no MuJoCo. Biscuit is not on PyPI yet, so
+   it comes from its repository:
 
    ```bash
-   pip install 'bagel-mcp[biscuit]'     # uv sync --extra biscuit in a checkout
+   pip install 'bagel-mcp[biscuit]' \
+     'biscuit-robotics[surprise] @ git+https://github.com/Extelligence-ai/biscuit'
+   # in a Bagel checkout: uv sync --extra biscuit, then
+   # uv pip install 'biscuit-robotics[surprise] @ git+https://github.com/Extelligence-ai/biscuit'
    ```
 
-   Without it, building the pipeline fails with a message naming the extra.
-2. Get two files from Biscuit for this robot: the exported model (`.onnx`) and its
-   calibrated alarm settings (`.json`). The gate refuses a model that is not the one the
-   settings were calibrated for (by SHA-256).
+   Without Biscuit, building the pipeline fails with a message giving this command.
+2. Get the exported bundle for this robot from Biscuit (`biscuit-surprise export`): a
+   directory with `bundle.json` and the files it pins by sha256 (`forecaster.onnx`,
+   `head.onnx`, `calibration.json`, `calibration.npz`). The gate loads it through
+   Biscuit's runtime, which refuses any file that differs from `bundle.json`. Joints,
+   rate, window lengths and every threshold come from the bundle; tune them in Biscuit,
+   not here.
 3. Write the pipeline:
 
 ```yaml
@@ -93,14 +100,13 @@ gates:
     args:
       command:
         topic: /arm/command
-        fields: [position[0], position[1], position[2], position[3], position[4], position[5]]
+        fields: [position[0], position[1], position[2], position[3], position[4]]
       state:
         topic: /arm/state
-        fields: [position[0], position[1], position[2], position[3], position[4], position[5]]
-      joints: [shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper]
-      units: [deg, deg, deg, deg, deg, percent]
-      model_path: ./models/so100_left/forecaster.onnx
-      alarm_settings_path: ./models/so100_left/alarm_settings.json
+        fields: [position[0], position[1], position[2], position[3], position[4]]
+      joints: [shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll]
+      units: deg                       # converted to the bundle's radians
+      bundle_dir: ./models/so100_left/bundle
 tasks:
   - module: bagel_mcp.pipeline.tasks.snippet.mcap
     lookback: {last: 10, unit: second}
@@ -115,10 +121,9 @@ tasks:
 | --- | --- |
 | `command` | `{topic, fields}`: the topic carrying joint commands and one field per joint, in `joints` order. A field is a dotted path with an optional list index: `position[2]`, `arm.elbow`. |
 | `state` | The same for joint readings. |
-| `joints` | Joint names in the order the model was trained on. Must match the model. |
-| `units` | One unit for all joints, or one per joint. Declared, never guessed: must equal the units the model was trained in, or the pipeline refuses to build. |
-| `model_path` | The exported Biscuit model (ONNX). |
-| `alarm_settings_path` | Its calibrated alarm settings: sample rate, history and horizon, bands, the alarm threshold and k-of-n rule, the out-of-distribution and abstain thresholds. Thresholds are chosen on calibration data only; tune them in Biscuit, not here. |
+| `joints` | Joint names in the order the bundle was trained on. Must match the bundle (joints it excluded, such as a gripper, are left out here too). |
+| `units` | One unit for all joints, or one per joint. Declared, never guessed. Bundles take radians: declare `rad`, or `deg` and the gate converts. Any other unit refuses to build. |
+| `bundle_dir` | The exported Biscuit bundle directory (`bundle.json` plus the files it pins). |
 
 The gate needs a time-based `lookback`; it scores the feature steps inside it, using
 data from just before the window as model context, and never scores a step twice when
@@ -172,10 +177,10 @@ There is no natural-language text in it.
 | `epistemic` | Ensemble disagreement; `abstain` when above `threshold`. Null for a single model. |
 | `provenance` | Hashes of the model, the calibration and the training-data manifest, and the Biscuit commit, so every label traces to what produced it. |
 
-> **Until Biscuit's runtime ships, two fields come from a Bagel-side stand-in.**
-> `score` is the two-sided normal probability of the largest `abs(z)`, not Biscuit's
-> classifier head, so it saturates at 1.0 for any clear deviation; `model_sha256` hashes
-> the ONNX file rather than Biscuit's model bundle manifest.
+`score` comes from the bundle's classifier head. `provenance.model_sha256` is the sha256
+of the bundle's `bundle.json`, which pins every other bundle file, so one hash names the
+whole model. The example above is from Bagel's tests, which use a stub scorer whose
+score saturates at 1.0.
 
 ## Review files
 
@@ -204,10 +209,10 @@ files up with the rest of the pipeline's artifacts.
 - **Recorded logs only so far.** The gate has not been run on a live subscription.
 - **One model per robot.** Train and calibrate on this robot's own recordings; a model
   from another robot or another task will mostly answer `ood`.
-- **Readings must be fresh.** A reading compared with the forecast must be a new sample
-  (no more than 1.5 model steps old); a topic slower than the model's rate abstains
-  with `stale_input`. Nothing is scored until both topics have published for a full
-  model window.
+- **Readings must be fresh.** A step is `stale_input` when any reading in its window
+  (history plus horizon) is missing or older than the bundle's `max_reading_age_s`, so
+  a topic slower than the model's rate abstains. Nothing is scored until both topics
+  have published for a full model window.
 - **Teleoperated data** has a long command-to-response lag (about 130 ms seen on
   SO-101); the model learns it from the recordings, so record with the same setup you
   run with.

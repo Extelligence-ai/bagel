@@ -14,8 +14,9 @@ steps are never dropped silently: their records are written under the gate's own
 artifact directory for review, whether or not the window also alarmed.
 
 The gate only observes; ``alarm`` means "look here", never "stop". Needs the
-``biscuit`` extra (ONNX Runtime and NumPy; no PyTorch). BETA: detection quality has not
-been measured on real incidents yet.
+``biscuit`` extra (ONNX Runtime and NumPy; no PyTorch) and Biscuit's runtime
+(``biscuit-robotics[surprise]``, installed from the Biscuit repository), which scores an
+exported bundle. BETA: detection quality has not been measured on real incidents yet.
 """
 
 import collections
@@ -79,17 +80,28 @@ def _strength(record: dict[str, Any]) -> tuple[float, float]:
     return (record["score"] or 0.0, max(z, default=0.0))
 
 
+def _scale(unit: str, model_unit: str) -> float:
+    """Factor from the declared unit to the bundle's; only degrees to radians converts."""
+    if unit == model_unit:
+        return 1.0
+    if (unit, model_unit) == ("deg", "rad"):
+        return math.pi / 180
+    raise ValueError(
+        f"'units' {unit!r} cannot be converted to the bundle's {model_unit!r}; declare "
+        f"{model_unit!r} or 'deg' (converted to radians), or convert the data first"
+    )
+
+
 class BiscuitSurprise(base.ArtifactMixin, messages.TopicMessageMixin, base.Gate):
     """Pass windows where Biscuit's command-aware surprise raises an alarm. BETA."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         command: dict[str, Any],
         state: dict[str, Any],
         joints: list[str],
         units: str | list[str],
-        model_path: str,
-        alarm_settings_path: str,
+        bundle_dir: str,
     ) -> None:
         """Initialize the gate.
 
@@ -100,14 +112,16 @@ class BiscuitSurprise(base.ArtifactMixin, messages.TopicMessageMixin, base.Gate)
             state (dict): ``{topic, fields}``: the same for joint readings.
             joints (list[str]): Joint names, in the order the model was trained on.
             units (str | list[str]): Units of commands and readings, one for all joints
-                or one per joint. Declared, never guessed: they must match the units the
-                model was trained in.
-            model_path (str): The exported Biscuit model (ONNX).
-            alarm_settings_path (str): The calibrated alarm settings for that model.
+                or one per joint. Declared, never guessed: each must be the bundle's unit
+                (radians) or ``deg``, which the gate converts to radians.
+            bundle_dir (str): The exported Biscuit bundle (``bundle.json`` plus the files
+                it pins). Loading refuses any file that differs from ``bundle.json``.
 
         Raises:
-            ValueError: If the config does not match the model's joints, units or files.
-            FileNotFoundError: If the model or alarm settings file is missing.
+            ValueError: If the config does not match the bundle's joints or units, or a
+                bundle file differs from its manifest.
+            FileNotFoundError: If the bundle is missing.
+            ModuleNotFoundError: If Biscuit's runtime is not installed.
 
         """
         logging.warning("The biscuit_surprise gate is BETA.")
@@ -116,15 +130,13 @@ class BiscuitSurprise(base.ArtifactMixin, messages.TopicMessageMixin, base.Gate)
         self._command = _stream(command, len(joints), "command")
         self._state = _stream(state, len(joints), "state")
         unit_list = [units] * len(joints) if isinstance(units, str) else list(units)
-        self._scorer = runtime.load(model_path, alarm_settings_path)
+        if len(unit_list) != len(joints):
+            raise ValueError(f"'units' lists {len(unit_list)} units for {len(joints)} joints")
+        self._scorer = runtime.load(bundle_dir)
         spec = self._scorer.spec
-        if tuple(joints) != spec.joints:
-            raise ValueError(f"'joints' {joints} differ from the model's {list(spec.joints)}")
-        if tuple(unit_list) != spec.units:
-            raise ValueError(
-                f"'units' {unit_list} differ from the units the model was trained in "
-                f"{list(spec.units)}; convert the data or use a model trained in these units"
-            )
+        if tuple(joints) != tuple(spec.joints):
+            raise ValueError(f"'joints' {joints} differ from the bundle's {list(spec.joints)}")
+        self._scale = np.array([_scale(u, m) for u, m in zip(unit_list, spec.units, strict=True)])
         self._step_seconds = 1.0 / spec.rate_hz
         self._last_scored: int | None = None
         self._data_start: int | None = None
@@ -148,7 +160,7 @@ class BiscuitSurprise(base.ArtifactMixin, messages.TopicMessageMixin, base.Gate)
         if not rows:
             return np.empty(0), np.empty((0, len(fields)))
         data = np.asarray(rows, dtype=np.float64)
-        return data[:, 0], data[:, 1:]
+        return data[:, 0], data[:, 1:] * self._scale  # in the bundle's units
 
     def _resample(
         self, times: np.ndarray, values: np.ndarray, grid: np.ndarray

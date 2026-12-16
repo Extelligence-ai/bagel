@@ -11,8 +11,9 @@ noise. Commands are slow sine waves inside +/-0.8 rad, the range the stub model 
 - optionally `SILENT`: the state topic stops publishing (should come back `abstain`).
 
 The stub model is the exact lag dynamics written as an ONNX graph, so on clean data its
-forecast error is the sensor noise alone. It is a stand-in until the Biscuit worker's
-exported model exists; only its input/output names and shapes matter to the gate.
+forecast error is the sensor noise alone. `write_bundle` packs it into a stub bundle that
+`test._fixtures.biscuit_stub` scores behind the gate's `Scorer` protocol, so the gate is
+tested without Biscuit installed.
 """
 
 import hashlib
@@ -99,6 +100,43 @@ def write_log(path: pathlib.Path, silent: bool = False) -> pathlib.Path:
     return path
 
 
+def write_joint_log(
+    path: pathlib.Path, joints: int, rate_hz: float, seconds: float
+) -> pathlib.Path:
+    """Write a clean lag-following arm log for any joint count and rate (radians).
+
+    Used with a real Biscuit bundle, whose joints and rate come from the bundle.
+    """
+    steps = int(seconds * rate_hz) + 1
+    offsets = np.arange(steps) / rate_hz
+    phases = np.arange(joints)[None, :]
+    commands = 0.4 * np.sin(2 * math.pi * 0.15 * offsets[:, None] + phases)
+    readings = np.zeros_like(commands)
+    for i in range(1, steps):
+        readings[i] = readings[i - 1] + ALPHA * (commands[i - 1] - readings[i - 1])
+    with open(path, "wb") as stream:
+        writer = Writer(stream)
+        writer.start()
+        schema = writer.register_schema(
+            name="arm.Joints", encoding="jsonschema", data=json.dumps(_SCHEMA).encode()
+        )
+        channels = {
+            topic: writer.register_channel(topic=topic, message_encoding="json", schema_id=schema)
+            for topic in ("/arm/command", "/arm/state")
+        }
+        for i, offset in enumerate(offsets):
+            stamp = int((EPOCH + offset) * SECOND_NS)
+            for topic, values in (("/arm/command", commands[i]), ("/arm/state", readings[i])):
+                writer.add_message(
+                    channel_id=channels[topic],
+                    log_time=stamp,
+                    publish_time=stamp,
+                    data=json.dumps({"position": [float(v) for v in values]}).encode(),
+                )
+        writer.finish()
+    return path
+
+
 def write_model(path: pathlib.Path, alphas: tuple[float, ...] = (ALPHA,)) -> pathlib.Path:
     """Write the stub forecaster: one ensemble member per lag constant in `alphas`."""
     batch, joints = "batch", len(JOINTS)
@@ -162,8 +200,15 @@ def write_model(path: pathlib.Path, alphas: tuple[float, ...] = (ALPHA,)) -> pat
     return path
 
 
-def write_settings(path: pathlib.Path, model: pathlib.Path, **overrides: object) -> pathlib.Path:
-    """Write alarm settings (`biscuit.alarm_settings/0`) calibrated for `model`."""
+def write_bundle(
+    directory: pathlib.Path, alphas: tuple[float, ...] = (ALPHA,), **overrides: object
+) -> pathlib.Path:
+    """Write a stub bundle: the forecaster, its alarm settings and a bundle.json pinning both.
+
+    `test._fixtures.biscuit_stub.load` reads it; `overrides` replace alarm settings keys.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    write_model(directory / "forecaster.onnx", alphas)
     settings = {
         "schema": "biscuit.alarm_settings/0",
         "joints": JOINTS,
@@ -180,13 +225,16 @@ def write_settings(path: pathlib.Path, model: pathlib.Path, **overrides: object)
             "command_std": [0.5, 0.5],
             "command_novelty_median": 1.0,
         },
-        "abstain": {"disagreement_threshold": 1.0, "max_reading_age_seconds": 0.2},
-        "provenance": {
-            "model_sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
-            "dataset_manifest_sha256": MANIFEST_SHA256,
-            "code_commit": "stub",
-        },
+        "abstain": {"disagreement_threshold": 1.0},
+        "max_reading_age_s": 0.075,  # 1.5 steps: a held reading goes stale at once
+        "provenance": {"dataset_manifest_sha256": MANIFEST_SHA256, "code_commit": "stub"},
         **overrides,
     }
-    path.write_text(json.dumps(settings), encoding="utf-8")
-    return path
+    (directory / "alarm_settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    files = {
+        name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
+        for name in ("forecaster.onnx", "alarm_settings.json")
+    }
+    manifest = {"format": "stub.bundle/0", "files_sha256": files}
+    (directory / "bundle.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return directory

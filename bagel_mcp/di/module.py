@@ -53,7 +53,6 @@ OPTIONAL_PACKAGE_EXTRAS = {
     "PIL": "cv",
     "torch": "cv",
     "transformers": "cv",
-    "onnxruntime": "biscuit",
 }
 
 
