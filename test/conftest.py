@@ -23,6 +23,8 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
         "test/source/test_influxdb.py::test_preview_pipeline_detects_events_in_influxdb",
         "test/pipeline/integration/test_ros2_write_paths.py",
         "test/pipeline/integration/test_bag_backend_parity.py",
+        # Needs Biscuit (installed from its repository, not PyPI) and an exported bundle.
+        "test/pipeline/test_biscuit_surprise_gate.py::test_real_biscuit_adapter_runs_the_gate",
     }
     unexpected = [
         report.nodeid
@@ -45,6 +47,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         "test/sink/test_mqtt.py",
         "test/pipeline/test_upload_clouds.py",
         "test/pipeline/test_rerun_export.py",
+        "test/pipeline/test_biscuit_surprise_gate.py",
     }
     collected = {item.nodeid.split("::")[0] for item in session.items}
     if missing := required - collected:

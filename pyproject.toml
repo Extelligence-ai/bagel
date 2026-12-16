@@ -2,7 +2,7 @@
 # Distribution name on PyPI (`bagel` is taken by an unrelated project, whose wheel
 # also installs a top-level `bagel/` package -- hence the `bagel_mcp` import name).
 name = "bagel-mcp"
-version = "2.5.18"
+version = "2.5.19"
 description = "Plain-English analysis of robotics, drone, and IoT data over MCP, with edge data reduction"
 readme = "README.md"
 license = "Apache-2.0"
@@ -105,6 +105,15 @@ jev = [
     "torch >=2.8.0,<3.0.0",
     "transformers >=4.57.0,<5.0.0",
 ]
+# Biscuit surprise gate (beta): ONNX Runtime and NumPy for Biscuit's bundle runtime,
+# which users install from the Biscuit repository (biscuit-robotics[surprise]; not on
+# PyPI, so it cannot be a dependency here). Never PyTorch or MuJoCo.
+biscuit = [
+    # 1.24 dropped the cp310 wheels but still declares Python >=3.10.
+    "onnxruntime >=1.18.0,<1.24.0; python_version < '3.11'",
+    "onnxruntime >=1.18.0,<2.0.0; python_version >= '3.11'",
+    "numpy >=1.24.0,<3.0.0",
+]
 
 [project.scripts]
 bagel-mcp = "bagel_mcp.server:main"
@@ -134,6 +143,8 @@ only-include = ["bagel_mcp"]
 [dependency-groups]
 dev = [
     "hypothesis >=6.100.0,<7.0.0",
+    # Builds the stub Biscuit model the biscuit_surprise gate tests run on.
+    "onnx >=1.16.0,<2.0.0",
     "ipykernel >=6.29.0,<7.0.0",
     "ipython >=8.0.0,<9.0.0",
     "jupyterlab >=4.4.0,<5.0.0",
