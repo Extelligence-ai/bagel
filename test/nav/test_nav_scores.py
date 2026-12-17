@@ -254,6 +254,13 @@ def test_ground_truth_in_another_frame_is_not_compared_with_map_poses(tmp_path: 
     assert "/ground_truth/odom" not in report["scores"]["goal_reached"]["used"]
 
 
+def test_odometry_stated_in_the_map_frame_is_not_used_as_odom_to_base(tmp_path: Path) -> None:
+    report = _built(tmp_path, odom_frame_id="map", only_odom=True)
+    assert any(n.startswith("/odom:") and "'map'" in n for n in report["notes"])
+    for name in ("freeze_count", "path_length_ratio", "loc_jump_count"):
+        assert "/odom" not in report["scores"][name]["used"], name
+
+
 def test_header_stamps_win_over_a_recorder_clock_that_disagrees(tmp_path: Path) -> None:
     report = _built(tmp_path, wall_log_offset_s=1_700_000_000.0, stops=((5.0, 3.0),))
     assert report["source"]["clock"] == "sim"

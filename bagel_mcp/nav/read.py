@@ -486,7 +486,8 @@ def _odometry(message: object) -> tuple:
 
 
 def _odom(message: object) -> Rows:
-    yield "odom", _seconds(message.header.stamp), _odometry(message)
+    frame = _frame(message.header.frame_id)
+    yield "odom", _seconds(message.header.stamp), (*_odometry(message), frame)
 
 
 def _truth(message: object) -> Rows:
@@ -699,7 +700,8 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
         raise
     except Exception as error:
         raise RecordingError(f"Cannot read {path}: {error}") from error
-    notes = _keep_map_truth(collector, found.get("truth"), options.map_frame)
+    notes = _keep_frame(collector, "truth", found.get("truth"), options.map_frame)
+    notes += _keep_frame(collector, "odom", found.get("odom"), options.odom_frame)
     series, edges, duration = _timeline(collector.rows, options.max_duration_s)
     stamps = [s for k, s, _, _ in collector.rows if s is not None and k != "map_odom"]
     # A topic nothing could be read from is as good as absent: fallbacks then apply.
@@ -719,19 +721,19 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
     )
 
 
-def _keep_map_truth(collector: "_Collector", topic: str | None, map_frame: str) -> list[str]:
-    """Reduce ground truth rows to poses; drop them all if any is not in the map frame."""
-    others = sorted({row[3][1] for row in collector.rows if row[0] == "truth"} - {map_frame, ""})
+def _keep_frame(collector: "_Collector", key: str, topic: str | None, frame: str) -> list[str]:
+    """Strip the frame off ``key`` rows; drop them all if any is stated in another frame."""
+    others = sorted({row[3][-1] for row in collector.rows if row[0] == key} - {frame, ""})
     collector.rows = [
-        (key, stamp, log, payload[:1]) if key == "truth" else (key, stamp, log, payload)
-        for key, stamp, log, payload in collector.rows
-        if key != "truth" or not others
+        (k, stamp, log, payload[:-1]) if k == key else (k, stamp, log, payload)
+        for k, stamp, log, payload in collector.rows
+        if k != key or not others
     ]
     if not others:
         return []
     return [
-        f"{topic}: ground truth is in frame '{others[0]}', not '{map_frame}'; "
-        "it is not compared with map poses"
+        f"{topic}: poses are in frame '{others[0]}', not '{frame}'; "
+        "they are not used as if they were"
     ]
 
 

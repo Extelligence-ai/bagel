@@ -161,6 +161,7 @@ class Run:
     map_tf: bool = True
     amcl_pose: bool = False
     truth: bool = True
+    odom_frame_id: str = "odom"  # frame the odometry poses are stated in
     truth_frame: str = "map"  # frame the ground truth is stated in
     plan_topic: str = "/plan"
     odom_plan: bool = False  # the plan, and so the goal, in odometry coordinates
@@ -509,7 +510,7 @@ def _tick(run: Run, write: _Writer, tick: int) -> None:
     in_odom = (state.odom_x, LANE, state.yaw)
     odometry = run.odometry and run.records("odom", t)
     if odometry:
-        write(t, "/odom", "odom", _odometry(now, "odom", in_odom, twist))
+        write(t, "/odom", "odom", _odometry(now, run.odom_frame_id, in_odom, twist))
     if run.only_odom:
         return
     map_frame, odom_frame = run.frames
