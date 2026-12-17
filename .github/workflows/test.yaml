@@ -138,9 +138,9 @@ jobs:
             test/agent \
             test/plugin \
             test/pipeline \
-            test/nav \
             test/sink \
             test/tactile \
+            test/nav \
             test/adversarial \
             test/_fixtures \
             test/message/automotive \
