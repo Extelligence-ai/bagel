@@ -2,6 +2,7 @@
 
 import json
 import math
+import random
 import subprocess
 from pathlib import Path
 
@@ -313,3 +314,17 @@ def test_a_torn_log_line_is_dropped_so_the_set_stays_usable(store: Path) -> None
     assert again["improved"] is True
     lines = [json.loads(line) for line in log.read_text().splitlines()]
     assert {x["study"] for x in lines} == {"st_1", "st_2"}
+
+
+def test_a_rotated_map_origin_rotates_the_sampled_poses(tmp_path: Path) -> None:
+    # 10 x 10 cells at 1 m, all free, origin (100, 200) with a 90 degree yaw: map-local
+    # (u, v) in 0..10 lands at world (100 - v, 200 + u).
+    (tmp_path / "m.pgm").write_bytes(b"P5\n10 10\n255\n" + bytes([254] * 100))
+    (tmp_path / "m.yaml").write_text(
+        f"image: m.pgm\nresolution: 1.0\norigin: [100.0, 200.0, {math.pi / 2}]\nnegate: 0\n"
+    )
+    free = holdout.FreeSpace.from_map(tmp_path / "m.yaml", clearance=0.0)
+    rng = random.Random(3)  # noqa: S311 -- a test seed, not a secret
+    for _ in range(50):
+        x, y, _ = free.sample(rng)
+        assert 90 <= x <= 100 and 200 <= y <= 210

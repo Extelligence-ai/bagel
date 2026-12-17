@@ -82,10 +82,21 @@ def _private(path: Path) -> None:
 class FreeSpace:
     """The places a robot may start or stop: a box, or the free cells of an occupancy map."""
 
-    def __init__(self, cells: np.ndarray, resolution: float, origin: tuple[float, float]) -> None:
+    def __init__(
+        self,
+        cells: np.ndarray,
+        resolution: float,
+        origin: tuple[float, float],
+        yaw: float = 0.0,
+    ) -> None:
         """Hold a boolean grid of free cells; ``cells[row, col]`` with row 0 at the top."""
         self._free = np.argwhere(cells)
-        self._rows, self._resolution, self._origin = cells.shape[0], resolution, origin
+        self._rows, self._resolution, self._origin, self._yaw = (
+            cells.shape[0],
+            resolution,
+            origin,
+            yaw,
+        )
         if not len(self._free):
             raise ValueError("The map has no free space.")
 
@@ -117,13 +128,18 @@ class FreeSpace:
         for dy in range(-reach, reach + 1):
             for dx in range(-reach, reach + 1):
                 kept &= padded[reach + dy : reach + dy + height, reach + dx : reach + dx + width]
-        return cls(kept, resolution, (float(meta["origin"][0]), float(meta["origin"][1])))
+        origin = meta["origin"]
+        yaw = float(origin[2]) if len(origin) > 2 else 0.0  # noqa: PLR2004 -- [x, y, yaw]
+        return cls(kept, resolution, (float(origin[0]), float(origin[1])), yaw)
 
     def sample(self, rng: random.Random) -> tuple[float, float, float]:
         """Return a random free pose ``(x, y, yaw)``."""
         row, col = (int(i) for i in self._free[rng.randrange(len(self._free))])
-        x = self._origin[0] + (col + rng.random()) * self._resolution
-        y = self._origin[1] + (self._rows - row - rng.random()) * self._resolution
+        u = (col + rng.random()) * self._resolution  # map-local, before the origin pose
+        v = (self._rows - row - rng.random()) * self._resolution
+        cos, sin = math.cos(self._yaw), math.sin(self._yaw)
+        x = self._origin[0] + u * cos - v * sin
+        y = self._origin[1] + u * sin + v * cos
         return round(x, 2), round(y, 2), round(rng.uniform(-math.pi, math.pi), 3)
 
 
