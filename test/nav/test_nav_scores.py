@@ -31,6 +31,7 @@ from bagel_mcp.nav.scores import (
     _travel,
     goal_windows,
     published_goal,
+    recovery,
     recovery_intervals,
     score,
 )
@@ -993,3 +994,21 @@ def test_a_goal_taken_from_a_base_frame_plan_is_moved_to_odom() -> None:
     assert goal is not None
     assert goal[0] == "odom"
     assert goal[1] == pytest.approx((7.0, 0.0))
+
+
+def _recoveries(rows: list[tuple]) -> dict:
+    context = SimpleNamespace(
+        rec=SimpleNamespace(get=lambda key: rows if key == "feedback" else []),
+        topic=lambda role: "/" + role,
+    )
+    return recovery(context)["recovery_count"]
+
+
+def test_recoveries_before_the_first_feedback_are_not_counted_as_recorded() -> None:
+    steady = _recoveries([(1.0, b"g", 3), (2.0, b"g", 3)])
+    assert (steady["value"], steady["status"]) == (0.0, "degraded")
+    assert "3" in steady["note"]
+    grew = _recoveries([(1.0, b"g", 3), (5.0, b"g", 4)])
+    assert grew["value"] == 1.0
+    fresh = _recoveries([(1.0, b"g", 0), (5.0, b"g", 2)])
+    assert (fresh["value"], fresh["status"]) == (2.0, "ok")

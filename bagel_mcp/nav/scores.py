@@ -725,10 +725,18 @@ def recovery(ctx: Context) -> dict:
     rec = ctx.rec
     if rec.get("feedback"):
         source.use(ctx.topic("nav_feedback"), ctx.topic("nav_through_feedback"))
+        first: dict[bytes, int] = {}
         most: dict[bytes, int] = {}
         for _, goal_id, count in rec.get("feedback"):
+            first.setdefault(goal_id, count)
             most[goal_id] = max(count, most.get(goal_id, 0))
-        return {"recovery_count": source.score(sum(most.values()))}
+        # A goal already running when the recording began may carry earlier recoveries.
+        earlier = sum(first.values())
+        note = f"{earlier} recoveries counted before the first feedback are not included"
+        total = sum(most.values()) - earlier
+        if earlier:
+            source.fallback(note)
+        return {"recovery_count": source.score(total)}
     wanted = ctx.wanted("nav_feedback")
     if ctx.topic("bt_log"):
         source.use(ctx.topic("bt_log"))
