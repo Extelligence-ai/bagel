@@ -220,6 +220,16 @@ class Holdout:
             stream.flush()
             os.fsync(stream.fileno())
 
+    def ensure_budget(self, study: str) -> None:
+        """Raise ``SpentError`` unless ``study`` may still compare (or already has)."""
+        entries = self._entries()
+        studies = {e["study"] for e in entries}
+        if study not in studies and len(studies) >= BUDGET:
+            raise SpentError(
+                f"Holdout set {self.directory.name} has had its {BUDGET} comparisons; "
+                "make a new one with: python -m bagel_mcp.nav holdout new"
+            )
+
     def _claim(self, study: str) -> dict | None:
         """Spend one of the set's comparisons for ``study``; return its earlier result if any."""
         entries = self._entries()
@@ -227,11 +237,7 @@ class Holdout:
             if entry["study"] == study and entry["state"] == "done":
                 return entry["result"]
         if study not in {e["study"] for e in entries}:
-            if len({e["study"] for e in entries}) >= BUDGET:
-                raise SpentError(
-                    f"Holdout set {self.directory.name} has had its {BUDGET} comparisons; "
-                    "make a new one with: python -m bagel_mcp.nav holdout new"
-                )
+            self.ensure_budget(study)
             self._append({"study": study, "state": "started"})
         return None
 

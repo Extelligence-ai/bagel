@@ -468,3 +468,34 @@ def test_the_study_directory_layout(tmp_path: Path, params_file: Path) -> None:
     make_study(tmp_path, params_file)[0].run()
     names = {p.name for p in (tmp_path / "study").iterdir()}
     assert {"study.json", "attempts.jsonl", "report.md"} <= names
+
+
+def test_a_spent_holdout_set_is_refused_before_any_trial(
+    tmp_path: Path, params_file: Path, store: Path
+) -> None:
+    commitment = holdout_set()
+    for number in range(nav_holdout.BUDGET):
+        nav_holdout.Holdout(commitment).evaluate(
+            f"st_other{number}", nav_study.BASELINE, nav_space.Candidate("c0001", {"speed": 9}),
+            fakes.objective(), lambda root: fakes.FormulaRunner(formula), repeats=1, min_gain=0.05,
+        )  # fmt: skip
+    study, runner = make_study(tmp_path, params_file, commitment=commitment)
+    with pytest.raises(nav_holdout.SpentError):
+        study.run()
+    assert runner.calls == []
+
+
+def test_an_infrastructure_failure_in_the_holdout_stops_the_study_for_resuming(
+    tmp_path: Path, params_file: Path, store: Path
+) -> None:
+    commitment = holdout_set()
+    down = fakes.FormulaRunner(
+        formula, outcome=lambda i, c, p: TrialResult("infrastructure", detail="holdout engine down")
+    )
+    study, _ = make_study(tmp_path, params_file, holdout_runner=down, commitment=commitment)
+    with pytest.raises(nav_study.StudyStopped, match="holdout engine down"):
+        study.run()
+    assert json.loads((tmp_path / "study" / "study.json").read_text())["status"] == "stopped"
+    resumed, runner = make_study(tmp_path, params_file, commitment=commitment)
+    assert resumed.run().accepted is True
+    assert len(runner.calls) == 2 * 3 * 2  # only the holdout: every dev trial was in the ledger

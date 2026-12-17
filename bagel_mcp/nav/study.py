@@ -27,7 +27,7 @@ from bagel_mcp.nav.holdout import Holdout
 from bagel_mcp.nav.objective import Evaluation, Objective, Violation
 from bagel_mcp.nav.scenarios import Scenario, ScenarioSet
 from bagel_mcp.nav.space import Candidate, Space
-from bagel_mcp.nav.trial import TrialResult, TrialRunner, scenario_params
+from bagel_mcp.nav.trial import InfrastructureError, TrialResult, TrialRunner, scenario_params
 from bagel_mcp.provenance import code_identity
 from bagel_mcp.provenance.atomic import atomic_write
 from bagel_mcp.provenance.canonical import digest
@@ -262,6 +262,8 @@ class Study:
                 "progress": {},
             }
         self._commit_holdout()
+        if self.holdout is not None:
+            self.holdout.ensure_budget(self.state["study_id"])
         self.state["status"] = "running"
         self.state.pop("reason", None)
         self._save()
@@ -502,6 +504,10 @@ class Study:
             finalists = self._finalists()
             ranked = self._run_finalists(finalists) if finalists else []
             outcome = self._decide(finalists, ranked, list(notes))
+        except InfrastructureError as failed:
+            self.state.update(status="stopped", reason=f"infrastructure: {failed}")
+            self._save()
+            raise StudyStopped("infrastructure", str(failed)) from failed
         except StudyStopped as stopped:
             self.state.update(status="stopped", reason=str(stopped))
             self._save()
