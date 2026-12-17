@@ -57,3 +57,9 @@ def test_a_recording_over_a_bound_is_refused() -> None:
 def test_an_invalid_config_is_refused() -> None:
     with pytest.raises(ValueError, match="Invalid navigation config"):
         server.score_navigation(str(RUN), {"no_such_field": 1})
+
+
+@pytest.mark.parametrize("path", ["", "   ", "\t\n"])
+def test_an_empty_path_is_refused_not_read_as_the_working_directory(path: str) -> None:
+    with pytest.raises(ValueError, match="path"):
+        server.score_navigation(path)

@@ -147,10 +147,12 @@ def score_navigation(path: str, config: dict[str, Any] | None = None) -> dict[st
             could not be decoded.
 
     Raises:
-        ValueError: If `config` is invalid, `path` is not a readable recording, or the
-            recording exceeds a configured bound.
+        ValueError: If `path` is empty or not a readable recording, `config` is invalid, or
+            the recording exceeds a configured bound.
 
     """
+    if not path or not path.strip():
+        raise ValueError("path must not be empty.")
     try:
         settings_ = NavConfig.model_validate(config or {})
     except pydantic.ValidationError as error:
