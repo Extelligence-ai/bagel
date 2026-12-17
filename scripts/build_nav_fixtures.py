@@ -162,6 +162,7 @@ class Run:
     amcl_pose: bool = False
     amcl_frame: str = "map"  # frame the localization pose is stated in
     truth: bool = True
+    odom_child: str = "base_footprint"  # the frame the odometry poses describe
     odom_frame_id: str = "odom"  # frame the odometry poses are stated in
     truth_frame: str = "map"  # frame the ground truth is stated in
     plan_topic: str = "/plan"
@@ -323,12 +324,16 @@ def _transform(
 
 
 def _odometry(
-    seconds: float, frame: str, pose: tuple[float, float, float], twist: dict
+    seconds: float,
+    frame: str,
+    pose: tuple[float, float, float],
+    twist: dict,
+    child: str = "base_footprint",
 ) -> dict[str, object]:
     zeros = [0.0] * 36
     return {
         "header": _header(seconds, frame),
-        "child_frame_id": "base_footprint",
+        "child_frame_id": child,
         "pose": {"pose": _pose(*pose), "covariance": zeros},
         "twist": {"twist": twist, "covariance": zeros},
     }
@@ -511,7 +516,7 @@ def _tick(run: Run, write: _Writer, tick: int) -> None:
     in_odom = (state.odom_x, LANE, state.yaw)
     odometry = run.odometry and run.records("odom", t)
     if odometry:
-        write(t, "/odom", "odom", _odometry(now, run.odom_frame_id, in_odom, twist))
+        write(t, "/odom", "odom", _odometry(now, run.odom_frame_id, in_odom, twist, run.odom_child))
     if run.only_odom:
         return
     map_frame, odom_frame = run.frames

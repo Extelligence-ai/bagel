@@ -650,6 +650,7 @@ def recovery_intervals(ctx: Context) -> list[tuple[float, float]]:
             started[node] = t
         elif node in started and current != "RUNNING":
             intervals.append((started.pop(node), t))
+    intervals += [(begun, ctx.rec.duration_s) for begun in started.values()]  # still running
     for key in ("spin_status", "backup_status", "wait_status"):
         intervals += [(w.start, w.end) for w in goal_windows(ctx.rec.get(key), ctx.rec.duration_s)]
     counts: dict[bytes, int] = {}
@@ -1087,6 +1088,7 @@ def score(path: str | pathlib.Path, config: NavConfig | None = None) -> dict:
         namespace=config.namespace,
         map_frame=config.frames.map,
         odom_frame=config.frames.odom,
+        base_frame=config.frames.base,
     )
     rec = read(path, options)
     ctx = Context(rec, config)

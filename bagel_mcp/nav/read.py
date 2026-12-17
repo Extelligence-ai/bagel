@@ -108,6 +108,7 @@ class ReadOptions:
     namespace: str = ""
     map_frame: str = "map"
     odom_frame: str = "odom"
+    base_frame: str | None = None  # the robot's base frame, when the config names it
 
 
 @dataclasses.dataclass
@@ -487,7 +488,8 @@ def _odometry(message: object) -> tuple:
 
 def _odom(message: object) -> Rows:
     frame = _frame(message.header.frame_id)
-    yield "odom", _seconds(message.header.stamp), (*_odometry(message), frame)
+    child = _frame(message.child_frame_id)
+    yield "odom", _seconds(message.header.stamp), (*_odometry(message), child, frame)
 
 
 def _truth(message: object) -> Rows:
@@ -702,6 +704,7 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
         raise RecordingError(f"Cannot read {path}: {error}") from error
     notes = _keep_frame(collector, "truth", found.get("truth"), options.map_frame)
     notes += _keep_frame(collector, "odom", found.get("odom"), options.odom_frame)
+    notes += _keep_frame(collector, "odom", found.get("odom"), options.base_frame, "of")
     for role in ("amcl_pose", "rtabmap_pose"):
         notes += _keep_frame(collector, role, found.get(role), options.map_frame)
     series, edges, duration = _timeline(collector.rows, options.max_duration_s)
@@ -723,8 +726,19 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
     )
 
 
-def _keep_frame(collector: "_Collector", key: str, topic: str | None, frame: str) -> list[str]:
-    """Strip the frame off ``key`` rows; drop them all if any is stated in another frame."""
+def _keep_frame(
+    collector: "_Collector", key: str, topic: str | None, frame: str | None, what: str = "in"
+) -> list[str]:
+    """Strip the last field off ``key`` rows; drop them all if any names a frame other than ``frame``.
+
+    ``frame`` of None accepts any frame. ``what`` words the note: "in" or "of".
+    """
+    if frame is None:
+        collector.rows = [
+            (k, stamp, log, payload[:-1]) if k == key else (k, stamp, log, payload)
+            for k, stamp, log, payload in collector.rows
+        ]
+        return []
     others = sorted({row[3][-1] for row in collector.rows if row[0] == key} - {frame, ""})
     collector.rows = [
         (k, stamp, log, payload[:-1]) if k == key else (k, stamp, log, payload)
@@ -734,7 +748,7 @@ def _keep_frame(collector: "_Collector", key: str, topic: str | None, frame: str
     if not others:
         return []
     return [
-        f"{topic}: poses are in frame '{others[0]}', not '{frame}'; "
+        f"{topic}: poses are {what} frame '{others[0]}', not '{frame}'; "
         "they are not used as if they were"
     ]
 

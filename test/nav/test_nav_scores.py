@@ -21,12 +21,14 @@ from bagel_mcp.bags.base import TopicInfo
 from bagel_mcp.nav import frames, read
 from bagel_mcp.nav.read import ROLES, RecordingError, RecordingTooLargeError
 from bagel_mcp.nav.scores import (
+    Frames,
     NavConfig,
     Plans,
     Window,
     _travel,
     goal_windows,
     published_goal,
+    recovery_intervals,
     score,
 )
 from bagel_mcp.settings import settings
@@ -305,6 +307,19 @@ def test_a_long_stop_stays_inside_windows_inferred_from_the_requested_motion(
     sub.mkdir()
     report = _filtered(tmp_path / "run.mcap", sub, "/navigate_to_pose/_action/status")
     _check(report, {"collision_stop_count": 1, "collision_stop_seconds": 10.0})
+
+
+def test_odometry_of_another_frame_than_the_named_base_is_not_used(tmp_path: Path) -> None:
+    config = CONFIG.model_copy(update={"frames": Frames(base="base_link")})
+    report = _built(tmp_path, config, only_odom=True, odom_child="camera_link")
+    assert any(n.startswith("/odom:") and "'camera_link'" in n for n in report["notes"])
+    assert "/odom" not in report["scores"]["path_length_ratio"]["used"]
+
+
+def test_a_recovery_still_running_at_the_end_is_an_interval() -> None:
+    rows = {"bt_log": [(3.0, "Wait", "IDLE", "RUNNING")]}
+    context = SimpleNamespace(rec=SimpleNamespace(get=lambda k: rows.get(k, []), duration_s=20.0))
+    assert recovery_intervals(context) == [(3.0, 20.0)]
 
 
 def test_header_stamps_win_over_a_recorder_clock_that_disagrees(tmp_path: Path) -> None:
