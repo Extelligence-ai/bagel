@@ -272,3 +272,44 @@ def test_only_this_module_names_the_store_variable() -> None:
     for path in package.glob("*.py"):
         mentions = holdout.STORE_ENV in path.read_text(encoding="utf-8")
         assert mentions == (path.name == "holdout.py"), path.name
+
+
+def test_an_unscored_baseline_is_never_beaten(store: Path) -> None:
+    commitment = new()
+    broken = fakes.FormulaRunner(
+        formula,
+        outcome=lambda i, c, p: TrialResult("crashed", exit_class="sut_exited")
+        if c.candidate_id == "c0000"
+        else None,
+    )
+    result = run(commitment, "st_1", broken)
+    assert result["improved"] is False  # nothing to measure the gain against
+    assert result["objective_baseline"] is None
+
+
+def test_a_scored_baseline_that_breaks_a_requirement_is_beaten_by_a_feasible_candidate(
+    store: Path,
+) -> None:
+    commitment = new()
+
+    def short(i: int, candidate: object, params: dict) -> TrialResult | None:
+        if candidate.candidate_id == "c0000":
+            return TrialResult(
+                "ok",
+                scores={"time_to_goal_s": 50.0, "goals_reached_fraction": 0.0},
+                exit_class="ok",
+            )
+        return None
+
+    assert run(commitment, "st_1", fakes.FormulaRunner(formula, outcome=short))["improved"] is True
+
+
+def test_a_torn_log_line_is_dropped_so_the_set_stays_usable(store: Path) -> None:
+    commitment = new()
+    run(commitment, "st_1", fakes.FormulaRunner(formula))
+    log = store / commitment["set"] / "evaluations.jsonl"
+    log.write_text(log.read_text() + '{"study": "st_2", "sta')
+    again = run(commitment, "st_2", fakes.FormulaRunner(formula))  # opens, repairs, continues
+    assert again["improved"] is True
+    lines = [json.loads(line) for line in log.read_text().splitlines()]
+    assert {x["study"] for x in lines} == {"st_1", "st_2"}

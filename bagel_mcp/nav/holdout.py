@@ -231,6 +231,14 @@ class Holdout:
         if len(self.scenarios.scenarios) != commitment.get("scenarios"):
             raise CommitmentError(f"Holdout set {name} has a different number of scenarios.")
         self._log = self.directory / "evaluations.jsonl"
+        self._drop_torn_line()
+
+    def _drop_torn_line(self) -> None:
+        """Drop a last line a kill left half written, so every later append starts clean."""
+        if self._log.exists():
+            data = self._log.read_bytes()
+            if data and not data.endswith(b"\n"):
+                self._log.write_bytes(data[: data.rfind(b"\n") + 1])
 
     def _entries(self) -> list[dict]:
         if not self._log.exists():
@@ -342,7 +350,9 @@ def _improved(objective: Objective, baseline: list, best: list, min_gain: float)
     chosen, base = _aggregate(objective, best), _aggregate(objective, baseline)
     if not chosen.feasible or chosen.value is None:
         return False
-    if not base.feasible or base.value is None:
+    if base.value is None:
+        return False  # the baseline could not be scored: there is nothing to beat
+    if not base.feasible:
         return True
     spreads = [objective.aggregate(one).value for one in baseline]
     spread = math.inf if None in spreads else max(spreads) - min(spreads)
