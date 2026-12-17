@@ -979,7 +979,7 @@ def _goal_of(
     if published:
         source.use(ctx.topic("goal_pose"))
         return published
-    current = planned.between(window)
+    current = _in_fixed_frame(ctx, planned.between(window))
     if planned.role in ("plan", "received_plan") and current and current[0][2]:
         source.use(ctx.topic(planned.role))
         return current[0][1], current[0][2][-1]

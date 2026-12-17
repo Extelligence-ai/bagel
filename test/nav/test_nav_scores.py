@@ -24,7 +24,9 @@ from bagel_mcp.nav.scores import (
     Frames,
     NavConfig,
     Plans,
+    Source,
     Window,
+    _goal_of,
     _inferred_arrival,
     _travel,
     goal_windows,
@@ -973,3 +975,21 @@ def test_an_accept_stamp_is_dropped_when_times_are_on_the_recorders_clock() -> N
     ((_, when, payload),) = read._on_one_clock(rows)
     assert when == 1_700_000_001.0
     assert payload == (b"g", 4, None)  # 10.5 is on another clock; it must not be compared
+
+
+def test_a_goal_taken_from_a_base_frame_plan_is_moved_to_odom() -> None:
+    window = Window(1.0, 5.0)
+    rows = [(0.5, "base_footprint", [(0.0, 0.0), (2.0, 0.0)])]
+    context = SimpleNamespace(
+        windows=[window],
+        base="base_footprint",
+        topic=lambda role: "/" + role,
+        rec=SimpleNamespace(get=lambda key: []),
+        config=NavConfig(),
+        odom_base=frames.Track([(0.0, (5.0, 0.0, 0.0)), (10.0, (5.0, 0.0, 0.0))]),
+    )
+    planned = SimpleNamespace(role="plan", between=lambda w: rows)
+    goal = _goal_of(context, planned, 0, Source())
+    assert goal is not None
+    assert goal[0] == "odom"
+    assert goal[1] == pytest.approx((7.0, 0.0))
