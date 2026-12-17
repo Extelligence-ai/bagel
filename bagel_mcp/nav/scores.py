@@ -333,14 +333,21 @@ class Context:
             if not windows:
                 source.missing = ["a navigation goal"]
             return windows, source
-        moving = [t for t, v, w in self.rec.get("cmd") if abs(v) > MOVING or abs(w) > MOVING]
+        # What the planner asked for counts as much as what the monitor let through: a
+        # stop that blocks the output for a while must stay inside the window.
+        moving = sorted(
+            t
+            for key in ("cmd", "cmd_smoothed")
+            for t, v, w in self.rec.get(key)
+            if abs(v) > MOVING or abs(w) > MOVING
+        )
         windows = []
         for t in moving:
             if windows and t - windows[-1].end <= self.config.inferred_gap_s:
                 windows[-1].end = t
             else:
                 windows.append(Window(t, t, inferred=True))
-        source.use(self.topic("cmd_vel"))
+        source.use(self.topic("cmd_vel"), self.topic("cmd_vel_smoothed"))
         source.fallback("navigation windows inferred from commands", self.wanted("nav_status"))
         return windows, source
 

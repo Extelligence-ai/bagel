@@ -33,6 +33,7 @@ from bagel_mcp.settings import settings
 from scripts import build_nav_fixtures as fixtures
 
 CONFIG = NavConfig(robot_radius=0.2)
+QUIET = ("/cmd_vel", "/cmd_vel_smoothed")
 # Sampling is 10 Hz over 50 ms messages, so durations are good to about two samples.
 TOLERANCE = {
     "time_to_goal_s": 0.11,
@@ -55,6 +56,32 @@ def _report(name: str, config: NavConfig | None = None) -> dict:
 def _built(tmp_path: Path, config: NavConfig = CONFIG, **changes: object) -> dict:
     run = dataclasses.replace(fixtures.Run(), **changes)
     return score(fixtures.build(run, tmp_path / "run.mcap"), config)
+
+
+def _silenced(
+    tmp_path: Path, topics: tuple[str, ...], span: tuple[float, float], **changes: object
+) -> dict:
+    """Score a built run with ``topics`` cut for ``span`` seconds, and no action status."""
+    built = fixtures.build(
+        dataclasses.replace(fixtures.Run(), action_status=False, **changes), tmp_path / "run.mcap"
+    )
+    path = tmp_path / "cut.mcap"
+    with open(built, "rb") as source, open(path, "wb") as sink:
+        writer = Writer(sink)
+        writer.start(profile="ros2")
+        channels: dict[int, int] = {}
+        for schema, channel, message in make_reader(source).iter_messages():
+            seconds = message.log_time / 1e9 - fixtures.START_S
+            if channel.topic in topics and span[0] < seconds < span[1]:
+                continue
+            if channel.id not in channels:
+                schema_id = writer.register_schema(schema.name, schema.encoding, schema.data)
+                channels[channel.id] = writer.register_channel(channel.topic, "cdr", schema_id)
+            writer.add_message(
+                channels[channel.id], message.log_time, message.data, message.publish_time
+            )
+        writer.finish()
+    return score(path, CONFIG)
 
 
 def _without(tmp_path: Path, *topics: str, name: str = "run_01") -> dict:
@@ -267,6 +294,19 @@ def test_a_localization_pose_in_another_frame_does_not_become_map_to_odom(tmp_pa
     assert "/amcl_pose" not in report["scores"]["loc_jump_count"]["used"]
 
 
+def test_a_long_stop_stays_inside_windows_inferred_from_the_requested_motion(
+    tmp_path: Path,
+) -> None:
+    fixtures.build(
+        dataclasses.replace(fixtures.Run(), stops=((5.0, 10.0),), collision_state=False),
+        tmp_path / "run.mcap",
+    )
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    report = _filtered(tmp_path / "run.mcap", sub, "/navigate_to_pose/_action/status")
+    _check(report, {"collision_stop_count": 1, "collision_stop_seconds": 10.0})
+
+
 def test_header_stamps_win_over_a_recorder_clock_that_disagrees(tmp_path: Path) -> None:
     report = _built(tmp_path, wall_log_offset_s=1_700_000_000.0, stops=((5.0, 3.0),))
     assert report["source"]["clock"] == "sim"
@@ -342,7 +382,7 @@ def test_a_plan_in_the_base_frame_stays_where_it_was_published(tmp_path: Path) -
 
 
 def test_a_goal_window_with_nothing_to_judge_it_leaves_the_goals_unknown(tmp_path: Path) -> None:
-    report = _built(tmp_path, action_status=False, plan_once=True, stops=((5.0, 7.0),))
+    report = _silenced(tmp_path, QUIET, (6.0, 13.0), plan_once=True)
     _check(report, {"goal_reached": None, "goals_reached_fraction": None})
     assert "1 of 2" in report["scores"]["goals_reached_fraction"]["note"]
 
@@ -597,7 +637,7 @@ def test_an_output_never_recorded_leaves_stops_unavailable(tmp_path: Path) -> No
 
 
 def test_a_goal_without_a_plan_makes_the_path_scores_partial(tmp_path: Path) -> None:
-    report = _built(tmp_path, action_status=False, plan_once=True, stops=((5.0, 7.0),))
+    report = _silenced(tmp_path, QUIET, (6.0, 13.0), plan_once=True)
     for name in ("path_dev_max_m", "path_length_ratio"):
         score = report["scores"][name]
         assert score["status"] == "degraded", name
