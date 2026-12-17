@@ -499,3 +499,42 @@ def test_an_infrastructure_failure_in_the_holdout_stops_the_study_for_resuming(
     resumed, runner = make_study(tmp_path, params_file, commitment=commitment)
     assert resumed.run().accepted is True
     assert len(runner.calls) == 2 * 3 * 2  # only the holdout: every dev trial was in the ledger
+
+
+class Described(fakes.FormulaRunner):
+    def __init__(self, identity: dict) -> None:
+        super().__init__(formula)
+        self.identity = identity
+
+    def describe(self) -> dict:
+        return self.identity
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"driver_image": "other@sha256:" + "b" * 64},
+        {"limits": {"wall_seconds": 900}},
+        {"scoring": {"robot_radius": 0.3}},
+    ],
+)
+def test_a_changed_runner_or_scoring_config_is_refused_on_resume(
+    tmp_path: Path, params_file: Path, change: dict
+) -> None:
+    identity = {
+        "driver_image": "d@sha256:" + "a" * 64,
+        "limits": {"wall_seconds": 600},
+        "scoring": {},
+    }
+    first = Described(identity)
+    first.interrupt_after = 5
+    study, _ = make_study(tmp_path, params_file, first)
+    with pytest.raises(KeyboardInterrupt):
+        study.run()
+    changed = Described({**identity, **change})
+    again, _ = make_study(tmp_path, params_file, changed)
+    with pytest.raises(nav_study.StudyError, match="runner"):
+        again.run()
+    assert changed.calls == []
+    same, _ = make_study(tmp_path, params_file, Described(identity))
+    same.run()  # an unchanged configuration resumes

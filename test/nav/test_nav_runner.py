@@ -171,10 +171,11 @@ def test_engine_failures_are_infrastructure_not_the_candidates(tmp_path: Path) -
     assert "runsc" in result.detail
 
 
-def test_describe_names_the_images_and_limits(tmp_path: Path) -> None:
+def test_describe_names_the_images_limits_and_scoring(tmp_path: Path) -> None:
     runner = make_runner(tmp_path, Driver(tmp_path / "scratch", good_files()))
     assert runner.describe() == {
         "driver_image": DRIVER,
         "software_image": SOFTWARE,
         "limits": LIMITS,
+        "scoring": NavConfig().model_dump(mode="json"),
     }

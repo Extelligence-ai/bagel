@@ -111,6 +111,17 @@ def test_sampling_stays_in_the_free_cells_of_a_map(store: Path, tmp_path: Path) 
             assert 0 <= x <= 10 and 5 <= y <= 10  # rows 0-9 are y 5..10 in map coordinates
 
 
+def test_a_pgm_header_may_carry_comments(tmp_path: Path) -> None:
+    pixels = bytes([254] * 16)
+    (tmp_path / "m.pgm").write_bytes(b"P5\n# CREATOR: map_saver 0.1\n4 4 # size\n255\n" + pixels)
+    (tmp_path / "m.yaml").write_text(
+        "image: m.pgm\nresolution: 1.0\norigin: [0.0, 0.0, 0.0]\nnegate: 0\nfree_thresh: 0.25\n"
+    )
+    free = holdout.FreeSpace.from_map(tmp_path / "m.yaml", clearance=0.0)
+    x, y, _ = free.sample(__import__("random").Random(1))
+    assert 0 <= x <= 4 and 0 <= y <= 4
+
+
 def test_too_small_a_world_is_refused(store: Path) -> None:
     with pytest.raises(ValueError, match="place"):
         holdout.new_set("w", 2, DEV, holdout.FreeSpace.from_bounds(-0.5, -0.5, 0.5, 0.5))

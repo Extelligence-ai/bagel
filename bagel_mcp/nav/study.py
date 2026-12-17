@@ -245,6 +245,11 @@ class Study:
                     raise StudyError(
                         f"The {name} changed since this study started; start a new study."
                     )
+            if self.state["runner"] != json.loads(json.dumps(self.runner.describe())):
+                raise StudyError(
+                    "The runner (images, limits or scoring settings) changed since this study "
+                    "started; its recorded trials would not be comparable. Start a new study."
+                )
             if self.state["settings"] != settings:
                 raise StudyError("The search settings changed since this study started.")
         else:

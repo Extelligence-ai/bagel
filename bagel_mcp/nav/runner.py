@@ -104,6 +104,7 @@ class NavRunner:
             "driver_image": self.driver_image,
             "software_image": self.software_image,
             "limits": self.limits,
+            "scoring": self.backend.scorer.config.model_dump(mode="json"),
         }
 
     def run(self, candidate: Candidate, scenario_params: dict) -> TrialResult:

@@ -102,12 +102,12 @@ class FreeSpace:
         path = Path(path)
         meta = yaml.safe_load(path.read_text(encoding="utf-8"))
         data = (path.parent / meta["image"]).read_bytes()
-        header = data.split(maxsplit=4)
-        if header[0] != b"P5" or int(header[3]) != 255:  # noqa: PLR2004 -- 8-bit binary PGM
+        (magic, width, height, top), body = _pgm_header(data)
+        if magic != b"P5" or top != 255:  # noqa: PLR2004 -- 8-bit binary PGM
             raise ValueError("The map image must be an 8-bit binary PGM (P5).")
-        width, height = int(header[1]), int(header[2])
-        pixels = np.frombuffer(data[len(data) - width * height :], dtype=np.uint8)
-        pixels = pixels.reshape(height, width)
+        if len(body) < width * height:
+            raise ValueError("The map image is shorter than its header says.")
+        pixels = np.frombuffer(body[: width * height], dtype=np.uint8).reshape(height, width)
         occupied = pixels / 255.0 if meta.get("negate", 0) else (255 - pixels) / 255.0
         free = occupied < meta.get("free_thresh", 0.25)
         resolution = float(meta["resolution"])
@@ -125,6 +125,29 @@ class FreeSpace:
         x = self._origin[0] + (col + rng.random()) * self._resolution
         y = self._origin[1] + (self._rows - row - rng.random()) * self._resolution
         return round(x, 2), round(y, 2), round(rng.uniform(-math.pi, math.pi), 3)
+
+
+def _pgm_header(data: bytes) -> tuple[tuple[bytes, int, int, int], bytes]:
+    """Return (magic, width, height, maxval) and the pixels after the header; skip comments."""
+    tokens: list[bytes] = []
+    i = 0
+    while len(tokens) < 4 and i < len(data):  # noqa: PLR2004 -- magic, width, height, maxval
+        if data[i : i + 1] == b"#":
+            end = data.find(b"\n", i)
+            i = len(data) if end < 0 else end + 1
+        elif data[i : i + 1].isspace():
+            i += 1
+        else:
+            start = i
+            while i < len(data) and not data[i : i + 1].isspace() and data[i : i + 1] != b"#":
+                i += 1
+            tokens.append(data[start:i])
+    if len(tokens) < 4:  # noqa: PLR2004
+        raise ValueError("The map image has no PGM header.")
+    try:
+        return (tokens[0], int(tokens[1]), int(tokens[2]), int(tokens[3])), data[i + 1 :]
+    except ValueError:
+        raise ValueError("The map image has a malformed PGM header.") from None
 
 
 # -- the store --------------------------------------------------------------------------
