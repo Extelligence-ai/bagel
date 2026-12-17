@@ -1111,6 +1111,7 @@ def score(path: str | pathlib.Path, config: NavConfig | None = None) -> dict:
         "events": events,
         "config": config.model_dump(mode="json"),
     }
-    if rec.unreadable:
-        report["notes"] = [f"{topic}: {UNDECODABLE}" for topic in sorted(rec.unreadable)]
+    notes = rec.notes + [f"{topic}: {UNDECODABLE}" for topic in sorted(rec.unreadable)]
+    if notes:
+        report["notes"] = notes
     return report

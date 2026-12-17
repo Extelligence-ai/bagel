@@ -15,11 +15,18 @@ from mcap.reader import make_reader
 from mcap.summary import Summary
 from mcap.writer import IndexType, Writer
 
-from bagel_mcp import bags, nav
+from bagel_mcp import bags
 from bagel_mcp.bags.base import TopicInfo
-from bagel_mcp.nav import NavConfig, RecordingError, RecordingTooLargeError, read
-from bagel_mcp.nav.read import ROLES
-from bagel_mcp.nav.scores import Plans, Window, goal_windows, published_goal
+from bagel_mcp.nav import read
+from bagel_mcp.nav.read import ROLES, RecordingError, RecordingTooLargeError
+from bagel_mcp.nav.scores import (
+    NavConfig,
+    Plans,
+    Window,
+    goal_windows,
+    published_goal,
+    score,
+)
 from bagel_mcp.settings import settings
 from scripts import build_nav_fixtures as fixtures
 
@@ -40,12 +47,12 @@ def _config(name: str) -> NavConfig:
 
 
 def _report(name: str, config: NavConfig | None = None) -> dict:
-    return nav.score(fixtures.FIXTURES / f"{name}.mcap", config or _config(name))
+    return score(fixtures.FIXTURES / f"{name}.mcap", config or _config(name))
 
 
 def _built(tmp_path: Path, config: NavConfig = CONFIG, **changes: object) -> dict:
     run = dataclasses.replace(fixtures.Run(), **changes)
-    return nav.score(fixtures.build(run, tmp_path / "run.mcap"), config)
+    return score(fixtures.build(run, tmp_path / "run.mcap"), config)
 
 
 def _without(tmp_path: Path, *topics: str, name: str = "run_01") -> dict:
@@ -85,7 +92,7 @@ def _filtered(
                 )
             writer.add_message(channels[channel.id], message.log_time, data, message.publish_time)
         writer.finish()
-    return nav.score(path, config)
+    return score(path, config)
 
 
 def _check(report: dict, expected: dict[str, float | None]) -> None:
@@ -207,6 +214,32 @@ def test_stamped_commands_and_namespaces_score_like_the_clean_run() -> None:
         report = _report(name)
         assert {k: v["value"] for k, v in report["scores"].items()} == pytest.approx(clean)
     assert _report("run_10")["scores"]["freeze_count"]["used"][0].startswith("/robot1/")
+
+
+def test_a_missing_namespace_is_suggested() -> None:
+    report = score(fixtures.FIXTURES / "run_10.mcap", CONFIG)
+    assert any("namespace=/robot1" in note for note in report["notes"])
+    assert "notes" not in _report("run_10")
+    assert "notes" not in _report("run_01")
+
+
+def test_importing_the_package_does_not_load_the_reader() -> None:
+    code = (
+        "import sys, bagel_mcp.nav.frames;"
+        "assert 'bagel_mcp.nav.read' not in sys.modules;"
+        "assert 'bagel_mcp.nav.scores' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)  # noqa: S603
+
+
+def test_scoring_does_not_need_lz4_unless_a_block_uses_it() -> None:
+    code = (
+        "import sys; sys.modules['lz4'] = None; sys.modules['lz4.frame'] = None;"
+        "from bagel_mcp.nav.scores import NavConfig, score;"
+        "from scripts import build_nav_fixtures as f;"
+        "score(f.FIXTURES / 'run_01.mcap', NavConfig(robot_radius=0.2))"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)  # noqa: S603
 
 
 def test_header_stamps_win_over_a_recorder_clock_that_disagrees(tmp_path: Path) -> None:
@@ -425,14 +458,14 @@ def _sqlite_bag(tmp_path: Path, break_odom_message: int | None = None) -> Path:
 
 def test_a_ros2_sqlite_bag_scores_like_the_mcap(tmp_path: Path) -> None:
     target = _sqlite_bag(tmp_path)
-    report = nav.score(target, CONFIG)
+    report = score(target, CONFIG)
     assert "notes" not in report
     _check(report, fixtures.TRUTH["run_04"])
-    _check(nav.score(next(target.glob("*.db3")), CONFIG), {"freeze_count": 2})
+    _check(score(next(target.glob("*.db3")), CONFIG), {"freeze_count": 2})
 
 
 def test_one_malformed_bag_message_does_not_lose_the_ones_after_it(tmp_path: Path) -> None:
-    report = nav.score(_sqlite_bag(tmp_path, break_odom_message=200), CONFIG)
+    report = score(_sqlite_bag(tmp_path, break_odom_message=200), CONFIG)
     assert report["notes"] == ["/odom: some messages could not be decoded"]
     _check(report, {"freeze_count": 2, "freeze_seconds": 7.0, "goal_reached": 1.0})
     assert report["scores"]["freeze_count"]["status"] == "degraded"
@@ -474,7 +507,7 @@ def test_a_dropout_in_odometry_is_not_filled_in(tmp_path: Path) -> None:
                 channels[channel.id], message.log_time, message.data, message.publish_time
             )
         writer.finish()
-    report = nav.score(path, CONFIG)
+    report = score(path, CONFIG)
     _check(report, {"path_length_ratio": None, "loc_correction_per_m": None})
     assert "of the time" in report["scores"]["path_dev_max_m"]["note"]
 
@@ -580,7 +613,7 @@ def _compressed(path: Path, content: bytes) -> Path:
 
 def test_a_compressed_recording_scores_like_the_plain_one(tmp_path: Path, cache: Path) -> None:
     content = (fixtures.FIXTURES / "run_01.mcap").read_bytes()
-    report = nav.score(_compressed(tmp_path / "run.mcap.zstd", content), CONFIG)
+    report = score(_compressed(tmp_path / "run.mcap.zstd", content), CONFIG)
     _check(report, fixtures.TRUTH["run_01"])
 
 
@@ -589,7 +622,7 @@ def test_nothing_is_expanded_past_max_bytes(tmp_path: Path, cache: Path, name: s
     (tmp_path / "bag").mkdir()
     path = _compressed(tmp_path / name, bytes(10_000_000))
     with pytest.raises(RecordingTooLargeError):
-        nav.score(path.parent if path.parent.name == "bag" else path, NavConfig(max_bytes=10_000))
+        score(path.parent if path.parent.name == "bag" else path, NavConfig(max_bytes=10_000))
     assert not cache.exists()
 
 
@@ -610,7 +643,7 @@ def test_a_compressed_ros1_bag_is_bounded_by_its_uncompressed_size(tmp_path: Pat
     path = _bag(tmp_path / "run.bag", 1, "bz2")
     assert path.stat().st_size < 100_000
     with pytest.raises(RecordingTooLargeError):
-        nav.score(path, NavConfig(max_bytes=200_000))
+        score(path, NavConfig(max_bytes=200_000))
 
 
 @pytest.mark.parametrize(
@@ -627,7 +660,7 @@ def test_no_compressed_block_is_expanded_past_the_block_limit(
     path = _bag(tmp_path / name, version, compression)
     monkeypatch.setattr(read, "MAX_CHUNK_BYTES", 500)
     with pytest.raises(RecordingTooLargeError):
-        nav.score(path, CONFIG)
+        score(path, CONFIG)
 
 
 @pytest.mark.parametrize("compression", ["zstd", "lz4", "bz2"])
@@ -671,7 +704,7 @@ def _unindexed(tmp_path: Path) -> Path:
 
 
 def test_an_unindexed_recording_scores_like_the_indexed_one(tmp_path: Path) -> None:
-    report = nav.score(_unindexed(tmp_path), CONFIG)
+    report = score(_unindexed(tmp_path), CONFIG)
     _check(report, {"time_to_goal_s": 17.0, "path_dev_max_m": fixtures.LANE})
 
 
@@ -681,7 +714,7 @@ def test_finding_the_topics_of_an_unindexed_recording_is_bounded(
 ) -> None:
     config = NavConfig(topics={role: "/absent" for role in ROLES}, **limit)
     with pytest.raises(RecordingTooLargeError):
-        nav.score(_unindexed(tmp_path), config)
+        score(_unindexed(tmp_path), config)
 
 
 def test_an_oversized_chunk_of_an_unindexed_recording_is_refused(
@@ -689,7 +722,7 @@ def test_an_oversized_chunk_of_an_unindexed_recording_is_refused(
 ) -> None:
     monkeypatch.setattr(read, "MAX_CHUNK_BYTES", 1000)
     with pytest.raises(RecordingTooLargeError):
-        nav.score(_unindexed(tmp_path), CONFIG)
+        score(_unindexed(tmp_path), CONFIG)
 
 
 @pytest.mark.parametrize("content", [None, b"not a recording"])
@@ -698,7 +731,7 @@ def test_an_unreadable_recording_is_a_typed_error(tmp_path: Path, content: bytes
     if content is not None:
         path.write_bytes(content)
     with pytest.raises(RecordingError):
-        nav.score(path, CONFIG)
+        score(path, CONFIG)
 
 
 def test_the_same_bytes_give_the_same_report() -> None:

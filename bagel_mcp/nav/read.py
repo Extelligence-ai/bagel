@@ -21,7 +21,6 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from typing import IO
 
-import lz4.frame
 import numpy as np
 import zstandard
 from mcap.reader import make_reader
@@ -123,6 +122,7 @@ class Recording:
     series: dict[str, list[tuple]]  # key -> [(t, ...)], sorted by t
     edges: dict[str, list[tuple]]  # odom child frame -> [(t, pose)]
     unreadable: set[str]  # topics with at least one message that could not be decoded
+    notes: list[str] = dataclasses.field(default_factory=list)  # advice for the report
 
     def get(self, key: str) -> list[tuple]:
         """Return a series, empty if nothing was read for it."""
@@ -162,6 +162,22 @@ def resolve(
             if len(others) == 1:
                 found[name] = others[0]
     return found, wanted
+
+
+def namespace_hint(available: dict[str, str], namespace: str) -> str | None:
+    """Suggest ``namespace=<ns>`` when the action status topics sit under a prefix not given."""
+    if namespace:
+        return None
+    suffix = ROLES["nav_status"].topic
+    spaces = sorted(
+        {t[: -len(suffix)] for t in available if t.endswith(suffix) and len(t) > len(suffix)}
+    )
+    if not spaces or suffix in available:
+        return None
+    return (
+        f"no {suffix} topic, but {spaces[0]}{suffix} exists: "
+        f"set namespace={spaces[0]} if the robot runs under that namespace"
+    )
 
 
 # -- sources ------------------------------------------------------------------------
@@ -209,11 +225,14 @@ def _count(reader: IO[bytes], limit: int) -> int:
 
 
 def _unpacker(compression: str) -> Callable[[IO[bytes]], IO[bytes]] | None:
+    if compression == "lz4":
+        import lz4.frame
+
+        return lz4.frame.LZ4FrameFile
     return {
         "zstd": lambda stream: zstandard.ZstdDecompressor().stream_reader(
             stream, read_across_frames=True
         ),
-        "lz4": lz4.frame.LZ4FrameFile,
         "bz2": bz2.BZ2File,
     }.get(compression)
 
@@ -690,6 +709,7 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
         series=series,
         edges=edges,
         unreadable=unreadable,
+        notes=[hint] if (hint := namespace_hint(source.topics, options.namespace)) else [],
     )
 
 

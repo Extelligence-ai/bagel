@@ -8,7 +8,8 @@ import sys
 import pydantic
 import yaml
 
-from bagel_mcp.nav import NavConfig, RecordingError, score
+from bagel_mcp.nav.read import RecordingError
+from bagel_mcp.nav.scores import NavConfig, score
 
 
 def _hint(report: dict) -> str:
