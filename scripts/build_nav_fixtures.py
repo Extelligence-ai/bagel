@@ -160,6 +160,7 @@ class Run:
     action_status: bool = True
     map_tf: bool = True
     amcl_pose: bool = False
+    amcl_frame: str = "map"  # frame the localization pose is stated in
     truth: bool = True
     odom_frame_id: str = "odom"  # frame the odometry poses are stated in
     truth_frame: str = "map"  # frame the ground truth is stated in
@@ -524,7 +525,7 @@ def _tick(run: Run, write: _Writer, tick: int) -> None:
     if run.amcl_pose and tick % 2 == 0:
         believed = _pose(state.odom_x + state.offset_x, OFFSET[1] + LANE, state.yaw)
         pose = {"pose": believed, "covariance": [0.0] * 36}
-        write(t, "/amcl_pose", "pose_cov", {"header": _header(now, "map"), "pose": pose})
+        write(t, "/amcl_pose", "pose_cov", {"header": _header(now, run.amcl_frame), "pose": pose})
     if run.truth:
         # A jump or drift step here is a correction: truth already includes all of them.
         corrected = OFFSET[0] + run.jump + 0.025 * run.drift_steps

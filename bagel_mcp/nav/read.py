@@ -538,7 +538,7 @@ def _plan(key: str) -> Callable[[object], Rows]:
 def _located(key: str) -> Callable[[object], Rows]:
     def extract(message: object) -> Rows:
         pose = message.pose.pose
-        payload = (_pose(pose.position, pose.orientation),)
+        payload = (_pose(pose.position, pose.orientation), _frame(message.header.frame_id))
         yield key, _seconds(message.header.stamp), payload
 
     return extract
@@ -702,6 +702,8 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
         raise RecordingError(f"Cannot read {path}: {error}") from error
     notes = _keep_frame(collector, "truth", found.get("truth"), options.map_frame)
     notes += _keep_frame(collector, "odom", found.get("odom"), options.odom_frame)
+    for role in ("amcl_pose", "rtabmap_pose"):
+        notes += _keep_frame(collector, role, found.get(role), options.map_frame)
     series, edges, duration = _timeline(collector.rows, options.max_duration_s)
     stamps = [s for k, s, _, _ in collector.rows if s is not None and k != "map_odom"]
     # A topic nothing could be read from is as good as absent: fallbacks then apply.
