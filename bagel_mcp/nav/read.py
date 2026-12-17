@@ -569,7 +569,9 @@ def _scan(message: object) -> Rows:
 def _behavior_tree(message: object) -> Rows:
     for change in message.event_log:
         payload = (str(change.node_name), str(change.previous_status), str(change.current_status))
-        yield "bt_log", _seconds(message.timestamp), payload
+        # Each transition has its own time; a batch may be published well after them.
+        stamp = _seconds(change.timestamp)
+        yield "bt_log", stamp if stamp else _seconds(message.timestamp), payload
 
 
 EXTRACTORS: dict[str, Callable[[object], Rows]] = {

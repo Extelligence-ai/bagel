@@ -535,6 +535,23 @@ def test_distance_is_not_counted_across_an_odometry_dropout() -> None:
     assert travelled == pytest.approx(4.0, abs=0.7)
 
 
+def test_behaviour_tree_transitions_keep_their_own_times() -> None:
+    def at(sec: int) -> SimpleNamespace:
+        return SimpleNamespace(sec=sec, nanosec=0)
+
+    def change(sec: int, before: str, after: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            timestamp=at(sec), node_name="Wait", previous_status=before, current_status=after
+        )
+
+    batch = SimpleNamespace(
+        timestamp=at(10),
+        event_log=[change(3, "IDLE", "RUNNING"), change(8, "RUNNING", "SUCCESS")],
+    )
+    rows = list(read._behavior_tree(batch))
+    assert [row[1] for row in rows] == [3.0, 8.0]
+
+
 def test_obstacle_distance_says_when_scans_stop_early(tmp_path: Path) -> None:
     score = _built(tmp_path, ends=(("scan", 9.0),))["scores"]["min_obstacle_distance_m"]
     assert score["status"] == "degraded"
