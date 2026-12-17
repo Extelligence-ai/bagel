@@ -1008,7 +1008,7 @@ def _reported_arrival(
 def _inferred_arrival(
     ctx: Context, pose: Where, goal: tuple, span: tuple[float, float], clock: _Clock
 ) -> Arrival | None:
-    """Reached at the first moment the robot stands still within tolerance of the goal.
+    """Reached at the first moment the robot is at rest, not turning, within tolerance of the goal.
 
     None if at no moment there was a pose and a speed to judge by.
     """
@@ -1020,7 +1020,9 @@ def _inferred_arrival(
             continue
         compared = True
         near = frames.distance(where, goal[1]) <= ctx.config.goal_tolerance
-        if near and abs(twist[0]) < ctx.config.freeze_speed:
+        at_rest = abs(twist[0]) < ctx.config.freeze_speed
+        at_rest = at_rest and abs(twist[1]) < ctx.config.freeze_yaw_rate
+        if near and at_rest:
             return Arrival(reached=True, seconds=t - span[0], verified=True)
     return Arrival(reached=False, seconds=None, verified=True) if compared else None
 

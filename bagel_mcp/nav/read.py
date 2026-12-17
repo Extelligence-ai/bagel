@@ -308,6 +308,7 @@ class _McapSource:
         if not self.files:
             raise RecordingError(f"No .mcap files found at {path}")
         self.topics: dict[str, str] = {}
+        self.span_ns: tuple[int, int] | None = None  # first and last message, all topics
         for file in self.files:
             self._index(file, budget)
 
@@ -315,6 +316,12 @@ class _McapSource:
         _check_mcap_chunks(file)
         with open(file, "rb") as stream:
             summary = make_reader(stream).get_summary()
+            statistics = summary.statistics if summary is not None else None
+            if statistics is not None and statistics.message_count:
+                first, last = statistics.message_start_time, statistics.message_end_time
+                if self.span_ns is not None:
+                    first, last = min(first, self.span_ns[0]), max(last, self.span_ns[1])
+                self.span_ns = (first, last)
             if summary is not None and summary.channels:
                 pairs = [(summary.schemas.get(c.schema_id), c) for c in summary.channels.values()]
             else:
@@ -346,6 +353,7 @@ class _BagSource:
         _check_bag_blocks(path, ros_version, info.compression_mode)
         self.files = [path] if path.is_file() else sorted(p for p in path.iterdir() if p.is_file())
         self.topics = {topic.name: topic.type_name for topic in info.topics}
+        self.span_ns = (info.start_ns, info.end_ns) if 0 < info.start_ns < info.end_ns else None
 
     def _decoder(self, topic: str) -> Callable[[bytes], object]:
         """Return a decoder from the schema the bag carries, as for an MCAP channel."""
@@ -708,6 +716,9 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
     for role in ("amcl_pose", "rtabmap_pose"):
         notes += _keep_frame(collector, role, found.get(role), options.map_frame)
     series, edges, duration = _timeline(collector.rows, options.max_duration_s)
+    series, edges, duration = _widen(
+        (series, edges, duration), collector.rows, getattr(source, "span_ns", None), options
+    )
     stamps = [s for k, s, _, _ in collector.rows if s is not None and k != "map_odom"]
     # A topic nothing could be read from is as good as absent: fallbacks then apply.
     usable = {r: t for r, t in found.items() if t not in unreadable or r in decoded}
@@ -751,6 +762,38 @@ def _keep_frame(
         f"{topic}: poses are {what} frame '{others[0]}', not '{frame}'; "
         "they are not used as if they were"
     ]
+
+
+def _widen(
+    timeline: tuple[dict[str, list[tuple]], dict[str, list[tuple]], float],
+    rows: list[tuple],
+    span_ns: tuple[int, int] | None,
+    options: ReadOptions,
+) -> tuple[dict[str, list[tuple]], dict[str, list[tuple]], float]:
+    """Stretch the timeline to the whole recording, not just the messages kept for scoring.
+
+    Time zero is the recording's first message and its end the last, whichever topics
+    they were on; a scoring input that covers only part of that is partial.
+    """
+    series, edges, duration = timeline
+    if span_ns is None or not rows:
+        return timeline
+    lead = max(min(row[2] for row in rows) - span_ns[0] / 1e9, 0.0)
+    tail = max(span_ns[1] / 1e9 - max(row[2] for row in rows), 0.0)
+    if duration + lead + tail > options.max_duration_s:
+        raise RecordingTooLargeError("The recording spans more time than max_duration_s.")
+    if lead:
+        series = {
+            key: [
+                (round(r[0] + lead, 6), *r[1:3], round(r[3] + lead, 6), *r[4:])
+                if key.endswith("status") and r[3] is not None
+                else (round(r[0] + lead, 6), *r[1:])
+                for r in kept
+            ]
+            for key, kept in series.items()
+        }
+        edges = {k: [(round(t + lead, 6), pose) for t, pose in v] for k, v in edges.items()}
+    return series, edges, duration + lead + tail
 
 
 def _timeline(

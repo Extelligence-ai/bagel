@@ -25,6 +25,7 @@ from bagel_mcp.nav.scores import (
     NavConfig,
     Plans,
     Window,
+    _inferred_arrival,
     _travel,
     goal_windows,
     published_goal,
@@ -887,3 +888,55 @@ def test_ground_truth_for_part_of_the_drive_makes_localization_error_degraded(
         score_ = report["scores"][name]
         assert score_["status"] == "degraded", name
         assert "of the time" in score_["note"], name
+
+
+def _cut_after(tmp_path: Path, seconds: float, until: float) -> Path:
+    """A built run cut at ``seconds``, then one unrelated message at ``until`` seconds."""
+    built = fixtures.build(fixtures.Run(), tmp_path / "run.mcap")
+    path = tmp_path / "cut.mcap"
+    with open(built, "rb") as source, open(path, "wb") as sink:
+        writer = Writer(sink)
+        writer.start(profile="ros2")
+        channels: dict[int, int] = {}
+        for schema, channel, message in make_reader(source).iter_messages():
+            if message.log_time / 1e9 - fixtures.START_S > seconds:
+                continue
+            if channel.id not in channels:
+                schema_id = writer.register_schema(schema.name, schema.encoding, schema.data)
+                channels[channel.id] = writer.register_channel(channel.topic, "cdr", schema_id)
+            writer.add_message(
+                channels[channel.id], message.log_time, message.data, message.publish_time
+            )
+        schema_id = writer.register_schema("std_msgs/msg/String", "ros2msg", b"string data")
+        other = writer.register_channel("/heartbeat", "cdr", schema_id)
+        stamp = round((fixtures.START_S + until) * 1e9)
+        writer.add_message(other, stamp, b"\x00\x01\x00\x00\x01\x00\x00\x00\x00", stamp)
+        writer.finish()
+    return path
+
+
+def test_the_recording_lasts_as_long_as_any_of_its_messages(tmp_path: Path) -> None:
+    report = score(_cut_after(tmp_path, seconds=10.0, until=60.0), CONFIG)
+    assert report["source"]["duration_s"] == pytest.approx(60.0, abs=0.5)
+    for name in ("loc_error_rmse_m", "loc_error_max_m"):
+        assert report["scores"][name]["status"] == "degraded", name
+
+
+def test_a_robot_still_turning_at_the_goal_has_not_arrived() -> None:
+    def speed(t: float) -> tuple[float, float]:
+        return (0.0, 1.0 if t < 3.0 else 0.0)  # no forward speed, turning for 3 s
+
+    context = SimpleNamespace(
+        config=NavConfig(),
+        samples=lambda start, end: [start + i * 0.1 for i in range(round((end - start) / 0.1) + 1)],
+        speed=speed,
+    )
+    arrival = _inferred_arrival(
+        context,
+        lambda frame, t: (1.0, 0.0, 0.0),
+        ("map", (1.0, 0.0, 0.0)),
+        (0.0, 10.0),
+        SimpleNamespace(check=lambda: None),
+    )
+    assert arrival.reached
+    assert arrival.seconds == pytest.approx(3.0, abs=0.15)
