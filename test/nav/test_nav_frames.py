@@ -36,6 +36,13 @@ def test_track_holds_its_ends_only_briefly() -> None:
     assert track.interpolate(-2.0) is None
 
 
+def test_track_does_not_invent_poses_across_a_dropout() -> None:
+    track = frames.Track([(0.0, (0.0, 0.0, 0.0)), (100.0, (10.0, 0.0, 0.0))])
+    assert track.interpolate(0.3) == (0.0, 0.0, 0.0)
+    assert track.interpolate(99.7) == (10.0, 0.0, 0.0)
+    assert track.interpolate(50.0) is None
+
+
 def test_track_latest_steps_without_interpolating() -> None:
     track = frames.Track([(0.0, (0.0, 0.0, 0.0)), (1.0, (1.0, 0.0, 0.0))])
     assert track.latest(0.99) == (0.0, 0.0, 0.0)

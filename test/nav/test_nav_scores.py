@@ -428,6 +428,29 @@ def test_odometry_for_half_the_goal_is_not_reported_as_the_whole(tmp_path: Path)
         assert "of the time" in score["note"], name
 
 
+def test_a_dropout_in_odometry_is_not_filled_in(tmp_path: Path) -> None:
+    _built(tmp_path)
+    path = tmp_path / "gap.mcap"
+    with open(tmp_path / "run.mcap", "rb") as source, open(path, "wb") as sink:
+        writer = Writer(sink)
+        writer.start(profile="ros2")
+        channels: dict[int, int] = {}
+        for schema, channel, message in make_reader(source).iter_messages():
+            seconds = message.log_time / 1e9 - fixtures.START_S
+            if channel.topic in ("/odom", "/tf") and 5.0 < seconds < 13.0:
+                continue
+            if channel.id not in channels:
+                schema_id = writer.register_schema(schema.name, schema.encoding, schema.data)
+                channels[channel.id] = writer.register_channel(channel.topic, "cdr", schema_id)
+            writer.add_message(
+                channels[channel.id], message.log_time, message.data, message.publish_time
+            )
+        writer.finish()
+    report = nav.score(path, CONFIG)
+    _check(report, {"path_length_ratio": None, "loc_correction_per_m": None})
+    assert "of the time" in report["scores"]["path_dev_max_m"]["note"]
+
+
 def test_obstacle_distance_says_when_scans_stop_early(tmp_path: Path) -> None:
     score = _built(tmp_path, ends=(("scan", 9.0),))["scores"]["min_obstacle_distance_m"]
     assert score["status"] == "degraded"

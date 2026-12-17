@@ -64,8 +64,12 @@ class Track:
         index = bisect.bisect_right(self.times, t)
         return self.poses[index - 1] if index else None
 
-    def interpolate(self, t: float, hold: float = 0.5) -> Pose | None:
-        """Return the pose at ``t``; beyond either end it is held for ``hold`` seconds."""
+    def interpolate(self, t: float, hold: float = 0.5, gap: float = 1.0) -> Pose | None:
+        """Return the pose at ``t``.
+
+        Samples more than ``gap`` seconds apart are a dropout, not a path to fill in:
+        like the two ends of the track, each side is only held for ``hold`` seconds.
+        """
         if not self.times:
             return None
         index = bisect.bisect_right(self.times, t)
@@ -75,6 +79,8 @@ class Track:
             return self.poses[-1] if t - self.times[-1] <= hold else None
         t0, t1 = self.times[index - 1], self.times[index]
         a, b = self.poses[index - 1], self.poses[index]
+        if t1 - t0 > gap:
+            return a if t - t0 <= hold else b if t1 - t <= hold else None
         share = (t - t0) / (t1 - t0)
         return (
             a[0] + share * (b[0] - a[0]),
