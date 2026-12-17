@@ -497,6 +497,14 @@ def test_an_output_that_stops_being_recorded_is_not_a_stop(tmp_path: Path) -> No
     assert "of the time" in score["note"]
 
 
+def test_an_inferred_stop_ends_when_its_input_goes_quiet_and_motion_resumes(tmp_path: Path) -> None:
+    run = {"collision_state": False, "stops": ((5.0, 3.0),), "ends": (("smoothed", 6.0),)}
+    report = _built(tmp_path, **run)
+    # The input is last heard at 6 s and counts as quiet from 6.5 s; motion resumes at 8 s.
+    _check(report, {"collision_stop_count": 1, "collision_stop_seconds": 1.5})
+    assert report["scores"]["collision_stop_seconds"]["value"] < 2.0
+
+
 def test_an_output_never_recorded_leaves_stops_unavailable(tmp_path: Path) -> None:
     report = _built(tmp_path, collision_state=False, ends=(("cmd", -1.0),))
     _check(report, {"collision_stop_count": None, "collision_stop_seconds": None})

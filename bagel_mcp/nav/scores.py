@@ -204,6 +204,7 @@ class Series:
 
     def __init__(self, rows: list[tuple], max_age: float = math.inf) -> None:
         """Take ``(seconds, value, ...)`` rows, already sorted by time."""
+        self.rows = rows
         self.times = np.asarray([row[0] for row in rows], dtype=float)
         self.values = [row[1:] for row in rows]
         self.max_age = max_age
@@ -231,6 +232,7 @@ class Context:
         self.odom = Series(recording.get("odom"), max_age=0.5)
         self.cmd = Series(recording.get("cmd"), max_age=config.cmd_stale_s)
         self.cmd_output = Series(recording.get("cmd"))  # the newest, however old
+        self.cmd_input = Series(recording.get("cmd_smoothed"), max_age=config.cmd_stale_s)
         self.windows, self.window_source = self._windows()
 
     def topic(self, role: str) -> str | None:
@@ -535,18 +537,14 @@ def collision_stops(ctx: Context) -> Stops:
         if ctx.windows and not _any_within(commanded, ctx.windows):
             source.missing = [state]
             return Stops(None, source)
-        verdicts = [(t, _stopped(ctx, t, v, w)) for t, v, w in rec.get("cmd_smoothed")]
-        asked = [
-            stopped is not None
-            for (_, stopped), (_, v, w) in zip(verdicts, rec.get("cmd_smoothed"), strict=True)
-            if _is_motion(v, w)
-        ]
+        verdicts = _verdicts(ctx)
+        asked = [stopped is not None for _, stopped, moving in verdicts if moving]
         if asked and not any(asked):
             source.missing = [ctx.wanted("cmd_vel")]
             return Stops(None, source)
         if asked:
             source = source.covering(_share(asked), "the output velocity")
-        flags = ((t, stopped is True) for t, stopped in verdicts)
+        flags = ((t, stopped is True) for t, stopped, _ in verdicts)
         intervals = [(a, end if b is None else b, "") for a, b in _runs(flags)]
         return Stops([i for i in intervals if i[1] - i[0] >= ctx.config.min_stop_s], source)
     if rec.get("rosout"):
@@ -575,14 +573,29 @@ def _is_motion(v: float, w: float) -> bool:
     return abs(v) > MOVING or abs(w) > MOVING
 
 
-def _stopped(ctx: Context, t: float, v: float, w: float) -> bool | None:
-    """Whether the monitor was asked to move at ``t`` and let nothing through.
+def _verdicts(ctx: Context) -> list[tuple[float, bool | None, bool]]:
+    """Return (moment, stopped, asked to move), whenever either velocity changed.
+
+    The input also counts as changed when it goes quiet: a stale input asks for
+    nothing. ``stopped`` is None when motion was asked and the output is unknown.
+    """
+    asked = ctx.cmd_input
+    moments = {t for t, *_ in asked.rows} | {t for t, *_ in ctx.rec.get("cmd")}
+    moments |= {t + ctx.config.cmd_stale_s + EPSILON_S for t, *_ in asked.rows}
+    verdicts = []
+    for t in sorted(moments):
+        wanted = asked.at(t)
+        moving = wanted is not None and _is_motion(*wanted)
+        verdicts.append((t, _stopped(ctx, t) if moving else False, moving))
+    return verdicts
+
+
+def _stopped(ctx: Context, t: float) -> bool | None:
+    """Whether the robot was held back at ``t``, given that motion was asked of the monitor.
 
     The monitor publishes zeros when it stops the robot and then goes quiet, so
     silence after a zero is a stop. Silence after anything else is unknown (None).
     """
-    if not _is_motion(v, w):
-        return False
     out = ctx.cmd_output.at(t)
     if out is None:
         return None
