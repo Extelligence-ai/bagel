@@ -877,3 +877,13 @@ def test_cli_reports_a_bad_config_without_a_traceback(tmp_path: Path) -> None:
     )
     assert done.returncode == 2
     assert "Traceback" not in done.stderr
+
+
+def test_ground_truth_for_part_of_the_drive_makes_localization_error_degraded(
+    tmp_path: Path,
+) -> None:
+    report = _built(tmp_path, ends=(("truth", 9.0),))
+    for name in ("loc_error_rmse_m", "loc_error_max_m"):
+        score_ = report["scores"][name]
+        assert score_["status"] == "degraded", name
+        assert "of the time" in score_["note"], name

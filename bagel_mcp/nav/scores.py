@@ -482,7 +482,8 @@ def _localization_error(ctx: Context, source: Source, clock: _Clock) -> dict:
     errors = []
     samples = 0
     if len(ctx.truth):
-        for t in ctx.samples(ctx.truth.times[0], ctx.truth.times[-1]):
+        # The whole recording is the denominator: truth for part of it is partial.
+        for t in ctx.samples(0.0, ctx.rec.duration_s):
             clock.check()
             samples += 1
             believed, true = ctx.pose_map(t), ctx.truth.interpolate(t)

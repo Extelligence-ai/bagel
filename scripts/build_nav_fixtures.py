@@ -531,7 +531,7 @@ def _tick(run: Run, write: _Writer, tick: int) -> None:
         believed = _pose(state.odom_x + state.offset_x, OFFSET[1] + LANE, state.yaw)
         pose = {"pose": believed, "covariance": [0.0] * 36}
         write(t, "/amcl_pose", "pose_cov", {"header": _header(now, run.amcl_frame), "pose": pose})
-    if run.truth:
+    if run.truth and run.records("truth", t):
         # A jump or drift step here is a correction: truth already includes all of them.
         corrected = OFFSET[0] + run.jump + 0.025 * run.drift_steps
         in_map = (state.odom_x + corrected + run.truth_offset, OFFSET[1] + LANE, state.yaw)
