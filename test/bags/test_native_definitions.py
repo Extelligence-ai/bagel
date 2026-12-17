@@ -112,3 +112,21 @@ def test_short_type_names_resolve_to_the_msg_namespace() -> None:
     text = native_backend.locally_installed_ros2msg("rcl_interfaces/ParameterEvent")
 
     assert text.startswith("builtin_interfaces/Time stamp")
+
+
+class _MalformedFirstMessageBag:
+    """A ROS 1 bag whose first message cannot be deserialized but whose connection is fine."""
+
+    def read_messages(self, topics: list[str]) -> Iterator[object]:
+        raise ValueError("buffer underflow")
+        yield  # pragma: no cover
+
+    def _get_connections(self, topics: list[str]) -> list[object]:
+        return [types.SimpleNamespace(header={"message_definition": "float64 x\n"})]
+
+
+def test_a_ros1_definition_does_not_need_a_readable_first_message() -> None:
+    reader = native_backend.Reader.__new__(native_backend.Reader)
+    reader._ros_version = 1
+    reader._bag = _MalformedFirstMessageBag()
+    assert reader.definition("/odom") == "float64 x\n"
