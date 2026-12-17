@@ -147,6 +147,7 @@ def resolve(
     prefix = namespace.rstrip("/")
     defaults = {prefix + role.topic for role in ROLES.values()}
     defaults |= {prefix + topic for topic in _OTHER_TOPICS}
+    defaults |= set(overrides.values())  # a topic named for one role is not another's
     found: dict[str, str] = {}
     wanted: dict[str, str] = {}
     for name, role in ROLES.items():

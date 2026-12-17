@@ -956,3 +956,13 @@ def test_a_recording_of_unrelated_topics_still_has_its_length_and_bound(tmp_path
     assert score(path, CONFIG)["source"]["duration_s"] == pytest.approx(100.0, abs=0.5)
     with pytest.raises(RecordingTooLargeError, match="max_duration_s"):
         score(path, NavConfig(max_duration_s=5))
+
+
+def test_a_renamed_topic_is_not_also_found_by_type_for_another_role() -> None:
+    available = {
+        "/smooth": "geometry_msgs/msg/Twist",
+        "/odom": "nav_msgs/msg/Odometry",
+    }
+    found, _ = read.resolve(available, {"cmd_vel_smoothed": "/smooth"}, "")
+    assert found["cmd_vel_smoothed"] == "/smooth"
+    assert "cmd_vel" not in found
