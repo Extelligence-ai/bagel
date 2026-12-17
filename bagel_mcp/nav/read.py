@@ -327,18 +327,48 @@ class _BagSource:
         self.files = [path] if path.is_file() else sorted(p for p in path.iterdir() if p.is_file())
         self.topics = {topic.name: topic.type_name for topic in info.topics}
 
+    def _decoder(self, topic: str) -> Callable[[bytes], object]:
+        """Return a decoder from the schema the bag carries, as for an MCAP channel."""
+        info = self.reader.info.topic(topic)
+        ros1 = self.reader.info.ros_version == 1
+        schema = Schema(
+            id=0,
+            name=info.type_name,
+            encoding="ros1msg" if ros1 else "ros2msg",
+            data=self.reader.definition(topic).encode(),
+        )
+        channel = Channel(
+            id=0,
+            schema_id=0,
+            topic=topic,
+            message_encoding="ros1" if ros1 else "cdr",
+            metadata={},
+        )
+        return _decoder(schema, channel)
+
     def messages(self, topics: list[str], budget: _Budget) -> Iterator[tuple[str, int, object]]:
-        """Yield ``(topic, log_ns, message)``, one topic at a time."""
+        """Yield ``(topic, log_ns, message)``; the message is None if it cannot be decoded.
+
+        Messages are read as bytes and decoded one by one, so a malformed one costs only
+        itself, and bytes are counted before anything is deserialized.
+        """
         for topic in topics:
             budget.spend(0, self.reader.info.topic(topic).message_count)
             try:
-                # Count the uncompressed bytes before anything is deserialized.
-                for _, _, data in self.reader.raw_messages([topic], None, None):
+                decode = self._decoder(topic)
+            except Exception:
+                decode = None
+            try:
+                for _, log_ns, data in self.reader.raw_messages([topic], None, None):
                     budget.spend(len(data), messages=0)
-                yield from self.reader.messages([topic], None, None)
+                    try:
+                        message = None if decode is None else decode(data)
+                    except Exception:
+                        message = None
+                    yield topic, log_ns, message
             except RecordingError:
                 raise
-            except Exception:
+            except Exception:  # the storage itself failed part way
                 yield topic, 0, None
 
 

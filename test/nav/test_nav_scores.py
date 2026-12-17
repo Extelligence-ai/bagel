@@ -397,9 +397,11 @@ def test_without_a_robot_pose_a_correction_has_no_distance(tmp_path: Path) -> No
     assert "/odom" in report["scores"]["loc_jump_count"]["missing"]
 
 
-def test_a_ros2_sqlite_bag_scores_like_the_mcap(tmp_path: Path) -> None:
+def _sqlite_bag(tmp_path: Path, break_odom_message: int | None = None) -> Path:
+    """Convert run_04 to a ROS 2 sqlite bag, optionally breaking one /odom message."""
     pytest.importorskip("rosbags")
     target = tmp_path / "bag"
+    odom = 0
     with (
         open(fixtures.FIXTURES / "run_04.mcap", "rb") as source,
         bags.open_writer(target, 2) as writer,
@@ -409,15 +411,31 @@ def test_a_ros2_sqlite_bag_scores_like_the_mcap(tmp_path: Path) -> None:
             if "_Feedback" in schema.name:  # the test writer cannot declare action types
                 continue
             if channel.topic not in added:
-                writer.add_topic(
-                    TopicInfo(channel.topic, schema.name, 0, "cdr", schema.data.decode())
-                )
+                kind = TopicInfo(channel.topic, schema.name, 0, "cdr", schema.data.decode())
+                writer.add_topic(kind)
                 added.add(channel.topic)
-            writer.write(channel.topic, message.log_time, message.data)
+            data = message.data
+            if channel.topic == "/odom":
+                odom += 1
+                if odom == break_odom_message:
+                    data = b"\x00\x01"
+            writer.write(channel.topic, message.log_time, data)
+    return target
+
+
+def test_a_ros2_sqlite_bag_scores_like_the_mcap(tmp_path: Path) -> None:
+    target = _sqlite_bag(tmp_path)
     report = nav.score(target, CONFIG)
     assert "notes" not in report
     _check(report, fixtures.TRUTH["run_04"])
     _check(nav.score(next(target.glob("*.db3")), CONFIG), {"freeze_count": 2})
+
+
+def test_one_malformed_bag_message_does_not_lose_the_ones_after_it(tmp_path: Path) -> None:
+    report = nav.score(_sqlite_bag(tmp_path, break_odom_message=200), CONFIG)
+    assert report["notes"] == ["/odom: some messages could not be decoded"]
+    _check(report, {"freeze_count": 2, "freeze_seconds": 7.0, "goal_reached": 1.0})
+    assert report["scores"]["freeze_count"]["status"] == "degraded"
 
 
 # -- inputs that cover only part of the drive ---------------------------------------
