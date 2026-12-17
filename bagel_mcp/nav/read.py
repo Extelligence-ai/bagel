@@ -10,13 +10,18 @@ The recording may come from an untrusted run, so message count, decoded bytes, c
 size and time span are all capped.
 """
 
+import bz2
+import contextlib
 import dataclasses
 import hashlib
+import io
 import math
 import pathlib
+import sqlite3
 from collections.abc import Callable, Iterator
 from typing import IO
 
+import lz4.frame
 import numpy as np
 import zstandard
 from mcap.reader import make_reader
@@ -193,19 +198,82 @@ class _Budget:
             raise RecordingTooLargeError("The recording has more data than max_bytes.")
 
 
-def _check_chunk(file: pathlib.Path, uncompressed_size: int) -> None:
-    if uncompressed_size > MAX_CHUNK_BYTES:
-        raise RecordingTooLargeError(f"{file.name} has an oversized chunk.")
+def _count(reader: IO[bytes], limit: int) -> int:
+    """Return how many bytes ``reader`` expands to, stopping once past ``limit``."""
+    size = 0
+    while block := reader.read(1024 * 1024):
+        size += len(block)
+        if size > limit:
+            raise RecordingTooLargeError("Compressed data expands past the size limit.")
+    return size
+
+
+def _unpacker(compression: str) -> Callable[[IO[bytes]], IO[bytes]] | None:
+    return {
+        "zstd": lambda stream: zstandard.ZstdDecompressor().stream_reader(
+            stream, read_across_frames=True
+        ),
+        "lz4": lz4.frame.LZ4FrameFile,
+        "bz2": bz2.BZ2File,
+    }.get(compression)
+
+
+def expanded_size(compression: str, data: bytes, limit: int) -> int:
+    """Return the real expanded size of a compressed block, whatever its header declares."""
+    unpack = _unpacker(compression)
+    if unpack is None:  # stored as is
+        if len(data) > limit:
+            raise RecordingTooLargeError("A block of the recording is larger than the limit.")
+        return len(data)
+    with unpack(io.BytesIO(data)) as reader:
+        return _count(reader, limit)
+
+
+def _check_mcap_chunks(file: pathlib.Path) -> None:
+    """Measure every chunk before a reader expands one."""
+    with open(file, "rb") as stream:
+        for record in StreamReader(stream, emit_chunks=True).records:  # nothing is expanded
+            if isinstance(record, Chunk):
+                expanded_size(record.compression, record.data, MAX_CHUNK_BYTES)
+
+
+def _ros1_chunks(stream: IO[bytes]) -> Iterator[tuple[str, bytes]]:
+    """Yield ``(compression, data)`` of each chunk record of a ROS 1 bag."""
+    stream.readline()  # the version line
+    while len(head := stream.read(4)) == 4:  # noqa: PLR2004 -- a record starts with a length
+        header = stream.read(int.from_bytes(head, "little"))
+        fields: dict[bytes, bytes] = {}
+        while header:
+            size = int.from_bytes(header[:4], "little")
+            name, _, value = header[4 : 4 + size].partition(b"=")
+            fields[name], header = value, header[4 + size :]
+        length = int.from_bytes(stream.read(4), "little")
+        if fields.get(b"op") != b"\x05":
+            stream.seek(length, 1)
+        elif length > MAX_CHUNK_BYTES:
+            raise RecordingTooLargeError("The bag has an oversized chunk.")
+        else:
+            yield fields.get(b"compression", b"none").decode(), stream.read(length)
+
+
+def _check_bag_blocks(path: pathlib.Path, ros_version: int, compression_mode: str) -> None:
+    """Measure ROS 1 chunks, or per-message compressed ROS 2 rows, before they are expanded."""
+    if ros_version == 1:
+        with open(path, "rb") as stream:
+            for compression, data in _ros1_chunks(stream):
+                expanded_size(compression, data, MAX_CHUNK_BYTES)
+    elif compression_mode.lower() == "message":
+        for file in [path] if path.is_file() else sorted(path.glob("*.db3")):
+            uri = f"{file.resolve().as_uri()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
+                for (data,) in connection.execute("SELECT data FROM messages"):
+                    expanded_size("zstd", data, MAX_CHUNK_BYTES)
 
 
 def _channels_by_reading(
     file: pathlib.Path, stream: IO[bytes], budget: _Budget
 ) -> list[tuple[Schema | None, Channel]]:
     """Return the channels of an unindexed file, reading it within the same bounds."""
-    stream.seek(0)
-    for record in StreamReader(stream, emit_chunks=True).records:  # nothing is decompressed
-        if isinstance(record, Chunk):
-            _check_chunk(file, record.uncompressed_size)
     stream.seek(0)
     channels: dict[int, tuple[Schema | None, Channel]] = {}
     for schema, channel, message in make_reader(stream).iter_messages(log_time_order=False):
@@ -224,11 +292,10 @@ class _McapSource:
             self._index(file, budget)
 
     def _index(self, file: pathlib.Path, budget: _Budget) -> None:
+        _check_mcap_chunks(file)
         with open(file, "rb") as stream:
             summary = make_reader(stream).get_summary()
             if summary is not None and summary.channels:
-                for chunk in summary.chunk_indexes:
-                    _check_chunk(file, chunk.uncompressed_size)
                 pairs = [(summary.schemas.get(c.schema_id), c) for c in summary.channels.values()]
             else:
                 pairs = _channels_by_reading(file, stream, budget)
@@ -256,16 +323,21 @@ class _BagSource:
     def __init__(self, path: pathlib.Path, ros_version: int) -> None:
         self.reader = bags.open_reader(path, ros_version)
         info = self.reader.info
+        _check_bag_blocks(path, ros_version, info.compression_mode)
         self.files = [path] if path.is_file() else sorted(p for p in path.iterdir() if p.is_file())
         self.topics = {topic.name: topic.type_name for topic in info.topics}
 
     def messages(self, topics: list[str], budget: _Budget) -> Iterator[tuple[str, int, object]]:
         """Yield ``(topic, log_ns, message)``, one topic at a time."""
-        budget.spend(self.reader.info.size_bytes, messages=0)
         for topic in topics:
             budget.spend(0, self.reader.info.topic(topic).message_count)
             try:
+                # Count the uncompressed bytes before anything is deserialized.
+                for _, _, data in self.reader.raw_messages([topic], None, None):
+                    budget.spend(len(data), messages=0)
                 yield from self.reader.messages([topic], None, None)
+            except RecordingError:
+                raise
             except Exception:
                 yield topic, 0, None
 
@@ -287,12 +359,8 @@ def _check_expanded_size(path: pathlib.Path, max_bytes: int) -> None:
     for file in sorted(path.glob("*.zstd")) if path.is_dir() else [path]:
         if file.suffix != ".zstd":
             continue
-        with open(file, "rb") as stream:
-            reader = zstandard.ZstdDecompressor().stream_reader(stream, read_across_frames=True)
-            while block := reader.read(1024 * 1024):
-                left -= len(block)
-                if left < 0:
-                    raise RecordingTooLargeError(f"{path.name} expands to more than max_bytes.")
+        with open(file, "rb") as stream, _unpacker("zstd")(stream) as reader:
+            left -= _count(reader, left)
 
 
 def _open(path: pathlib.Path, budget: _Budget) -> "_McapSource | _BagSource":

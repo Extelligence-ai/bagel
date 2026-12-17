@@ -1,11 +1,13 @@
 """Navigation scores on synthetic recordings with exact ground truth."""
 
+import bz2
 import dataclasses
 import json
 import subprocess
 import sys
 from pathlib import Path
 
+import lz4.frame
 import pydantic
 import pytest
 import zstandard
@@ -457,6 +459,11 @@ def test_a_goal_without_a_plan_makes_the_path_scores_partial(tmp_path: Path) -> 
         assert "of the time" in score["note"], name
 
 
+def test_overlapping_goals_do_not_count_the_same_stop_twice(tmp_path: Path) -> None:
+    report = _built(tmp_path, through_goal=True, stops=((5.0, 3.0), (12.0, 4.0)))
+    _check(report, fixtures.TRUTH["run_04"] | {"time_to_goal_s": 23.5})
+
+
 # -- configuration, bounds, determinism ----------------------------------------------
 
 
@@ -525,6 +532,56 @@ def test_nothing_is_expanded_past_max_bytes(tmp_path: Path, cache: Path, name: s
     with pytest.raises(RecordingTooLargeError):
         nav.score(path.parent if path.parent.name == "bag" else path, NavConfig(max_bytes=10_000))
     assert not cache.exists()
+
+
+def _bag(path: Path, version: int, compression: object) -> Path:
+    """Write 2000 highly compressible odometry messages (their content is never decoded)."""
+    pytest.importorskip("rosbags")
+    kind, encoding = (
+        ("nav_msgs/Odometry", "ros1") if version == 1 else ("nav_msgs/msg/Odometry", "cdr")
+    )
+    with bags.open_writer(path, version, compression=compression) as writer:
+        writer.add_topic(TopicInfo("/odom", kind, 0, encoding))
+        for i in range(2000):
+            writer.write("/odom", 1_000_000_000 + i, bytes(720))
+    return path
+
+
+def test_a_compressed_ros1_bag_is_bounded_by_its_uncompressed_size(tmp_path: Path) -> None:
+    path = _bag(tmp_path / "run.bag", 1, "bz2")
+    assert path.stat().st_size < 100_000
+    with pytest.raises(RecordingTooLargeError):
+        nav.score(path, NavConfig(max_bytes=200_000))
+
+
+@pytest.mark.parametrize(
+    ("name", "version", "compression"),
+    [("run.bag", 1, "bz2"), ("run.bag", 1, "lz4"), ("bag", 2, ("message", "zstd"))],
+)
+def test_no_compressed_block_is_expanded_past_the_block_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    version: int,
+    compression: object,
+) -> None:
+    path = _bag(tmp_path / name, version, compression)
+    monkeypatch.setattr(read, "MAX_CHUNK_BYTES", 500)
+    with pytest.raises(RecordingTooLargeError):
+        nav.score(path, CONFIG)
+
+
+@pytest.mark.parametrize("compression", ["zstd", "lz4", "bz2"])
+def test_a_block_is_measured_by_what_it_expands_to_not_what_it_declares(compression: str) -> None:
+    packers = {
+        "zstd": zstandard.ZstdCompressor().compress,
+        "lz4": lz4.frame.compress,
+        "bz2": bz2.compress,
+    }
+    data = packers[compression](bytes(10_000))
+    assert read.expanded_size(compression, data, 20_000) == 10_000
+    with pytest.raises(RecordingTooLargeError):
+        read.expanded_size(compression, data, 1000)
 
 
 def _unindexed(tmp_path: Path) -> Path:

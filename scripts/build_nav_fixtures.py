@@ -155,6 +155,7 @@ class Run:
     feedback: bool = True
     bt_log: bool = False
     spin_status: bool = False
+    through_goal: bool = False  # a navigate_through_poses goal overlapping the other one
     old_spin: bool = False  # a spin that finished before the recording, still listed
     action_status: bool = True
     map_tf: bool = True
@@ -414,6 +415,11 @@ def _goal(run: Run, write: _Writer, t: float, tick: int) -> None:
             write(t, "/navigate_to_pose/_action/status", "status", _status(2))
         if _at(t, run.finish):
             write(t, "/navigate_to_pose/_action/status", "status", _status(run.outcome))
+    if run.through_goal:
+        status = "/navigate_through_poses/_action/status"
+        for when, code in ((GOAL_AT + 1.0, 2), (run.finish, run.outcome)):
+            if _at(t, when):
+                write(t, status, "status", _status(code, goal_id=[7] * 16, accepted=GOAL_AT + 1.0))
     if tick % 20 or not GOAL_AT - 1e-9 <= t < run.finish:
         return
     if not run.plan_once or _at(t, GOAL_AT):

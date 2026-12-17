@@ -367,6 +367,21 @@ def goal_windows(rows: list[tuple], end_of_recording: float) -> list[Window]:
     return sorted(windows, key=lambda window: window.start)
 
 
+def merged(windows: list[Window]) -> list[Window]:
+    """Join windows that overlap, so that no moment is measured twice.
+
+    A joined window ends, and succeeds or not, as whichever of them ends last.
+    """
+    joined: list[Window] = []
+    for window in windows:  # sorted by start
+        last = joined[-1] if joined else None
+        if last is None or window.start >= last.end:
+            joined.append(dataclasses.replace(window))
+        elif window.end > last.end:
+            last.end, last.outcome = window.end, window.outcome
+    return joined
+
+
 def _share(flags: Iterable[bool]) -> float:
     """Return the fraction of samples that had data."""
     seen = list(flags)
@@ -581,7 +596,7 @@ def collisions(ctx: Context, stops: Stops, clock: _Clock) -> dict:
     if stops.intervals is None:
         return _unavailable(COLLISION, *stops.source.missing)
     source = stops.source
-    spans = [(w.start, w.end) for w in ctx.windows]
+    spans = [w.span for w in merged(ctx.windows)]
     if spans:
         source = source.plus(ctx.window_source)
     else:
@@ -635,7 +650,7 @@ def freezes(ctx: Context, stops: Stops, clock: _Clock) -> dict:
     recoveries = recovery_intervals(ctx)
     found = []
     measured: list[bool] = []
-    for window in ctx.windows:
+    for window in merged(ctx.windows):
 
         def still(t: float) -> bool:
             clock.check()
