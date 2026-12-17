@@ -140,6 +140,7 @@ jobs:
             test/pipeline \
             test/sink \
             test/tactile \
+            test/nav \
             test/adversarial \
             test/_fixtures \
             test/message/automotive \
