@@ -1,0 +1,10 @@
+# One route in the toy world: start pose, then two goals (x, y, yaw).
+schema: bagel.nav.scenarios.v1
+world: toy
+scenarios:
+  - id: dogleg
+    start: [0, 0, 0.8]
+    goals: [[6, 0, 0], [6, 5, 1.57]]
+    seed: 100
+    time_limit: 120
+    goal_tolerance: 0.25
