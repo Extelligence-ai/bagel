@@ -729,7 +729,7 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
 def _keep_frame(
     collector: "_Collector", key: str, topic: str | None, frame: str | None, what: str = "in"
 ) -> list[str]:
-    """Strip the last field off ``key`` rows; drop them all if any names a frame other than ``frame``.
+    """Strip the last field off ``key`` rows; drop them all if one names another frame.
 
     ``frame`` of None accepts any frame. ``what`` words the note: "in" or "of".
     """
