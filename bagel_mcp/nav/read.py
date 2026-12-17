@@ -490,7 +490,8 @@ def _odom(message: object) -> Rows:
 
 
 def _truth(message: object) -> Rows:
-    yield "truth", _seconds(message.header.stamp), _odometry(message)[:1]
+    frame = _frame(message.header.frame_id)
+    yield "truth", _seconds(message.header.stamp), (_odometry(message)[0], frame)
 
 
 def _velocity(key: str) -> Callable[[object], Rows]:
@@ -696,6 +697,7 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
         raise
     except Exception as error:
         raise RecordingError(f"Cannot read {path}: {error}") from error
+    notes = _keep_map_truth(collector, found.get("truth"), options.map_frame)
     series, edges, duration = _timeline(collector.rows, options.max_duration_s)
     stamps = [s for k, s, _, _ in collector.rows if s is not None and k != "map_odom"]
     # A topic nothing could be read from is as good as absent: fallbacks then apply.
@@ -709,8 +711,26 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
         series=series,
         edges=edges,
         unreadable=unreadable,
-        notes=[hint] if (hint := namespace_hint(source.topics, options.namespace)) else [],
+        notes=[hint, *notes]
+        if (hint := namespace_hint(source.topics, options.namespace))
+        else notes,
     )
+
+
+def _keep_map_truth(collector: "_Collector", topic: str | None, map_frame: str) -> list[str]:
+    """Reduce ground truth rows to poses; drop them all if any is not in the map frame."""
+    others = sorted({row[3][1] for row in collector.rows if row[0] == "truth"} - {map_frame, ""})
+    collector.rows = [
+        (key, stamp, log, payload[:1]) if key == "truth" else (key, stamp, log, payload)
+        for key, stamp, log, payload in collector.rows
+        if key != "truth" or not others
+    ]
+    if not others:
+        return []
+    return [
+        f"{topic}: ground truth is in frame '{others[0]}', not '{map_frame}'; "
+        "it is not compared with map poses"
+    ]
 
 
 def _timeline(

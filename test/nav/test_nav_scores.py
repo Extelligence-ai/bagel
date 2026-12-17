@@ -242,6 +242,16 @@ def test_scoring_does_not_need_lz4_unless_a_block_uses_it() -> None:
     subprocess.run([sys.executable, "-c", code], check=True)  # noqa: S603
 
 
+def test_ground_truth_in_another_frame_is_not_compared_with_map_poses(tmp_path: Path) -> None:
+    report = _built(tmp_path, truth_frame="odom")
+    for name in ("loc_error_rmse_m", "loc_error_max_m"):
+        assert report["scores"][name]["status"] == "unavailable"
+        assert report["scores"][name]["value"] is None
+    assert any("/ground_truth/odom" in n and "odom" in n for n in report["notes"])
+    assert report["scores"]["goal_reached"]["value"] == 1.0
+    assert "/ground_truth/odom" not in report["scores"]["goal_reached"]["used"]
+
+
 def test_header_stamps_win_over_a_recorder_clock_that_disagrees(tmp_path: Path) -> None:
     report = _built(tmp_path, wall_log_offset_s=1_700_000_000.0, stops=((5.0, 3.0),))
     assert report["source"]["clock"] == "sim"

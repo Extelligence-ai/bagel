@@ -161,6 +161,7 @@ class Run:
     map_tf: bool = True
     amcl_pose: bool = False
     truth: bool = True
+    truth_frame: str = "map"  # frame the ground truth is stated in
     plan_topic: str = "/plan"
     odom_plan: bool = False  # the plan, and so the goal, in odometry coordinates
     plan_once: bool = False  # publish only when the goal starts
@@ -527,7 +528,7 @@ def _tick(run: Run, write: _Writer, tick: int) -> None:
         # A jump or drift step here is a correction: truth already includes all of them.
         corrected = OFFSET[0] + run.jump + 0.025 * run.drift_steps
         in_map = (state.odom_x + corrected + run.truth_offset, OFFSET[1] + LANE, state.yaw)
-        write(t, "/ground_truth/odom", "odom", _odometry(now, "map", in_map, twist))
+        write(t, "/ground_truth/odom", "odom", _odometry(now, run.truth_frame, in_map, twist))
     _commands(run, write, t, state)
     if tick % 4 == 0 and run.records("scan", t):
         scan = {
