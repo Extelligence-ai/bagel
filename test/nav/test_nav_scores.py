@@ -940,3 +940,19 @@ def test_a_robot_still_turning_at_the_goal_has_not_arrived() -> None:
     )
     assert arrival.reached
     assert arrival.seconds == pytest.approx(3.0, abs=0.15)
+
+
+def test_a_recording_of_unrelated_topics_still_has_its_length_and_bound(tmp_path: Path) -> None:
+    path = tmp_path / "idle.mcap"
+    with open(path, "wb") as sink:
+        writer = Writer(sink)
+        writer.start(profile="ros2")
+        schema_id = writer.register_schema("std_msgs/msg/String", "ros2msg", b"string data")
+        channel = writer.register_channel("/heartbeat", "cdr", schema_id)
+        for seconds in (0, 100):
+            stamp = round((fixtures.START_S + seconds) * 1e9)
+            writer.add_message(channel, stamp, b"\x00\x01\x00\x00\x01\x00\x00\x00\x00", stamp)
+        writer.finish()
+    assert score(path, CONFIG)["source"]["duration_s"] == pytest.approx(100.0, abs=0.5)
+    with pytest.raises(RecordingTooLargeError, match="max_duration_s"):
+        score(path, NavConfig(max_duration_s=5))

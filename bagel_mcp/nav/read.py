@@ -776,10 +776,13 @@ def _widen(
     they were on; a scoring input that covers only part of that is partial.
     """
     series, edges, duration = timeline
-    if span_ns is None or not rows:
+    if span_ns is None:
         return timeline
-    lead = max(min(row[2] for row in rows) - span_ns[0] / 1e9, 0.0)
-    tail = max(span_ns[1] / 1e9 - max(row[2] for row in rows), 0.0)
+    if rows:
+        lead = max(min(row[2] for row in rows) - span_ns[0] / 1e9, 0.0)
+        tail = max(span_ns[1] / 1e9 - max(row[2] for row in rows), 0.0)
+    else:  # nothing kept for scoring, but the recording still has a length
+        lead, tail = 0.0, (span_ns[1] - span_ns[0]) / 1e9
     if duration + lead + tail > options.max_duration_s:
         raise RecordingTooLargeError("The recording spans more time than max_duration_s.")
     if lead:
