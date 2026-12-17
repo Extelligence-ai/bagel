@@ -150,7 +150,7 @@ def new_set(
     root = store_root()
     if _in_git_checkout(root):
         raise ValueError(f"The holdout store {root} is in a git checkout; use a private path.")
-    rng = random.Random(int.from_bytes(os.urandom(8)) if rng_seed is None else rng_seed)  # noqa: S311
+    rng = random.Random(int.from_bytes(os.urandom(8), "big") if rng_seed is None else rng_seed)  # noqa: S311
     dev_points = [p for s in dev.scenarios for p in (s.start, *s.goals)]
     first = dev.scenarios[0]
     scenarios = []
