@@ -147,6 +147,7 @@ class Run:
     stamped_cmd: bool = False
     namespace: str = ""
     only_odom: bool = False
+    ends: tuple[tuple[str, float], ...] = ()  # (input, when it stops being recorded)
     odometry: bool = True  # False: neither /odom nor odom -> base is recorded
     empty: bool = False
     collision_state: bool = True
@@ -178,6 +179,10 @@ class Run:
                 (start + freeze, start + freeze + spin, "spin"),
             ]
         return sorted(halts)
+
+    def records(self, name: str, t: float) -> bool:
+        """Whether input ``name`` is still being recorded at ``t``."""
+        return t <= dict(self.ends).get(name, math.inf) + 1e-9
 
     @property
     def arrival(self) -> float:
@@ -495,13 +500,14 @@ def _tick(run: Run, write: _Writer, tick: int) -> None:
     state = _State(run, t)
     twist = _twist(state.v, state.w)
     in_odom = (state.odom_x, LANE, state.yaw)
-    if run.odometry:
+    odometry = run.odometry and run.records("odom", t)
+    if odometry:
         write(t, "/odom", "odom", _odometry(now, "odom", in_odom, twist))
     if run.only_odom:
         return
     map_frame, odom_frame = run.frames
     transform = _transform(now, (odom_frame, "base_footprint"), in_odom)
-    if run.odometry:
+    if odometry:
         write(t, "/tf", "tf", {"transforms": [transform]})
     if run.map_tf:
         offset = (state.offset_x, OFFSET[1], 0.0)
@@ -517,7 +523,7 @@ def _tick(run: Run, write: _Writer, tick: int) -> None:
         in_map = (state.odom_x + corrected + run.truth_offset, OFFSET[1] + LANE, state.yaw)
         write(t, "/ground_truth/odom", "odom", _odometry(now, "map", in_map, twist))
     _commands(run, write, t, state)
-    if tick % 4 == 0:
+    if tick % 4 == 0 and run.records("scan", t):
         scan = {
             "header": _header(now, "base_scan"),
             "range_min": 0.1,
@@ -543,7 +549,8 @@ def _commands(run: Run, write: _Writer, t: float, state: _State) -> None:
     )
     wanted = SPEED if stopped_since is not None else state.v
     twist = _twist(wanted, state.w)
-    write(t, "/cmd_vel_smoothed", "twist", twist)
+    if run.records("smoothed", t):
+        write(t, "/cmd_vel_smoothed", "twist", twist)
     # Like Nav2's monitor: publish zero for 1 s after stopping, then go quiet.
     if stopped_since is not None and t - stopped_since > 1.0:
         return

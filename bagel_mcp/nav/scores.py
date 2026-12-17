@@ -5,6 +5,7 @@ fallback was used; ``note`` says which) or ``unavailable`` (``value`` is null an
 ``missing`` lists what would fix it). A score that cannot be computed is never zero.
 """
 
+import bisect
 import dataclasses
 import math
 import pathlib
@@ -50,6 +51,8 @@ RECOVERY_NODES = ("spin", "backup", "wait", "driveonheading")
 BASE_FRAMES = ("base_footprint", "base_link")
 MOVING = 1e-3  # a command above this is non-zero
 MIN_TRAVEL_M = 0.1
+SCAN_STALE_S = 1.0
+MIN_COVERAGE = 0.95  # less data than this over the time measured is a partial result
 EPSILON_S = 1e-6
 ACCEPT_SLACK_S = 0.5
 STAMP_SLACK_S = 0.1  # header stamps and the recorder's clock may differ this much
@@ -125,6 +128,13 @@ class Source:
         self.notes.append(note)
         self.missing += [m for m in missing if m not in self.missing]
 
+    def covering(self, share: float, what: str) -> "Source":
+        """Return this source, degraded if ``what`` covers only part of the time."""
+        partial = self.plus(Source())
+        if share < MIN_COVERAGE:
+            partial.fallback(f"{what} for only {share:.0%} of the time")
+        return partial
+
     def plus(self, other: "Source") -> "Source":
         """Return both sources combined."""
         merged = Source(list(self.used), list(self.missing), list(self.notes), self.degraded)
@@ -182,6 +192,11 @@ class Window:
     end: float
     outcome: int | None = None
     inferred: bool = False
+
+    @property
+    def span(self) -> tuple[float, float]:
+        """Return (start, end)."""
+        return self.start, self.end
 
 
 class Series:
@@ -351,6 +366,22 @@ def goal_windows(rows: list[tuple], end_of_recording: float) -> list[Window]:
     return sorted(windows, key=lambda window: window.start)
 
 
+def _share(flags: Iterable[bool]) -> float:
+    """Return the fraction of samples that had data."""
+    seen = list(flags)
+    return sum(seen) / len(seen) if seen else 0.0
+
+
+def _covered(ctx: Context, start: float, end: float, clock: _Clock) -> float:
+    """Return the fraction of a span with an odometry pose."""
+
+    def known(t: float) -> bool:
+        clock.check()
+        return ctx.odom_base.interpolate(t) is not None
+
+    return _share(known(t) for t in ctx.samples(start, end))
+
+
 def _overlap(a0: float, a1: float, intervals: list[tuple[float, float]]) -> bool:
     return any(min(a1, b1) - max(a0, b0) > EPSILON_S for b0, b1 in intervals)
 
@@ -407,10 +438,12 @@ def localization(ctx: Context, clock: _Clock) -> dict:
         for name, value in zip(LOC_STEPS, (jumps, largest_m, largest_deg), strict=True)
     }
     travel = _travel(ctx, 0.0, ctx.rec.duration_s, clock)
-    if travel is None or travel < MIN_TRAVEL_M:
-        result |= _unavailable(
-            ("loc_correction_per_m",), ctx.wanted("odom"), note="no distance travelled"
-        )
+    share = _covered(ctx, 0.0, ctx.rec.duration_s, clock)
+    if travel is None or travel < MIN_TRAVEL_M or share < MIN_COVERAGE:
+        note = "no distance travelled"
+        if share < MIN_COVERAGE:
+            note = f"odometry for only {share:.0%} of the time"
+        result |= _unavailable(("loc_correction_per_m",), ctx.wanted("odom"), note=note)
     else:
         result["loc_correction_per_m"] = source.score(total / travel)
     if unplaced:
@@ -422,15 +455,18 @@ def localization(ctx: Context, clock: _Clock) -> dict:
 
 def _localization_error(ctx: Context, source: Source, clock: _Clock) -> dict:
     errors = []
+    samples = 0
     if len(ctx.truth):
         for t in ctx.samples(ctx.truth.times[0], ctx.truth.times[-1]):
             clock.check()
+            samples += 1
             believed, true = ctx.pose_map(t), ctx.truth.interpolate(t)
             if believed is not None and true is not None:
                 errors.append(frames.distance(believed, true))
     if not errors:
         return _unavailable(LOC_ERROR, ctx.wanted("truth"))
     measured = source.plus(Source(used=[ctx.topic("truth")]))
+    measured = measured.covering(len(errors) / samples, "a believed pose")
     rmse = float(np.sqrt(np.mean(np.square(errors))))
     return {
         "loc_error_rmse_m": measured.score(rmse),
@@ -479,6 +515,10 @@ def collision_stops(ctx: Context) -> Stops:
     if ctx.topic("cmd_vel_smoothed") and ctx.topic("cmd_vel"):
         source.use(ctx.topic("cmd_vel_smoothed"), ctx.topic("cmd_vel"))
         source.fallback("stops inferred: input velocity non-zero, output zero", state)
+        commanded = [row[0] for row in rec.get("cmd_smoothed")]
+        if ctx.windows and not _any_within(commanded, ctx.windows):
+            source.missing = [state]
+            return Stops(None, source)
         flags = ((t, _stopped(ctx, t, v, w)) for t, v, w in rec.get("cmd_smoothed"))
         intervals = [(a, end if b is None else b, "") for a, b in _runs(flags)]
         return Stops([i for i in intervals if i[1] - i[0] >= ctx.config.min_stop_s], source)
@@ -493,6 +533,15 @@ def collision_stops(ctx: Context) -> Stops:
         return Stops([(a, end if b is None else b, "") for a, b in _runs(flags)], source)
     source.missing = [state]
     return Stops(None, source)
+
+
+def _any_within(times: list[float], windows: list[Window]) -> bool:
+    """Whether any of the (sorted) times falls inside a window."""
+    for window in windows:
+        first = bisect.bisect_left(times, window.start)
+        if first < len(times) and times[first] <= window.end:
+            return True
+    return False
 
 
 def _stopped(ctx: Context, t: float, v: float, w: float) -> bool:
@@ -561,11 +610,13 @@ def freezes(ctx: Context, stops: Stops, clock: _Clock) -> dict:
         source = source.plus(stops.source)
     recoveries = recovery_intervals(ctx)
     found = []
+    measured: list[bool] = []
     for window in ctx.windows:
 
         def still(t: float) -> bool:
             clock.check()
             twist = ctx.speed(t)
+            measured.append(twist is not None)
             return (
                 twist is not None
                 and abs(twist[0]) < ctx.config.freeze_speed
@@ -578,6 +629,11 @@ def freezes(ctx: Context, stops: Stops, clock: _Clock) -> dict:
             stop = window.end if end is None else end
             if stop - start >= ctx.config.freeze_s - EPSILON_S:
                 found.append((start, stop))
+    share = _share(measured)
+    if not share:
+        note = "no speed during a goal"
+        return _unavailable(FREEZE, ctx.wanted("odom"), note=note)
+    source = source.covering(share, "speed")
     for start, end in found:
         cause = _freeze_cause(ctx, stops, recoveries, start, end)
         ctx.events.append({"kind": "freeze", "t0": start, "t1": end, "cause": cause})
@@ -673,16 +729,20 @@ def path_following(ctx: Context, planned: Plans, clock: _Clock) -> dict:
     deviations: list[float] = []
     ratios: list[float] = []
     used_frames: set[str] = set()
+    expected = 0  # samples that had a plan to be compared with
+    driven: list[float] = []  # share of each window with odometry
     for window in ctx.windows:
         current = _in_fixed_frame(ctx, planned.between(window))
         if not current:
             continue
+        driven.append(_covered(ctx, window.start, window.end, clock))
+        expected += sum(t >= current[0][0] - STAMP_SLACK_S for t in ctx.samples(*window.span))
         for frame, distance in _deviations(ctx, current, window, clock):
             used_frames.add(frame)
             deviations.append(distance)
         length = frames.path_length(frames.polyline(current[0][2]))
         travel = _travel(ctx, window.start, window.end, clock)
-        if length > MIN_TRAVEL_M and travel is not None:
+        if length > MIN_TRAVEL_M and travel is not None and driven[-1] >= MIN_COVERAGE:
             ratios.append(travel / length)
     if ctx.config.frames.map in used_frames:
         source = source.plus(ctx.map_source)
@@ -691,6 +751,7 @@ def path_following(ctx: Context, planned: Plans, clock: _Clock) -> dict:
         missing = ctx.map_source.missing if frame == ctx.config.frames.map else []
         note = f"no robot pose in the plan's frame '{frame}' during a goal"
         return _unavailable(names, *missing, note=note)
+    source = source.covering(min(1.0, len(deviations) / expected), "a robot pose")
     values = (np.mean(deviations), np.percentile(deviations, 95), np.max(deviations))
     result = {name: source.score(float(value)) for name, value in zip(PATH, values, strict=True)}
     if planned.role == "transformed_plan" or not ratios:
@@ -921,6 +982,9 @@ def obstacles(ctx: Context, clock: _Clock) -> dict:
             inside.append(closest)
     if not inside:
         return _unavailable(name, ctx.wanted("scan"), note="no scan during a goal")
+    scanned = Series(ctx.rec.get("scan"), max_age=SCAN_STALE_S)
+    share = _share(scanned.at(t) is not None for w in ctx.windows for t in ctx.samples(*w.span))
+    source = source.covering(share, "scans")
     return {name[0]: source.score(float(min(inside)) - ctx.config.robot_radius)}
 
 

@@ -408,6 +408,35 @@ def test_a_ros2_sqlite_bag_scores_like_the_mcap(tmp_path: Path) -> None:
     _check(nav.score(next(target.glob("*.db3")), CONFIG), {"freeze_count": 2})
 
 
+# -- inputs that cover only part of the drive ---------------------------------------
+
+
+def test_odometry_that_ends_before_the_goal_measures_nothing(tmp_path: Path) -> None:
+    report = _built(tmp_path, ends=(("odom", 0.2),))
+    names = ("freeze_count", "freeze_seconds", "path_dev_max_m", "path_length_ratio")
+    _check(report, dict.fromkeys((*names, "loc_correction_per_m")))
+
+
+def test_odometry_for_half_the_goal_is_not_reported_as_the_whole(tmp_path: Path) -> None:
+    report = _built(tmp_path, ends=(("odom", 9.0),))
+    _check(report, {"path_length_ratio": None, "loc_correction_per_m": None})
+    for name in ("freeze_count", "path_dev_max_m", "loc_error_max_m"):
+        score = report["scores"][name]
+        assert score["status"] == "degraded", name
+        assert "of the time" in score["note"], name
+
+
+def test_obstacle_distance_says_when_scans_stop_early(tmp_path: Path) -> None:
+    score = _built(tmp_path, ends=(("scan", 9.0),))["scores"]["min_obstacle_distance_m"]
+    assert score["status"] == "degraded"
+    assert "of the time" in score["note"]
+
+
+def test_stops_cannot_be_inferred_without_commands_during_the_goal(tmp_path: Path) -> None:
+    report = _built(tmp_path, collision_state=False, ends=(("smoothed", 0.2),))
+    _check(report, {"collision_stop_count": None, "collision_stop_seconds": None})
+
+
 # -- configuration, bounds, determinism ----------------------------------------------
 
 
