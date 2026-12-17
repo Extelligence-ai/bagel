@@ -538,3 +538,50 @@ def test_a_changed_runner_or_scoring_config_is_refused_on_resume(
     assert changed.calls == []
     same, _ = make_study(tmp_path, params_file, Described(identity))
     same.run()  # an unchanged configuration resumes
+
+
+def test_reordered_knobs_are_refused_on_resume(tmp_path: Path, params_file: Path) -> None:
+    cut, _ = make_study(
+        tmp_path, params_file, fakes.FormulaRunner(formula, interrupt_after=5), name="cut"
+    )
+    with pytest.raises(KeyboardInterrupt):
+        cut.run()
+    # The same knobs in another order number the grid differently: c0001 would mean another point.
+    swapped = dict(SPACE, knobs=dict(reversed(list(SPACE["knobs"].items()))))
+    runner = fakes.FormulaRunner(formula)
+    again = nav_study.Study(
+        tmp_path / "cut", nav_space.parse(swapped), fakes.objective(), nav_scenarios.parse(DEV),
+        lambda root: runner, params_file=params_file,
+        options=nav_study.Options(repeats=2, finalists=2),
+    )  # fmt: skip
+    with pytest.raises(nav_study.StudyError, match="settings"):
+        again.run()
+    assert runner.calls == []
+
+
+def test_a_recorded_candidate_must_still_mean_the_same_knobs(
+    tmp_path: Path, params_file: Path
+) -> None:
+    study, _ = make_study(tmp_path, params_file, fakes.FormulaRunner(formula, interrupt_after=5))
+    with pytest.raises(KeyboardInterrupt):
+        study.run()
+    path = tmp_path / "study" / "attempts.jsonl"
+    lines = [json.loads(x) for x in path.read_text().splitlines()]
+    for line in lines:
+        if line["candidate_id"] == "c0001":
+            line["knobs"] = {"speed": 7, "gain": True}
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    again, _ = make_study(tmp_path, params_file)
+    with pytest.raises(nav_study.StudyError, match="c0001"):
+        again.run()
+
+
+def test_a_changed_min_gain_is_refused_rather_than_reusing_a_cached_decision(
+    tmp_path: Path, params_file: Path, store: Path
+) -> None:
+    commitment = holdout_set()
+    make_study(tmp_path, params_file, commitment=commitment)[0].run()
+    stricter, runner = make_study(tmp_path, params_file, commitment=commitment, min_gain=0.9)
+    with pytest.raises(nav_study.StudyError, match="settings"):
+        stricter.run()
+    assert runner.calls == []

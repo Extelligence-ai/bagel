@@ -237,6 +237,8 @@ class Study:
             "max_candidates": self.options.max_candidates,
             "finalists": self.options.finalists,
             "repeats": self.options.repeats,
+            "min_gain": self.options.min_gain,
+            "knob_order": list(self.space.knobs),  # candidate ids number the knobs in this order
         }
         if self.state_path.exists():
             self.state = json.loads(self.state_path.read_text())
@@ -282,6 +284,18 @@ class Study:
         self.strategy = search.make(
             self.space, self.options.max_candidates, self.options.seed, self.options.strategy
         )
+        self._check_ledger_candidates()
+
+    def _check_ledger_candidates(self) -> None:
+        """Refuse a ledger whose candidate ids mean other knob values than the search proposes."""
+        meaning = {c.candidate_id: c.knobs for c in self.strategy.propose([], limit=10**6)}
+        meaning[BASELINE.candidate_id] = BASELINE.knobs
+        for attempt in self.attempts:
+            if meaning.get(attempt["candidate_id"]) != attempt["knobs"]:
+                raise StudyError(
+                    f"Candidate {attempt['candidate_id']} in the ledger has other knob values "
+                    "than the search now proposes; start a new study."
+                )
 
     def _commit_holdout(self) -> None:
         path = self.directory / "holdout.commitment.json"
