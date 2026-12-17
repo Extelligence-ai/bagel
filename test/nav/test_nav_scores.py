@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import lz4.frame
 import pydantic
@@ -17,12 +18,13 @@ from mcap.writer import IndexType, Writer
 
 from bagel_mcp import bags
 from bagel_mcp.bags.base import TopicInfo
-from bagel_mcp.nav import read
+from bagel_mcp.nav import frames, read
 from bagel_mcp.nav.read import ROLES, RecordingError, RecordingTooLargeError
 from bagel_mcp.nav.scores import (
     NavConfig,
     Plans,
     Window,
+    _travel,
     goal_windows,
     published_goal,
     score,
@@ -520,6 +522,17 @@ def test_a_dropout_in_odometry_is_not_filled_in(tmp_path: Path) -> None:
     report = score(path, CONFIG)
     _check(report, {"path_length_ratio": None, "loc_correction_per_m": None})
     assert "of the time" in report["scores"]["path_dev_max_m"]["note"]
+
+
+def test_distance_is_not_counted_across_an_odometry_dropout() -> None:
+    before = [(t / 10, (t / 10, 0.0, 0.0)) for t in range(0, 21)]
+    after = [(t / 10, (100.0 + t / 10, 0.0, 0.0)) for t in range(40, 61)]
+    context = SimpleNamespace(
+        odom_base=frames.Track(before + after),
+        samples=lambda start, end: [start + i * 0.1 for i in range(round((end - start) / 0.1) + 1)],
+    )
+    travelled = _travel(context, 0.0, 6.0, SimpleNamespace(check=lambda: None))
+    assert travelled == pytest.approx(4.0, abs=0.7)
 
 
 def test_obstacle_distance_says_when_scans_stop_early(tmp_path: Path) -> None:

@@ -494,14 +494,15 @@ def _localization_error(ctx: Context, source: Source, clock: _Clock) -> dict:
 
 def _travel(ctx: Context, start: float, end: float, clock: _Clock) -> float | None:
     """Return the odometry distance travelled between two moments."""
-    total, previous = 0.0, None
+    total, previous, seen = 0.0, None, False
     for t in ctx.samples(start, end):
         clock.check()
         pose = ctx.odom_base.interpolate(t)
         if pose is not None and previous is not None:
             total += frames.distance(previous, pose)
-        previous = pose or previous
-    return None if previous is None else total
+        previous = pose  # a dropout breaks the path: nothing is added across it
+        seen = seen or pose is not None
+    return total if seen else None
 
 
 # -- (b) stops and freezes -----------------------------------------------------------
