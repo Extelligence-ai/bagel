@@ -216,6 +216,16 @@ def test_header_stamps_win_over_a_recorder_clock_that_disagrees(tmp_path: Path) 
     _check(report, {"time_to_goal_s": 20.0, "collision_stop_seconds": 3.0, "goal_reached": 1.0})
 
 
+def test_one_clock_when_only_the_map_correction_is_stamped(tmp_path: Path) -> None:
+    run = dataclasses.replace(
+        fixtures.Run(), wall_log_offset_s=1_700_000_000.0, truth=False, odometry=False
+    )
+    path = fixtures.build(run, tmp_path / "run.mcap")
+    report = _filtered(path, tmp_path, "/plan", "/scan")
+    assert report["source"]["duration_s"] == pytest.approx(19.0, abs=0.1)
+    assert report["source"]["clock"] == "wall"
+
+
 def test_a_future_dated_map_correction_takes_effect_when_it_was_published(tmp_path: Path) -> None:
     report = _built(tmp_path, tf_future_s=1.0, jump=0.4, distance=3.6)
     (event,) = [e for e in report["events"] if e["kind"] == "loc_jump"]

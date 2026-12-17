@@ -582,14 +582,17 @@ class _Collector:
         return False
 
 
-def _log_to_stamp(rows: list[tuple]) -> Callable[[float], float]:
-    """Return the function taking a log time onto the header stamps' clock."""
+def _log_to_stamp(rows: list[tuple]) -> Callable[[float], float] | None:
+    """Return the function taking a log time onto the header stamps' clock, if there is one.
+
+    None when nothing but ``map -> odom`` (which AMCL future-dates) is stamped.
+    """
     pairs = sorted(
-        (log, stamp - log)
-        for key, stamp, log, _ in rows
-        if stamp is not None and key != "map_odom"  # AMCL future-dates map -> odom
+        (log, stamp - log) for key, stamp, log, _ in rows if stamp is not None and key != "map_odom"
     )
-    if not pairs or max(abs(offset) for _, offset in pairs) < CLOCKS_AGREE_WITHIN_S:
+    if not pairs:
+        return None
+    if max(abs(offset) for _, offset in pairs) < CLOCKS_AGREE_WITHIN_S:
         return lambda log: log
     logs, offsets = map(np.asarray, zip(*pairs, strict=True))
     return lambda log: log + float(np.interp(log, logs, offsets))
@@ -599,9 +602,14 @@ def _on_one_clock(rows: list[tuple]) -> list[tuple[str, float, tuple]]:
     convert = _log_to_stamp(rows)
     timed = []
     for key, stamp, log, payload in rows:
-        when = convert(log) if stamp is None else stamp
-        if key == "map_odom" and stamp is not None:
+        if convert is None:  # no usable stamps: everything is on the recorder's clock
+            when = log
+        elif stamp is None:
+            when = convert(log)
+        elif key == "map_odom":
             when = min(stamp, convert(log))  # it applies from when it was published
+        else:
+            when = stamp
         timed.append((key, when, payload))
     return timed
 
@@ -640,7 +648,7 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
     except Exception as error:
         raise RecordingError(f"Cannot read {path}: {error}") from error
     series, edges, duration = _timeline(collector.rows, options.max_duration_s)
-    stamps = [stamp for _, stamp, _, _ in collector.rows if stamp is not None]
+    stamps = [s for k, s, _, _ in collector.rows if s is not None and k != "map_odom"]
     # A topic nothing could be read from is as good as absent: fallbacks then apply.
     usable = {r: t for r, t in found.items() if t not in unreadable or r in decoded}
     return Recording(
