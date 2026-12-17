@@ -585,3 +585,14 @@ def test_a_changed_min_gain_is_refused_rather_than_reusing_a_cached_decision(
     with pytest.raises(nav_study.StudyError, match="settings"):
         stricter.run()
     assert runner.calls == []
+
+
+def test_a_rerun_that_is_not_accepted_removes_the_earlier_exports(
+    tmp_path: Path, params_file: Path, store: Path
+) -> None:
+    make_study(tmp_path, params_file, commitment=holdout_set())[0].run()
+    assert (tmp_path / "study" / "best_params.yaml").exists()
+    outcome = make_study(tmp_path, params_file)[0].run()  # the same study, now without a holdout
+    assert outcome.accepted is False
+    assert not (tmp_path / "study" / "best_params.yaml").exists()
+    assert not (tmp_path / "study" / "best.diff").exists()

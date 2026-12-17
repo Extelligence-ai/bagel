@@ -574,6 +574,9 @@ class Study:
     # -- output --------------------------------------------------------------------------
 
     def _write(self, outcome: Outcome, finalists: list[Candidate], ranked: list) -> None:
+        for name in ("best_params.yaml", "best.diff"):
+            if not outcome.accepted:
+                (self.directory / name).unlink(missing_ok=True)  # never leave a stale export
         if outcome.accepted:
             overrides = self.space.overrides(outcome.best_knobs)
             patched = yamlpath.patch(self.baseline_doc, overrides)
