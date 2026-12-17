@@ -503,7 +503,8 @@ def _odom(message: object) -> Rows:
 
 def _truth(message: object) -> Rows:
     frame = _frame(message.header.frame_id)
-    yield "truth", _seconds(message.header.stamp), (_odometry(message)[0], frame)
+    child = _frame(message.child_frame_id)
+    yield "truth", _seconds(message.header.stamp), (_odometry(message)[0], child, frame)
 
 
 def _velocity(key: str) -> Callable[[object], Rows]:
@@ -715,6 +716,7 @@ def read(path: str | pathlib.Path, options: ReadOptions) -> Recording:
     except Exception as error:
         raise RecordingError(f"Cannot read {path}: {error}") from error
     notes = _keep_frame(collector, "truth", found.get("truth"), options.map_frame)
+    notes += _keep_frame(collector, "truth", found.get("truth"), options.base_frame, "of")
     notes += _keep_frame(collector, "odom", found.get("odom"), options.odom_frame)
     notes += _keep_frame(collector, "odom", found.get("odom"), options.base_frame, "of")
     for role in ("amcl_pose", "rtabmap_pose"):

@@ -1012,3 +1012,13 @@ def test_recoveries_before_the_first_feedback_are_not_counted_as_recorded() -> N
     assert grew["value"] == 1.0
     fresh = _recoveries([(1.0, b"g", 0), (5.0, b"g", 2)])
     assert (fresh["value"], fresh["status"]) == (2.0, "ok")
+
+
+def test_ground_truth_of_another_frame_than_the_named_base_is_not_compared(tmp_path: Path) -> None:
+    config = CONFIG.model_copy(update={"frames": Frames(base="base_footprint")})
+    report = _built(tmp_path, config, truth_child="camera_link")
+    assert any(
+        n.startswith("/ground_truth/odom:") and "'camera_link'" in n for n in report["notes"]
+    )
+    for name in ("loc_error_rmse_m", "loc_error_max_m"):
+        assert report["scores"][name]["status"] == "unavailable", name

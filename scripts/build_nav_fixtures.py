@@ -164,6 +164,7 @@ class Run:
     truth: bool = True
     odom_child: str = "base_footprint"  # the frame the odometry poses describe
     odom_frame_id: str = "odom"  # frame the odometry poses are stated in
+    truth_child: str = "base_footprint"  # the frame the ground truth describes
     truth_frame: str = "map"  # frame the ground truth is stated in
     plan_topic: str = "/plan"
     odom_plan: bool = False  # the plan, and so the goal, in odometry coordinates
@@ -535,7 +536,12 @@ def _tick(run: Run, write: _Writer, tick: int) -> None:
         # A jump or drift step here is a correction: truth already includes all of them.
         corrected = OFFSET[0] + run.jump + 0.025 * run.drift_steps
         in_map = (state.odom_x + corrected + run.truth_offset, OFFSET[1] + LANE, state.yaw)
-        write(t, "/ground_truth/odom", "odom", _odometry(now, run.truth_frame, in_map, twist))
+        write(
+            t,
+            "/ground_truth/odom",
+            "odom",
+            _odometry(now, run.truth_frame, in_map, twist, run.truth_child),
+        )
     _commands(run, write, t, state)
     if tick % 4 == 0 and run.records("scan", t):
         scan = {
