@@ -325,3 +325,12 @@ def _improved(objective: Objective, baseline: list, best: list, min_gain: float)
     spread = math.inf if None in spreads else max(spreads) - min(spreads)
     gain = base.value - chosen.value
     return gain > min_gain * abs(base.value) and gain > spread
+
+
+def commit(name: str) -> dict:
+    """Return the commitment for the set called ``name`` as it stands now."""
+    path = store_root() / name / "scenarios.yaml"
+    if not _SET.fullmatch(name) or not path.is_file():
+        raise CommitmentError(f"There is no holdout set called {name!r}.")
+    count = len(yaml.safe_load(path.read_text(encoding="utf-8"))["scenarios"])
+    return {"set": name, "scenarios_sha256": _hash(path), "scenarios": count}

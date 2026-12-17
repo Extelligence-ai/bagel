@@ -9,15 +9,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 from bagel_mcp.nav import scores as nav_scores
 from bagel_mcp.nav.space import Candidate, Space
 from bagel_mcp.nav.trial import CRASH_CLASSES, TrialResult
+from bagel_mcp.sink.publish.trials import contract
 from bagel_mcp.sink.publish.trials.engine import EngineError
 from bagel_mcp.sink.publish.trials.isolation import IsolationError
 from bagel_mcp.sink.publish.trials.local import LocalBackend, LocalRefusedError, LocalTrial
+from bagel_mcp.sink.publish.trials.profile import TrialProfile
 
 RECORDING = "recording.mcap"
 RESULT = "result.json"
@@ -150,3 +152,46 @@ class NavRunner:
             detail=scored.get("error") or "",
             **ids,
         )
+
+
+def make_factory(  # noqa: PLR0913 -- everything a study needs to run trials
+    profile_file: Path | str,
+    space: Space,
+    *,
+    driver_image: str,
+    software_image: str,
+    config: nav_scores.NavConfig,
+    wall_seconds: int,
+    declared_params: Collection[str] = (),
+) -> Callable[[Path], NavRunner]:
+    """Return ``factory(root) -> NavRunner``, each rooted in its own local backend directory.
+
+    ``profile_file`` is JSON with the operator's ``trials`` block, as for the local backend's
+    own command line. Trial limits are the profile's ceiling, with the wall limit lowered.
+    """
+    profile = TrialProfile.from_config(json.loads(Path(profile_file).read_text(encoding="utf-8")))
+    if profile is None:
+        raise ValueError("The profile must enable trials.")
+    limits = {name: profile.limits_ceiling[name] for name in contract.LIMITS}
+    limits["wall_seconds"] = min(limits["wall_seconds"], wall_seconds)
+
+    def factory(root: Path) -> NavRunner:
+        backend = LocalBackend(root, profile, scorer=NavScorer(config))
+        return NavRunner(
+            backend,
+            space,
+            driver_image=driver_image,
+            software_image=software_image,
+            limits=limits,
+            declared_params=declared_params,
+        )
+
+    return factory
+
+
+def load_catalogue(directory: Path | str) -> tuple[dict, dict]:
+    """Read a driver image's ``trial-params.schema.json`` and ``nav-knobs.json`` from a folder."""
+    directory = Path(directory)
+    schema = contract.load_param_schema((directory / "trial-params.schema.json").read_bytes())
+    knobs = json.loads((directory / "nav-knobs.json").read_text(encoding="utf-8"))
+    return schema, knobs
