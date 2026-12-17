@@ -254,6 +254,12 @@ class Study:
                 )
             if self.state["settings"] != settings:
                 raise StudyError("The search settings changed since this study started.")
+            if self.holdout is None and self.state.get("holdout"):
+                raise StudyError(
+                    "This study committed to a holdout set; resume it with --holdout "
+                    f"{self.state['holdout']['commitment']['set']} (a study cannot drop its "
+                    "validation), or start a new study."
+                )
         else:
             self.state = {
                 "schema": STUDY_SCHEMA,
@@ -446,8 +452,20 @@ class Study:
                 "nothing could be compared. Fix the recording or the objective first."
             )
 
+    def _spent(self, started: float) -> float:
+        """Seconds of this study's wall time: earlier runs (kept in study.json) plus this one."""
+        return self.state["progress"].get("wall_seconds", 0.0) + self.clock() - started
+
     def _over_budget(self, started: float) -> bool:
-        return self.clock() - started > self.options.max_wall_minutes * 60
+        return self._spent(started) > self.options.max_wall_minutes * 60
+
+    def _failed_exploring(self, candidate: Candidate) -> bool:
+        return any(
+            a["candidate_id"] == candidate.candidate_id
+            and a["phase"] == "explore"
+            and a["status"] == "unscored"
+            for a in self.done.values()
+        )
 
     def _explore(self, started: float) -> list[str]:
         progress = self.state["progress"]
@@ -459,7 +477,10 @@ class Study:
         stopped = False
         for candidate in self.strategy.propose([], limit=self.options.max_candidates):
             for scenario in self.scenarios.scenarios:
-                if (candidate.candidate_id, scenario.id, 0) in self.done:
+                # A resume must not spend trials on a candidate already known to fail.
+                if (candidate.candidate_id, scenario.id, 0) in self.done or (
+                    self._failed_exploring(candidate)
+                ):
                     continue
                 if self._over_budget(started):
                     minutes = f"{self.options.max_wall_minutes:g}"
@@ -516,8 +537,8 @@ class Study:
     def run(self) -> Outcome:
         """Run, or resume, the study; return its decision."""
         self._prepare()
+        started = self.clock()
         try:
-            started = self.clock()
             self._baseline()
             notes = self._explore(started)
             finalists = self._finalists()
@@ -535,6 +556,9 @@ class Study:
             self.state.update(status="refused", reason=str(refused))
             self._save()
             raise
+        finally:
+            self.state["progress"]["wall_seconds"] = self._spent(started)  # a resume adds to it
+            self._save()
         self._write(outcome, finalists, ranked)
         return outcome
 

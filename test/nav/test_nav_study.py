@@ -588,11 +588,62 @@ def test_a_changed_min_gain_is_refused_rather_than_reusing_a_cached_decision(
 
 
 def test_a_rerun_that_is_not_accepted_removes_the_earlier_exports(
+    tmp_path: Path, params_file: Path
+) -> None:
+    study_dir = tmp_path / "study"
+    study_dir.mkdir()
+    for name in ("best_params.yaml", "best.diff"):
+        (study_dir / name).write_text("left by an earlier decision\n")
+    outcome = make_study(tmp_path, params_file)[0].run()  # no holdout: nothing is accepted
+    assert outcome.accepted is False
+    assert not (study_dir / "best_params.yaml").exists()
+    assert not (study_dir / "best.diff").exists()
+
+
+def test_a_resumed_study_skips_a_candidate_that_already_had_an_unscored_trial(
+    tmp_path: Path, params_file: Path
+) -> None:
+    def outcome(i: int, candidate: object, params: dict) -> TrialResult | None:
+        if candidate.knobs.get("speed") == 9:
+            return TrialResult("crashed", exit_class="sut_exited", detail="x")
+        return None
+
+    first, _ = make_study(tmp_path, params_file, fakes.FormulaRunner(formula, outcome=outcome))
+    first.run()
+    crashed = {x["candidate_id"] for x in ledger(tmp_path / "study") if x["reason"] == "sut_exited"}
+    # Lose the end of the exploring phase, as a kill between candidates would.
+    path = tmp_path / "study" / "study.json"
+    state = json.loads(path.read_text())
+    del state["progress"]["explore"]
+    path.write_text(json.dumps(state))
+    again, runner = make_study(tmp_path, params_file)
+    again.run()
+    assert not [c for c, _ in runner.calls if c in crashed]
+
+
+def test_the_wall_budget_spans_resumes(tmp_path: Path, params_file: Path) -> None:
+    def study_with(name: str, runner: fakes.FormulaRunner, ticks: object) -> nav_study.Study:
+        return nav_study.Study(
+            tmp_path / name, nav_space.parse(SPACE), fakes.objective(), nav_scenarios.parse(DEV),
+            lambda root: runner, params_file=params_file, clock=lambda: next(ticks),
+            options=nav_study.Options(repeats=2, finalists=2, max_wall_minutes=120),
+        )  # fmt: skip
+
+    def explored(name: str) -> int:
+        return len({x["candidate_id"] for x in ledger(tmp_path / name) if x["phase"] == "explore"})
+
+    study_with("whole", fakes.FormulaRunner(formula), iter(range(0, 10**6, 600))).run()
+    one_run = explored("whole")
+    cut = fakes.FormulaRunner(formula, interrupt_after=10)
+    with pytest.raises(KeyboardInterrupt):
+        study_with("split", cut, iter(range(0, 10**6, 600))).run()
+    study_with("split", fakes.FormulaRunner(formula), iter(range(0, 10**6, 600))).run()
+    assert explored("split") <= one_run + 1  # a restart does not hand out a fresh budget
+
+
+def test_a_no_holdout_resume_of_a_study_that_committed_to_a_set_is_refused(
     tmp_path: Path, params_file: Path, store: Path
 ) -> None:
     make_study(tmp_path, params_file, commitment=holdout_set())[0].run()
-    assert (tmp_path / "study" / "best_params.yaml").exists()
-    outcome = make_study(tmp_path, params_file)[0].run()  # the same study, now without a holdout
-    assert outcome.accepted is False
-    assert not (tmp_path / "study" / "best_params.yaml").exists()
-    assert not (tmp_path / "study" / "best.diff").exists()
+    with pytest.raises(nav_study.StudyError, match="holdout"):
+        make_study(tmp_path, params_file)[0].run()

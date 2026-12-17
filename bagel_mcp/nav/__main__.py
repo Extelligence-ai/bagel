@@ -63,8 +63,8 @@ def _parser() -> argparse.ArgumentParser:
     runs.add_argument(
         "--catalogue",
         type=pathlib.Path,
-        help="folder with the driver's"
-        " trial-params.schema.json and nav-knobs.json; the space must fit it",
+        help="folder with the driver's trial-params.schema.json and nav-knobs.json; the space"
+        " must fit it. Needed for scenarios with perturbations: they are declared there",
     )
     runs.add_argument(
         "--trial-wall-seconds", type=int, default=600, help="wall limit per trial (600)"
@@ -75,7 +75,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     search.add_argument("--seed", type=int, default=0, help="seed for random search (0)")
     search.add_argument("--max-candidates", type=int, default=24, help="candidates to explore (24)")
-    search.add_argument("--max-wall-minutes", type=float, default=480, help="exploring time (480)")
+    search.add_argument(
+        "--max-wall-minutes",
+        type=float,
+        default=480,
+        help="exploring time, counted across resumes (480)",
+    )
     search.add_argument(
         "--finalists", type=int, default=3, help="candidates re-run with repeats (3)"
     )

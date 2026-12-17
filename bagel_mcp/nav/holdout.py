@@ -304,6 +304,12 @@ class Holdout:
         ``improved`` needs the gain to exceed both ``min_gain`` of the baseline's value and
         the spread the baseline shows between repeats on these same scenarios. Both
         candidates run under a runner rooted in the store, never in the study directory.
+
+        The two ways a baseline can be unusable are judged differently on purpose. A baseline
+        that crashes or lacks a score on the held-out set (``value is None``) is kept: a crash
+        on held-out scenarios is more likely flakiness than evidence about the baseline, and
+        the chosen candidate must not win by default on it. A baseline that scores but breaks
+        a requirement (a violation) loses to any candidate that meets them.
         """
         if (done := self._claim(study)) is not None:
             return done
