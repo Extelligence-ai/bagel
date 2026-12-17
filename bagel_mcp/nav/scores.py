@@ -230,6 +230,7 @@ class Context:
         self.truth = frames.Track((t, pose) for t, pose in recording.get("truth"))
         self.odom = Series(recording.get("odom"), max_age=0.5)
         self.cmd = Series(recording.get("cmd"), max_age=config.cmd_stale_s)
+        self.cmd_output = Series(recording.get("cmd"))  # the newest, however old
         self.windows, self.window_source = self._windows()
 
     def topic(self, role: str) -> str | None:
@@ -519,7 +520,18 @@ def collision_stops(ctx: Context) -> Stops:
         if ctx.windows and not _any_within(commanded, ctx.windows):
             source.missing = [state]
             return Stops(None, source)
-        flags = ((t, _stopped(ctx, t, v, w)) for t, v, w in rec.get("cmd_smoothed"))
+        verdicts = [(t, _stopped(ctx, t, v, w)) for t, v, w in rec.get("cmd_smoothed")]
+        asked = [
+            stopped is not None
+            for (_, stopped), (_, v, w) in zip(verdicts, rec.get("cmd_smoothed"), strict=True)
+            if _is_motion(v, w)
+        ]
+        if asked and not any(asked):
+            source.missing = [ctx.wanted("cmd_vel")]
+            return Stops(None, source)
+        if asked:
+            source = source.covering(_share(asked), "the output velocity")
+        flags = ((t, stopped is True) for t, stopped in verdicts)
         intervals = [(a, end if b is None else b, "") for a, b in _runs(flags)]
         return Stops([i for i in intervals if i[1] - i[0] >= ctx.config.min_stop_s], source)
     if rec.get("rosout"):
@@ -544,12 +556,24 @@ def _any_within(times: list[float], windows: list[Window]) -> bool:
     return False
 
 
-def _stopped(ctx: Context, t: float, v: float, w: float) -> bool:
-    """Whether the monitor was asked to move at ``t`` and let nothing through."""
-    if abs(v) <= MOVING and abs(w) <= MOVING:
+def _is_motion(v: float, w: float) -> bool:
+    return abs(v) > MOVING or abs(w) > MOVING
+
+
+def _stopped(ctx: Context, t: float, v: float, w: float) -> bool | None:
+    """Whether the monitor was asked to move at ``t`` and let nothing through.
+
+    The monitor publishes zeros when it stops the robot and then goes quiet, so
+    silence after a zero is a stop. Silence after anything else is unknown (None).
+    """
+    if not _is_motion(v, w):
         return False
-    out = ctx.cmd.at(t)
-    return out is None or (abs(out[0]) <= MOVING and abs(out[1]) <= MOVING)
+    out = ctx.cmd_output.at(t)
+    if out is None:
+        return None
+    if not _is_motion(out[0], out[1]):
+        return True
+    return False if ctx.cmd.at(t) is not None else None
 
 
 def collisions(ctx: Context, stops: Stops, clock: _Clock) -> dict:
@@ -734,6 +758,7 @@ def path_following(ctx: Context, planned: Plans, clock: _Clock) -> dict:
     for window in ctx.windows:
         current = _in_fixed_frame(ctx, planned.between(window))
         if not current:
+            expected += sum(1 for _ in ctx.samples(*window.span))
             continue
         driven.append(_covered(ctx, window.start, window.end, clock))
         expected += sum(t >= current[0][0] - STAMP_SLACK_S for t in ctx.samples(*window.span))
@@ -751,7 +776,7 @@ def path_following(ctx: Context, planned: Plans, clock: _Clock) -> dict:
         missing = ctx.map_source.missing if frame == ctx.config.frames.map else []
         note = f"no robot pose in the plan's frame '{frame}' during a goal"
         return _unavailable(names, *missing, note=note)
-    source = source.covering(min(1.0, len(deviations) / expected), "a robot pose")
+    source = source.covering(min(1.0, len(deviations) / expected), "a plan and a robot pose")
     values = (np.mean(deviations), np.percentile(deviations, 95), np.max(deviations))
     result = {name: source.score(float(value)) for name, value in zip(PATH, values, strict=True)}
     if planned.role == "transformed_plan" or not ratios:

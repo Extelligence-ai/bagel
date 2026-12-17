@@ -437,6 +437,26 @@ def test_stops_cannot_be_inferred_without_commands_during_the_goal(tmp_path: Pat
     _check(report, {"collision_stop_count": None, "collision_stop_seconds": None})
 
 
+def test_an_output_that_stops_being_recorded_is_not_a_stop(tmp_path: Path) -> None:
+    report = _built(tmp_path, collision_state=False, ends=(("cmd", 9.0),))
+    score = report["scores"]["collision_stop_count"]
+    assert (score["value"], score["status"]) == (0.0, "degraded")
+    assert "of the time" in score["note"]
+
+
+def test_an_output_never_recorded_leaves_stops_unavailable(tmp_path: Path) -> None:
+    report = _built(tmp_path, collision_state=False, ends=(("cmd", -1.0),))
+    _check(report, {"collision_stop_count": None, "collision_stop_seconds": None})
+
+
+def test_a_goal_without_a_plan_makes_the_path_scores_partial(tmp_path: Path) -> None:
+    report = _built(tmp_path, action_status=False, plan_once=True, stops=((5.0, 7.0),))
+    for name in ("path_dev_max_m", "path_length_ratio"):
+        score = report["scores"][name]
+        assert score["status"] == "degraded", name
+        assert "of the time" in score["note"], name
+
+
 # -- configuration, bounds, determinism ----------------------------------------------
 
 

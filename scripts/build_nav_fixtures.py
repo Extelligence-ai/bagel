@@ -554,6 +554,8 @@ def _commands(run: Run, write: _Writer, t: float, state: _State) -> None:
     # Like Nav2's monitor: publish zero for 1 s after stopping, then go quiet.
     if stopped_since is not None and t - stopped_since > 1.0:
         return
+    if not run.records("cmd", t):
+        return
     out = _twist(state.v, state.w)
     if run.stamped_cmd:
         write(
