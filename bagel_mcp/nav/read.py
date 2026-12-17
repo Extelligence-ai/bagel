@@ -668,6 +668,9 @@ def _on_one_clock(rows: list[tuple]) -> list[tuple[str, float, tuple]]:
     for key, stamp, log, payload in rows:
         if convert is None:  # no usable stamps: everything is on the recorder's clock
             when = log
+            if key.endswith("status"):  # its accept stamp is on the other clock: unusable
+                timed.append((key, when, (*payload[:2], None)))
+                continue
         elif stamp is None:
             when = convert(log)
         elif key == "map_odom":

@@ -966,3 +966,10 @@ def test_a_renamed_topic_is_not_also_found_by_type_for_another_role() -> None:
     found, _ = read.resolve(available, {"cmd_vel_smoothed": "/smooth"}, "")
     assert found["cmd_vel_smoothed"] == "/smooth"
     assert "cmd_vel" not in found
+
+
+def test_an_accept_stamp_is_dropped_when_times_are_on_the_recorders_clock() -> None:
+    rows = [("status", None, 1_700_000_001.0, (b"g", 4, 10.5))]
+    ((_, when, payload),) = read._on_one_clock(rows)
+    assert when == 1_700_000_001.0
+    assert payload == (b"g", 4, None)  # 10.5 is on another clock; it must not be compared
