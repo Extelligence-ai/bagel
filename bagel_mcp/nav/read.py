@@ -293,14 +293,17 @@ def _check_bag_blocks(path: pathlib.Path, ros_version: int, compression_mode: st
 
 def _channels_by_reading(
     file: pathlib.Path, stream: IO[bytes], budget: _Budget
-) -> list[tuple[Schema | None, Channel]]:
-    """Return the channels of an unindexed file, reading it within the same bounds."""
+) -> tuple[list[tuple[Schema | None, Channel]], tuple[int, int] | None]:
+    """Return the channels and first/last message time of an unindexed file, within bounds."""
     stream.seek(0)
     channels: dict[int, tuple[Schema | None, Channel]] = {}
+    first = last = None
     for schema, channel, message in make_reader(stream).iter_messages(log_time_order=False):
         budget.spend(len(message.data))
         channels[channel.id] = (schema, channel)
-    return list(channels.values())
+        first = message.log_time if first is None else min(first, message.log_time)
+        last = message.log_time if last is None else max(last, message.log_time)
+    return list(channels.values()), None if first is None else (first, last)
 
 
 class _McapSource:
@@ -318,15 +321,17 @@ class _McapSource:
         with open(file, "rb") as stream:
             summary = make_reader(stream).get_summary()
             statistics = summary.statistics if summary is not None else None
+            span = None
             if statistics is not None and statistics.message_count:
-                first, last = statistics.message_start_time, statistics.message_end_time
-                if self.span_ns is not None:
-                    first, last = min(first, self.span_ns[0]), max(last, self.span_ns[1])
-                self.span_ns = (first, last)
+                span = (statistics.message_start_time, statistics.message_end_time)
             if summary is not None and summary.channels:
                 pairs = [(summary.schemas.get(c.schema_id), c) for c in summary.channels.values()]
             else:
-                pairs = _channels_by_reading(file, stream, budget)
+                pairs, span = _channels_by_reading(file, stream, budget)
+            if span is not None:
+                if self.span_ns is not None:
+                    span = (min(span[0], self.span_ns[0]), max(span[1], self.span_ns[1]))
+                self.span_ns = span
         for schema, channel in pairs:
             self.topics[channel.topic] = schema.name if schema else ""
 

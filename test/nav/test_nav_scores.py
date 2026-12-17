@@ -893,12 +893,23 @@ def test_ground_truth_for_part_of_the_drive_makes_localization_error_degraded(
         assert "of the time" in score_["note"], name
 
 
-def _cut_after(tmp_path: Path, seconds: float, until: float) -> Path:
+def _cut_after(tmp_path: Path, seconds: float, until: float, *, indexed: bool = True) -> Path:
     """A built run cut at ``seconds``, then one unrelated message at ``until`` seconds."""
     built = fixtures.build(fixtures.Run(), tmp_path / "run.mcap")
     path = tmp_path / "cut.mcap"
     with open(built, "rb") as source, open(path, "wb") as sink:
-        writer = Writer(sink)
+        writer = (
+            Writer(sink)
+            if indexed
+            else Writer(
+                sink,
+                index_types=IndexType.NONE,
+                repeat_schemas=False,
+                repeat_channels=False,
+                use_statistics=False,
+                use_summary_offsets=False,
+            )
+        )
         writer.start(profile="ros2")
         channels: dict[int, int] = {}
         for schema, channel, message in make_reader(source).iter_messages():
@@ -1022,3 +1033,8 @@ def test_ground_truth_of_another_frame_than_the_named_base_is_not_compared(tmp_p
     )
     for name in ("loc_error_rmse_m", "loc_error_max_m"):
         assert report["scores"][name]["status"] == "unavailable", name
+
+
+def test_an_unindexed_recording_also_lasts_as_long_as_any_message(tmp_path: Path) -> None:
+    path = _cut_after(tmp_path, seconds=10.0, until=60.0, indexed=False)
+    assert score(path, CONFIG)["source"]["duration_s"] == pytest.approx(60.0, abs=0.5)
