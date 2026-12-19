@@ -6,6 +6,9 @@
 # Nav2, Gazebo and the TurtleBot3 simulation files are installed from the ROS apt
 # repository; nothing of theirs is kept in this repository.
 FROM ros:jazzy-ros-base
+# The ROS apt repository keeps only its current builds, so versions are not pinned (as in
+# docker/Dockerfile.ros2).
+# hadolint ignore=DL3008
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
        ros-jazzy-navigation2 \
