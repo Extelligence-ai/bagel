@@ -8,8 +8,8 @@
 
 It does one run per process. The simulator is whatever ``BAGEL_NAV_LAUNCH`` names, started
 as ``<launch> --params=FILE --world=W --route=R --seed=S --time-limit=T --goal-tolerance=G
---out=RECORDING [--<perturbation>=V ...]`` (one token each, since a value may start with ``-``). It exits 0 with the recording written, and may
-print one JSON line with ``sim_seconds``.
+--out=RECORDING [--<perturbation>=V ...]`` (one token each, since a value may start with ``-``).
+It exits 0 with the recording written, and may print one JSON line with ``sim_seconds``.
 
 An override must name exactly one scalar in the baseline (the same resolver the host uses,
 ``yamlpath.py`` copied next to this file) and keep that scalar's type, so a typo or a unit
