@@ -227,3 +227,9 @@ def test_total_order() -> None:
         "two_violations",
         "crashed",
     ]
+
+
+def test_score_names_are_the_scorers() -> None:
+    from bagel_mcp.nav import scores
+
+    assert nav_objective.SCORE_NAMES == set(scores.SCORE_NAMES)

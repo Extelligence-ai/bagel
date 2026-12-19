@@ -54,8 +54,9 @@ def test_declared_perturbations_pass_through() -> None:
     loaded = nav_scenarios.parse(body(odom_noise=0.02))
     params = loaded.to_params(loaded.scenarios[0], declared={"odom_noise"})
     assert params["odom_noise"] == 0.02
-    with pytest.raises(ValueError, match="odom_noise"):
+    with pytest.raises(ValueError, match="odom_noise") as refused:
         loaded.to_params(loaded.scenarios[0])
+    assert "--catalogue" in str(refused.value)  # say where the declared names come from
 
 
 @pytest.mark.parametrize(
