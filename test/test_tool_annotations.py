@@ -39,6 +39,7 @@ EXPECTED = {
     "export_for_lichtblick": (False, True, False, False),
     "export_for_lerobot": (False, True, False, False),
     "snap_hardware": (False, False, False, False),
+    "score_navigation": (True, True, False, False),
     "enroll_fleet_identity": (False, False, False, True),
     "stream_live_topics": (False, False, False, True),
     "stop_live_streams": (False, True, False, True),
