@@ -122,6 +122,12 @@ def test_the_acceptance_table_under_runsc(sample: setup_sample.Prepared) -> None
         said = json.loads((result.recording.parent / "result.json").read_text())
         scan_hz, span = _scan_rate(result.recording)
         report = nav_scores.score(result.recording, config)
+        # Kept with the uploaded artifact: what the run said, what it recorded, how it scored.
+        kept = OUT / f"check-{repeat}"
+        kept.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(result.recording, kept / "recording.mcap")
+        (kept / "result.json").write_text(json.dumps(said, indent=2))
+        (kept / "scores.json").write_text(json.dumps(report, indent=2, default=str))
         runs.append(
             {
                 "repeat": repeat,
@@ -140,7 +146,11 @@ def test_the_acceptance_table_under_runsc(sample: setup_sample.Prepared) -> None
             }
         )  # fmt: skip
     values = [run["objective"] for run in runs]
-    spread = abs(values[0] - values[1]) / statistics.mean(values)
+    spread = (
+        abs(values[0] - values[1]) / statistics.mean(values)
+        if None not in values and statistics.mean(values)
+        else None
+    )
     rtf = min(run["real_time_factor"] for run in runs)
     scan = min(run["scan_hz_sim"] for run in runs)
     reached = all(run["scores"].get("goals_reached_fraction") == 1.0 for run in runs)
@@ -152,7 +162,7 @@ def test_the_acceptance_table_under_runsc(sample: setup_sample.Prepared) -> None
             "runtime": "runsc" if reached and rtf >= MIN_REAL_TIME_FACTOR else "F1: operator/runc",
             "lidar": "gazebo gpu_lidar" if scan >= MIN_SCAN_HZ else "F2: map ray-cast scan",
             "repeat_spread": spread,
-            "repeats": 3 if spread <= MAX_REPEAT_SPREAD else 5,
+            "repeats": 3 if spread is not None and spread <= MAX_REPEAT_SPREAD else 5,
         }
     )
     (OUT / "checks.json").write_text(json.dumps(CHECKS, indent=2, sort_keys=True))
