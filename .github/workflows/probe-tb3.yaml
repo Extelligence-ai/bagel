@@ -1,0 +1,43 @@
+name: probe-tb3-lidar
+on:
+  push:
+    branches: [probe/nav-tb3-lidar]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            runsc_sha512: ea82bb66ce61a80adb6edaa61e2f2b1cd6339c504a55dd6663555010ed7f96c6234ac787bd9ecdb29ed4058e806e829fa45f14093466913dafc44d56055a5acb
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            runsc_sha512: 5e7d6206bce4164c9109d37dfb0b169d1c59cc256910de42799a868c3f9ba5560ef5c05c0de3fad4f0856f906463588ff25c9bce3b25e0d3f20874521dffe767
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Install runsc
+        env:
+          RUNSC_URL: https://storage.googleapis.com/gvisor/releases/release/20251215/${{ matrix.arch }}/runsc
+          RUNSC_SHA512: ${{ matrix.runsc_sha512 }}
+        run: |
+          curl -fsSL -o runsc "$RUNSC_URL"
+          echo "$RUNSC_SHA512  runsc" | sha512sum -c -
+          sudo install -m 0755 runsc /usr/local/bin/runsc
+          sudo /usr/local/bin/runsc install -- --platform=systrap
+          sudo systemctl restart docker
+          nproc; free -g
+      - run: docker build -t tb3probe probe
+      - name: probe
+        run: |
+          for rt in runc runsc; do
+            echo "=== $rt"
+            docker run --rm --runtime $rt --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m --user 1000:1000 --cap-drop ALL \
+              --security-opt no-new-privileges --network none --cpus 4 --memory 4g --shm-size 64m \
+              -e HOME=/tmp/home -e ROS_LOG_DIR=/tmp/ros -e XDG_RUNTIME_DIR=/tmp/xdg -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST -e GZ_IP=127.0.0.1 \
+              -v $PWD/probe/probe.sh:/probe.sh:ro tb3probe /probe.sh 2>&1 | grep -v "Timed out waiting for transform" | tail -30 || true
+          done
