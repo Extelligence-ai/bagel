@@ -89,7 +89,10 @@ class ScenarioSet(BaseModel):
         """
         unknown = sorted(set(scenario.perturbations) - set(declared))
         if unknown:
-            raise ValueError(f"scenario {scenario.id}: not declared: {', '.join(unknown)}.")
+            raise ValueError(
+                f"scenario {scenario.id}: not declared: {', '.join(unknown)}. Declared params "
+                "come from the driver's catalogue; pass tune --catalogue."
+            )
         return {
             "world": self.world,
             "route": encode_route(scenario.start, scenario.goals),

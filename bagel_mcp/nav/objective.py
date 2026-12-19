@@ -173,24 +173,26 @@ class Objective(_Closed):
 
     def aggregate(self, runs: Mapping[str, Sequence[Evaluation]]) -> Evaluation:
         """Combine a candidate's runs, given per scenario as one evaluation per repeat."""
-        if not runs or not all(runs.values()):
-            raise ValueError("Every scenario needs at least one run.")
-        worst: dict[tuple[str, str], Violation] = {}
-        for evaluation in itertools.chain.from_iterable(runs.values()):
-            for violation in evaluation.violations:
-                key = (violation.score, violation.kind)
-                if key not in worst or violation.excess > worst[key].excess:
-                    worst[key] = violation
-        value = None
-        if all(e.value is not None for repeats in runs.values() for e in repeats):
-            value = _combine(
-                [
-                    _combine([e.value for e in repeats], self.aggregate_.repeats)
-                    for repeats in runs.values()
-                ],
-                self.aggregate_.scenarios,
-            )
-        return Evaluation(value, not worst, tuple(worst.values()))
+        return combine(runs, self.aggregate_)
+
+
+def combine(runs: Mapping[str, Sequence[Evaluation]], how: Aggregate) -> Evaluation:
+    """Combine runs the way ``how`` says: repeats first, then scenarios."""
+    if not runs or not all(runs.values()):
+        raise ValueError("Every scenario needs at least one run.")
+    worst: dict[tuple[str, str], Violation] = {}
+    for evaluation in itertools.chain.from_iterable(runs.values()):
+        for violation in evaluation.violations:
+            key = (violation.score, violation.kind)
+            if key not in worst or violation.excess > worst[key].excess:
+                worst[key] = violation
+    value = None
+    if all(e.value is not None for repeats in runs.values() for e in repeats):
+        value = _combine(
+            [_combine([e.value for e in repeats], how.repeats) for repeats in runs.values()],
+            how.scenarios,
+        )
+    return Evaluation(value, not worst, tuple(worst.values()))
 
 
 def order(candidates: Iterable[tuple[str, Evaluation]]) -> list[tuple[str, Evaluation]]:
