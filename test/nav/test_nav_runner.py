@@ -147,6 +147,20 @@ def test_a_failing_driver_is_a_crash_of_the_candidate(tmp_path: Path, exit_class
     assert result.scores == {}
 
 
+def test_a_failing_driver_says_why_in_the_result(tmp_path: Path) -> None:
+    said = {"state": "failed", "detail": "TrialError: the simulator failed: Nav2 never came up"}
+    engine = Driver(tmp_path / "scratch", {"result.json": json.dumps(said).encode()}, exit_code=1)
+    result = make_runner(tmp_path, engine).run(candidate(max_vel_x=0.5), PARAMS)
+    assert result.kind == "crashed"
+    assert "Nav2 never came up" in result.detail
+
+
+def test_a_failing_driver_with_an_unreadable_result_still_crashes(tmp_path: Path) -> None:
+    engine = Driver(tmp_path / "scratch", {"result.json": b"\xff not json"}, exit_code=1)
+    result = make_runner(tmp_path, engine).run(candidate(max_vel_x=0.5), PARAMS)
+    assert result.kind == "crashed"
+
+
 def test_a_clean_run_with_no_recording_is_ok_with_no_scores(tmp_path: Path) -> None:
     engine = Driver(tmp_path / "scratch", {"result.json": b"{}"})
     result = make_runner(tmp_path, engine).run(candidate(max_vel_x=0.5), PARAMS)

@@ -136,7 +136,8 @@ class NavRunner:
             )
         if result.exit_class != "ok":
             kind = "crashed" if result.exit_class in CRASH_CLASSES else "infrastructure"
-            return TrialResult(kind, exit_class=result.exit_class, detail=result.detail, **ids)
+            detail = result.detail or _driver_said(result.artifacts)
+            return TrialResult(kind, exit_class=result.exit_class, detail=detail, **ids)
         recording = result.artifacts / RECORDING if result.artifacts else None
         scored = result.scores or {}
         extra = self.backend.scorer.last or {}
@@ -153,6 +154,16 @@ class NavRunner:
             detail=scored.get("error") or "",
             **ids,
         )
+
+
+def _driver_said(artifacts: Path | None) -> str:
+    """Return the failed driver's own account from its result.json, or nothing."""
+    try:
+        said = json.loads((artifacts / "result.json").read_bytes())
+    except (TypeError, OSError, ValueError):
+        return ""
+    detail = said.get("detail") if isinstance(said, dict) else None
+    return detail[:2048] if isinstance(detail, str) else ""
 
 
 def make_factory(  # noqa: PLR0913 -- everything a study needs to run trials
