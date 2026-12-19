@@ -50,10 +50,15 @@ from bagel_mcp.sink.publish.trials.engine import Engine
 REGISTRY = os.environ.get("BAGEL_TEST_REGISTRY")
 SCRATCH = os.environ.get("BAGEL_TEST_SCRATCH")
 OUT = Path(os.environ.get("BAGEL_NAV_SIM_OUT", "nav-sim-out"))
-pytestmark = pytest.mark.skipif(
-    os.environ.get("BAGEL_TEST_NAV_TB3") != "1" or not REGISTRY or not SCRATCH,
-    reason="the TurtleBot3 sample runs in the nightly nav-sim workflow",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        os.environ.get("BAGEL_TEST_NAV_TB3") != "1" or not REGISTRY or not SCRATCH,
+        reason="the TurtleBot3 sample runs in the nightly nav-sim workflow",
+    ),
+    # The image build, two checks and a study of about twenty trials: far past the
+    # suite's default per-test timeout. The workflow's own timeout is the bound.
+    pytest.mark.timeout(6000),
+]
 
 MIN_REAL_TIME_FACTOR = 0.5
 MIN_SCAN_HZ = 4.0
