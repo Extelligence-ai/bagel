@@ -444,3 +444,14 @@ def test_a_refused_request_leaves_the_shim_free_for_a_good_one(shim: Callable[..
     assert running.post("/run", request(overrides={"controller.lookahed": 1.0}))[0] == 400
     assert running.post("/run", request())[0] == 202
     assert running.finished()["state"] == "done"
+
+
+def test_a_route_that_starts_at_a_negative_coordinate_runs(
+    staged: tuple[Path, Path], shim: Callable[..., Shim], tmp_path: Path
+) -> None:
+    """Passed as ``--route -1,...`` argparse would read the value as an option."""
+    route = "-1,-1,0.5;3,-1,0;3,2,1.5"
+    code, result = drive(staged[0], tmp_path, shim().address, TRIAL | {"route": route})
+    assert code == 0, result
+    scored = nav_scores.score(tmp_path / "out" / "recording.mcap", nav_scores.NavConfig())
+    assert scored["scores"]["goals_reached_fraction"]["value"] == 1.0

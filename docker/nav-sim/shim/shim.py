@@ -7,8 +7,8 @@
     GET  /recording  the MCAP, once the state is ``done``
 
 It does one run per process. The simulator is whatever ``BAGEL_NAV_LAUNCH`` names, started
-as ``<launch> --params FILE --world W --route R --seed S --time-limit T --goal-tolerance G
---out RECORDING [--<perturbation> V ...]``. It exits 0 with the recording written, and may
+as ``<launch> --params=FILE --world=W --route=R --seed=S --time-limit=T --goal-tolerance=G
+--out=RECORDING [--<perturbation>=V ...]`` (one token each, since a value may start with ``-``). It exits 0 with the recording written, and may
 print one JSON line with ``sim_seconds``.
 
 An override must name exactly one scalar in the baseline (the same resolver the host uses,
@@ -132,7 +132,7 @@ class Run:
         WORK.mkdir(parents=True, exist_ok=True)
         params = WORK / "params.yaml"
         params.write_text(yaml.safe_dump(patched, sort_keys=False), encoding="utf-8")
-        command = [*LAUNCH, "--params", str(params)]
+        command = [*LAUNCH, f"--params={params}"]
         for flag, value in (
             ("world", request["world"]),
             ("route", request["route"]),
@@ -141,9 +141,9 @@ class Run:
             ("goal-tolerance", request["goal_tolerance"]),
             ("out", self.recording),
         ):
-            command += [f"--{flag}", str(value)]
+            command.append(f"--{flag}={value}")  # one token: a value may start with "-"
         for name, value in sorted(perturbations.items()):
-            command += [f"--{name.replace('_', '-')}", str(value)]
+            command.append(f"--{name.replace('_', '-')}={value}")
         return overrides, command
 
     @staticmethod
