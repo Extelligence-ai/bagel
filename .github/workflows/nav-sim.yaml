@@ -55,8 +55,10 @@ jobs:
           nproc
           free -g
       - name: Loop-mounted fixed-size ext4 scratch
+        # No larger than the sample profile's scratch_max_bytes (2 GiB): the runner refuses
+        # a scratch bigger than the profile allows.
         run: |
-          sudo truncate -s 3G /var/lib/bagel-trial-scratch.img
+          sudo truncate -s 2G /var/lib/bagel-trial-scratch.img
           sudo mkfs.ext4 -q -F /var/lib/bagel-trial-scratch.img
           sudo mkdir -p /mnt/bagel-trial-scratch
           sudo mount -o loop /var/lib/bagel-trial-scratch.img /mnt/bagel-trial-scratch
@@ -76,6 +78,7 @@ jobs:
       - name: Summary
         if: always()
         run: |
+          sudo chown -R "$(id -u):$(id -g)" nav-sim-out 2>/dev/null || true
           if [ -f nav-sim-out/checks.json ]; then
             python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
           import json
