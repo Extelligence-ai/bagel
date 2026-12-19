@@ -1,0 +1,36 @@
+# Baseline written by us for tests. Parameter names follow Nav2's params layout.
+amcl:
+  ros__parameters:
+    alpha1: 0.2
+    alpha2: 0.2
+    base_frame_id: "base_footprint"
+    update_min_d: 0.25
+    max_particles: 2000
+controller_server:
+  ros__parameters:
+    controller_frequency: 20.0
+    controller_plugins: ["FollowPath"]
+    # Flat dotted keys are as common as nested ones in ROS params files.
+    general_goal_checker.xy_goal_tolerance: 0.25
+    general_goal_checker.yaw_goal_tolerance: 0.25
+    FollowPath:
+      plugin: "nav2_mppi_controller::MPPIController"
+      vx_max: 0.5
+      wz_max: 1.9
+      motion_model: "DiffDrive"
+      visualize: false
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      inflation_layer:
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.70
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      inflation_layer:
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.70
+rtabmap:
+  ros__parameters:
+    Icp/Iterations: "30"

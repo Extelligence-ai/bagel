@@ -1,0 +1,39 @@
+{
+  "question_id": "provenance-reduce-dropped-topics",
+  "prompt_sha256": "c6e3aec564961fd3852e18821bada4177c26c614980654cebd58958f890ef120",
+  "agent": {
+    "kind": "claude-code",
+    "model": "claude-haiku-5-5",
+    "claude_code_version": "2.1.332",
+    "mcp_servers": [
+      {
+        "name": "bagel",
+        "status": "connected",
+        "source": "dynamic"
+      }
+    ],
+    "num_turns": 3,
+    "is_error": false
+  },
+  "tool_calls": [
+    {
+      "name": "mcp__bagel__describe_data_source",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section that describes the overall purpose of the data source. Under 200 words.\\n2. Create a \\\"Metadata\\\" section. Group related metadata fields together by their semantic meaning (e.g., time-related fields, setting parameters, etc.), and list each group with its fields and values.\\n3. Create a \\\"Topics\\\" section. Group the available topics by their semantic meaning (e.g., control, sensor, camera, etc.), list each group with its topics.\"},{\"speaker\":\"human\",\"content\":\"# Metadata in the Data Source\\n\\n```json\\n{\\n  \\\"total_message_count\\\": 660,\\n  \\\"start_seconds\\\": 1700000000,\\n  \\\"end_seconds\\\": 1700000005.99,\\n  \\\"duration_seconds\\\": 5.990000009536743,\\n  \\\"path\\\": \\\"evals/nl/fixtures/synthetic_xela_campaign_run4_ros2.mcap\\\",\\n  \\\"size_bytes\\\": 80017,\\n  \\\"profiles\\\": [\\n    \\\"ros2\\\"\\n  ],\\n  \\\"relative_file_paths\\\": [\\n    \\\"synthetic_xela_campaign_run4_ros2.mcap\\\"\\n  ],\\n  \\\"topic_information\\\": [\\n    {\\n      \\\"name\\\": \\\"/robot/status\\\",\\n      \\\"type\\\": \\\"std_msgs/msg/String\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 60\\n    },\\n    {\\n      \\\"name\\\": \\\"/xServTopic\\\",\\n      \\\"type\\\": \\\"xela_server_ros2/msg/SensStream\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 600\\n    }\\n  ]\\n}\\n```\\n\\... [278 chars cut]"
+    },
+    {
+      "name": "mcp__bagel__describe_data_source",
+      "input": {
+        "path": "evals/nl/fixtures/synthetic_xela_campaign_reduced_ros2.mcap"
+      },
+      "is_error": false,
+      "result_excerpt": "{\"result\":[{\"speaker\":\"system\",\"content\":\"# Task\\n\\nGenerate a high-level summary of the data source. \\n\\n## Stepwise Instructions\\n\\n1. Create a \\\"Summary\\\" section that describes the overall purpose of the data source. Under 200 words.\\n2. Create a \\\"Metadata\\\" section. Group related metadata fields together by their semantic meaning (e.g., time-related fields, setting parameters, etc.), and list each group with its fields and values.\\n3. Create a \\\"Topics\\\" section. Group the available topics by their semantic meaning (e.g., control, sensor, camera, etc.), list each group with its topics.\"},{\"speaker\":\"human\",\"content\":\"# Metadata in the Data Source\\n\\n```json\\n{\\n  \\\"total_message_count\\\": 555,\\n  \\\"start_seconds\\\": 1700000000.33,\\n  \\\"end_seconds\\\": 1700000005.99,\\n  \\\"duration_seconds\\\": 5.6600000858306885,\\n  \\\"path\\\": \\\"evals/nl/fixtures/synthetic_xela_campaign_reduced_ros2.mcap\\\",\\n  \\\"size_bytes\\\": 73268,\\n  \\\"profiles\\\": [\\n    \\\"\\\"\\n  ],\\n  \\\"relative_file_paths\\\": [\\n    \\\"synthetic_xela_campaign_reduced_ros2.mcap\\\"\\n  ],\\n  \\\"topic_information\\\": [\\n    {\\n      \\\"name\\\": \\\"/xServTopic\\\",\\n      \\\"type\\\": \\\"xela_server_ros2/msg/SensStream\\\",\\n      \\\"message_encoding\\\": \\\"cdr\\\",\\n      \\\"schema_encoding\\\": \\\"ros2msg\\\",\\n      \\\"message_count\\\": 555\\n    }\\n  ]\\n}\\n```\\n\\n# Available Topics in the Data Source\\n\\n```json\\n[\\n  \\\"/xServTopic\\\"\\n]\\n```\\n\\n# Output Format\\n\\nRespond with the markdown document with the \\\"Summary\\\", \\\"Metadata\\\", and \\\"Topics\\\" section... [61 chars cut]"
+    }
+  ],
+  "final_text": "The reduced recording keeps only `/xServTopic`. The original run4 recording has two topics, `/robot/status` (60 messages) and `/xServTopic` (600 messages). `/robot/status` is the only topic in the original that does not appear in the reduced copy, so the reduction dropped it entirely.\n\nCounts from the Bagel metadata:\n\n| Topic | run4 (original) | reduced |\n|---|---|---|\n| `/robot/status` | 60 | absent |\n| `/xServTopic` | 600 | 555 |\n\n`/xServTopic` was thinned, not dropped. I did not query message rows, so I'm relying on the topic-level metadata for this.\n\n{\"answer\": [\"/robot/status\"]}",
+  "error": null,
+  "elapsed_s": 5.7
+}
