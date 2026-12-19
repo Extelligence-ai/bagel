@@ -1,0 +1,26 @@
+# What the toy simulator lets a study move: each knob names the YAML key(s) in
+# baseline.yaml it sets, and the widest range a study may use.
+schema: bagel.nav.knobs.v1
+sut_port: 8080
+knobs:
+  max_vel_x:
+    paths: [controller.max_vel_x]
+    type: float
+    minimum: 0.2
+    maximum: 1.2
+  lookahead:
+    paths: [controller.lookahead]
+    type: float
+    minimum: 0.2
+    maximum: 2.2
+  correction_gain:
+    paths: [localizer.correction_gain]
+    type: float
+    minimum: 0.0
+    maximum: 1.0
+# Scenario perturbations: params a scenario file may set.
+params:
+  odom_drift:
+    type: number
+    minimum: 0.0
+    maximum: 0.2
