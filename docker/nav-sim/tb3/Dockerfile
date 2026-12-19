@@ -28,6 +28,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     XDG_RUNTIME_DIR=/tmp/xdg \
     ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
     GZ_IP=127.0.0.1 \
+    GZ_PARTITION=bagel-nav \
     GZ_SIM_RESOURCE_PATH=/opt/ros/jazzy/share/nav2_minimal_tb3_sim/models:/opt/ros/jazzy/share \
     RCUTILS_LOGGING_BUFFERED_STREAM=1 \
     BAGEL_NAV_HOME=/opt/bagel-nav \

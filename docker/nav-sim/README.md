@@ -87,5 +87,7 @@ scores then map one onto the other, which holds only while the real-time factor 
 Under the trial isolation (no devices, read-only root, `noexec` `/tmp`, no network but the
 driver's port, all capabilities dropped): Gazebo renders the lidar in software (Mesa
 llvmpipe over EGL, `--headless-rendering`); Fast DDS keeps its default transports
-(shared memory and UDP on loopback; with UDP alone, lifecycle service replies timed out in our runs). A trial
-uses about 300 threads and 700 MiB.
+(shared memory and UDP on loopback; with UDP alone, lifecycle service replies timed out in our runs). The
+image sets `GZ_PARTITION`: Gazebo's transport otherwise names its partition after the user, and the
+runner's sandbox uid has no account in the image, so the server and its clients never found each other
+and the trial failed with no `/clock`. A trial uses about 300 threads and 700 MiB.
