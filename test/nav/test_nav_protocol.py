@@ -367,3 +367,80 @@ def test_both_images_carry_the_same_catalogue(staged: tuple[Path, Path]) -> None
     ).read_bytes()
     assert (staged[0] / "trial-params.schema.json").is_file()
     assert not (staged[1] / "trial-params.schema.json").exists()
+
+
+# -- a misbehaving shim, and a second request -----------------------------------------------
+
+
+def _load_driver(staged: tuple[Path, Path]) -> object:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("nav_driver", staged[0] / "driver.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _short_server(declared: int, sent: bytes) -> tuple[socket.socket, str]:
+    """A server that promises ``declared`` bytes, sends ``sent`` and hangs up."""
+    import threading
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            conn.recv(4096)
+            head = f"HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n".encode()
+            conn.sendall(head + sent)
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener, f"http://127.0.0.1:{listener.getsockname()[1]}"
+
+
+def test_a_truncated_recording_fails_the_trial(staged: tuple[Path, Path], tmp_path: Path) -> None:
+    driver = _load_driver(staged)
+    listener, base = _short_server(100, b"abc")
+    try:
+        with pytest.raises(driver.TrialError, match="3 of 100"):
+            driver.fetch_recording(base, str(tmp_path / "recording.mcap"))
+    finally:
+        listener.close()
+
+
+def test_a_response_cut_short_is_a_failed_trial_not_a_crash(
+    staged: tuple[Path, Path], tmp_path: Path
+) -> None:
+    driver = _load_driver(staged)
+    listener, base = _short_server(100, b'{"ready"')
+    try:
+        with pytest.raises(driver.TrialError, match="/health"):
+            driver._call(base, "/health")
+    finally:
+        listener.close()
+
+
+def test_a_rejected_second_run_cannot_change_the_first_runs_params(
+    shim: Callable[..., Shim], tmp_path: Path
+) -> None:
+    slow = f"{sys.executable} -c 'import time; time.sleep(5)'"
+    running = shim(BAGEL_NAV_LAUNCH=slow)
+    assert running.post("/run", request())[0] == 202
+    params = tmp_path / "work" / "params.yaml"
+    before = params.read_text()
+    code, _ = running.post("/run", request(overrides={"controller.lookahead": 2.0}))
+    assert code == 400
+    assert params.read_text() == before
+
+
+def test_a_refused_request_leaves_the_shim_free_for_a_good_one(shim: Callable[..., Shim]) -> None:
+    running = shim()
+    assert running.post("/run", request(overrides={"controller.lookahed": 1.0}))[0] == 400
+    assert running.post("/run", request())[0] == 202
+    assert running.finished()["state"] == "done"

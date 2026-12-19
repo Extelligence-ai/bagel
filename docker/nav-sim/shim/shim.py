@@ -111,12 +111,18 @@ class Run:
             return {"state": self.state, "detail": self.detail, "result": self.result}
 
     def start(self, request: dict) -> None:
-        """Check the request, patch the baseline and launch the simulator."""
-        overrides, command = self._prepare(request)
+        """Check the request, take the one run, patch the baseline and launch the simulator."""
+        _check(request)
         with self.lock:
             if self.state != "idle":
                 raise RefusedError("this shim has already run once")
-            self.state = "starting"
+            self.state = "starting"  # taken before anything is written: a second request stops here
+        try:
+            overrides, command = self._prepare(request)
+        except RefusedError:
+            with self.lock:
+                self.state = "idle"
+            raise
         threading.Thread(target=self._launch, args=(command, overrides), daemon=True).start()
 
     def _prepare(self, request: dict) -> tuple[dict, list[str]]:
