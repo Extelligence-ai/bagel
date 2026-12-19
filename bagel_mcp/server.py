@@ -11,6 +11,7 @@ from typing import Any
 
 import duckdb
 import filelock
+import pydantic
 import yaml
 from poml import poml
 
@@ -21,6 +22,9 @@ from bagel_mcp.di.types.base_module import BaseModule
 from bagel_mcp.di.types.data_source import resolve
 from bagel_mcp.di.types.topic_sink import TopicSink, guess_host, guess_port
 from bagel_mcp.logging.base import NoLoggingTopicsFoundError
+from bagel_mcp.nav.read import RecordingError
+from bagel_mcp.nav.scores import NavConfig
+from bagel_mcp.nav.scores import score as nav_score
 from bagel_mcp.pipeline import (
     base,
     batch,
@@ -115,6 +119,48 @@ def describe_data_source(path: str, args: dict[str, Any] | None = None) -> list[
             "topics": registry.available_topics(data_source),
         },
     )
+
+
+@server.tool(
+    title="Score a navigation run",
+    description=(
+        "Score how a robot navigated in a recording (ROS 2 MCAP, .db3, or ROS 1 .bag): goal "
+        "reached, time to goal, path deviation, freezes, collision stops, recoveries, "
+        "localization jumps and error, and distance to obstacles. Every score is ok, degraded "
+        "or unavailable, with the topics it used and the ones it missed; a missing topic never "
+        "becomes a zero. Does not return message rows. Optional `config` overrides thresholds, "
+        "topic names, frame names and namespace (see NavConfig)."
+    ),
+    annotations=mcp_compat.tool_annotations(read_only=True, idempotent=True),
+)
+def score_navigation(path: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return the ``bagel.nav.scores.v1`` report for a navigation recording.
+
+    Args:
+        path (str): Filesystem path to a recording, as for `describe_data_source`.
+        config (dict[str, Any] | None, optional): `NavConfig` fields to override, for example
+            ``{"namespace": "/robot1", "robot_radius": 0.2}``. Unknown fields are refused.
+
+    Returns:
+        dict[str, Any]: The report: `scores` (value, status, used, missing, note per score),
+            `events`, `source`, `frames`, the `config` used, and `notes` when topics
+            could not be decoded.
+
+    Raises:
+        ValueError: If `path` is empty or not a readable recording, `config` is invalid, or
+            the recording exceeds a configured bound.
+
+    """
+    if not path or not path.strip():
+        raise ValueError("path must not be empty.")
+    try:
+        settings_ = NavConfig.model_validate(config or {})
+    except pydantic.ValidationError as error:
+        raise ValueError(f"Invalid navigation config: {error}") from error
+    try:
+        return nav_score(expand_user(path), settings_)
+    except RecordingError as error:  # includes RecordingTooLargeError
+        raise ValueError(str(error)) from error
 
 
 @server.tool(
