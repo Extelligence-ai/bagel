@@ -1,6 +1,6 @@
 """Stage the build folders for a navigation simulator sample's two images.
 
-python scripts/stage_nav_sim.py toy OUTPUT_DIR
+python scripts/stage_nav_sim.py toy|tb3 OUTPUT_DIR
 
 makes ``OUTPUT_DIR/driver`` and ``OUTPUT_DIR/sut``, each a complete Docker build context:
 the sample's files, the shim and its resolver copied from the repository, and the knob
@@ -19,8 +19,19 @@ from bagel_mcp.nav import catalogue
 
 ROOT = Path(__file__).resolve().parents[1]
 SIM = ROOT / "docker" / "nav-sim"
-SAMPLES = ("toy",)
-SUT_FILES = {"toy": ("toy_sim.py", "baseline.yaml")}
+SAMPLES = ("toy", "tb3")
+SUT_FILES = {
+    "toy": ("toy_sim.py", "baseline.yaml"),
+    "tb3": (
+        "run_sample.py",
+        "run.sh",
+        "make_assets.py",
+        "config/nav2_params.yaml",
+        "config/bridge.yaml",
+        "config/recorder_qos.yaml",
+        "launch/sample.launch.py",
+    ),
+}
 
 
 def stage(sample: str, output: Path) -> tuple[Path, Path]:

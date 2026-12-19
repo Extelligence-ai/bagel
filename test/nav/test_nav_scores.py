@@ -203,6 +203,94 @@ def test_stops_inferred_from_the_monitor_log(tmp_path: Path) -> None:
     assert score["value"] == pytest.approx(3.0, abs=0.25)
 
 
+def test_monitor_log_lines_on_the_system_clock_are_read_on_the_recordings_clock(
+    tmp_path: Path,
+) -> None:
+    # ROS 2 stamps /rosout from the system clock even when everything else is on sim
+    # time (a Gazebo recording); those stamps must not stretch or shift the timeline.
+    _built(tmp_path, stops=((5.0, 3.0),), collision_state=False, rosout=True,
+           rosout_wall_clock=True)  # fmt: skip
+    report = _filtered(tmp_path / "run.mcap", tmp_path, "/cmd_vel_smoothed")
+    score = report["scores"]["collision_stop_seconds"]
+    assert "/rosout" in score["used"]
+    assert score["value"] == pytest.approx(3.0, abs=0.25)
+    assert report["source"]["clock"] == "sim"
+
+
+def test_a_localizer_that_starts_just_after_the_recording_is_not_partial(
+    tmp_path: Path,
+) -> None:
+    # A recorder started after localization still records a moment before the localizer's
+    # next map -> odom; that moment is the localizer starting, not the error missing.
+    clean = _built(tmp_path, amcl_pose=False)["scores"]
+    late = _built(tmp_path, amcl_pose=False, map_tf_from=1.0)["scores"]
+    for name in ("loc_error_rmse_m", "loc_error_max_m"):
+        assert late[name]["status"] == "ok", late[name]
+        assert late[name]["value"] == pytest.approx(clean[name]["value"], abs=0.01)
+
+
+def test_a_localizer_that_starts_late_leaves_the_error_partial(tmp_path: Path) -> None:
+    allowance = CONFIG.localizer_start_s
+    late = _built(tmp_path, amcl_pose=False, map_tf_from=allowance + 3.0)["scores"]
+    score = late["loc_error_rmse_m"]
+    assert score["status"] == "degraded"
+    assert "of the time" in score["note"]
+
+
+def test_action_status_recorded_without_a_schema_still_decodes(tmp_path: Path) -> None:
+    # ROS 2 Jazzy's recorder writes hidden action topics with an empty schema; the scores
+    # must read them as if the schema were there.
+    original = fixtures.FIXTURES / "run_01.mcap"
+    path = tmp_path / "schemaless.mcap"
+    with open(original, "rb") as source, open(path, "wb") as sink:
+        writer = Writer(sink)
+        writer.start(profile="ros2")
+        reader = make_reader(source)
+        summary = reader.get_summary()
+        channels: dict[int, int] = {}
+        for channel in summary.channels.values():  # every channel, with messages or not
+            schema = summary.schemas[channel.schema_id]
+            bare = channel.topic.endswith("/_action/status")
+            schema_id = writer.register_schema(
+                schema.name, "" if bare else schema.encoding, b"" if bare else schema.data
+            )
+            channels[channel.id] = writer.register_channel(
+                channel.topic, channel.message_encoding, schema_id
+            )
+        for _, channel, message in reader.iter_messages():
+            writer.add_message(
+                channels[channel.id], message.log_time, message.data, message.publish_time
+            )
+        writer.finish()
+    want = {k: (v["value"], v["status"]) for k, v in _report("run_01")["scores"].items()}
+    got = {k: (v["value"], v["status"]) for k, v in score(path, CONFIG)["scores"].items()}
+    assert got == want
+
+
+@pytest.mark.parametrize("action", ["NavigateToPose", "NavigateThroughPoses"])
+def test_nav2_feedback_recorded_without_a_schema_still_decodes(action: str) -> None:
+    from mcap.records import Channel, Schema
+    from mcap_ros2._dynamic import serialize_dynamic
+
+    # Encode with the full upstream definition, then decode as an empty-schema channel.
+    definition = read._KNOWN_SCHEMAS[f"nav2_msgs/{action}FeedbackMessage"]
+    name = f"nav2_msgs/{action}FeedbackMessage"
+    encode = serialize_dynamic(name, definition)[name]
+    feedback = {
+        "number_of_recoveries": 3,
+        "distance_remaining": 1.5,
+        "current_pose": {"header": {"frame_id": "map"}, "pose": {"position": {"x": 2.0}}},
+    }
+    data = encode({"goal_id": {"uuid": [7] * 16}, "feedback": feedback})
+    schema = Schema(id=1, name=f"nav2_msgs/action/{action}_FeedbackMessage", encoding="", data=b"")
+    channel = Channel(id=1, topic="/x/_action/feedback", message_encoding="cdr", schema_id=1,
+                      metadata={})  # fmt: skip
+    message = read._decoder(schema, channel)(data)
+    assert message.feedback.number_of_recoveries == 3
+    assert message.feedback.current_pose.pose.position.x == 2.0
+    assert message.feedback.distance_remaining == pytest.approx(1.5)
+
+
 def test_an_undecodable_state_topic_falls_back_to_the_velocities(tmp_path: Path) -> None:
     original = fixtures.FIXTURES / "run_04.mcap"
     report = _filtered(original, tmp_path, corrupt=("/collision_monitor_state", 99))
@@ -236,6 +324,19 @@ def test_recovery_overlapping_a_freeze_and_behaviour_tree_fallback(tmp_path: Pat
         score = _built(tmp_path, **changes, **{source: True})["scores"]["recovery_count"]
         assert (score["value"], score["status"], score["used"]) == (1, "degraded", [topic])
     _check(_built(tmp_path, **changes), {"recovery_count": None})
+
+
+def test_behaviour_tree_transitions_on_the_system_clock_use_the_logs_own_time(
+    tmp_path: Path,
+) -> None:
+    # Nav2 stamps each transition from the system clock and the log message from the node
+    # clock (sim time in a simulator); the transition stamps then belong to no clock the
+    # recording shares.
+    changes = {"recovery": (6.0, 3.0, 4.0), "feedback": False, "bt_log": True}
+    report = _built(tmp_path, **changes, bt_wall_clock=True)
+    score = report["scores"]["recovery_count"]
+    assert (score["value"], score["status"]) == (1, "degraded")
+    assert report["source"]["duration_s"] < 100
 
 
 def test_a_robot_that_only_believes_it_arrived_did_not_reach_the_goal() -> None:

@@ -7,9 +7,11 @@
     GET  /recording  the MCAP, once the state is ``done``
 
 It does one run per process. The simulator is whatever ``BAGEL_NAV_LAUNCH`` names, started
-as ``<launch> --params FILE --world W --route R --seed S --time-limit T --goal-tolerance G
---out RECORDING [--<perturbation> V ...]``. It exits 0 with the recording written, and may
-print one JSON line with ``sim_seconds``.
+as ``<launch> --params=FILE --world=W --route=R --seed=S --time-limit=T --goal-tolerance=G
+--out=RECORDING [--<perturbation>=V ...]`` (one word per option, since a route may start
+with a minus sign). It exits 0 with the recording written, and may
+print one JSON line with ``sim_seconds`` and ``wall_seconds`` (how long the run took on
+each clock; their ratio is the simulator's real-time factor).
 
 An override must name exactly one scalar in the baseline (the same resolver the host uses,
 ``yamlpath.py`` copied next to this file) and keep that scalar's type, so a typo or a unit
@@ -126,7 +128,7 @@ class Run:
         WORK.mkdir(parents=True, exist_ok=True)
         params = WORK / "params.yaml"
         params.write_text(yaml.safe_dump(patched, sort_keys=False), encoding="utf-8")
-        command = [*LAUNCH, "--params", str(params)]
+        command = [*LAUNCH, f"--params={params}"]
         for flag, value in (
             ("world", request["world"]),
             ("route", request["route"]),
@@ -135,9 +137,9 @@ class Run:
             ("goal-tolerance", request["goal_tolerance"]),
             ("out", self.recording),
         ):
-            command += [f"--{flag}", str(value)]
+            command.append(f"--{flag}={value}")  # one word: a route may start with "-"
         for name, value in sorted(perturbations.items()):
-            command += [f"--{name.replace('_', '-')}", str(value)]
+            command.append(f"--{name.replace('_', '-')}={value}")
         return overrides, command
 
     @staticmethod
@@ -176,14 +178,16 @@ class Run:
     def _summary(tail: str) -> dict:
         lines = [line for line in tail.splitlines() if line.startswith("{")]
         try:
-            seconds = json.loads(lines[-1]).get("sim_seconds") if lines else None
-        except (ValueError, AttributeError):
-            seconds = None
-        return {
-            "baseline_sha256": _sha256(BASELINE),
-            "sim_seconds": seconds if isinstance(seconds, int | float) else None,
-            "shim_version": VERSION,
+            said = json.loads(lines[-1]) if lines else {}
+        except ValueError:
+            said = {}
+        said = said if isinstance(said, dict) else {}
+        times = {
+            name: value if isinstance(value, int | float) and not isinstance(value, bool) else None
+            for name in ("sim_seconds", "wall_seconds")
+            for value in [said.get(name)]
         }
+        return {"baseline_sha256": _sha256(BASELINE), **times, "shim_version": VERSION}
 
     def _finish(self, state: str, detail: str, result: dict | None) -> None:
         with self.lock:

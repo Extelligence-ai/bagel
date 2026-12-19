@@ -29,8 +29,8 @@ driver                                              shim (http://sut:8080)
   paths, type, render) and refuses to start if the shim's `catalogue_digest` differs from its own.
 - The shim refuses an override that does not name exactly one scalar of the baseline, or
   that changes its type (it uses `yamlpath.py`, the same resolver the host uses).
-- `result.json` holds `{state, baseline_sha256, overrides_applied, sim_seconds, shim_version}`,
-  plus a `detail` on failure. It never names a scenario.
+- `result.json` holds `{state, baseline_sha256, overrides_applied, sim_seconds, wall_seconds,
+  shim_version}`, plus a `detail` on failure. It never names a scenario.
 - Times are the recording's own clock, so a slow host changes wall time, not scores.
 
 ## Building

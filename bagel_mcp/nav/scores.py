@@ -96,6 +96,9 @@ class NavConfig(BaseModel):
     max_bytes: int = Field(4 * 1024**3, gt=0)
     max_duration_s: float = Field(86_400.0, gt=0)
     time_budget_s: float = Field(60.0, ge=0)
+    # Moments before the localizer's first map -> odom, up to this long, are it starting
+    # up, not localization missing: loc_error_* does not count them.
+    localizer_start_s: float = Field(2.0, ge=0)
 
     @field_validator("topics")
     @classmethod
@@ -482,8 +485,10 @@ def _localization_error(ctx: Context, source: Source, clock: _Clock) -> dict:
     errors = []
     samples = 0
     if len(ctx.truth):
-        # The whole recording is the denominator: truth for part of it is partial.
-        for t in ctx.samples(0.0, ctx.rec.duration_s):
+        # The whole recording is the denominator, truth for part of it is partial; but the
+        # first moments before the localizer's first update are it starting up.
+        start = min(ctx.map_odom.times[0], ctx.config.localizer_start_s)
+        for t in ctx.samples(start, ctx.rec.duration_s):
             clock.check()
             samples += 1
             believed, true = ctx.pose_map(t), ctx.truth.interpolate(t)
