@@ -115,7 +115,7 @@ jobs:
           EOF
           fi
           if [ -f nav-sim-out/report.md ]; then cat nav-sim-out/report.md >> "$GITHUB_STEP_SUMMARY"; fi
-          if [ -f nav-sim-out/example/report.md ]; then cat nav-sim-out/example/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+          for f in nav-sim-out/example/*/report.md; do [ -f "$f" ] && cat "$f" >> "$GITHUB_STEP_SUMMARY"; done; true
       - name: Upload the checks, the report and the ledger
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

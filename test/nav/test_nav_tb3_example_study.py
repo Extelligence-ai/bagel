@@ -7,7 +7,7 @@ file as root, with ``runsc``, a disposable registry and the loop-mounted scratch
 a held-out set is drawn on the map, and the study runs with the loop's defaults for its
 size: random search over the folder's space, a few finalists, three repeats, held-out
 validation. Its report, ledger, best parameters and the baseline's and best candidate's
-numbers are copied to ``$BAGEL_NAV_SIM_OUT/example`` for the runbook.
+numbers are copied to ``$BAGEL_NAV_SIM_OUT/example/<name>`` for the runbook.
 
 The test asserts only that the study ran to the end. Whether the loop found anything is the
 result, not a pass condition.
@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = os.environ.get("BAGEL_NAV_EXAMPLE")
 REGISTRY = os.environ.get("BAGEL_TEST_REGISTRY")
 SCRATCH = os.environ.get("BAGEL_TEST_SCRATCH")
-OUT = Path(os.environ.get("BAGEL_NAV_SIM_OUT", "nav-sim-out")) / "example"
+OUT = Path(os.environ.get("BAGEL_NAV_SIM_OUT", "nav-sim-out")) / "example" / (EXAMPLE or "")
 pytestmark = [
     pytest.mark.skipif(
         os.environ.get("BAGEL_TEST_NAV_TB3") != "1" or not (EXAMPLE and REGISTRY and SCRATCH),
