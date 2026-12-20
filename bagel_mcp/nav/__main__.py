@@ -140,6 +140,10 @@ def _add_setup_sample(commands: argparse._SubParsersAction) -> None:
     sample.add_argument("--scratch", default="/mnt/bagel-trial-scratch",
                         help="loop-mounted ext4 scratch for trial outputs")  # fmt: skip
     sample.add_argument("--holdout-count", type=int, default=4, help="held-out routes (4; 0: none)")
+    sample.add_argument("--study", type=pathlib.Path, metavar="FOLDER",
+                        help="study files to use instead of the sample's: space.yaml,"
+                        " objective.yaml, the scenarios file and the baseline params its"
+                        " space names; the simulator image carries that baseline")  # fmt: skip
     sample.add_argument("--dry-run", action="store_true", help="write files, build nothing")
 
 
@@ -253,6 +257,7 @@ def _setup_sample(args: argparse.Namespace) -> int:
         scratch=args.scratch,
         dry_run=args.dry_run,
         holdout_count=args.holdout_count,
+        study=args.study,
     )
     if args.dry_run:
         sys.stdout.write("dry run: nothing built. It would run:\n" + prepared.commands_text())

@@ -32,7 +32,11 @@ def _check_study_files(folder: Path, catalogue_folder: Path) -> None:
     scenarios = nav_scenarios.load(folder / "scenarios.dev.yaml")
     for scenario in scenarios.scenarios:
         params = scenarios.to_params(scenario, declared=declared)
-        for candidate in space.grid(space.grid_size()):
+        try:
+            tried = space.grid(space.grid_size())
+        except ValueError:  # no steps: a random study
+            tried = space.random(0, 8)
+        for candidate in tried:
             trial = {**candidate.knobs, **params}
             contract.check_local_params(trial)
             contract.validate_params(schema, trial)
@@ -196,3 +200,62 @@ def test_the_command_line_dry_run_prints_the_root_steps(
     assert "mkfs.ext4" in output
     assert "runsc install" in output
     assert "python -m bagel_mcp.nav tune" in output
+
+
+TIMID = EXAMPLES / "timid_start"
+
+
+def test_the_timid_start_study_fits_the_sample_image(tmp_path: Path) -> None:
+    catalogue.write(catalogue.load(TB3 / "knobs.yaml"), tmp_path)
+    _check_study_files(TIMID, tmp_path)
+
+
+def test_the_timid_baseline_differs_from_the_sample_baseline_only_in_the_knobs_it_slows() -> None:
+    sample = yaml.safe_load((TB3 / "config" / "nav2_params.yaml").read_text())
+    timid = yaml.safe_load((TIMID / "nav2_params.yaml").read_text())
+    space = nav_space.load(TIMID / "space.yaml")
+
+    def leaves(node: object, prefix: str = "") -> dict:
+        if not isinstance(node, dict):
+            return {prefix.rstrip("."): node}
+        found: dict = {}
+        for key, child in node.items():
+            found.update(leaves(child, f"{prefix}{key}."))
+        return found
+
+    before, after = leaves(sample), leaves(timid)
+    assert before.keys() == after.keys()
+    changed = {path for path in before if before[path] != after[path]}
+    searched = {path for knob in space.knobs.values() for path in knob.yaml_paths}
+    # Every key the poor start changes is one the study may move back; nothing else drifts.
+    assert changed and changed <= searched, changed - searched
+    for path in changed:
+        assert after[path] < before[path], path  # slower or more timid, never faster
+
+
+@pytest.mark.parametrize(
+    ("study", "baseline"),
+    [(None, TB3 / "config" / "nav2_params.yaml"), (TIMID, TIMID / "nav2_params.yaml")],
+)
+def test_the_image_carries_the_baseline_the_study_starts_from(
+    tmp_path: Path, study: Path | None, baseline: Path
+) -> None:
+    prepared = setup_sample.setup("tb3", tmp_path, dry_run=True, study=study)
+    staged = tmp_path / "build" / "sut" / "nav2_params.yaml"
+    assert staged.read_bytes() == baseline.read_bytes()
+    assert (tmp_path / "nav2_params.yaml").read_bytes() == baseline.read_bytes()
+    _check_study_files(tmp_path, prepared.catalogue)
+
+
+def test_a_study_folder_that_is_missing_a_file_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "space.yaml").write_text((TIMID / "space.yaml").read_text())
+    with pytest.raises(ValueError, match="objective.yaml"):
+        setup_sample.setup("tb3", tmp_path / "out", dry_run=True, study=tmp_path)
+
+
+def test_the_command_line_takes_a_study_folder(tmp_path: Path) -> None:
+    code = nav_cli.main(
+        ["setup-sample", "--tb3", "--dir", str(tmp_path), "--study", str(TIMID), "--dry-run"]
+    )
+    assert code == 0
+    assert (tmp_path / "nav2_params.yaml").read_bytes() == (TIMID / "nav2_params.yaml").read_bytes()

@@ -10,6 +10,13 @@ name: nav-sim
 
 on:
   workflow_dispatch:
+    inputs:
+      example:
+        description: >-
+          Run the example study in examples/nav_tuning/<folder> (for instance timid_start)
+          instead of the acceptance checks and the three-candidate study
+        required: false
+        default: ""
   schedule:
     - cron: "17 3 * * *"
 
@@ -33,7 +40,7 @@ jobs:
             arch: aarch64
             runsc_sha512: 5e7d6206bce4164c9109d37dfb0b169d1c59cc256910de42799a868c3f9ba5560ef5c05c0de3fad4f0856f906463588ff25c9bce3b25e0d3f20874521dffe767
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
@@ -65,6 +72,7 @@ jobs:
       - name: Disposable registry
         run: docker run -d --name trial-registry -p 127.0.0.1:5017:5000 registry:2
       - name: Acceptance checks and a three-candidate study
+        if: inputs.example == ''
         run: |
           sudo --preserve-env=PATH env \
             BAGEL_TEST_NAV_TB3=1 \
@@ -74,6 +82,21 @@ jobs:
             BAGEL_NAV_HOLDOUT_DIR="$RUNNER_TEMP/nav-holdout" \
             BAGEL_REQUIRE_NO_SKIPS=1 \
             "$PWD/.venv/bin/python" -m pytest test/nav/test_nav_tb3_engine.py \
+            -v -s -p no:cacheprovider
+      - name: Example study
+        if: inputs.example != ''
+        env:
+          EXAMPLE: ${{ inputs.example }}
+        run: |
+          sudo --preserve-env=PATH env \
+            BAGEL_TEST_NAV_TB3=1 \
+            BAGEL_NAV_EXAMPLE="$EXAMPLE" \
+            BAGEL_TEST_REGISTRY=127.0.0.1:5017 \
+            BAGEL_TEST_SCRATCH=/mnt/bagel-trial-scratch \
+            BAGEL_NAV_SIM_OUT="$PWD/nav-sim-out" \
+            BAGEL_NAV_HOLDOUT_DIR="$RUNNER_TEMP/nav-holdout" \
+            BAGEL_REQUIRE_NO_SKIPS=1 \
+            "$PWD/.venv/bin/python" -m pytest test/nav/test_nav_tb3_example_study.py \
             -v -s -p no:cacheprovider
       - name: Summary
         if: always()
@@ -92,6 +115,7 @@ jobs:
           EOF
           fi
           if [ -f nav-sim-out/report.md ]; then cat nav-sim-out/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f nav-sim-out/example/report.md ]; then cat nav-sim-out/example/report.md >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Upload the checks, the report and the ledger
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

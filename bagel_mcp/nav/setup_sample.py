@@ -119,11 +119,12 @@ SAMPLES = {
 }
 
 
-def stage(sample: str, output: Path) -> tuple[Path, Path]:
+def stage(sample: str, output: Path, baseline: Path | None = None) -> tuple[Path, Path]:
     """Return ``(driver_context, sut_context)`` for ``sample``, written under ``output``.
 
     Both images carry the same catalogue (the driver checks), so build the pair from one
-    staging.
+    staging. ``baseline`` replaces the sample's baseline params in the simulator image: a
+    study starting from other params needs an image that carries them.
     """
     if sample not in SUT_FILES:
         raise ValueError(f"unknown sample {sample!r}; one of {', '.join(SUT_FILES)}")
@@ -144,6 +145,8 @@ def stage(sample: str, output: Path) -> tuple[Path, Path]:
     shutil.copy2(ROOT / "bagel_mcp" / "nav" / "yamlpath.py", sut)
     for name in SUT_FILES[sample]:
         shutil.copy2(SIM / sample / name, sut)
+    if baseline is not None:
+        shutil.copy2(baseline, sut / SAMPLES[sample].baseline.name)
     return driver, sut
 
 
@@ -217,6 +220,25 @@ class Prepared:
             + "Then, as root (the runner drives the container engine as root):\n"
             f"  {self.tune_command()}\n"
         )
+
+
+def _with_study(sample: Sample, study: Path | str | None) -> Sample:
+    """Return ``sample`` with its study files and baseline taken from the folder ``study``."""
+    if study is None:
+        return sample
+    folder = Path(study).resolve()
+    needed = ("space.yaml", "objective.yaml", sample.scenarios_file)
+    missing = [name for name in needed if not (folder / name).is_file()]
+    if missing:
+        raise ValueError(f"{folder} is missing {', '.join(missing)}")
+    params = yaml.safe_load((folder / "space.yaml").read_text(encoding="utf-8"))["params_file"]
+    baseline = (folder / params).resolve()
+    if baseline.name != sample.baseline.name:
+        raise ValueError(
+            f"the {sample.name} simulator reads its baseline as {sample.baseline.name}; "
+            f"name {params!r} that"
+        )
+    return dataclasses.replace(sample, study=folder, baseline=baseline)
 
 
 def _write_study_files(sample: Sample, directory: Path) -> None:
@@ -308,15 +330,21 @@ def setup(  # noqa: PLR0913 -- the command line's options
     docker: Callable[..., str] | None = None,
     registry_up: Callable[[str], bool] | None = None,
     machine: str | None = None,
+    study: Path | str | None = None,
 ) -> Prepared:
-    """Prepare ``directory`` for a study over ``sample``; see the module docstring."""
+    """Prepare ``directory`` for a study over ``sample``; see the module docstring.
+
+    ``study`` is a folder with the study files (the sample's own by default) whose
+    ``space.yaml`` names the baseline params the study starts from; the simulator image is
+    built with that baseline.
+    """
     if sample not in SAMPLES:
         raise ValueError(f"unknown sample {sample!r}; one of {', '.join(SAMPLES)}")
-    spec = SAMPLES[sample]
+    spec = _with_study(SAMPLES[sample], study)
     docker = docker or _docker
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    driver_context, sut_context = stage(sample, directory / "build")
+    driver_context, sut_context = stage(sample, directory / "build", baseline=spec.baseline)
     _write_study_files(spec, directory)
     machine = (machine or platform.machine()).lower()
     operator_simulator = machine in OPERATOR_SIMULATOR.get(sample, ())
