@@ -92,6 +92,13 @@ the lidar at about 3 Hz of sim time, so `setup-sample` writes `runtimes.operator
 into the profile there and the simulator, an image we build, runs as operator software
 under `runc`. The driver stays under `runsc`. The rest of the isolation is the same.
 
+On amd64 under `runsc` the table passes (real-time factor about 1, lidar at 5 Hz), but in one
+nightly study 5 of 12 finalist trials ended against a wall or pillar, with the same
+parameters that passed in the trials around them: the robot kept moving on commands up to
+2 s old, which points at contention in the sandbox, not at the candidate. The study records
+those trials as missed goals, and with `aggregate: repeats: worst` they can sink a
+finalist. On arm64 under `runc` all 20 trials of the same study were scored.
+
 Under the trial isolation (no devices, read-only root, `noexec` `/tmp`, no network but the
 driver's port, all capabilities dropped): Gazebo renders the lidar in software (Mesa
 llvmpipe over EGL, `--headless-rendering`); Fast DDS keeps its default transports
