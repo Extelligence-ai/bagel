@@ -157,7 +157,7 @@ and the TurtleBot3 one can be started straight after.
   `runtimes.operator_sut: runc` into the profile and the simulator (an image we build) runs
   under `runc`; the driver stays under `runsc`. The rest of the isolation is the same. On
   amd64 both run under `runsc`.
-- **On amd64 under `runsc`, expect to lose a few trials to actuation lag.** In one nightly
+- **On amd64 under `runsc`, expect to lose trials to actuation lag, and on a slow runner all of them (section 4).** In one nightly
   run, 5 of 20 trials ended against a wall or pillar with parameters that passed in the trials
   around them: the robot kept moving on velocity commands up to 2 s old, which points at
   contention in the sandbox, not at the candidate. A trial that ends in contact scores as a
@@ -199,7 +199,53 @@ params is built with its own folder:
 uv run python -m bagel_mcp.nav setup-sample --tb3 --dir ~/nav-timid --study examples/nav_tuning/timid_start
 ```
 
-RESULTS_PLACEHOLDER
+### What it did when run for real
+
+Random search (seed 0), six candidates, two finalists with three repeats, a held-out set of
+four routes, in the `nav-sim` workflow on GitHub's 4-vCPU runners. Lower objective is better.
+
+**arm64 (simulator under `runc`).** Two full runs, same command, same candidates:
+
+| | run 1 (before the held-out fix) | run 2 (with it) |
+| --- | --- | --- |
+| Baseline objective, finalists | 2.198 | 2.145 |
+| Best on the dev routes | `c0004`: 1.467 | `c0006`: 1.471 |
+| Time to goal, through-the-pillars | 53.8 s to 15.0 s | 56.3 s to 25.0 s |
+| Time to goal, south-to-east | 35.7 s to 12.8 s | 35.6 s to 19.5 s |
+| Best knobs | `max_vel_x` 0.275, `max_vel_theta` 1.40, `acc_lim_x` 1.66 | `max_vel_x` 0.175, `max_vel_theta` 1.40, `acc_lim_x` 2.95 |
+| Held-out validation | not possible: the baseline missed a held-out goal and the comparison then had no value for it (fixed since) | the baseline missed a requirement; **so did the best candidate** on at least one of its twelve held-out trials |
+| Decision | `kept: no reliable improvement` | `kept: no reliable improvement` |
+
+Plainly: **on the routes it searched, the loop found settings between 1.8 and 3.6 times
+faster than the timid start, every time. In neither run did a candidate pass the held-out check, so nothing
+was accepted and no `best_params.yaml` was written.** In run 1 the check could not run (a
+defect, since fixed); in run 2 it ran and refused: the chosen candidate was a slow one
+(0.175 m/s) and the held-out routes are longer than the dev routes, so at least one of its
+trials did not reach its goal inside the 90 s limit. That is the held-out check doing its
+job, and also a reminder that the dev routes are short. In a separate single-trial check
+(not a study), `c0004` reached all four held-out routes in 17 to 21 s while the timid
+baseline needed 51 to 82 s on three of them and never reached the fourth. The two runs picked
+different finalists from the same candidate list because the explore pass is one repeat
+and a run is not bit-for-bit repeatable.
+
+A milder start (0.18 m/s, 0.8 rad/s, 1.0 m/s², chosen before any result) was tried too, and
+the loop kept it: no candidate beat the baseline on the dev routes (1.52 against 1.54 for the
+best). The objective penalises path deviation and localisation error as well as time, and
+a modest speed is where it is happiest. That start is not in the repository.
+
+**x86_64 (`runsc`): not achieved.** No study could start. With the timid baseline the study refused ("the baseline cannot
+produce what the objective needs"): neither dev route was reached (recoveries and a
+collision stop). Thirty single trials under `runsc` on the same image (two runs; dev routes, and in the
+first also held-out routes) reached no goal at all, across nine different settings: the timid
+start, a mild start (0.18 m/s), 0.15 and 0.20 m/s, the best candidates of the arm64 runs, and
+**the sample's own baseline values (0.26 m/s, 1.0 rad/s, 2.5 m/s²), twice**. A control run of the unmodified sample's acceptance check on the same
+day gave the same answer: the baseline reached 0 of 2 goals, at real-time factors of 0.75
+and 0.68, where the run that first passed the table had 0.96 and 1.01. So the failure is
+not the timid values: under `runsc` on amd64 the simulator was too slow and too erratic on
+those runners to drive a robot, whatever its parameters. Nothing was learned about the loop
+on amd64, and the numbers above are all arm64 under `runc`. Do not read the arm64 results
+as a statement about gVisor.
+
 
 ## 5. Reading `report.md`
 
@@ -266,6 +312,16 @@ What works today:
    the two worked examples, and a study's knobs must exist, with the same paths and types, in
    the image's catalogue. Generating that layer from a space file for your own robot is not
    built yet.
+
+Known limits worth knowing before you rely on it:
+
+- A study refuses to start if its baseline cannot produce a score the objective needs. A
+  baseline that never reaches a goal on a dev route has no `time_to_goal_s`, so the study
+  stops with "the baseline cannot produce what the objective needs". A robot that is stuck is
+  the natural starting point, and this is an open design question; today, first change the
+  baseline until it reaches its goals, or drop `time_to_goal_s` from the objective.
+- The held-out routes inherit the dev routes' time limit (90 s in the sample). A slow
+  candidate that is fine on short dev routes can run out of time on a long held-out one.
 
 What does not exist yet: tuning against a real robot, parallel trials, and the model-based
 searchers (random and grid are what ships).
