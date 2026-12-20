@@ -309,7 +309,11 @@ class Holdout:
         that crashes or lacks a score on the held-out set (``value is None``) is kept: a crash
         on held-out scenarios is more likely flakiness than evidence about the baseline, and
         the chosen candidate must not win by default on it. A baseline that scores but breaks
-        a requirement (a violation) loses to any candidate that meets them.
+        a requirement (a violation) loses to any candidate that meets them. So does one that
+        has no objective value only because it missed a requirement (a goal not reached has
+        no time to goal): the miss is recorded, it is not flakiness. If any one of its
+        trials has no value for another reason (a crash, a missing recording), it stays
+        unbeatable.
         """
         if (done := self._claim(study)) is not None:
             return done
@@ -327,6 +331,8 @@ class Holdout:
         result = _compare(objective, by_repeat[baseline.candidate_id], by_repeat[best.candidate_id])
         result = {
             **{k: _quantize(v) if k.startswith("objective") else v for k, v in result.items()},
+            "baseline_status": _status(objective, by_repeat[baseline.candidate_id]),
+            "best_status": _status(objective, by_repeat[best.candidate_id]),
             "improved": _improved(
                 objective,
                 by_repeat[baseline.candidate_id],
@@ -373,13 +379,38 @@ def _improved(objective: Objective, baseline: list, best: list, min_gain: float)
     if not chosen.feasible or chosen.value is None:
         return False
     if base.value is None:
-        return False  # the baseline could not be scored: there is nothing to beat
+        # No value to beat: only a recorded requirement miss makes the baseline beatable.
+        return _missed_a_requirement(objective, baseline)
     if not base.feasible:
         return True
     spreads = [objective.aggregate(one).value for one in baseline]
     spread = math.inf if None in spreads else max(spreads) - min(spreads)
     gain = base.value - chosen.value
     return gain > min_gain * abs(base.value) and gain > spread
+
+
+def _runs(repeats: list[dict[str, list[Evaluation]]]) -> list[Evaluation]:
+    return [e for one in repeats for evaluations in one.values() for e in evaluations]
+
+
+def _missed_a_requirement(objective: Objective, repeats: list[dict]) -> bool:
+    """Return whether every run without a value has a recorded requirement violation.
+
+    A trial that crashed, or lacks its recording, carries only ``missing`` violations. A goal
+    not reached carries a ``min`` violation as well, because the score says so.
+    """
+    gaps = [e for e in _runs(repeats) if e.value is None]
+    return bool(gaps) and all(any(v.kind != "missing" for v in e.violations) for e in gaps)
+
+
+def _status(objective: Objective, repeats: list[dict]) -> str:
+    """Say in words how a candidate fared on the held-out routes (never which route)."""
+    total = _aggregate(objective, repeats)
+    if total.value is not None and total.feasible:
+        return "met every requirement"
+    if total.value is not None or _missed_a_requirement(objective, repeats):
+        return "missed a requirement"
+    return "could not be scored"
 
 
 def commit(name: str) -> dict:

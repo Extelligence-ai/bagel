@@ -583,10 +583,16 @@ class Study:
         self.state["holdout"] = {**self.state["holdout"], "result": result}
         self._save()
         if result["improved"]:
-            decision = (
-                f"accepted: on held-out scenarios the objective went from "
-                f"{result['objective_baseline']} to {result['objective_best']}"
-            )
+            if result["objective_baseline"] is None:
+                decision = (
+                    "accepted: on held-out scenarios the baseline missed a requirement "
+                    f"(no objective value) and the best candidate scored {result['objective_best']}"
+                )
+            else:
+                decision = (
+                    f"accepted: on held-out scenarios the objective went from "
+                    f"{result['objective_baseline']} to {result['objective_best']}"
+                )
             return Outcome(True, decision, holdout=result, **base)
         return Outcome(False, "kept: no reliable improvement", holdout=result, **base)
 
@@ -644,7 +650,7 @@ class Study:
                 "",
                 f"Held out ({held['scenarios']} scenarios x {held['repeats']} repeats,"
                 " rounded to 0.05): "
-                f"baseline {held['objective_baseline']}, best {held['objective_best']}.",
+                f"baseline {_held_value(held, 'baseline')}, best {_held_value(held, 'best')}.",
             ]
         lines += [
             "",
@@ -667,6 +673,15 @@ class Study:
             if shown:
                 lines += ["", "Recordings to open:", *shown]
         return "\n".join(lines) + "\n"
+
+
+def _held_value(held: dict, who: str) -> str:
+    """Say a held-out objective, or in words why there is none."""
+    value = held.get(f"objective_{who}")
+    if value is not None:
+        return str(value)
+    status = held.get(f"{who}_status") or "could not be scored"
+    return f"no objective value (the {who} {status})"
 
 
 def nav_holdout_error() -> Exception:
