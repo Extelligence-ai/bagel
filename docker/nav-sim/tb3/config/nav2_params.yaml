@@ -49,7 +49,9 @@ bt_navigator:
     robot_base_frame: base_link
     odom_topic: /odom
     bt_loop_duration: 10
-    default_server_timeout: 20
+    # Nav2's default (20 ms) is shorter than the follow_path goal takes to be acknowledged
+    # under gVisor: the navigator aborted every goal at once.
+    default_server_timeout: 1000
     wait_for_service_timeout: 1000
     navigators: [navigate_to_pose, navigate_through_poses]
     navigate_to_pose:

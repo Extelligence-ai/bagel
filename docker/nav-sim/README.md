@@ -90,4 +90,6 @@ llvmpipe over EGL, `--headless-rendering`); Fast DDS keeps its default transport
 (shared memory and UDP on loopback; with UDP alone, lifecycle service replies timed out in our runs). The
 image sets `GZ_PARTITION`: Gazebo's transport otherwise names its partition after the user, and the
 runner's sandbox uid has no account in the image, so the server and its clients never found each other
-and the trial failed with no `/clock`. A trial uses about 300 threads and 700 MiB.
+and the trial failed with no `/clock`. The baseline raises `bt_navigator`'s `default_server_timeout`
+from Nav2's 20 ms to 1000 ms: under gVisor the controller took longer than 20 ms to acknowledge a goal
+and the navigator aborted every goal at once. A trial uses about 300 threads and 700 MiB.
