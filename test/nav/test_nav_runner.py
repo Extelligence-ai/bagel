@@ -66,7 +66,9 @@ def good_files(baseline: str = BASELINE) -> dict:
     }
 
 
-def make_runner(tmp_path: Path, engine: FakeEngine, **kwargs: object) -> nav_runner.NavRunner:
+def make_runner(
+    tmp_path: Path, engine: FakeEngine, config: dict | None = None, **kwargs: object
+) -> nav_runner.NavRunner:
     (tmp_path / "scratch").mkdir(exist_ok=True)
     (tmp_path / "capture").mkdir(exist_ok=True)
     (tmp_path / "capture" / "journal.json").write_text('{"sequence": 0}')
@@ -80,7 +82,7 @@ def make_runner(tmp_path: Path, engine: FakeEngine, **kwargs: object) -> nav_run
     )
     backend = LocalBackend(
         tmp_path / "local",
-        TrialProfile.from_config(trials_config(tmp_path)),
+        TrialProfile.from_config(config or trials_config(tmp_path)),
         engine,
         scorer=nav_runner.NavScorer(NavConfig()),
         sleep=lambda seconds: None,
@@ -161,6 +163,41 @@ def test_a_failing_driver_with_an_unreadable_result_still_crashes(tmp_path: Path
     assert result.kind == "crashed"
 
 
+def test_the_simulator_runs_as_a_candidate_under_runsc_by_default(tmp_path: Path) -> None:
+    engine = Driver(tmp_path / "scratch", good_files())
+    result = make_runner(tmp_path, engine).run(candidate(max_vel_x=0.5), PARAMS)
+    record = json.loads(
+        (tmp_path / "local" / "records" / f"{result.execution_id}.json").read_text()
+    )
+    assert record["provenance"]["runtimes"] == {"sut": "runsc", "driver": "runsc"}
+
+
+def test_a_profile_that_opts_into_operator_software_runs_the_simulator_under_runc(
+    tmp_path: Path,
+) -> None:
+    # Fallback F1: the sample's own simulator image runs as operator software.
+    config = trials_config(
+        tmp_path, runtimes={"sut": "runsc", "driver": "runsc", "operator_sut": "runc"}
+    )
+    profile = TrialProfile.from_config(config)
+    assert nav_runner.runtime_class_for(profile) == "operator"
+    engine = Driver(tmp_path / "scratch", good_files())
+    runner = make_runner(tmp_path, engine, config, runtime_class="operator")
+    result = runner.run(candidate(max_vel_x=0.5), PARAMS)
+    assert result.kind == "ok"
+    record = json.loads(
+        (tmp_path / "local" / "records" / f"{result.execution_id}.json").read_text()
+    )
+    assert record["provenance"]["runtimes"] == {"sut": "runc", "driver": "runsc"}
+    assert runner.describe()["runtime_class"] == "operator"
+
+
+def test_without_the_opt_in_the_simulator_is_a_candidate(tmp_path: Path) -> None:
+    assert nav_runner.runtime_class_for(TrialProfile.from_config(trials_config(tmp_path))) == (
+        "candidate"
+    )
+
+
 def test_a_clean_run_with_no_recording_is_ok_with_no_scores(tmp_path: Path) -> None:
     engine = Driver(tmp_path / "scratch", {"result.json": b"{}"})
     result = make_runner(tmp_path, engine).run(candidate(max_vel_x=0.5), PARAMS)
@@ -191,5 +228,6 @@ def test_describe_names_the_images_limits_and_scoring(tmp_path: Path) -> None:
         "driver_image": DRIVER,
         "software_image": SOFTWARE,
         "limits": LIMITS,
+        "runtime_class": "candidate",
         "scoring": NavConfig().model_dump(mode="json"),
     }

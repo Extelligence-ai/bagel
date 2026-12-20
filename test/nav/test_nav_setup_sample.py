@@ -11,7 +11,7 @@ from bagel_mcp.nav import catalogue, setup_sample, yamlpath
 from bagel_mcp.nav import objective as nav_objective
 from bagel_mcp.nav import scenarios as nav_scenarios
 from bagel_mcp.nav import space as nav_space
-from bagel_mcp.nav.runner import load_catalogue
+from bagel_mcp.nav.runner import load_catalogue, runtime_class_for
 from bagel_mcp.nav.scores import SCORE_NAMES
 from bagel_mcp.sink.publish.trials import contract
 from bagel_mcp.sink.publish.trials.profile import TrialProfile
@@ -87,6 +87,26 @@ def test_the_tb3_profile_is_the_designed_sample_profile(tmp_path: Path) -> None:
     assert ceiling["tmpfs_bytes"] == 512 * 2**20
     assert ceiling["wall_seconds"] == 600
     assert ceiling["output_total_bytes"] <= 256 * 2**20
+
+
+@pytest.mark.parametrize(
+    ("sample", "machine", "runtime_class"),
+    [
+        ("tb3", "x86_64", "candidate"),
+        ("tb3", "aarch64", "operator"),
+        ("tb3", "arm64", "operator"),
+        ("toy", "aarch64", "candidate"),
+    ],
+)
+def test_the_simulator_runs_under_runc_only_where_the_acceptance_table_said_so(
+    tmp_path: Path, sample: str, machine: str, runtime_class: str
+) -> None:
+    # Fallback F1 (design 4.5): TurtleBot3 on arm64 missed real time under gVisor.
+    prepared = setup_sample.setup(sample, tmp_path, dry_run=True, machine=machine)
+    parsed = TrialProfile.from_config(json.loads((tmp_path / "profile.json").read_text()))
+    assert runtime_class_for(parsed) == runtime_class
+    assert (parsed.sut_runtime, parsed.driver_runtime) == ("runsc", "runsc")
+    assert ("simulator runs under runc" in prepared.next_steps()) == (runtime_class == "operator")
 
 
 class FakeDocker:

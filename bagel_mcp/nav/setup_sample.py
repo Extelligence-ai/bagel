@@ -7,7 +7,9 @@ Everything that needs no root, in one folder:
 2. build both images for this host's architecture and push them to a local registry
    (``registry:2`` on ``127.0.0.1``, started if nothing answers there), pinned by digest;
 3. write ``profile.json`` (the experiment runner's local backend profile: ``runsc`` for both
-   containers, the sample's limits, ``capture_installed: false``), the study files
+   containers, the sample's limits, ``capture_installed: false``; on an architecture where
+   the sample's acceptance run missed real time under gVisor, the simulator also runs as
+   operator software under ``runc``: ``OPERATOR_SIMULATOR``), the study files
    (``space.yaml``, ``objective.yaml``, ``scenarios.dev.yaml`` and the baseline params) and
    ``sample.json`` (the pinned images);
 4. make a held-out set of routes in the private holdout store, drawn on the map that came
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import platform
 import shlex
 import shutil
 import subprocess
@@ -43,6 +46,11 @@ SCRATCH = "/mnt/bagel-trial-scratch"
 REGISTRY_CONTAINER = "bagel-nav-registry"
 MIB, GIB = 2**20, 2**30
 SCRATCH_BYTES = {"tb3": 2 * GIB, "toy": 512 * MIB}
+# Fallback F1 of the sample's acceptance table: where the TurtleBot3 baseline could not reach
+# its goal under gVisor at a real-time factor of at least 0.5 (the nightly nav-sim run on a
+# 4-vCPU arm64 runner), its simulator, an image we build, runs under runc. The driver stays
+# under runsc.
+OPERATOR_SIMULATOR = {"tb3": frozenset({"aarch64", "arm64"})}
 HOLDOUT_COUNT = 4
 
 SUT_FILES = {
@@ -164,6 +172,7 @@ class Prepared:
     commands: list[list[str]]
     images: dict[str, str] | None = None
     holdout_set: str | None = None
+    operator_simulator: bool = False
 
     def commands_text(self) -> str:
         """Return the engine commands, one per line."""
@@ -199,7 +208,13 @@ class Prepared:
             f"  mkdir -p {self.scratch} && mount -o loop {image} {self.scratch}\n"
             "  # gVisor: install runsc (https://gvisor.dev/docs/user_guide/install/), then\n"
             "  runsc install -- --platform=systrap && systemctl restart docker\n"
-            "Then, as root (the runner drives the container engine as root):\n"
+            + (
+                "  # On this architecture the simulator runs under runc (it could not keep\n"
+                "  # real time under gVisor); the driver still needs runsc.\n"
+                if self.operator_simulator
+                else ""
+            )
+            + "Then, as root (the runner drives the container engine as root):\n"
             f"  {self.tune_command()}\n"
         )
 
@@ -215,14 +230,19 @@ def _write_study_files(sample: Sample, directory: Path) -> None:
     (directory / "space.yaml").write_text(yaml.safe_dump(space, sort_keys=False), "utf-8")
 
 
-def _profile(sample: str, directory: Path, registry: str, scratch: str) -> dict:
+def _profile(
+    sample: str, directory: Path, registry: str, scratch: str, operator_simulator: bool
+) -> dict:
+    runtimes = {"sut": "runsc", "driver": "runsc"}
+    if operator_simulator:
+        runtimes["operator_sut"] = "runc"
     return {
         "trials": {
             "enabled": True,
             "capture_installed": False,
             "driver_registry_prefixes": [f"{registry}/bagel-nav/sim-drivers/"],
             "software_registry_prefixes": [f"{registry}/bagel-nav/"],
-            "runtimes": {"sut": "runsc", "driver": "runsc"},
+            "runtimes": runtimes,
             "scratch_host_path": scratch,
             "scratch_mount": scratch,
             "scratch_max_bytes": SCRATCH_BYTES[sample],
@@ -287,6 +307,7 @@ def setup(  # noqa: PLR0913 -- the command line's options
     holdout_count: int = HOLDOUT_COUNT,
     docker: Callable[..., str] | None = None,
     registry_up: Callable[[str], bool] | None = None,
+    machine: str | None = None,
 ) -> Prepared:
     """Prepare ``directory`` for a study over ``sample``; see the module docstring."""
     if sample not in SAMPLES:
@@ -297,9 +318,12 @@ def setup(  # noqa: PLR0913 -- the command line's options
     directory.mkdir(parents=True, exist_ok=True)
     driver_context, sut_context = stage(sample, directory / "build")
     _write_study_files(spec, directory)
-    profile = _profile(sample, directory, registry, scratch)
+    machine = (machine or platform.machine()).lower()
+    operator_simulator = machine in OPERATOR_SIMULATOR.get(sample, ())
+    profile = _profile(sample, directory, registry, scratch, operator_simulator)
     (directory / "profile.json").write_text(json.dumps(profile, indent=2) + "\n", "utf-8")
     prepared = Prepared(sample, directory, driver_context, registry, scratch, [])
+    prepared.operator_simulator = operator_simulator
     run = not dry_run
     if run and not (registry_up or _registry_answers)(registry):
         host, port = registry.rsplit(":", 1)

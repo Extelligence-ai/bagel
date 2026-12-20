@@ -1,9 +1,9 @@
 name: nav-sim
 
-# The TurtleBot3 + Nav2 + Gazebo navigation sample, through the real trial isolation
-# (gVisor runsc) on both architectures: the sample's acceptance table (baseline reaches
-# its goal, real-time factor, lidar rate, same-seed repeatability) and a three-candidate
-# tuning study. Nightly and on demand only: it is not a pull request check (the image
+# The TurtleBot3 + Nav2 + Gazebo navigation sample, through the real trial isolation on
+# both architectures (gVisor runsc; on arm64 the simulator runs under runc, fallback F1):
+# the sample's acceptance table (baseline reaches its goal, real-time factor, lidar rate,
+# same-seed repeatability) and a three-candidate tuning study. Nightly and on demand only: it is not a pull request check (the image
 # build alone takes minutes, the study tens of them).
 #
 # Images are built here and pushed only to a disposable registry on the runner.
@@ -64,7 +64,7 @@ jobs:
           sudo mount -o loop /var/lib/bagel-trial-scratch.img /mnt/bagel-trial-scratch
       - name: Disposable registry
         run: docker run -d --name trial-registry -p 127.0.0.1:5017:5000 registry:2
-      - name: Acceptance checks and a three-candidate study under runsc
+      - name: Acceptance checks and a three-candidate study
         run: |
           sudo --preserve-env=PATH env \
             BAGEL_TEST_NAV_TB3=1 \
