@@ -65,7 +65,8 @@ def test_readme_links_every_claude_runbook() -> None:
 
 def test_readme_claude_plugin_section_points_to_server_setup() -> None:
     section = _readme_section("## 🔌 Agent plugins")
-    claude_part = section[: section.index("Codex and ChatGPT users")]
+    # The Claude paragraphs come before the first paragraph that starts with "Codex".
+    claude_part = section[: re.search(r"\nCodex", section).start()]
     assert "doc/runbooks/setup/claude_code.md" in claude_part
 
 
