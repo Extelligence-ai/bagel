@@ -10,7 +10,7 @@ Codex-only parts live in `packaging/codex/` and are applied here, at build
 time, without touching `plugin/`:
 
 - `manifest.json` is merged into the Codex manifest (listing copy, starter
-  prompts, onboarding skill).
+  prompts, onboarding skill, and the desktop-only flag `requires_local_executor`).
 - `setup.md` replaces each skill's "say so and stop" fallback with the Codex
   setup steps.
 - `README.md` replaces the Claude-oriented listing README.

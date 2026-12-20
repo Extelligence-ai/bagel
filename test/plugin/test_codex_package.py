@@ -161,3 +161,10 @@ def test_listing_names_mdf4_consistently(package: dict[str, bytes]) -> None:
     long_description = _manifest(package)["interface"]["longDescription"]
     assert "MF4" not in long_description.replace("MDF4", "")
     assert "MDF4" in long_description
+
+
+def test_package_is_marked_desktop_only(package: dict[str, bytes]) -> None:
+    # Bagel reads local files, so it cannot work in ChatGPT on the web or
+    # mobile. OpenAI's desktop-only docs put this flag at the top level of a
+    # legacy .codex-plugin/plugin.json.
+    assert _manifest(package)["requires_local_executor"] is True
