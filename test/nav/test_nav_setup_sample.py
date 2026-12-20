@@ -94,23 +94,25 @@ def test_the_tb3_profile_is_the_designed_sample_profile(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("sample", "machine", "runtime_class"),
-    [
-        ("tb3", "x86_64", "candidate"),
-        ("tb3", "aarch64", "operator"),
-        ("tb3", "arm64", "operator"),
-        ("toy", "aarch64", "candidate"),
-    ],
+    ("sample", "runtime_class", "repeats"),
+    [("tb3", "operator", "5"), ("toy", "candidate", None)],
 )
-def test_the_simulator_runs_under_runc_only_where_the_acceptance_table_said_so(
-    tmp_path: Path, sample: str, machine: str, runtime_class: str
+def test_the_acceptance_table_decides_runtime_and_repeats(
+    tmp_path: Path, sample: str, runtime_class: str, repeats: str | None
 ) -> None:
-    # Fallback F1 (design 4.5): TurtleBot3 on arm64 missed real time under gVisor.
-    prepared = setup_sample.setup(sample, tmp_path, dry_run=True, machine=machine)
+    # Design 4.5, applied as measured: TurtleBot3 missed real time under gVisor on amd64 and
+    # arm64 (F1: the simulator runs under runc), and its same-seed spread under runc went
+    # past 10% (finalist repeats 5). The toy keeps runsc and the default repeats.
+    prepared = setup_sample.setup(sample, tmp_path, dry_run=True)
     parsed = TrialProfile.from_config(json.loads((tmp_path / "profile.json").read_text()))
     assert runtime_class_for(parsed) == runtime_class
     assert (parsed.sut_runtime, parsed.driver_runtime) == ("runsc", "runsc")
     assert ("simulator runs under runc" in prepared.next_steps()) == (runtime_class == "operator")
+    command = prepared.tune_command().split()
+    if repeats is None:
+        assert "--repeats" not in command
+    else:
+        assert command[command.index("--repeats") + 1] == repeats
 
 
 class FakeDocker:

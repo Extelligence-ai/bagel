@@ -1,7 +1,7 @@
 name: nav-sim
 
 # The TurtleBot3 + Nav2 + Gazebo navigation sample, through the real trial isolation on
-# both architectures (gVisor runsc; on arm64 the simulator runs under runc, fallback F1):
+# both architectures (driver under gVisor runsc, simulator under runc: fallback F1):
 # the sample's acceptance table (baseline reaches its goal, real-time factor, lidar rate,
 # same-seed repeatability) and a three-candidate tuning study. Nightly and on demand only: it is not a pull request check (the image
 # build alone takes minutes, the study tens of them).

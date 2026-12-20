@@ -7,9 +7,9 @@ Everything that needs no root, in one folder:
 2. build both images for this host's architecture and push them to a local registry
    (``registry:2`` on ``127.0.0.1``, started if nothing answers there), pinned by digest;
 3. write ``profile.json`` (the experiment runner's local backend profile: ``runsc`` for both
-   containers, the sample's limits, ``capture_installed: false``; on an architecture where
-   the sample's acceptance run missed real time under gVisor, the simulator also runs as
-   operator software under ``runc``: ``OPERATOR_SIMULATOR``), the study files
+   containers, the sample's limits, ``capture_installed: false``; for a sample whose
+   acceptance run missed real time under gVisor, the simulator runs as operator software
+   under ``runc`` instead: ``OPERATOR_SIMULATOR``), the study files
    (``space.yaml``, ``objective.yaml``, ``scenarios.dev.yaml`` and the baseline params) and
    ``sample.json`` (the pinned images);
 4. make a held-out set of routes in the private holdout store, drawn on the map that came
@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import platform
 import shlex
 import shutil
 import subprocess
@@ -46,11 +45,14 @@ SCRATCH = "/mnt/bagel-trial-scratch"
 REGISTRY_CONTAINER = "bagel-nav-registry"
 MIB, GIB = 2**20, 2**30
 SCRATCH_BYTES = {"tb3": 2 * GIB, "toy": 512 * MIB}
-# Fallback F1 of the sample's acceptance table: where the TurtleBot3 baseline could not reach
-# its goal under gVisor at a real-time factor of at least 0.5 (the nightly nav-sim run on a
-# 4-vCPU arm64 runner), its simulator, an image we build, runs under runc. The driver stays
-# under runsc.
-OPERATOR_SIMULATOR = {"tb3": frozenset({"aarch64", "arm64"})}
+# Fallback F1 of the sample's acceptance table: under gVisor on 4-vCPU runners the TurtleBot3
+# baseline missed its goal on amd64 (0 of 10 trials, real-time factor 0.58-0.87) and on
+# arm64 (real-time factor 0.49-0.57). Its simulator, an image we build, runs under runc;
+# the driver stays under runsc.
+OPERATOR_SIMULATOR = frozenset({"tb3"})
+# Check 3 of the table: under runc the same-seed spread went past 10% in 1 of 5 amd64 runs,
+# so finalists repeat 5 times.
+FINALIST_REPEATS = {"tb3": 5}
 HOLDOUT_COUNT = 4
 
 SUT_FILES = {
@@ -197,6 +199,11 @@ class Prepared:
                 "--driver-image", images["driver"],
                 "--sut-image", images["sut"],
                 "--catalogue", str(self.catalogue),
+                *(
+                    ["--repeats", str(FINALIST_REPEATS[self.sample])]
+                    if self.sample in FINALIST_REPEATS
+                    else []
+                ),
                 *held,
             ]
         )  # fmt: skip
@@ -212,8 +219,8 @@ class Prepared:
             "  # gVisor: install runsc (https://gvisor.dev/docs/user_guide/install/), then\n"
             "  runsc install -- --platform=systrap && systemctl restart docker\n"
             + (
-                "  # On this architecture the simulator runs under runc (it could not keep\n"
-                "  # real time under gVisor); the driver still needs runsc.\n"
+                "  # The simulator runs under runc (it could not keep real time under\n"
+                "  # gVisor); the driver still needs runsc.\n"
                 if self.operator_simulator
                 else ""
             )
@@ -329,7 +336,6 @@ def setup(  # noqa: PLR0913 -- the command line's options
     holdout_count: int = HOLDOUT_COUNT,
     docker: Callable[..., str] | None = None,
     registry_up: Callable[[str], bool] | None = None,
-    machine: str | None = None,
     study: Path | str | None = None,
 ) -> Prepared:
     """Prepare ``directory`` for a study over ``sample``; see the module docstring.
@@ -346,8 +352,7 @@ def setup(  # noqa: PLR0913 -- the command line's options
     directory.mkdir(parents=True, exist_ok=True)
     driver_context, sut_context = stage(sample, directory / "build", baseline=spec.baseline)
     _write_study_files(spec, directory)
-    machine = (machine or platform.machine()).lower()
-    operator_simulator = machine in OPERATOR_SIMULATOR.get(sample, ())
+    operator_simulator = sample in OPERATOR_SIMULATOR
     profile = _profile(sample, directory, registry, scratch, operator_simulator)
     (directory / "profile.json").write_text(json.dumps(profile, indent=2) + "\n", "utf-8")
     prepared = Prepared(sample, directory, driver_context, registry, scratch, [])
