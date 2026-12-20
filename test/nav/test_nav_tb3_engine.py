@@ -1,4 +1,4 @@
-"""The TurtleBot3 + Nav2 + Gazebo sample through the real isolation (gVisor ``runsc``).
+"""The TurtleBot3 + Nav2 + Gazebo sample through the real trial isolation.
 
 Opt in with BAGEL_TEST_NAV_TB3=1. The nightly ``nav-sim`` workflow runs this on amd64 and
 arm64 runners as root, with ``runsc``, a disposable local registry (BAGEL_TEST_REGISTRY)
@@ -17,10 +17,10 @@ Two tests, in order:
    | the two objective values within 10%            | repeats 3       | repeats 5             |
 
    The first two fail the test (the fallback is a change to the sample); the third
-   decides the repeats the study uses. F1 is taken on arm64: there ``setup-sample`` runs
-   the simulator under ``runc`` (``setup_sample.OPERATOR_SIMULATOR``), and the table is
-   checked under that runtime. Every number is written to
-   ``$BAGEL_NAV_SIM_OUT/checks.json``.
+   decides the repeats the study uses. F1 is taken (both architectures missed real time
+   under ``runsc``): ``setup-sample`` runs the simulator under ``runc``
+   (``setup_sample.OPERATOR_SIMULATOR``), and the table is checked under that runtime.
+   Every number is written to ``$BAGEL_NAV_SIM_OUT/checks.json``.
 2. A three-candidate study over the example space (``examples/nav_tuning``), set up by
    ``setup-sample`` as a user's is; its report and ledger are copied to
    ``$BAGEL_NAV_SIM_OUT``.

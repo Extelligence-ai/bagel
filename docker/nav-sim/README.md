@@ -59,8 +59,8 @@ Tests: `test/nav/test_nav_protocol.py` runs driver and shim as plain processes;
 `trial-isolation` CI job on amd64 and arm64) runs the same study through the built images
 under gVisor `runsc`. `test/nav/test_nav_tb3_engine.py` (opt in with `BAGEL_TEST_NAV_TB3=1`,
 run by the nightly `nav-sim` workflow on amd64 and arm64) applies the TurtleBot3 sample's
-acceptance checks and runs a three-candidate study (under `runsc`; on arm64 the simulator
-runs under `runc`, see below).
+acceptance checks and runs a three-candidate study (the simulator under `runc`, the driver
+under `runsc`; see below).
 
 ## The TurtleBot3 sample
 
@@ -85,19 +85,23 @@ changes how long a trial takes, not its scores. A recording made without
 `--use-sim-time` would have log times on the wall clock while stamps are sim time; the
 scores then map one onto the other, which holds only while the real-time factor is 1.
 
-**Runtime.** On amd64 the simulator runs as a candidate under gVisor `runsc`, as the driver
-does. On arm64 the sample takes fallback F1 of its acceptance table: on GitHub's 4-vCPU arm64
-runners under `runsc`, the baseline missed its goal at a real-time factor of about 0.5 with
-the lidar at about 3 Hz of sim time, so `setup-sample` writes `runtimes.operator_sut: runc`
-into the profile there and the simulator, an image we build, runs as operator software
-under `runc`. The driver stays under `runsc`. The rest of the isolation is the same.
+**Runtime.** The sample takes fallback F1 of its acceptance table on both architectures:
+`setup-sample` writes `runtimes.operator_sut: runc` into the profile, and the simulator, an
+image we build, runs as operator software under `runc`. The driver stays under `runsc`; the
+rest of the isolation is the same. Under `runsc` on GitHub's 4-vCPU runners the baseline did
+not keep real time: on amd64, 0 of 10 check trials over five runs reached the goal
+(real-time factor 0.58-0.87, lidar 2.7-4.8 Hz of sim time, every one ending against a wall or
+pillar); on arm64 the real-time factor was about 0.5 and the lidar about 3 Hz. The cause is
+CPU starvation of the host, not the container's quota: while a `runsc` trial ran, the host
+was 96-97% busy (40% of it system time) with 15-16 runnable tasks on 4 vCPUs, yet the
+simulator's cgroup used at most 2.3 cores and was never throttled. The robot then acted on
+commands up to 2 s old. Under `runc` the same trial left the host 76-82% busy with 4-6
+runnable tasks, kept a real-time factor of 1.00 and the lidar at 5.00 Hz, and reached the
+goal 10 of 10 times. One earlier nightly run did pass under `runsc` on amd64 (real-time
+factor 0.96 and 1.01); it was not repeatable.
 
-On amd64 under `runsc` the table passes (real-time factor about 1, lidar at 5 Hz), but in one
-nightly study 5 of 12 finalist trials ended against a wall or pillar, with the same
-parameters that passed in the trials around them: the robot kept moving on commands up to
-2 s old, which points at contention in the sandbox, not at the candidate. The study records
-those trials as missed goals, and with `aggregate: repeats: worst` they can sink a
-finalist. On arm64 under `runc` all 20 trials of the same study were scored.
+The same-seed spread under `runc` on amd64 was 0.5-11% over five runs, over the table's 10%
+once, so the `tune` command `setup-sample` prints repeats each finalist scenario 5 times.
 
 Under the trial isolation (no devices, read-only root, `noexec` `/tmp`, no network but the
 driver's port, all capabilities dropped): Gazebo renders the lidar in software (Mesa
