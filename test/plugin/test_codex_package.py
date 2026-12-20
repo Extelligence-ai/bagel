@@ -128,3 +128,11 @@ def test_codex_readme_is_the_codex_listing(package: dict[str, bytes]) -> None:
 def test_codex_package_has_no_claude_files_or_mcp_config(package: dict[str, bytes]) -> None:
     assert not any(name.startswith(".claude-plugin/") for name in package)
     assert not any(name.endswith(".mcp.json") for name in package)
+
+
+def test_manual_setup_fetches_bagel_before_the_first_session(package: dict[str, bytes]) -> None:
+    # A cold uvx download takes longer than Codex's 10 s MCP startup timeout,
+    # so every manual setup path pre-fetches Bagel before registering it.
+    prefetch = 'uvx --from "bagel-mcp[ros,px4]" bagel-mcp --help && ' + UVX_ADD
+    assert prefetch in package["README.md"].decode()
+    assert prefetch in _manifest(package)["interface"]["longDescription"]

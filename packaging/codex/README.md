@@ -11,13 +11,16 @@ query is shown so you can rerun or check it.
 Bagel runs on your computer and reads your files there, so the plugin needs a
 local install of Bagel. It works in Codex in the ChatGPT desktop app and the
 Codex CLI, not in ChatGPT on the web or mobile. With
-[uv](https://docs.astral.sh/uv/getting-started/installation/) installed, run:
+[uv](https://docs.astral.sh/uv/getting-started/installation/) installed, run
+this (pick the extras for your data; MCAP, CSV and Parquet need none):
 
 ```bash
-codex mcp add bagel -- uvx --from "bagel-mcp[ros,px4]" bagel-mcp --transport stdio
+uvx --from "bagel-mcp[ros,px4]" bagel-mcp --help && codex mcp add bagel -- uvx --from "bagel-mcp[ros,px4]" bagel-mcp --transport stdio
 ```
 
-Then start a new session in Codex. Or just ask Codex to "set up Bagel": the
+The first half downloads Bagel ahead of time: the first download can take
+longer than Codex's 10-second startup limit for a server. Then start a new
+session in Codex. Or just ask Codex to "set up Bagel": the
 getting-started skill checks the connection and walks you through it.
 
 ## Skills
