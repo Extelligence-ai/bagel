@@ -65,7 +65,8 @@ scenarios.dev.yaml the routes it drives
 preflight    check the files against the simulator's catalogue; a typo can never tune nothing
 baseline     the params as they stand (candidate c0000) on every route
 explore      each proposed candidate on every route, once
-finalists    the best few again, three repeats on new seeds
+finalists    the best few again, several repeats on new seeds (3 by default; the TurtleBot3 sample's
+             printed command uses 5, see section 3)
 holdout      the baseline and the best candidate on routes the search never saw
 decide       "accepted" only if the held-out gain beats both 5% and the baseline's own spread
 ```
@@ -79,7 +80,7 @@ write an objective:
 - A trial that crashes, times out or ends against a wall is not retried: settings that
   break the stack are bad settings, and they count against the candidate.
 - With `aggregate: {scenarios: mean, repeats: worst}`, one bad repeat counts against a
-  finalist. That is the point, and it is also how a flaky simulator hurts: see the amd64
+  finalist. That is the point, and it is also how a flaky simulator hurts: see the runtime
   note in section 3.
 
 Do not want to write the objective yourself? Describe what you want to an agent that has
@@ -102,8 +103,8 @@ world and robot variants while building.
   `docker/nav-sim`; it is not in the PyPI package).
 - About 4 CPUs and 4 GiB of memory free. A trial takes about half a minute of wall time per
   route at a real-time factor of 1 and uses about 700 MiB.
-- gVisor `runsc`: the driver container always runs under it, and so does the simulator on
-  amd64.
+- gVisor `runsc`: the driver container always runs under it. The TurtleBot3 simulator runs
+  under `runc`, on every architecture (see below).
 
 ### Set it up
 
@@ -139,7 +140,7 @@ sudo env "PATH=$PATH" python -m bagel_mcp.nav tune --study ~/nav-study/study ...
 ```
 
 and read `~/nav-study/study/report.md` ([how](#5-reading-reportmd)). The study that ships
-tries three top speeds on two routes and takes about twenty trials.
+tries three top speeds on two routes (twenty trials with five repeats).
 
 ### A fast first run: the toy simulator
 
@@ -151,17 +152,19 @@ and the TurtleBot3 one can be started straight after.
 
 ### Things that will surprise you on the TurtleBot3 sample
 
-- **arm64 runs the simulator under `runc`, not `runsc`.** On GitHub's 4-vCPU arm64 runners
-  under gVisor the baseline missed its goal at a real-time factor near 0.5 and the lidar
-  published at 2.7 to 3.2 Hz of sim time. On arm64, `setup-sample` writes
-  `runtimes.operator_sut: runc` into the profile and the simulator (an image we build) runs
-  under `runc`; the driver stays under `runsc`. The rest of the isolation is the same. On
-  amd64 both run under `runsc`.
-- **On amd64 under `runsc`, expect to lose trials to actuation lag, and on a slow runner all of them (section 4).** In one nightly
-  run, 5 of 20 trials ended against a wall or pillar with parameters that passed in the trials
-  around them: the robot kept moving on velocity commands up to 2 s old, which points at
-  contention in the sandbox, not at the candidate. A trial that ends in contact scores as a
-  missed goal, and `repeats: worst` lets it sink a finalist.
+- **The simulator runs under `runc`, not `runsc`, on amd64 and arm64 alike; the driver stays
+  under `runsc`.** On GitHub's 4-vCPU runners the stock stack did not keep real time under
+  gVisor: on amd64, 0 of 10 check trials reached the goal (real-time factor 0.58 to 0.87); on
+  arm64 the real-time factor was about 0.5. The cause is CPU starvation of the host (it ran
+  96 to 97% busy with 15 to 16 runnable tasks on 4 vCPUs), not the container's quota, and the
+  robot then acted on velocity commands up to 2 s old. Under `runc` the same trial reached the
+  goal 10 of 10 times at a real-time factor of 1.00. One earlier amd64 pass under `runsc` was
+  not repeatable. `setup-sample` writes `runtimes.operator_sut: runc` into the profile; the
+  rest of the isolation is the same. A bigger machine may well keep real time under `runsc`;
+  that has not been tried.
+- **Finalists repeat 5 times, not 3.** Under `runc` on amd64 the same-seed spread was 0.5 to
+  11% over five runs, past the 10% bar once. The `tune` command `setup-sample` prints carries
+  `--repeats 5`.
 - **Goal tolerance against the scorer's 0.25 m.** The controller stops on where it *believes*
   it is; the scorer judges the *true* pose against 0.25 m. The sample's baseline uses a goal
   checker of 0.15 m for that reason (at 0.25 m, true misses landed at 0.20 to 0.24 m and

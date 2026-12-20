@@ -5,7 +5,7 @@
 file as root, with ``runsc``, a disposable registry and the loop-mounted scratch, exactly as
 ``test_nav_tb3_engine.py`` does. The sample's images are built with the folder's baseline,
 a held-out set is drawn on the map, and the study runs with the loop's defaults for its
-size: random search over the folder's space, a few finalists, three repeats, held-out
+size: random search over the folder's space (12 candidates), 3 finalists, 5 repeats, held-out
 validation. Its report, ledger, best parameters and the baseline's and best candidate's
 numbers are copied to ``$BAGEL_NAV_SIM_OUT/example/<name>`` for the runbook.
 
@@ -37,7 +37,7 @@ pytestmark = [
     pytest.mark.timeout(9000),
 ]
 NAV_CONFIG = {"robot_radius": 0.22}
-MAX_CANDIDATES, FINALISTS, REPEATS = 6, 2, 3
+MAX_CANDIDATES, FINALISTS, REPEATS = 12, 3, 5
 
 
 def test_the_example_study_runs(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
