@@ -204,51 +204,62 @@ uv run python -m bagel_mcp.nav setup-sample --tb3 --dir ~/nav-timid --study exam
 
 ### What it did when run for real
 
-Random search (seed 0), six candidates, two finalists with three repeats, a held-out set of
-four routes, in the `nav-sim` workflow on GitHub's 4-vCPU runners. Lower objective is better.
+Random search (seed 0), **12 candidates, 3 finalists, 5 repeats, a held-out set of four
+routes**, chosen before the run, with the sample's defaults otherwise (`min_gain` 5%). One
+study per architecture, in the `nav-sim` workflow on GitHub's 4-vCPU runners, simulator
+under `runc`, driver under `runsc` (the sample's runtime on both). Lower objective is
+better; times are means over the finalist repeats and the baseline run.
 
-**arm64 (simulator under `runc`).** Two full runs, same command, same candidates:
-
-| | run 1 (before the held-out fix) | run 2 (with it) |
+| | x86_64 | aarch64 |
 | --- | --- | --- |
-| Baseline objective, finalists | 2.198 | 2.145 |
-| Best on the dev routes | `c0004`: 1.467 | `c0006`: 1.471 |
-| Time to goal, through-the-pillars | 53.8 s to 15.0 s | 56.3 s to 25.0 s |
-| Time to goal, south-to-east | 35.7 s to 12.8 s | 35.6 s to 19.5 s |
-| Best knobs | `max_vel_x` 0.275, `max_vel_theta` 1.40, `acc_lim_x` 1.66 | `max_vel_x` 0.175, `max_vel_theta` 1.40, `acc_lim_x` 2.95 |
-| Held-out validation | not possible: the baseline missed a held-out goal and the comparison then had no value for it (fixed since) | the baseline missed a requirement; **so did the best candidate** on at least one of its twelve held-out trials |
-| Decision | `kept: no reliable improvement` | `kept: no reliable improvement` |
+| Decision | `accepted` | `accepted` |
+| Kept settings | `max_vel_x` 0.243 (was 0.10), `max_vel_theta` 1.35 (was 0.4), `acc_lim_x` 1.00 (was 0.3) | `max_vel_x` 0.242 (was 0.10), `max_vel_theta` 0.51 (was 0.4), `acc_lim_x` 1.47 (was 0.3) |
+| Dev objective, baseline to best (finalists) | 2.112 to 1.427 (`c0011`) | 2.276 to 1.579 (`c0009`) |
+| Time to goal, through-the-pillars | 48.7 s to 18.2 s | 49.9 s to 18.3 s |
+| Time to goal, south-to-east | 34.8 s to 13.5 s | 36.2 s to 14.0 s |
+| Path deviation p95 (pillars) | 0.040 m to 0.100 m | 0.046 m to 0.106 m |
+| Localisation error RMSE | 0.042 m to 0.045 m (pillars) | 0.040 m to 0.050 m (pillars) |
+| **Held out** (4 routes x 5 repeats, rounded to 0.05) | baseline **2.45**, best **1.65**; both met every requirement | baseline **no value** (it missed a requirement: it did not reach a held-out goal), best **1.7**, met every requirement |
+| Trials | 66 of 66 scored | 66 of 66 scored |
+| Wall time | 88 min | 87 min |
 
-Plainly: **on the routes it searched, the loop found settings between 1.8 and 3.6 times
-faster than the timid start, every time. In neither run did a candidate pass the held-out check, so nothing
-was accepted and no `best_params.yaml` was written.** In run 1 the check could not run (a
-defect, since fixed); in run 2 it ran and refused: the chosen candidate was a slow one
-(0.175 m/s) and the held-out routes are longer than the dev routes, so at least one of its
-trials did not reach its goal inside the 90 s limit. That is the held-out check doing its
-job, and also a reminder that the dev routes are short. In a separate single-trial check
-(not a study), `c0004` reached all four held-out routes in 17 to 21 s while the timid
-baseline needed 51 to 82 s on three of them and never reached the fourth. The two runs picked
-different finalists from the same candidate list because the explore pass is one repeat
-and a run is not bit-for-bit repeatable.
+Plainly: **the tool accepted the change on both architectures.** The timid controller
+reaches its goals in 49 and 35 s; the kept settings reach them in about 18 and 14 s, at the
+price of following the plan less tightly (path deviation p95 up from about 0.04 m to about
+0.10 m on the first route) and roughly the same localisation error. On x86_64 the held-out
+gain (2.45 to 1.65) is real on both sides. On aarch64 the baseline could not be given an
+objective value on the held-out routes because it missed a goal there; the study's rule then
+is that a candidate that meets every requirement beats it, so that acceptance rests on the
+baseline failing a requirement and not on a measured gap in the objective.
 
-A milder start (0.18 m/s, 0.8 rad/s, 1.0 m/s², chosen before any result) was tried too, and
-the loop kept it: no candidate beat the baseline on the dev routes (1.52 against 1.54 for the
-best). The objective penalises path deviation and localisation error as well as time, and
-a modest speed is where it is happiest. That start is not in the repository.
+The two searches share a candidate list and picked different winners (`c0011` and `c0009`)
+because the explore pass is one repeat per route and the runs are not bit-for-bit
+repeatable. The kept settings are therefore not a unique answer; they are a setting that held
+up. The files for the accepted study (`best_params.yaml`, `best.diff`, `report.md`, the
+ledger) are what `tune` wrote in the study folder; nothing was copied by hand.
 
-**x86_64 (`runsc`): not achieved.** No study could start. With the timid baseline the study refused ("the baseline cannot
-produce what the objective needs"): neither dev route was reached (recoveries and a
-collision stop). Thirty single trials under `runsc` on the same image (two runs; dev routes, and in the
-first also held-out routes) reached no goal at all, across nine different settings: the timid
-start, a mild start (0.18 m/s), 0.15 and 0.20 m/s, the best candidates of the arm64 runs, and
-**the sample's own baseline values (0.26 m/s, 1.0 rad/s, 2.5 m/s²), twice**. A control run of the unmodified sample's acceptance check on the same
-day gave the same answer: the baseline reached 0 of 2 goals, at real-time factors of 0.75
-and 0.68, where the run that first passed the table had 0.96 and 1.01. So the failure is
-not the timid values: under `runsc` on amd64 the simulator was too slow and too erratic on
-those runners to drive a robot, whatever its parameters. Nothing was learned about the loop
-on amd64, and the numbers above are all arm64 under `runc`. Do not read the arm64 results
-as a statement about gVisor.
+Earlier runs, for the record, under older settings of this example (6 candidates, 2
+finalists, 3 repeats): on arm64 two runs found settings 1.8 to 3.6 times faster on the dev
+routes and neither was accepted (one hit a held-out defect since fixed, one was refused
+because the best candidate, a slow one, missed a goal on a longer held-out route); on amd64
+the simulator was then run under `runsc`, where it did not keep real time and no trial
+reached a goal. That is why the simulator now runs under `runc`.
 
+A milder start (0.18 m/s, 0.8 rad/s, 1.0 m/s², chosen in advance as a fallback) was tried
+once on arm64 with the older settings, and the loop kept it: no candidate beat it on the dev
+routes. It is not in the repository.
+
+Known limits worth knowing before you rely on it:
+
+- A study refuses to start if its baseline cannot produce a score the objective needs. A
+  baseline that never reaches a goal on a dev route has no `time_to_goal_s`, so the study
+  stops with "the baseline cannot produce what the objective needs". A robot that is stuck is
+  the natural starting point, and this is an open design question; today, first change the
+  baseline until it reaches its goals, or drop `time_to_goal_s` from the objective.
+- The held-out routes inherit the dev routes' time limit (90 s in the sample). A slow
+  candidate that is fine on short dev routes can run out of time on a long held-out one.
+- Four held-out routes and one study per architecture is a small sample. It shows the loop
+  can find and validate a large gain from a poor start; it does not measure how often.
 
 ## 5. Reading `report.md`
 
@@ -265,7 +276,9 @@ Held out (4 scenarios x 3 repeats, rounded to 0.05): baseline 1.9, best 1.2.
 
 - **Decision** comes first. *accepted* means the best candidate beat the baseline on the
   held-out routes by more than 5% of the baseline's value **and** by more than the
-  baseline's own spread across repeats. *kept: no reliable improvement* means it did not,
+  baseline's own spread across repeats, or, when the baseline missed a requirement on the
+  held-out routes (so has no objective value to compare), by meeting every requirement itself;
+  the report then says "no objective value". *kept: no reliable improvement* means it did not,
   and the report still lists the best dev candidate with its numbers. *kept: the baseline
   is still best on the dev scenarios* means nothing beat c0000 before the held-out routes
   were used. *kept: not validated on held-out scenarios* means the study ran with
@@ -316,15 +329,7 @@ What works today:
    the image's catalogue. Generating that layer from a space file for your own robot is not
    built yet.
 
-Known limits worth knowing before you rely on it:
-
-- A study refuses to start if its baseline cannot produce a score the objective needs. A
-  baseline that never reaches a goal on a dev route has no `time_to_goal_s`, so the study
-  stops with "the baseline cannot produce what the objective needs". A robot that is stuck is
-  the natural starting point, and this is an open design question; today, first change the
-  baseline until it reaches its goals, or drop `time_to_goal_s` from the objective.
-- The held-out routes inherit the dev routes' time limit (90 s in the sample). A slow
-  candidate that is fine on short dev routes can run out of time on a long held-out one.
+The known limits in section 4 apply here too.
 
 What does not exist yet: tuning against a real robot, parallel trials, and the model-based
 searchers (random and grid are what ships).

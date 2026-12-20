@@ -72,7 +72,7 @@ def test_the_runbook_is_about_navigation_only() -> None:
 
 def test_the_runbook_says_the_things_the_sample_review_asked_for() -> None:
     for must in (
-        "runs the simulator under `runc`",  # arm64
+        "The simulator runs under `runc`",  # every architecture; the driver stays under runsc
         "does not run them",  # the root steps
         "0.25 m",  # goal tolerance against the scorer
         "before AMCL has published its first `map` to `odom`",  # loc_error degraded
