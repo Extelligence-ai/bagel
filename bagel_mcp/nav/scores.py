@@ -97,8 +97,10 @@ class NavConfig(BaseModel):
     max_duration_s: float = Field(86_400.0, gt=0)
     time_budget_s: float = Field(60.0, ge=0)
     # Moments before the localizer's first map -> odom, up to this long, are it starting
-    # up, not localization missing: loc_error_* does not count them.
-    localizer_start_s: float = Field(2.0, ge=0)
+    # up, not localization missing: loc_error_* does not count them. AMCL stamps the
+    # transform ahead by its transform_tolerance (1 s by default) and a recorder may match
+    # its /tf writer late, so the first one can land seconds into a recording.
+    localizer_start_s: float = Field(5.0, ge=0)
 
     @field_validator("topics")
     @classmethod

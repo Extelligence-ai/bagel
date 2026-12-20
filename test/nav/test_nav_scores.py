@@ -229,6 +229,14 @@ def test_a_localizer_that_starts_just_after_the_recording_is_not_partial(
         assert late[name]["value"] == pytest.approx(clean[name]["value"], abs=0.01)
 
 
+def test_a_localizer_first_heard_four_seconds_in_is_still_starting(tmp_path: Path) -> None:
+    # AMCL stamps map -> odom ahead by its transform_tolerance (1 s by default), and a
+    # recorder can match AMCL's /tf writer seconds after the others: the TurtleBot3 sample's
+    # first map -> odom has landed up to about 4 s into a recording.
+    late = _built(tmp_path, amcl_pose=False, map_tf_from=4.0)["scores"]
+    assert late["loc_error_rmse_m"]["status"] == "ok", late["loc_error_rmse_m"]
+
+
 def test_a_localizer_that_starts_late_leaves_the_error_partial(tmp_path: Path) -> None:
     allowance = CONFIG.localizer_start_s
     late = _built(tmp_path, amcl_pose=False, map_tf_from=allowance + 3.0)["scores"]
