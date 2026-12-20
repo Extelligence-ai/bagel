@@ -111,11 +111,14 @@ def resolve_file_based_data_source(path: str | pathlib.Path) -> DataSource:  # n
         )
     elif not path.exists():
         # Nothing there at all: say so, rather than implying an unsupported format.
-        # (A typo'd URL can land here too, so redact what we print.)
+        # A typo'd URL can land here too; the absolute path would embed its raw
+        # credentials, so give only the redacted input in that case.
+        shown = redact_url(given)
+        if shown != given:
+            raise ValueError(f"path not found: {shown}")
         raise ValueError(
-            f"path not found: {redact_url(given)} "
-            f"(resolved to {redact_url(str(path.resolve()))} "
-            f"against working directory {pathlib.Path.cwd()})"
+            f"path not found: {given} "
+            f"(resolved to {path.resolve()} against working directory {pathlib.Path.cwd()})"
         )
     else:
         # `path` may be a malformed/typo'd URL (e.g. a DSN missing the "//" after the
