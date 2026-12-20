@@ -62,6 +62,7 @@ def resolve(path: str) -> DataSource:
 
 def resolve_file_based_data_source(path: str | pathlib.Path) -> DataSource:  # noqa: C901, PLR0911, PLR0912 -- one branch per supported format
     """Resolve the data source type from the given file or directory path."""
+    given = str(path)
     path = pathlib.Path(path)
     if is_bagel_sink_directory(path):
         return DataSource.BAGEL_SINK
@@ -107,6 +108,14 @@ def resolve_file_based_data_source(path: str | pathlib.Path) -> DataSource:  # n
             "types. Export it to MCAP with your app's log extractor first, e.g. "
             "`<your-app>-logreader <log>.copper export-mcap --output out.mcap`, "
             "then point Bagel at the .mcap file. See doc/runbooks/copper.md."
+        )
+    elif not path.exists():
+        # Nothing there at all: say so, rather than implying an unsupported format.
+        # (A typo'd URL can land here too, so redact what we print.)
+        raise ValueError(
+            f"path not found: {redact_url(given)} "
+            f"(resolved to {redact_url(str(path.resolve()))} "
+            f"against working directory {pathlib.Path.cwd()})"
         )
     else:
         # `path` may be a malformed/typo'd URL (e.g. a DSN missing the "//" after the

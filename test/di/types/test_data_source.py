@@ -1,4 +1,5 @@
 import os
+import pathlib
 import tempfile
 
 import pytest
@@ -248,3 +249,36 @@ def test_has_magic_bytes_should_not_read_entire_huge_file() -> None:
             assert result is True
         finally:
             os.unlink(path)
+
+
+def test_should_say_path_not_found_for_missing_local_path(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # GIVEN
+    monkeypatch.chdir(tmp_path)
+
+    # WHEN / THEN
+    with pytest.raises(ValueError, match="path not found: ./data/sample/ros2/mcap") as exc:
+        data_source.resolve("./data/sample/ros2/mcap")
+    message = str(exc.value)
+    assert str((tmp_path / "data/sample/ros2/mcap").resolve()) in message
+    assert f"working directory {tmp_path.resolve()}" in message
+    assert "Cannot resolve data source type" not in message
+
+
+def test_should_keep_unresolvable_message_for_existing_unknown_file(tmp_path: pathlib.Path) -> None:
+    # GIVEN
+    unknown = tmp_path / "notes.pdf"
+    unknown.write_bytes(bytes(range(128, 256)))
+
+    # WHEN / THEN
+    with pytest.raises(ValueError, match="Cannot resolve data source type from path:") as exc:
+        data_source.resolve(str(unknown))
+    assert "path not found" not in str(exc.value)
+
+
+def test_should_not_report_missing_path_for_url_sources() -> None:
+    # GIVEN / WHEN / THEN
+    assert data_source.resolve("influxdb://localhost:8181/db") is data_source.DataSource.INFLUXDB
+    with pytest.raises(NotImplementedError, match="URL scheme 'http' is not supported"):
+        data_source.resolve("http://localhost:9092")
