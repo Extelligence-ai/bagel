@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 import yaml
 
-from bagel_mcp.source.redact import redact_url
+from bagel_mcp.source.redact import redact_url, was_redacted
 
 
 class DataSource(Enum):
@@ -113,9 +113,8 @@ def resolve_file_based_data_source(path: str | pathlib.Path) -> DataSource:  # n
         # Nothing there at all: say so, rather than implying an unsupported format.
         # A typo'd URL can land here too; the absolute path would embed its raw
         # credentials, so give only the redacted input in that case.
-        shown = redact_url(given)
-        if shown != given:
-            raise ValueError(f"path not found: {shown}")
+        if was_redacted(given):
+            raise ValueError(f"path not found: {redact_url(given)}")
         raise ValueError(
             f"path not found: {given} "
             f"(resolved to {path.resolve()} against working directory {pathlib.Path.cwd()})"

@@ -16,7 +16,7 @@ import pytest
 from bagel_mcp.di.types import data_source
 from bagel_mcp.pipeline.tasks.notify.slack import NotifySlack
 from bagel_mcp.source import postgres
-from bagel_mcp.source.redact import redact_url, scrub_secrets
+from bagel_mcp.source.redact import redact_url, scrub_secrets, was_redacted
 
 # -- redact_url: the helper itself ---------------------------------------------------
 
@@ -374,3 +374,93 @@ def test_unresolvable_fallback_hides_mistyped_dsn(
     assert "secret" not in message
     assert "u:p" not in message
     assert "***@" in message
+
+
+# -- redact_url gaps found in review (follow-up to the mistyped-DSN pass) --------------
+
+# (input, secrets that must not survive, a diagnostic that must)
+MASKED_SHAPES = [
+    # shapes that already worked: pinned so they keep working
+    ("postgres:u:SECRET@db", "SECRET", "db"),
+    ("postgresql:/u:SECRET@db", "SECRET", "db"),
+    ("influxdb:/u:SECRET@h", "SECRET", "h"),
+    ("mqtt//u:SECRET@broker", "SECRET", "broker"),
+    ("postgres:///u:SECRET@db", "SECRET", "db"),
+    ("//u:SECRET@db", "SECRET", "db"),
+    ("postgres:alice:SEC@RET@host/db", "RET", "host"),
+    ("postgres:alice:SEC\\RET@host/db", "RET", "host"),
+    ("postgres://alice:SEC%40RET@host/db", "RET", "host"),
+    ("postgres://:SECRET@host/db", "SECRET", "host"),
+    ("postgres://u:@host/db", "u:", "host"),
+    ("postgres:u:@host/db", "u:", "host"),
+    ("postgres::SECRET@host/db", "SECRET", "host"),
+    ("influxdb:SECRET@h:8181/db", "SECRET", "h:8181"),
+    ("postgres://u:SECRET@h/db", "SECRET", "h"),
+    ("influxdb://TOKEN123@h:8181/db", "TOKEN123", "h:8181"),
+    ("mqtt://u:SECRET@broker:1883", "SECRET", "broker"),
+    ("influxdb://h:8181/db?password=SECRET", "SECRET", "h:8181"),
+    # the gaps
+    ("postgresql:/TOKEN123@db/x", "TOKEN123", "db/x"),
+    ("influxdb:/TOK123@h:8181/db", "TOK123", "h:8181"),
+    ("postgres:user:pa/SECRET@db/x", "SECRET", "db/x"),
+    ("postgres:user:pa/ss/SECRET@db/x", "SECRET", "db/x"),
+    ("postgresql:\\user:SECRET@db/x", "SECRET", "db/x"),
+]
+
+LEFT_ALONE = [
+    "./logs/run@2024.mcap",
+    "/data/a@b/run.mcap",
+    "logs/user@host.bag",
+    "s3:bucket/a@b.mcap",
+    "/mnt/nas:share/a@b.mcap",
+    "C:\\logs\\run@x.mcap",
+    "C:/Users/me@corp/run.mcap",
+    "file:/data/me@host/run.mcap",
+    "file:///data/me@host/run.mcap",
+    "/data/2024-01-01T10:00@site.mcap",
+    "/data/run:v2@final.mcap",
+    "~/logs/robot:1@site/run.mcap",
+    "../logs/robot:1@site/run.mcap",
+    "./run:v2@final.mcap",
+]
+
+
+@pytest.mark.parametrize(("dsn", "secret", "diagnostic"), MASKED_SHAPES)
+def test_redact_url_masks_shape(dsn: str, secret: str, diagnostic: str) -> None:
+    safe = redact_url(dsn)
+    assert secret not in safe
+    assert "***" in safe
+    assert diagnostic in safe
+    assert was_redacted(dsn)
+
+
+@pytest.mark.parametrize("path", LEFT_ALONE)
+def test_redact_url_leaves_path_alone(path: str) -> None:
+    assert redact_url(path) == path
+    assert not was_redacted(path)
+
+
+def test_redact_url_unchanged_input_is_returned_verbatim() -> None:
+    # No masking happened, so the urlsplit round trip must not rewrite it
+    # (it lower-cases the drive letter and turns file:/x into file:///x).
+    assert redact_url("C:\\logs\\run.mcap") == "C:\\logs\\run.mcap"
+    assert redact_url("file:/data/run.mcap") == "file:/data/run.mcap"
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["C:\\logs\\run@x.mcap", "file:/data/me@host/run.mcap", "/data/run:v2@final.mcap"],
+)
+def test_missing_path_message_keeps_resolved_path_for_ordinary_paths(path: str) -> None:
+    with pytest.raises(ValueError, match="path not found") as excinfo:
+        data_source.resolve(path)
+    assert "resolved to" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(("dsn", "secret", "diagnostic"), MASKED_SHAPES[-5:])
+def test_missing_path_message_hides_gap_shapes(dsn: str, secret: str, diagnostic: str) -> None:
+    with pytest.raises(ValueError, match="path not found") as excinfo:
+        data_source.resolve(dsn)
+    message = str(excinfo.value)
+    assert secret not in message
+    assert "resolved to" not in message

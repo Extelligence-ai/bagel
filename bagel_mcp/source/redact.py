@@ -42,37 +42,98 @@ SENSITIVE_QUERY_PARAMS = frozenset(
 )
 
 
-def _redact_userinfo(segment: str, *, require_colon: bool) -> str:
-    r"""Mask a ``user:pass@host`` (or, unless `require_colon`, ``token@host``) segment.
+def _mask_userinfo(segment: str, *, require_colon: bool) -> str:
+    """Mask a ``user:pass@host`` (or, unless `require_colon`, ``token@host``) segment.
 
     Anchored on the LAST ``@`` -- mirroring the netloc branch's ``rpartition`` --
     so a password that itself contains ``@`` doesn't leave its tail unredacted.
-    A segment starting with a backslash is the rest of a Windows drive path
-    (``C:`` then ``\dir@x``), not a credential; a backslash inside a password is still masked.
     """
     userinfo, at_sign, host_part = segment.rpartition("@")
-    if not at_sign or segment.startswith("\\") or (require_colon and ":" not in userinfo):
+    if not at_sign or (require_colon and ":" not in userinfo):
         return segment
     return f"{REDACTED}@{host_part}"
 
 
-def _redact_path_userinfo(path: str, *, has_scheme: bool) -> str:
+def _is_filesystem_path(value: str, scheme: str) -> bool:
+    r"""Return whether the input is a path, not a mistyped DSN.
+
+    A single-letter scheme is a Windows drive (``C:\logs``, ``C:/logs``); with no
+    scheme at all, a leading ``/``, ``./``, ``../`` or ``~`` marks a path.
+    """
+    if scheme:
+        return len(scheme) == 1
+    return value.startswith(("/", "./", "../", "~"))
+
+
+def _redact_path_userinfo(path: str, *, scheme: str) -> str:
     """Mask userinfo in a mistyped DSN that `urlsplit` left in ``.path``.
 
     Covers a missing ``//`` after the scheme (``postgres:u:p@h/db``), one slash
-    instead of two (``postgresql:/u:p@h/db``), and a missing colon after the
-    scheme (``mqtt//u:p@h``). Ordinary file paths containing ``@`` (no
-    ``user:`` before it in the same segment) are left alone.
+    instead of two (``postgresql:/u:p@h/db``), a backslash or extra slashes
+    after it, a password containing ``/`` (``postgres:u:pa/ss@h/db``), and a
+    missing colon after the scheme (``mqtt//u:p@h``). Ordinary file paths
+    containing ``@`` are left alone.
     """
+    if not scheme:
+        # No scheme: only a segment that looks like `user:pass@` counts.
+        return "/".join(_mask_userinfo(seg, require_colon=True) for seg in path.split("/"))
+
     stripped = path.lstrip("/")
     lead = path[: len(path) - len(stripped)]
     head, sep, tail = stripped.partition("/")
-    if has_scheme and not lead:
+    if "@" in head:
         # `scheme:user:pass@host/db`, or `scheme:token@host/db` (bare token).
-        return _redact_userinfo(head, require_colon=False) + sep + tail
-    # Everything else must look like `user:pass@` to count as a credential.
-    segments = [_redact_userinfo(seg, require_colon=True) for seg in path.split("/")]
-    return "/".join(segments)
+        return lead + _mask_userinfo(head, require_colon=False) + sep + tail
+    # A password containing "/": the userinfo runs from the start up to the last
+    # "@", and its first segment carries the `user:` part. (A bare token with a
+    # "/" cannot be told from `scheme:dir/file@name`, so that is left alone.)
+    last_at = stripped.rfind("@")
+    if last_at != -1 and ":" in head:
+        return lead + f"{REDACTED}@{stripped[last_at + 1 :]}"
+    return path
+
+
+def _redact(value: str) -> tuple[str, bool]:
+    """Return ``(display-safe value, whether anything was masked)``."""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        # Value isn't parseable as a URL at all (e.g. malformed IPv6 host).
+        # We have no safe way to reconstruct a redacted version of it, and
+        # `value` itself may well be (or contain) the raw credential -- so
+        # fail SAFE and hand back a fixed placeholder, never the input.
+        return REDACTED, True
+
+    netloc = parts.netloc
+    if "@" in netloc:
+        _, _, host_part = netloc.rpartition("@")
+        netloc = f"{REDACTED}@{host_part}" if host_part else REDACTED
+
+    path = parts.path
+    if not parts.netloc and not _is_filesystem_path(value, parts.scheme):
+        path = _redact_path_userinfo(path, scheme=parts.scheme)
+
+    query = parts.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        query = urlencode(
+            [(k, REDACTED if k.lower() in SENSITIVE_QUERY_PARAMS else v) for k, v in pairs],
+            safe="*",
+        )
+
+    # Fragments aren't used by any current call site, and unlike the path/query
+    # we don't have a safe way to know whether a fragment carries a credential
+    # (some APIs stuff tokens there, e.g. OAuth implicit-grant redirects) --
+    # so drop it unconditionally rather than passing it through unredacted.
+    masked = (
+        netloc != parts.netloc or path != parts.path or query != parts.query or bool(parts.fragment)
+    )
+    if not masked:
+        # Nothing to hide: hand the input back byte for byte rather than the
+        # urlsplit round trip, which lower-cases `C:\` and turns `file:/x`
+        # into `file:///x`.
+        return value, False
+    return urlunsplit((parts.scheme, netloc, path, query, "")), True
 
 
 def redact_url(value: str) -> str:
@@ -89,42 +150,17 @@ def redact_url(value: str) -> str:
     a sensitive one.
 
     A value with no userinfo, no sensitive query parameters, and no fragment
-    -- including a plain filesystem path with no URL structure at all -- is
-    returned unchanged.
+    -- including a plain filesystem path -- is returned unchanged. Input that
+    is plainly a path (a Windows drive, or no scheme and a leading ``/``,
+    ``./``, ``../`` or ``~``) is never scanned for userinfo, so file names like
+    ``/data/run:v2@final.mcap`` are not mangled.
     """
-    try:
-        parts = urlsplit(value)
-    except ValueError:
-        # Value isn't parseable as a URL at all (e.g. malformed IPv6 host).
-        # We have no safe way to reconstruct a redacted version of it, and
-        # `value` itself may well be (or contain) the raw credential -- so
-        # fail SAFE and hand back a fixed placeholder, never the input.
-        return REDACTED
+    return _redact(value)[0]
 
-    netloc = parts.netloc
-    if "@" in netloc:
-        _, _, host_part = netloc.rpartition("@")
-        netloc = f"{REDACTED}@{host_part}" if host_part else REDACTED
 
-    path = parts.path
-    if not parts.netloc:
-        path = _redact_path_userinfo(path, has_scheme=bool(parts.scheme))
-
-    query = parts.query
-    if query:
-        pairs = parse_qsl(query, keep_blank_values=True)
-        query = urlencode(
-            [(k, REDACTED if k.lower() in SENSITIVE_QUERY_PARAMS else v) for k, v in pairs],
-            safe="*",
-        )
-
-    # Fragments aren't used by any current call site, and unlike the path/query
-    # we don't have a safe way to know whether a fragment carries a credential
-    # (some APIs stuff tokens there, e.g. OAuth implicit-grant redirects) --
-    # so drop it unconditionally rather than passing it through unredacted.
-    fragment = ""
-
-    return urlunsplit((parts.scheme, netloc, path, query, fragment))
+def was_redacted(value: str) -> bool:
+    """Return whether `redact_url` masked or dropped anything in `value`."""
+    return _redact(value)[1]
 
 
 def scrub_secrets(text: str, *secrets: str | None) -> str:
