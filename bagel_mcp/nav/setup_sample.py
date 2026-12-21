@@ -9,7 +9,8 @@ Everything that needs no root, in one folder:
 3. write ``profile.json`` (the experiment runner's local backend profile: ``runsc`` for both
    containers, the sample's limits, ``capture_installed: false``; for a sample whose
    acceptance run missed real time under gVisor, the simulator runs as operator software
-   under ``runc`` instead: ``OPERATOR_SIMULATOR``), the study files
+   under ``runc`` instead: ``OPERATOR_SIMULATOR``, and the profile admits only that
+   simulator, by digest), the study files
    (``space.yaml``, ``objective.yaml``, ``scenarios.dev.yaml`` and the baseline params) and
    ``sample.json`` (the pinned images);
 4. make a held-out set of routes in the private holdout store, drawn on the map that came
@@ -262,18 +263,30 @@ def _write_study_files(sample: Sample, directory: Path) -> None:
     (directory / "space.yaml").write_text(yaml.safe_dump(space, sort_keys=False), "utf-8")
 
 
+def _sut_repository(registry: str, sample: str) -> str:
+    return f"{registry}/bagel-nav/bagel-nav-{sample}-sut"
+
+
 def _profile(
-    sample: str, directory: Path, registry: str, scratch: str, operator_simulator: bool
+    sample: str, directory: Path, registry: str, scratch: str, sut: str | None = None
 ) -> dict:
+    """Return the sample's profile; ``sut`` is the simulator setup-sample pushed, once it has.
+
+    A simulator that runs under runc (``OPERATOR_SIMULATOR``) is admitted only as the image
+    setup-sample built: that digest, or before the build its exact repository. Any other
+    simulator would silently drop gVisor under this profile.
+    """
     runtimes = {"sut": "runsc", "driver": "runsc"}
-    if operator_simulator:
+    software = [f"{registry}/bagel-nav/"]
+    if sample in OPERATOR_SIMULATOR:
         runtimes["operator_sut"] = "runc"
+        software = [sut or _sut_repository(registry, sample)]
     return {
         "trials": {
             "enabled": True,
             "capture_installed": False,
             "driver_registry_prefixes": [f"{registry}/bagel-nav/sim-drivers/"],
-            "software_registry_prefixes": [f"{registry}/bagel-nav/"],
+            "software_registry_prefixes": software,
             "runtimes": runtimes,
             "scratch_host_path": scratch,
             "scratch_mount": scratch,
@@ -282,6 +295,10 @@ def _profile(
             "limits_ceiling": {**LIMITS[sample], "offline_grace_seconds": 300},
         }
     }
+
+
+def _write_profile(directory: Path, profile: dict) -> None:
+    (directory / "profile.json").write_text(json.dumps(profile, indent=2) + "\n", "utf-8")
 
 
 def _build(
@@ -351,8 +368,7 @@ def setup(  # noqa: PLR0913 -- the command line's options
     driver_context, sut_context = stage(sample, directory / "build")
     _write_study_files(spec, directory)
     operator_simulator = sample in OPERATOR_SIMULATOR
-    profile = _profile(sample, directory, registry, scratch, operator_simulator)
-    (directory / "profile.json").write_text(json.dumps(profile, indent=2) + "\n", "utf-8")
+    _write_profile(directory, _profile(sample, directory, registry, scratch))
     prepared = Prepared(sample, directory, driver_context, registry, scratch, [])
     prepared.operator_simulator = operator_simulator
     run = not dry_run
@@ -369,11 +385,12 @@ def setup(  # noqa: PLR0913 -- the command line's options
         prepared.commands, run,
     )  # fmt: skip
     sut = _build(
-        docker, sut_context, f"{base}/bagel-nav-{sample}-sut:local", prepared.commands, run
+        docker, sut_context, f"{_sut_repository(registry, sample)}:local", prepared.commands, run
     )
     if not run:
         return prepared
     prepared.images = {"driver": driver, "sut": sut}
+    _write_profile(directory, _profile(sample, directory, registry, scratch, sut))
     free_map = None
     if spec.map_in_image:
         free_map = _map_from_image(docker, sut, spec.map_in_image, directory / "map")

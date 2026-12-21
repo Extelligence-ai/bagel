@@ -186,6 +186,73 @@ def test_a_full_setup_builds_pushes_pins_and_makes_a_holdout_set(
     assert command.startswith(f"BAGEL_NAV_HOLDOUT_DIR={tmp_path / 'store'} ")
 
 
+REGISTRY = "127.0.0.1:5017"
+OTHER = "cd" * 32
+
+
+def _admits(profile: TrialProfile, driver: str, software: str) -> bool:
+    try:
+        profile.check_images({"driver_image": driver, "software_image": software})
+    except ValueError:
+        return False
+    return True
+
+
+def test_the_runc_profile_admits_only_the_sample_simulator_it_built(tmp_path: Path) -> None:
+    # The tb3 profile runs its simulator under runc, so it must not admit a simulator the
+    # sample did not build: only the image setup-sample pushed, by digest.
+    prepared = setup_sample.setup(
+        "tb3", tmp_path, registry=REGISTRY, docker=FakeDocker(_map(tmp_path / "maps")),
+        registry_up=lambda _: True,
+    )  # fmt: skip
+    driver, sut = prepared.images["driver"], prepared.images["sut"]
+    trials = json.loads((tmp_path / "profile.json").read_text())["trials"]
+    assert trials["software_registry_prefixes"] == [sut]
+    profile = TrialProfile.from_config({"trials": trials})
+    assert runtime_class_for(profile) == "operator"
+    assert _admits(profile, driver, sut)
+    repository = sut.split("@", 1)[0]
+    for other in (
+        f"{REGISTRY}/bagel-nav/my-simulator@sha256:{OTHER}",
+        f"{REGISTRY}/bagel-nav/sim-drivers/bagel-nav-driver-tb3@sha256:{OTHER}",
+        f"{repository}@sha256:{OTHER}",  # the sample's repository, another build
+        f"{repository}-mine@sha256:{OTHER}",
+    ):
+        assert not _admits(profile, driver, other), other
+    # The driver keeps its namespace: any driver setup-sample's registry holds there.
+    assert trials["driver_registry_prefixes"] == [f"{REGISTRY}/bagel-nav/sim-drivers/"]
+    assert _admits(profile, f"{REGISTRY}/bagel-nav/sim-drivers/other@sha256:{OTHER}", sut)
+
+
+def test_a_dry_run_runc_profile_names_only_the_sample_simulator_repository(
+    tmp_path: Path,
+) -> None:
+    # Nothing is built yet, so there is no digest: the profile names the exact repository.
+    setup_sample.setup("tb3", tmp_path, registry=REGISTRY, dry_run=True)
+    profile = TrialProfile.from_config(json.loads((tmp_path / "profile.json").read_text()))
+    driver = f"{REGISTRY}/bagel-nav/sim-drivers/bagel-nav-driver-tb3@sha256:{OTHER}"
+    assert _admits(profile, driver, f"{REGISTRY}/bagel-nav/bagel-nav-tb3-sut@sha256:{OTHER}")
+    assert not _admits(profile, driver, f"{REGISTRY}/bagel-nav/my-simulator@sha256:{OTHER}")
+    assert not _admits(
+        profile, driver, f"{REGISTRY}/bagel-nav/bagel-nav-tb3-sut-mine@sha256:{OTHER}"
+    )
+
+
+def test_the_toy_profile_keeps_its_namespace_under_runsc(tmp_path: Path) -> None:
+    # The toy simulator runs under gVisor, so its profile still admits the whole namespace.
+    prepared = setup_sample.setup(
+        "toy", tmp_path, registry=REGISTRY, docker=FakeDocker(None), registry_up=lambda _: True
+    )
+    trials = json.loads((tmp_path / "profile.json").read_text())["trials"]
+    assert trials["software_registry_prefixes"] == [f"{REGISTRY}/bagel-nav/"]
+    assert trials["driver_registry_prefixes"] == [f"{REGISTRY}/bagel-nav/sim-drivers/"]
+    profile = TrialProfile.from_config({"trials": trials})
+    assert runtime_class_for(profile) == "candidate"
+    driver = prepared.images["driver"]
+    assert _admits(profile, driver, prepared.images["sut"])
+    assert _admits(profile, driver, f"{REGISTRY}/bagel-nav/my-simulator@sha256:{OTHER}")
+
+
 def test_the_tune_command_names_the_default_holdout_store_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

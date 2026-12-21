@@ -190,6 +190,9 @@ def test_trials_are_opt_in(tmp_path: Path) -> None:
         {"scratch_mount": "/a/../b"},
         {"capture_state_directory": None},
         {"driver_registry_prefixes": ["registry.example.com/x@sha256:/"]},
+        {"software_registry_prefixes": ["registry.example.com/x@sha256:abc"]},
+        {"software_registry_prefixes": ["registry.example.com/x:latest"]},
+        {"software_registry_prefixes": ["registry"]},
         {"limits_ceiling": {k: v for k, v in CEILING.items() if k != "pids"}},
         {"network_pool": "8.8.0.0/16"},
         {"network_pool": "10.0.0.0/29"},
@@ -203,6 +206,35 @@ def test_trials_are_opt_in(tmp_path: Path) -> None:
 def test_profile_refuses(tmp_path: Path, changes: dict) -> None:
     with pytest.raises(ValueError):
         TrialProfile.from_config(trials_config(tmp_path, **changes))
+
+
+PIN = "registry.example.com/robotics/sim@sha256:" + "ab" * 32
+PINNED_DRIVER = "registry.example.com/robotics/sim-drivers/d@sha256:" + "ab" * 32
+SIM2 = "registry.example.com/robotics/sim2@sha256:" + "ab" * 32
+
+
+@pytest.mark.parametrize(
+    ("entry", "admitted", "refused"),
+    [
+        # One image, pinned: that digest only.
+        (PIN, [PIN], [PIN.replace("ab", "cd"), SIM2]),
+        # One repository: any digest of it, and nothing that merely starts with its name.
+        (
+            "registry.example.com/robotics/sim",
+            [PIN, PIN.replace("ab", "cd")],
+            [SIM2, "registry.example.com/robotics/sim/x@sha256:" + "ab" * 32],
+        ),
+    ],
+)  # fmt: skip
+def test_profile_can_admit_one_image_or_one_repository(
+    tmp_path: Path, entry: str, admitted: list[str], refused: list[str]
+) -> None:
+    profile = TrialProfile.from_config(trials_config(tmp_path, software_registry_prefixes=[entry]))
+    for image in admitted:
+        profile.check_images({"driver_image": PINNED_DRIVER, "software_image": image})
+    for image in refused:
+        with pytest.raises(ValueError, match="approved"):
+            profile.check_images({"driver_image": PINNED_DRIVER, "software_image": image})
 
 
 # --- the state machine -----------------------------------------------------------------------

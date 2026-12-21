@@ -5,7 +5,7 @@
 # which adds shim.py, yamlpath.py and the knob catalogue next to this file.
 # Nav2, Gazebo and the TurtleBot3 simulation files are installed from the ROS apt
 # repository; nothing of theirs is kept in this repository.
-FROM ros:jazzy-ros-base
+FROM ros:jazzy-ros-base@sha256:72ddfbf080e5aa3f12270626523dbfd8f38a2becb494ef19d40850196bf33adb
 # The ROS apt repository keeps only its current builds, so versions are not pinned (as in
 # docker/Dockerfile.ros2).
 # hadolint ignore=DL3008

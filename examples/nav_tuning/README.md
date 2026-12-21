@@ -30,7 +30,10 @@ set of routes outside the folder (`$BAGEL_NAV_HOLDOUT_DIR`). It then prints what
 not do itself: making and mounting the trial scratch filesystem (no larger than the
 profile's limit), installing gVisor `runsc`, and the `tune` command to run. Add
 `--dry-run` to write the files without building anything, or `--toy` for the toy simulator,
-which runs a trial in seconds.
+which runs a trial in seconds. The TurtleBot3 simulator runs under `runc` (it cannot keep
+real time under gVisor), and its profile admits only the simulator image `setup-sample`
+built. Under this profile every simulator image the profile admits runs under `runc`, so
+use a `runsc` profile (no `operator_sut`) for a simulator you did not build.
 
 A TurtleBot3 trial takes about half a minute of wall time per route at a real-time factor
 of 1 and needs about 700 MiB and four CPUs. `report.md` in the study folder says what was

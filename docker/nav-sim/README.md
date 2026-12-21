@@ -88,7 +88,9 @@ scores then map one onto the other, which holds only while the real-time factor 
 **Runtime.** The sample takes fallback F1 of its acceptance table on both architectures:
 `setup-sample` writes `runtimes.operator_sut: runc` into the profile, and the simulator, an
 image we build, runs as operator software under `runc`. The driver stays under `runsc`; the
-rest of the isolation is the same. Under `runsc` on GitHub's 4-vCPU runners the baseline did
+rest of the isolation is the same. The profile admits only the simulator `setup-sample`
+built, by digest. Under this profile every simulator image the profile admits runs under
+`runc`, so use a `runsc` profile (no `operator_sut`) for a simulator you did not build. Under `runsc` on GitHub's 4-vCPU runners the baseline did
 not keep real time: on amd64, 0 of 10 check trials over five runs reached the goal
 (real-time factor 0.58-0.87, lidar 2.7-4.8 Hz of sim time, every one ending against a wall or
 pillar); on arm64 the real-time factor was about 0.5 and the lidar about 3 Hz. The cause is
