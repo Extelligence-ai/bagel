@@ -12,7 +12,9 @@ Bagel runs on your computer and reads your files there, so the plugin needs a
 local install of Bagel. It works in Codex in the ChatGPT desktop app and the
 Codex CLI, not in ChatGPT on the web or mobile. With
 [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, run
-this (pick the extras for your data; MCAP, CSV and Parquet need none):
+this, picking the extras for your data: `ros` for ROS bags, `px4`,
+`ardupilot`, `betaflight`, `automotive` for CAN and MDF4, `iot` for live MQTT
+(MCAP, CSV and Parquet need none):
 
 ```bash
 uvx --from "bagel-mcp[ros,px4]" bagel-mcp --help && codex mcp add bagel -- uvx --from "bagel-mcp[ros,px4]" bagel-mcp --transport stdio

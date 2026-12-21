@@ -41,9 +41,13 @@ from the setup section below instead, and don't run them yourself.
 1. Ask the user for the path to one of their logs (a file or a bag folder).
    Only open the path they name.
 2. Call `describe_data_source` on it. If the error asks for arguments (a CAN
-   capture needs `args={"dbc": "./path/to/bus.dbc"}`) or an extra (`pip
-   install 'bagel-mcp[px4]'`), tell the user and fix the setup rather than
-   retrying blindly.
+   capture needs `args={"dbc": "./path/to/bus.dbc"}`), fix the arguments
+   rather than retrying blindly. If it names a missing extra (for example
+   `ardupilot`), propose rerunning the section 2 command with that extra added:
+   `bagel-mcp[ros,px4]` becomes `bagel-mcp[ros,px4,ardupilot]`, and
+   `codex mcp add bagel` replaces the earlier entry. Run it once the user
+   approves, then tell them to start a new session in Codex and ask again
+   there.
 3. Report the topics, the time range and the message counts.
 4. Suggest two next questions about that log, for example "When did the speed
    exceed 2 m/s?" or "Keep 10 seconds around every hard brake", which the

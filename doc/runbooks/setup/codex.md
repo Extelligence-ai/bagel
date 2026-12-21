@@ -45,11 +45,11 @@ The plugin (from the OpenAI Plugins Directory, or from `/plugins` when you run
 Codex inside this repository, which carries the marketplace entry) carries the
 skills only, so also connect the server once.
 
-**Recorded data (no Docker).** Codex launches Bagel over stdio with
+**Recorded data and live MQTT (no Docker).** Codex launches Bagel over stdio with
 [uv](https://docs.astral.sh/uv/getting-started/installation/). Pick the extras
 for your data: `ros` for ROS 1 `.bag` and ROS 2 `.db3` bags, `px4`, `ardupilot`,
-`betaflight`, `automotive` for CAN and MDF4 (MCAP, CSV, JSON and Parquet need
-none):
+`betaflight`, `automotive` for CAN and MDF4, `iot` for live MQTT (MCAP, CSV,
+JSON and Parquet need none):
 
 ```bash
 codex mcp add bagel -- uvx --from "bagel-mcp[ros,px4]" bagel-mcp --transport stdio

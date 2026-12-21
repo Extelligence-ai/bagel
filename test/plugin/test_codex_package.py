@@ -136,3 +136,28 @@ def test_manual_setup_fetches_bagel_before_the_first_session(package: dict[str, 
     prefetch = 'uvx --from "bagel-mcp[ros,px4]" bagel-mcp --help && ' + UVX_ADD
     assert prefetch in package["README.md"].decode()
     assert prefetch in _manifest(package)["interface"]["longDescription"]
+
+
+def test_extras_lists_cover_live_mqtt(package: dict[str, bytes]) -> None:
+    # The listing promises live MQTT, which needs the `iot` extra.
+    texts = {
+        "setup.md": (OVERLAY / "setup.md").read_text(),
+        "README.md": package["README.md"].decode(),
+        "codex runbook": pathlib.Path("doc/runbooks/setup/codex.md").read_text(),
+    }
+    for name, text in texts.items():
+        assert "`iot` for live MQTT" in text, name
+
+
+def test_onboarding_fixes_a_missing_extra_with_uvx_not_pip(package: dict[str, bytes]) -> None:
+    text = package["skills/getting-started/SKILL.md"].decode()
+    first_answer = text.split("## 3. First answer", 1)[1].split("## If the bagel tools", 1)[0]
+    assert "pip install" not in first_answer
+    assert "codex mcp add" in first_answer
+    assert "new session" in first_answer
+
+
+def test_listing_names_mdf4_consistently(package: dict[str, bytes]) -> None:
+    long_description = _manifest(package)["interface"]["longDescription"]
+    assert "MF4" not in long_description.replace("MDF4", "")
+    assert "MDF4" in long_description

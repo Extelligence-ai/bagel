@@ -7,8 +7,8 @@ another way. Tell the user how to connect it; it takes one command and needs
 
 1. Pick the extras for the user's data: `ros` for ROS 1 `.bag` and ROS 2
    `.db3` bags, `px4` for `.ulg`, `ardupilot` for `.bin`, `betaflight` for
-   `.bbl`/`.bfl`, `automotive` for CAN (`.blf`, `.asc`) and MDF4 (`.mf4`).
-   MCAP, CSV, JSON and Parquet need none. If unsure, use `ros,px4`.
+   `.bbl`/`.bfl`, `automotive` for CAN (`.blf`, `.asc`) and MDF4 (`.mf4`),
+   `iot` for live MQTT. MCAP, CSV, JSON and Parquet need none. If unsure, use `ros,px4`.
 2. Connect Bagel, replacing the extras as needed:
 
    ```bash
