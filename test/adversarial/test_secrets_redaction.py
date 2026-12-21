@@ -399,6 +399,9 @@ MASKED_SHAPES = [
     ("influxdb://TOKEN123@h:8181/db", "TOKEN123", "h:8181"),
     ("mqtt://u:SECRET@broker:1883", "SECRET", "broker"),
     ("influxdb://h:8181/db?password=SECRET", "SECRET", "h:8181"),
+    # a one-letter user name makes urlsplit read the user as the scheme
+    ("u:SECRET@db.example/prod", "SECRET", "db.example"),
+    ("u:SECRET@h", "SECRET", "h"),
     # the gaps
     ("postgresql:/TOKEN123@db/x", "TOKEN123", "db/x"),
     ("influxdb:/TOK123@h:8181/db", "TOK123", "h:8181"),

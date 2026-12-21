@@ -55,14 +55,11 @@ def _mask_userinfo(segment: str, *, require_colon: bool) -> str:
 
 
 def _is_filesystem_path(value: str, scheme: str) -> bool:
-    r"""Return whether the input is a path, not a mistyped DSN.
+    """Return whether the input has no scheme and starts like a path.
 
-    A single-letter scheme is a Windows drive (``C:\logs``, ``C:/logs``); with no
-    scheme at all, a leading ``/``, ``./``, ``../`` or ``~`` marks a path.
+    A leading ``/``, ``./``, ``../`` or ``~`` marks a path, not a mistyped DSN.
     """
-    if scheme:
-        return len(scheme) == 1
-    return value.startswith(("/", "./", "../", "~"))
+    return not scheme and value.startswith(("/", "./", "../", "~"))
 
 
 def _redact_path_userinfo(path: str, *, scheme: str) -> str:
@@ -74,8 +71,10 @@ def _redact_path_userinfo(path: str, *, scheme: str) -> str:
     missing colon after the scheme (``mqtt//u:p@h``). Ordinary file paths
     containing ``@`` are left alone.
     """
-    if not scheme:
-        # No scheme: only a segment that looks like `user:pass@` counts.
+    if not scheme or (len(scheme) == 1 and path.startswith(("/", "\\"))):
+        # No scheme, or a Windows drive (`C:\\x`, `C:/x`; a one-letter scheme not
+        # followed by a slash is a one-letter user name, `u:pass@host`, and takes
+        # the scheme path below): only a segment that looks like `user:pass@` counts.
         return "/".join(_mask_userinfo(seg, require_colon=True) for seg in path.split("/"))
 
     stripped = path.lstrip("/")
@@ -151,7 +150,7 @@ def redact_url(value: str) -> str:
 
     A value with no userinfo, no sensitive query parameters, and no fragment
     -- including a plain filesystem path -- is returned unchanged. Input that
-    is plainly a path (a Windows drive, or no scheme and a leading ``/``,
+    is plainly a path (no scheme and a leading ``/``,
     ``./``, ``../`` or ``~``) is never scanned for userinfo, so file names like
     ``/data/run:v2@final.mcap`` are not mangled.
     """
