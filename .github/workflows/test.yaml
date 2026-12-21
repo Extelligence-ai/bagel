@@ -143,6 +143,9 @@ jobs:
             test/message/gantry \
             test/source/gantry \
             test/topic/gantry \
+            test/message/rungstone \
+            test/source/rungstone \
+            test/topic/rungstone \
             test/source/test_influxdb.py \
             test/source/test_postgres.py \
             test/logging/ros \
