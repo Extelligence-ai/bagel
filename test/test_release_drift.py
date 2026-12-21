@@ -178,3 +178,33 @@ def test_prerelease_main_counts_published_prereleases() -> None:
     assert registry_latest(lambda url: registry, name, include_prereleases=True) == "2.6.0-beta.1"
     with pytest.raises(LookupFailedError):
         registry_latest(lambda url: registry, name)  # no isLatest entry
+
+
+def test_registry_lookup_follows_pagination() -> None:
+    name = "io.github.Extelligence-ai/bagel"
+
+    def page(version: str, latest: bool = False, cursor: str | None = None) -> dict:
+        entry: dict = {"server": {"name": name, "version": version}}
+        if latest:
+            entry["_meta"] = {"io.modelcontextprotocol.registry/official": {"isLatest": True}}
+        return {"servers": [entry], "metadata": {"nextCursor": cursor} if cursor else {}}
+
+    pages = {
+        "first": page("2.1.0", cursor=f"{name}:2.1.0"),
+        "cursor": page("2.5.21", latest=True),
+    }
+    seen: list[str] = []
+
+    def fetch(url: str) -> dict:
+        seen.append(url)
+        return pages["cursor" if "cursor=" in url else "first"]
+
+    assert registry_latest(fetch, name) == "2.5.21"
+    assert "cursor=io.github.Extelligence-ai%2Fbagel%3A2.1.0" in seen[1]
+    assert registry_latest(fetch, name, include_prereleases=True) == "2.5.21"
+
+
+def test_endless_registry_paging_is_could_not_check() -> None:
+    loop = {"servers": [], "metadata": {"nextCursor": "again"}}
+    with pytest.raises(LookupFailedError):
+        registry_latest(lambda url: loop)

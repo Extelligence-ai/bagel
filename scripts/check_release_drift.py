@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -97,6 +98,20 @@ def pypi_latest(fetch_json: Callable[[str], Any], *, include_prereleases: bool =
     return _clean(version, "PyPI")
 
 
+def _registry_entries(fetch_json: Callable[[str], Any], max_pages: int = 50) -> list[dict]:
+    """Every search result, following ``metadata.nextCursor`` (pages are not ordered by recency)."""
+    entries: list[dict] = []
+    url = REGISTRY_URL
+    for _ in range(max_pages):
+        page = fetch_json(url)
+        entries.extend(page.get("servers", []))
+        cursor = page.get("metadata", {}).get("nextCursor")
+        if not cursor:
+            return entries
+        url = f"{REGISTRY_URL}&cursor={urllib.parse.quote(cursor, safe='')}"
+    raise LookupFailedError(f"MCP registry still paging after {max_pages} pages")
+
+
 def registry_latest(
     fetch_json: Callable[[str], Any],
     name: str = SERVER_NAME,
@@ -104,9 +119,7 @@ def registry_latest(
     include_prereleases: bool = False,
 ) -> str:
     """Version the MCP registry marks isLatest; with prereleases, the highest listed."""
-    entries = [
-        e for e in fetch_json(REGISTRY_URL).get("servers", []) if e["server"]["name"] == name
-    ]
+    entries = [e for e in _registry_entries(fetch_json) if e["server"]["name"] == name]
     if include_prereleases:
         return _newest([e["server"]["version"] for e in entries], "MCP registry")
     latest = [
