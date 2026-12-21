@@ -74,6 +74,8 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
         # The TurtleBot3 sample: the nightly `nav-sim` workflow runs these on amd64 and arm64.
         "test/nav/test_nav_tb3_engine.py::test_the_acceptance_table",
         "test/nav/test_nav_tb3_engine.py::test_a_three_candidate_study_completes",
+        # An example study over the sample, run on request through the same workflow.
+        "test/nav/test_nav_tb3_example_study.py::test_the_example_study_runs",
     }
     unexpected = [
         report.nodeid
