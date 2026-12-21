@@ -16,7 +16,7 @@ import pytest
 from bagel_mcp.di.types import data_source
 from bagel_mcp.pipeline.tasks.notify.slack import NotifySlack
 from bagel_mcp.source import postgres
-from bagel_mcp.source.redact import redact_url, scrub_secrets, was_redacted
+from bagel_mcp.source.redact import CREDENTIAL_SCHEMES, redact_url, scrub_secrets, was_redacted
 
 # -- redact_url: the helper itself ---------------------------------------------------
 
@@ -402,6 +402,16 @@ MASKED_SHAPES = [
     # a one-letter user name makes urlsplit read the user as the scheme
     ("u:SECRET@db.example/prod", "SECRET", "db.example"),
     ("u:SECRET@h", "SECRET", "h"),
+    # a token containing "/" (base64 style) is still all userinfo
+    ("influxdb:/to/ken@h/db", "ken", "h/db"),
+    ("influxdb:/to/ken@h:8181/db", "ken", "h:8181/db"),
+    ("influxdb:AbC/dEf+gHi=@h:8181/db", "gHi", "h:8181/db"),
+    ("influxdb:/AbC/dEf+gHi==@h/db", "dEf", "h/db"),
+    ("postgres:/to/ken@db/x", "ken", "db/x"),
+    ("postgresql:AbC/dEf+gHi=@db/x", "gHi", "db/x"),
+    ("postgres:/AbC/dEf+gHi==@db/x", "dEf", "db/x"),
+    ("mqtt:/to/ken@broker", "ken", "broker"),
+    ("mqtts:AbC/dEf+gHi=@broker", "gHi", "broker"),
     # the gaps
     ("postgresql:/TOKEN123@db/x", "TOKEN123", "db/x"),
     ("influxdb:/TOK123@h:8181/db", "TOK123", "h:8181"),
@@ -411,6 +421,10 @@ MASKED_SHAPES = [
 ]
 
 LEFT_ALONE = [
+    "s3:bucket/dir/a@b.mcap",
+    "s3:/bucket/dir/a@b.mcap",
+    "file:/to/ken@h/db",
+    "file:///to/ken@h/run.mcap",
     "./logs/run@2024.mcap",
     "/data/a@b/run.mcap",
     "logs/user@host.bag",
@@ -467,3 +481,8 @@ def test_missing_path_message_hides_gap_shapes(dsn: str, secret: str, diagnostic
     message = str(excinfo.value)
     assert secret not in message
     assert "resolved to" not in message
+
+
+def test_credential_schemes_cover_every_url_scheme_bagel_opens() -> None:
+    # A scheme Bagel opens as a database must have its userinfo masked whole.
+    assert set(data_source.URL_SCHEMES) <= CREDENTIAL_SCHEMES

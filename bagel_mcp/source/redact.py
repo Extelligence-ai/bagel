@@ -42,6 +42,12 @@ SENSITIVE_QUERY_PARAMS = frozenset(
 )
 
 
+# Schemes Bagel opens as databases or brokers (`data_source.URL_SCHEMES`, plus the
+# MQTT schemes brokers are written with). Their userinfo is a credential by
+# construction, so a typo'd DSN is masked up to the LAST "@" whatever it holds.
+CREDENTIAL_SCHEMES = frozenset({"postgres", "postgresql", "influxdb", "mqtt", "mqtts"})
+
+
 def _mask_userinfo(segment: str, *, require_colon: bool) -> str:
     """Mask a ``user:pass@host`` (or, unless `require_colon`, ``token@host``) segment.
 
@@ -80,6 +86,9 @@ def _redact_path_userinfo(path: str, *, scheme: str) -> str:
     stripped = path.lstrip("/")
     lead = path[: len(path) - len(stripped)]
     head, sep, tail = stripped.partition("/")
+    if scheme.lower() in CREDENTIAL_SCHEMES and "@" in stripped:
+        # Everything up to the last "@" is userinfo, even a token holding "/".
+        return lead + f"{REDACTED}@{stripped.rpartition('@')[2]}"
     if "@" in head:
         # `scheme:user:pass@host/db`, or `scheme:token@host/db` (bare token).
         return lead + _mask_userinfo(head, require_colon=False) + sep + tail
