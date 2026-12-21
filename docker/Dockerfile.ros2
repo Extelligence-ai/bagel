@@ -4,6 +4,25 @@ FROM ros:${ROS_DISTRO}-ros-core
 # this label on the public image before accepting the server record.
 LABEL io.modelcontextprotocol.server.name="io.github.Extelligence-ai/bagel"
 
+# End-of-life distros (iron): the base image's ROS apt source is
+# snapshots.ros.org, which answers 403 for every path since 2026-12-18.
+# packages.ros.org still serves the same final builds, so point apt there.
+# The snapshot was frozen, but packages.ros.org keeps updating its
+# distro-independent tools (catkin_pkg, rospkg, rosdistro), so a pin below
+# priority 100 stops it upgrading what the base image already has.
+# Supported distros already use packages.ros.org and skip this step.
+RUN if [ -f /etc/apt/sources.list.d/ros2-snapshots.list ]; then \
+    python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+    https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
+    /usr/share/keyrings/ros-archive-keyring.gpg && \
+    sed -e 's#signed-by=[^] ]*#signed-by=/usr/share/keyrings/ros-archive-keyring.gpg#' \
+    -e 's#http://snapshots.ros.org/[^/]*/final/ubuntu#http://packages.ros.org/ros2/ubuntu#' \
+    /etc/apt/sources.list.d/ros2-snapshots.list > /etc/apt/sources.list.d/ros2-latest.list && \
+    rm /etc/apt/sources.list.d/ros2-snapshots.list && \
+    printf 'Package: *\nPin: origin packages.ros.org\nPin-Priority: 99\n' \
+    > /etc/apt/preferences.d/ros-final-snapshot; \
+    fi
+
 # Install common tools and ROS2 packages, retaining a C toolchain for ARM
 # dependencies that may need a source build. The MDF reader now has ARM wheels.
 ARG TARGETARCH
