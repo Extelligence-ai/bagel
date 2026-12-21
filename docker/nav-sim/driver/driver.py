@@ -152,6 +152,7 @@ def drive(params: dict, base: str, catalogue: dict, catalogue_digest: str) -> di
         "baseline_sha256": result.get("baseline_sha256", health.get("baseline_sha256")),
         "overrides_applied": result.get("overrides_applied", overrides),
         "sim_seconds": result.get("sim_seconds"),
+        "wall_seconds": result.get("wall_seconds"),
         "shim_version": result.get("shim_version"),
     }
 
@@ -163,6 +164,7 @@ def main() -> int:
         "baseline_sha256": None,
         "overrides_applied": {},
         "sim_seconds": None,
+        "wall_seconds": None,
         "shim_version": None,
     }
     try:

@@ -1,0 +1,8 @@
+# QoS overrides for the recorder. AMCL latches /amcl_pose (transient local), so a recorder
+# that starts after localization would otherwise receive a pose stamped before the recording
+# began; take only poses published while recording.
+/amcl_pose:
+  history: keep_last
+  depth: 10
+  reliability: reliable
+  durability: volatile

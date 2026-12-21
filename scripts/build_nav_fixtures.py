@@ -26,6 +26,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "test" / "nav" / "fixtures"
 
 START_S = 10.0
+WALL_CLOCK_S = 1.8e9  # a system-clock epoch, far from the sim clock the other stamps use
 DT = 0.05
 GOAL_AT = 1.0  # seconds after the start at which the goal begins executing
 SPEED = 0.25
@@ -152,8 +153,10 @@ class Run:
     empty: bool = False
     collision_state: bool = True
     rosout: bool = False
+    rosout_wall_clock: bool = False  # /rosout stamped by the system clock, as ROS 2 does in sim
     feedback: bool = True
     bt_log: bool = False
+    bt_wall_clock: bool = False  # transitions stamped by the system clock, as Nav2 does in sim
     spin_status: bool = False
     through_goal: bool = False  # a navigate_through_poses goal overlapping the other one
     old_spin: bool = False  # a spin that finished before the recording, still listed
@@ -172,6 +175,7 @@ class Run:
     base_plan: bool = False  # a plan in the base frame, across the direction of travel
     frames: tuple[str, str] = ("map", "odom")  # names of the map and odometry frames
     tf_future_s: float = 0.0  # how far map -> odom is future-dated, as AMCL does
+    map_tf_from: float = 0.0  # when the localizer first publishes map -> odom
     wall_log_offset_s: float = 0.0  # recorder log clock minus the header clock
 
     @property
@@ -467,7 +471,8 @@ def _collisions(run: Run, write: _Writer, t: float) -> None:
             if run.rosout:
                 log = {"level": 20, "name": "collision_monitor", "msg": text}
                 log |= {"file": "", "function": "", "line": 0}
-                write(t, "/rosout", "rosout", {"stamp": _stamp(START_S + t), **log})
+                wall = WALL_CLOCK_S if run.rosout_wall_clock else 0.0
+                write(t, "/rosout", "rosout", {"stamp": _stamp(wall + START_S + t), **log})
 
 
 def _recovery(run: Run, write: _Writer, t: float) -> None:
@@ -482,8 +487,9 @@ def _recovery(run: Run, write: _Writer, t: float) -> None:
         if not _at(t, when):
             continue
         if run.bt_log:
+            wall = WALL_CLOCK_S if run.bt_wall_clock else 0.0
             change = {
-                "timestamp": _stamp(START_S + t),
+                "timestamp": _stamp(wall + START_S + t),
                 "node_name": "Spin",
                 "uid": 1,
                 "previous_status": before,
@@ -524,7 +530,7 @@ def _tick(run: Run, write: _Writer, tick: int) -> None:
     transform = _transform(now, (odom_frame, "base_footprint"), in_odom)
     if odometry:
         write(t, "/tf", "tf", {"transforms": [transform]})
-    if run.map_tf:
+    if run.map_tf and t >= run.map_tf_from - 1e-9:
         offset = (state.offset_x, OFFSET[1], 0.0)
         correction = _transform(now + run.tf_future_s, run.frames, offset)
         write(t, "/tf", "tf", {"transforms": [correction]})

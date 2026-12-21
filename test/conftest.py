@@ -71,6 +71,9 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
         ),
         # The same job runs a tuning study over the toy simulator's images under runsc.
         "test/nav/test_nav_toy_engine.py::test_a_toy_study_finds_the_known_best_lookahead_under_runsc",
+        # The TurtleBot3 sample: the nightly `nav-sim` workflow runs these on amd64 and arm64.
+        "test/nav/test_nav_tb3_engine.py::test_the_acceptance_table",
+        "test/nav/test_nav_tb3_engine.py::test_a_three_candidate_study_completes",
     }
     unexpected = [
         report.nodeid

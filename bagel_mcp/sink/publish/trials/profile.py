@@ -33,17 +33,38 @@ MAX_PID_OVERHEAD = 4096
 MAX_MEMORY_OVERHEAD = 2**31
 
 
+def _entry_ok(entry: object) -> bool:
+    """Accept a namespace ending in ``/``, one repository, or one image pinned by ``@sha256``."""
+    if not isinstance(entry, str) or len(entry) < MIN_PREFIX:
+        return False
+    if "@" in entry:
+        return bool(contract.IMAGE.match(entry))
+    if entry.endswith("/"):
+        return True
+    return "/" in entry and bool(contract.IMAGE.match(f"{entry}@sha256:{'0' * 64}"))
+
+
 def _prefixes(value: object, name: str) -> tuple[str, ...]:
-    if (
-        not isinstance(value, list)
-        or not value
-        or any(
-            not isinstance(p, str) or not p.endswith("/") or len(p) < MIN_PREFIX or "@" in p
-            for p in value
+    if not isinstance(value, list) or not value or not all(_entry_ok(p) for p in value):
+        raise ValueError(
+            f"{name} must list registry/repository prefixes ending in /, "
+            "repositories, or images pinned by @sha256."
         )
-    ):
-        raise ValueError(f"{name} must list explicit registry/repository prefixes ending in /.")
     return tuple(value)
+
+
+def _admits(entries: tuple[str, ...], image: str) -> bool:
+    """``image`` is under a namespace entry, of a repository entry, or a pinned entry itself."""
+    for entry in entries:
+        if entry.endswith("/"):
+            if image.startswith(entry):
+                return True
+        elif "@" in entry:
+            if image == entry:
+                return True
+        elif image.startswith(entry + "@"):
+            return True
+    return False
 
 
 def _absolute(value: object, name: str) -> str:
@@ -196,7 +217,7 @@ class TrialProfile:
 
     def check_images(self, body: dict) -> None:
         """Both images must come from locally approved registries."""
-        if not body["driver_image"].startswith(self.driver_registry_prefixes):
+        if not _admits(self.driver_registry_prefixes, body["driver_image"]):
             raise ValueError("Driver image is not from a locally approved driver registry.")
-        if not body["software_image"].startswith(self.software_registry_prefixes):
+        if not _admits(self.software_registry_prefixes, body["software_image"]):
             raise ValueError("Software image is not from a locally approved registry.")

@@ -134,8 +134,10 @@ def test_a_trial_carries_a_scorable_recording_home(
     code, result = drive(staged[0], tmp_path, shim().address)
     assert code == 0, result
     assert set(result) == {
-        "state", "baseline_sha256", "overrides_applied", "sim_seconds", "shim_version"
+        "state", "baseline_sha256", "overrides_applied", "sim_seconds", "wall_seconds",
+        "shim_version",
     }  # fmt: skip
+    assert result["wall_seconds"] is None  # the toy does not say
     assert result["state"] == "done"
     assert result["overrides_applied"] == {"controller.lookahead": 0.6}
     baseline = (staged[1] / "baseline.yaml").read_bytes()
@@ -259,6 +261,34 @@ def test_a_simulator_that_never_comes_up_fails_the_trial(
     assert code == 1
     assert result["state"] == "failed"
     assert "not ready in 2 s" in result["detail"]
+
+
+def test_the_simulators_clocks_reach_the_result(
+    staged: tuple[Path, Path], shim: Callable[..., Shim], tmp_path: Path
+) -> None:
+    # A simulator that says how long the run took on each clock: their ratio is its
+    # real-time factor, which a slow host or a strict sandbox lowers.
+    script = tmp_path / "timed.py"
+    script.write_text(
+        "import json, subprocess, sys\n"
+        f"subprocess.run([sys.executable, {str(staged[1] / 'toy_sim.py')!r}, *sys.argv[1:]],"
+        " check=True, stdout=subprocess.DEVNULL)\n"
+        "print('noise {not json')\n"
+        "print(json.dumps({'sim_seconds': 30.5, 'wall_seconds': 61.0, 'goals': ['succeeded']}))\n"
+    )
+    launch = f"{sys.executable} {script}"
+    code, result = drive(staged[0], tmp_path, shim(BAGEL_NAV_LAUNCH=launch).address)
+    assert code == 0, result
+    assert (result["sim_seconds"], result["wall_seconds"]) == (30.5, 61.0)
+
+
+def test_a_route_that_starts_at_negative_coordinates_reaches_the_simulator(
+    staged: tuple[Path, Path], shim: Callable[..., Shim], tmp_path: Path
+) -> None:
+    # "-2.0,-0.5,0.0;..." must arrive as the route, not be taken for a flag.
+    route = "-2.0,-0.5,0.0;1.5,0.5,0.0"
+    code, result = drive(staged[0], tmp_path, shim().address, TRIAL | {"route": route})
+    assert code == 0, result
 
 
 def test_a_simulator_that_fails_to_run_fails_the_trial_and_says_why(

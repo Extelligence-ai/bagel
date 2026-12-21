@@ -85,6 +85,7 @@ class NavRunner:
         limits: dict,
         declared_params: Collection[str] = (),
         timeout: float | None = None,
+        runtime_class: str = "candidate",
     ) -> None:
         """Bind a backend whose scorer is a ``NavScorer``."""
         if not isinstance(backend.scorer, NavScorer):
@@ -95,6 +96,7 @@ class NavRunner:
         self.software_image = software_image
         self.limits = limits
         self.declared_params = frozenset(declared_params)
+        self.runtime_class = runtime_class
         # The executor enforces the wall limit; this soft bound only catches a stuck run.
         self.timeout = timeout or limits["wall_seconds"] + 120
 
@@ -104,6 +106,7 @@ class NavRunner:
             "driver_image": self.driver_image,
             "software_image": self.software_image,
             "limits": self.limits,
+            "runtime_class": self.runtime_class,
             "scoring": self.backend.scorer.config.model_dump(mode="json"),
         }
 
@@ -117,6 +120,7 @@ class NavRunner:
             limits=self.limits,
             candidate_id=candidate.candidate_id,
             envelope=self.space.envelope(fixed=scenario_params),
+            runtime_class=self.runtime_class,
         )
         self.backend.scorer.last = None
         try:
@@ -136,7 +140,8 @@ class NavRunner:
             )
         if result.exit_class != "ok":
             kind = "crashed" if result.exit_class in CRASH_CLASSES else "infrastructure"
-            return TrialResult(kind, exit_class=result.exit_class, detail=result.detail, **ids)
+            detail = result.detail or _driver_said(result.artifacts)
+            return TrialResult(kind, exit_class=result.exit_class, detail=detail, **ids)
         recording = result.artifacts / RECORDING if result.artifacts else None
         scored = result.scores or {}
         extra = self.backend.scorer.last or {}
@@ -153,6 +158,26 @@ class NavRunner:
             detail=scored.get("error") or "",
             **ids,
         )
+
+
+def _driver_said(artifacts: Path | None) -> str:
+    """Return the failed driver's own account from its result.json, or nothing."""
+    try:
+        said = json.loads((artifacts / "result.json").read_bytes())
+    except (TypeError, OSError, ValueError):
+        return ""
+    detail = said.get("detail") if isinstance(said, dict) else None
+    return detail[:2048] if isinstance(detail, str) else ""
+
+
+def runtime_class_for(profile: TrialProfile) -> str:
+    """Return how the simulator runs: ``operator`` once the profile opts in, else ``candidate``.
+
+    A sample's simulator image is built by us, so a profile may run it as operator software
+    under ``runc`` (``runtimes.operator_sut``): the sample's fallback when it cannot keep
+    real time under gVisor. Without that opt-in it is a candidate, under ``runsc``.
+    """
+    return "operator" if profile.operator_sut_allowed else "candidate"
 
 
 def make_factory(  # noqa: PLR0913 -- everything a study needs to run trials
@@ -185,6 +210,7 @@ def make_factory(  # noqa: PLR0913 -- everything a study needs to run trials
             software_image=software_image,
             limits=limits,
             declared_params=declared_params,
+            runtime_class=runtime_class_for(profile),
         )
 
     return factory
