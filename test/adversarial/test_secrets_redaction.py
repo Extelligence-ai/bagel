@@ -333,6 +333,13 @@ def test_redact_url_does_not_mask_windows_paths_with_at_signs(path: str) -> None
     assert "me@corp" in safe
 
 
+def test_redact_url_masks_backslash_in_mistyped_dsn_password() -> None:
+    safe = redact_url("postgres:alice:sec\\ret@host/db")
+    assert "sec" not in safe
+    assert safe == "postgres:***@host/db"
+    assert "ret" not in redact_url("mqtt//user:sec\\ret@broker")
+
+
 @pytest.mark.parametrize(("dsn", "host"), MISTYPED_DSNS)
 def test_missing_path_message_hides_mistyped_dsn_and_omits_resolved_path(
     dsn: str, host: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

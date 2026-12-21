@@ -43,14 +43,15 @@ SENSITIVE_QUERY_PARAMS = frozenset(
 
 
 def _redact_userinfo(segment: str, *, require_colon: bool) -> str:
-    """Mask a ``user:pass@host`` (or, unless `require_colon`, ``token@host``) segment.
+    r"""Mask a ``user:pass@host`` (or, unless `require_colon`, ``token@host``) segment.
 
     Anchored on the LAST ``@`` -- mirroring the netloc branch's ``rpartition`` --
     so a password that itself contains ``@`` doesn't leave its tail unredacted.
-    Backslashes mean a Windows path, never a credential.
+    A segment starting with a backslash is the rest of a Windows drive path
+    (``C:`` then ``\dir@x``), not a credential; a backslash inside a password is still masked.
     """
     userinfo, at_sign, host_part = segment.rpartition("@")
-    if not at_sign or "\\" in userinfo or (require_colon and ":" not in userinfo):
+    if not at_sign or segment.startswith("\\") or (require_colon and ":" not in userinfo):
         return segment
     return f"{REDACTED}@{host_part}"
 
