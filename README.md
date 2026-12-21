@@ -369,14 +369,16 @@ The skills use Bagel tools already available in the session. See the
 [plugin README](./plugin/README.md) for what each skill does and the tools it
 uses.
 
-Codex and ChatGPT users: install bagel from the
+Codex users: install bagel from the
 [OpenAI Plugins Directory](https://chatgpt.com/plugins/plugins_6a8623a0fe288191833ee0ca3fa883e7)
 (one click), or clone the repo and add it as a plugin marketplace (the repo
 carries `.agents/plugins/marketplace.json`). Directory installs bundle the
 skills only (the directory accepts only public HTTPS MCP servers, and
 Bagel's runs on your machine), so also connect the server once with
-`codex mcp add bagel -- uvx bagel-mcp --transport stdio`, or for Docker
-`codex mcp add bagel --url http://localhost:8000/mcp`. Repo-marketplace Codex
+`codex mcp add bagel -- uvx --from "bagel-mcp[ros,px4]" bagel-mcp --transport stdio`
+(extras by format, as above), or for Docker
+`codex mcp add bagel --url http://localhost:8000/mcp`. See the
+[Codex runbook](./doc/runbooks/setup/codex.md) for the first-start timeout. Repo-marketplace Codex
 and Cursor installs carry the skills only too: connect the server once the same
 way (Cursor: add it to `~/.cursor/mcp.json`, see the
 [Cursor runbook](./doc/runbooks/setup/cursor.md)).

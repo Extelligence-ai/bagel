@@ -4,7 +4,8 @@ This runbook explains how to connect your Bagel MCP server to Codex.
 
 ## ✅ Verify Bagel Is Running
 
-But first, make sure the Bagel MCP server is already running in a separate terminal.
+If you run Bagel in Docker, first make sure the Bagel MCP server is already
+running in a separate terminal. (With `uvx`, below, Codex starts it for you.)
 
 If not, follow the [⚡️ Quickstart](../../../README.md#️-quickstart) guide to start it.
 
@@ -40,14 +41,37 @@ Visit the [Codex CLI doc](https://developers.openai.com/codex/cli/) for more det
 
 ## 🔗 Connect Bagel
 
-Codex speaks MCP's streamable HTTP transport natively, and Bagel serves it at
-`/mcp` by default: no proxy or adapter needed. The easiest path is the bundled
-plugin: run Codex inside this repository and install `bagel` from `/plugins`
-(the repo carries the marketplace entry). The plugin carries the skills only, so
-also connect the server once: `codex mcp add bagel -- uvx bagel-mcp --transport stdio`
-for recorded data, or the URL below for Docker.
+The plugin (from the OpenAI Plugins Directory, or from `/plugins` when you run
+Codex inside this repository, which carries the marketplace entry) carries the
+skills only, so also connect the server once.
 
-To connect manually instead, open `~/.codex/config.toml` and add:
+**Recorded data and live MQTT (no Docker).** Codex launches Bagel over stdio with
+[uv](https://docs.astral.sh/uv/getting-started/installation/). Pick the extras
+for your data: `ros` for ROS 1 `.bag` and ROS 2 `.db3` bags, `px4`, `ardupilot`,
+`betaflight`, `automotive` for CAN and MDF4, `iot` for live MQTT (MCAP, CSV,
+JSON and Parquet need none):
+
+```bash
+codex mcp add bagel -- uvx --from "bagel-mcp[ros,px4]" bagel-mcp --transport stdio
+```
+
+The first start downloads Bagel, which can take longer than Codex's default
+10-second MCP startup timeout. Fetch it ahead of time with
+`uvx --from "bagel-mcp[ros,px4]" bagel-mcp --help`, or raise the timeout in
+`~/.codex/config.toml`:
+
+```toml
+[mcp_servers.bagel]
+startup_timeout_sec = 120
+```
+
+Start a new Codex session afterwards; the tools load when a session starts.
+You don't need the "Verify Bagel is running" step above for this path.
+
+**Docker (live robots).** Codex speaks MCP's streamable HTTP transport
+natively, and Bagel serves it at `/mcp` by default: no proxy or adapter needed.
+Connect with `codex mcp add bagel --url http://localhost:8000/mcp`, or open
+`~/.codex/config.toml` and add:
 
 ```toml
 [mcp_servers.bagel]

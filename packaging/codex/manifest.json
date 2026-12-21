@@ -1,0 +1,17 @@
+{
+  "requires_local_executor": true,
+  "description": "Skills for Bagel: plain-English questions about robot, drone and IoT logs (ROS bags, MCAP, PX4, ArduPilot, Betaflight, CAN, MDF4), answered with SQL over the messages. Needs a local install of Bagel: one uvx command, which the getting-started skill walks you through. Works in Codex on your computer.",
+  "interface": {
+    "longDescription": "Bagel answers questions about robotics, drone and IoT data (ROS 1/2 bags, MCAP, PX4/ArduPilot/Betaflight logs, CAN/MDF4, CSV/Parquet, live MQTT) in plain English. Every number comes from DuckDB SQL over the actual messages, and the query is shown so you can check it. Bagel also builds data-reduction pipelines: describe an event once, preview what would be kept, then run it. This plugin adds five skills: getting started, triage, pipeline authoring, live sinks, and export to Rerun / Lichtblick / PlotJuggler / LeRobot. Bagel itself runs on your computer and reads your files there, so it needs a local install: one uvx command, which the getting-started skill walks you through (`uvx --from \"bagel-mcp[ros,px4]\" bagel-mcp --help && codex mcp add bagel -- uvx --from \"bagel-mcp[ros,px4]\" bagel-mcp --transport stdio`, then start a new session). Works in Codex in the ChatGPT desktop app and the Codex CLI; not in ChatGPT on the web or mobile.",
+    "defaultPrompt": [
+      "Set up Bagel and describe my first robot log.",
+      "Describe my ROS bag or MCAP file: topics, time range and message counts.",
+      "When did my robot brake hardest in this log? Show the SQL you ran."
+    ]
+  },
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/getting-started/SKILL.md"
+    }
+  }
+}
