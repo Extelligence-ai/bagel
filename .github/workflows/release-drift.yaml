@@ -1,0 +1,32 @@
+# Fails when what is published has fallen behind main's version for longer than a
+# grace period. Read-only: it checks PyPI, the MCP registry and the latest GitHub
+# Release against pyproject.toml, and publishes nothing. The steps that fix drift are
+# in CONTRIBUTING.md, "Releases".
+name: release drift
+
+on:
+  workflow_dispatch:
+    inputs:
+      grace_days:
+        description: Days main may be ahead of what is published before this fails
+        default: "3"
+  schedule:
+    - cron: '23 13 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  release-drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0 # the grace period is measured from the newest version-bump commit
+      - name: Compare main's version with PyPI, the MCP registry and GitHub Releases
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GRACE_DAYS: ${{ inputs.grace_days || '3' }}
+        run: python3 scripts/check_release_drift.py --grace-days "${GRACE_DAYS}"

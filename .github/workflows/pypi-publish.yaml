@@ -47,6 +47,38 @@ jobs:
           cd "${RUNNER_TEMP}"
           "${RUNNER_TEMP}/check/bin/python" -c "import bagel_mcp.server"
           "${RUNNER_TEMP}/check/bin/bagel-mcp" --help
+      - name: Check the ros extra installs and describes the sample bag over MCP
+        run: |
+          uv venv --python 3.12 "${RUNNER_TEMP}/check-ros"
+          uv pip install --python "${RUNNER_TEMP}/check-ros/bin/python" \
+            "bagel-mcp[ros] @ file://${PWD}/$(ls dist/bagel_mcp-*.whl)"
+          SAMPLE="${PWD}/data/sample/ros2/mcap"
+          cd "${RUNNER_TEMP}"
+          "${RUNNER_TEMP}/check-ros/bin/python" - "${SAMPLE}" <<'PY'
+          import asyncio
+          import shutil
+          import sys
+
+          from mcp import ClientSession, StdioServerParameters
+          from mcp.client.stdio import stdio_client
+
+
+          async def main(sample: str) -> None:
+              params = StdioServerParameters(
+                  command=shutil.which("bagel-mcp", path=sys.exec_prefix + "/bin"),
+                  args=["--transport", "stdio"],
+              )
+              async with stdio_client(params) as (read, write):
+                  async with ClientSession(read, write) as session:
+                      await session.initialize()
+                      result = await session.call_tool("describe_data_source", {"path": sample})
+                      text = "".join(getattr(c, "text", "") for c in result.content)
+                      assert not result.isError, text
+                      print(text[:400])
+
+
+          asyncio.run(main(sys.argv[1]))
+          PY
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: dist

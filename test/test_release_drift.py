@@ -1,0 +1,143 @@
+"""The release-drift check: offline, with every lookup injected."""
+
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from scripts.check_release_drift import (
+    LookupFailedError,
+    check,
+    parse_version,
+    pypi_latest,
+    registry_latest,
+    release_latest,
+    render,
+)
+
+NOW = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+HISTORY = [  # newest first, like `git log`
+    ("2.5.21", NOW - timedelta(days=5)),
+    ("2.5.20", NOW - timedelta(days=6)),
+    ("2.5.19", NOW - timedelta(days=7)),
+    ("2.5.6", NOW - timedelta(days=30)),
+]
+
+
+def published(
+    pypi: str | Exception = "2.5.21",
+    registry: str | Exception = "2.5.21",
+    release: str | Exception = "2.5.21",
+) -> dict[str, Callable[[], str]]:
+    def lookup(value: str | Exception) -> Callable[[], str]:
+        def fn() -> str:
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        return fn
+
+    return {
+        "PyPI": lookup(pypi),
+        "MCP registry": lookup(registry),
+        "GitHub Release": lookup(release),
+    }
+
+
+def test_everything_in_step_passes() -> None:
+    result = check("2.5.21", HISTORY, published(), now=NOW, grace_days=3)
+    assert result.exit_code == 0
+    assert "in step" in render(result)
+
+
+def test_behind_past_grace_fails_and_says_what_and_how() -> None:
+    result = check("2.5.21", HISTORY, published(pypi="2.5.6"), now=NOW, grace_days=3)
+    assert result.exit_code == 1
+    text = render(result)
+    assert "PyPI is at 2.5.6" in text
+    assert "3 versions behind" in text  # 2.5.19, 2.5.20, 2.5.21
+    assert "annotated tag v2.5.21" in text
+    assert "DRIFT: MCP registry" not in text  # only the lagging surface is flagged
+
+
+def test_each_surface_names_its_own_fix() -> None:
+    reg = render(check("2.5.21", HISTORY, published(registry="2.4.1"), now=NOW, grace_days=3))
+    assert "mcp-registry-publish.yaml" in reg
+    rel = render(check("2.5.21", HISTORY, published(release="2.5.2"), now=NOW, grace_days=3))
+    assert "GitHub Release" in rel and "gh release create v2.5.21" in rel
+
+
+def test_behind_within_grace_passes_with_warning() -> None:
+    result = check("2.5.21", HISTORY, published(pypi="2.5.20"), now=NOW, grace_days=7)
+    assert result.exit_code == 0
+    assert "warning" in render(result).lower()
+    assert "1 version behind" in render(result)
+
+
+def test_grace_boundary_is_inclusive_of_the_grace_period() -> None:
+    history = [("2.5.21", NOW - timedelta(days=3))]
+    assert check("2.5.21", history, published(pypi="2.5.20"), now=NOW, grace_days=3).exit_code == 0
+    history = [("2.5.21", NOW - timedelta(days=3, seconds=1))]
+    assert check("2.5.21", history, published(pypi="2.5.20"), now=NOW, grace_days=3).exit_code == 1
+
+
+def test_lookup_failure_is_neither_drift_nor_a_pass() -> None:
+    result = check(
+        "2.5.21", HISTORY, published(pypi=LookupFailedError("timeout")), now=NOW, grace_days=3
+    )
+    assert result.exit_code == 2
+    text = render(result)
+    assert "could not check" in text.lower()
+    assert "timeout" in text
+    assert "in step" not in text
+
+
+def test_drift_outranks_could_not_check() -> None:
+    result = check(
+        "2.5.21",
+        HISTORY,
+        published(pypi=LookupFailedError("x"), registry="2.4.1"),
+        now=NOW,
+        grace_days=3,
+    )
+    assert result.exit_code == 1
+
+
+def test_published_ahead_of_main_is_not_drift() -> None:
+    assert check("2.5.21", HISTORY, published(pypi="2.6.0"), now=NOW, grace_days=3).exit_code == 0
+
+
+def test_versions_compare_numerically_not_as_text() -> None:
+    assert parse_version("2.5.10") > parse_version("2.5.9")
+    assert parse_version("2.5.0") > parse_version("2.5.0b1")
+    assert parse_version("2.5.0-beta.1") < parse_version("2.5.0")
+    with pytest.raises(ValueError):
+        parse_version("not-a-version")
+
+
+def test_response_parsers() -> None:
+    assert pypi_latest(lambda url: {"info": {"version": "2.5.6"}}) == "2.5.6"
+    assert release_latest(lambda url: {"tag_name": "v2.5.2"}) == "2.5.2"
+    payload = {
+        "servers": [
+            {
+                "server": {"name": "io.github.Extelligence-ai/bagel", "version": "2.10.0"},
+                "_meta": {"io.modelcontextprotocol.registry/official": {"isLatest": True}},
+            },
+            {"server": {"name": "io.github.Extelligence-ai/bagel", "version": "2.9.0"}},
+            {
+                "server": {"name": "io.github.other/bagel", "version": "9.9.9"},
+                "_meta": {"io.modelcontextprotocol.registry/official": {"isLatest": True}},
+            },
+        ]
+    }
+    assert registry_latest(lambda url: payload, "io.github.Extelligence-ai/bagel") == "2.10.0"
+
+
+def test_unparseable_or_empty_responses_are_could_not_check() -> None:
+    with pytest.raises(LookupFailedError):
+        pypi_latest(lambda url: {})
+    with pytest.raises(LookupFailedError):
+        registry_latest(lambda url: {"servers": []}, "io.github.Extelligence-ai/bagel")
+    with pytest.raises(LookupFailedError):
+        release_latest(lambda url: {"tag_name": "nightly"})
