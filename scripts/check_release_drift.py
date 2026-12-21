@@ -46,16 +46,23 @@ class LookupFailedError(Exception):
     """A published version could not be determined."""
 
 
-_VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?P<pre>[-.]?(?:a|b|rc|alpha|beta)[.]?\d*)?$")
+_VERSION = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:[-.]?(?P<stage>alpha|beta|a|b|rc)[.]?(?P<seq>\d*))?$"
+)
+_STAGES = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "rc": 2}
+_FINAL = 3
 
 
-def parse_version(text: str) -> tuple[int, int, int, int]:
-    """Numeric ordering; a prerelease sorts below its final release."""
+def parse_version(text: str) -> tuple[int, int, int, int, int]:
+    """Ordering key: a prerelease sorts below its final release, and betas by sequence."""
     match = _VERSION.match(text.strip())
     if not match:
         raise ValueError(f"not a version: {text!r}")
     major, minor, patch = (int(match.group(i)) for i in (1, 2, 3))
-    return (major, minor, patch, 0 if match.group("pre") else 1)
+    stage = match.group("stage")
+    if stage is None:
+        return (major, minor, patch, _FINAL, 0)
+    return (major, minor, patch, _STAGES[stage], int(match.group("seq") or 0))
 
 
 def _clean(text: str, source: str) -> str:

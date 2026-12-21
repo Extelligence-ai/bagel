@@ -111,8 +111,21 @@ def test_versions_compare_numerically_not_as_text() -> None:
     assert parse_version("2.5.10") > parse_version("2.5.9")
     assert parse_version("2.5.0") > parse_version("2.5.0b1")
     assert parse_version("2.5.0-beta.1") < parse_version("2.5.0")
+    assert parse_version("2.6.0-beta.2") > parse_version("2.6.0-beta.1")
+    assert parse_version("2.6.0-beta.10") > parse_version("2.6.0-beta.2")
+    assert parse_version("2.6.0-rc.1") > parse_version("2.6.0-beta.9")
+    assert parse_version("2.6.0-rc.1") < parse_version("2.6.0")
     with pytest.raises(ValueError):
         parse_version("not-a-version")
+
+
+def test_a_newer_beta_on_main_is_drift_against_an_older_published_beta() -> None:
+    history = [("2.6.0-beta.2", NOW - timedelta(days=5)), ("2.6.0-beta.1", NOW - timedelta(days=9))]
+    result = check(
+        "2.6.0-beta.2", history, published(registry="2.6.0-beta.1"), now=NOW, grace_days=3
+    )
+    assert result.exit_code == 1
+    assert "1 version behind" in render(result)
 
 
 def test_response_parsers() -> None:
