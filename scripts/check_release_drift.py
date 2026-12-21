@@ -21,12 +21,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 REPO = "Extelligence-ai/bagel"
 SERVER_NAME = "io.github.Extelligence-ai/bagel"
 PYPI_URL = "https://pypi.org/pypi/bagel-mcp/json"
 REGISTRY_URL = f"https://registry.modelcontextprotocol.io/v0.1/servers?search={SERVER_NAME}"
 RELEASE_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+RELEASES_URL = f"https://api.github.com/repos/{REPO}/releases?per_page=100"
 DEFAULT_GRACE_DAYS = 3
 
 FIXES = {
@@ -73,19 +75,40 @@ def _clean(text: str, source: str) -> str:
     return text.lstrip("v")
 
 
-def pypi_latest(fetch_json: Callable[[str], dict]) -> str:
-    """Newest PyPI version."""
-    version = fetch_json(PYPI_URL).get("info", {}).get("version")
+def _newest(versions: list[str], source: str) -> str:
+    """Highest of ``versions`` (all must parse); none at all is a failed lookup."""
+    parsed = [_clean(v, source) for v in versions]
+    if not parsed:
+        raise LookupFailedError(f"{source} lists no versions")
+    return max(parsed, key=parse_version)
+
+
+def pypi_latest(fetch_json: Callable[[str], Any], *, include_prereleases: bool = False) -> str:
+    """Newest PyPI version; prereleases only count when main itself is on one."""
+    payload = fetch_json(PYPI_URL)
+    if include_prereleases:
+        files = payload.get("releases", {})
+        return _newest(
+            [v for v, f in files.items() if f and not all(x.get("yanked") for x in f)], "PyPI"
+        )
+    version = payload.get("info", {}).get("version")
     if not version:
         raise LookupFailedError("PyPI response has no version")
     return _clean(version, "PyPI")
 
 
-def registry_latest(fetch_json: Callable[[str], dict], name: str = SERVER_NAME) -> str:
-    """Version the MCP registry marks isLatest for this server."""
+def registry_latest(
+    fetch_json: Callable[[str], Any],
+    name: str = SERVER_NAME,
+    *,
+    include_prereleases: bool = False,
+) -> str:
+    """Version the MCP registry marks isLatest; with prereleases, the highest listed."""
     entries = [
         e for e in fetch_json(REGISTRY_URL).get("servers", []) if e["server"]["name"] == name
     ]
+    if include_prereleases:
+        return _newest([e["server"]["version"] for e in entries], "MCP registry")
     latest = [
         e["server"]["version"]
         for e in entries
@@ -96,15 +119,21 @@ def registry_latest(fetch_json: Callable[[str], dict], name: str = SERVER_NAME) 
     return _clean(latest[0], "MCP registry")
 
 
-def release_latest(fetch_json: Callable[[str], dict]) -> str:
-    """Newest GitHub Release (drafts and prereleases excluded by the API)."""
+def release_latest(fetch_json: Callable[[str], Any], *, include_prereleases: bool = False) -> str:
+    """Newest GitHub Release; the Latest pointer excludes prereleases, the list does not."""
+    if include_prereleases:
+        releases = fetch_json(RELEASES_URL)
+        return _newest(
+            [r["tag_name"] for r in releases if not r.get("draft") and r.get("tag_name")],
+            "GitHub Release",
+        )
     tag = fetch_json(RELEASE_URL).get("tag_name")
     if not tag:
         raise LookupFailedError("GitHub has no latest release")
     return _clean(tag, "GitHub Release")
 
 
-def fetch_json(url: str) -> dict:
+def fetch_json(url: str) -> Any:  # noqa: ANN401 -- JSON document or array
     """GET a JSON document; any failure is a LookupFailedError."""
     headers = {"User-Agent": "BagelReleaseDrift/1.0", "Accept": "application/json"}
     token = os.environ.get("GITHUB_TOKEN")
@@ -205,10 +234,11 @@ def main() -> None:
     local = re.search(r'^version = "([^"]+)"', Path("pyproject.toml").read_text(), re.MULTILINE)
     if not local:
         sys.exit("could not read the version from pyproject.toml")
+    pre = parse_version(local.group(1))[3] != _FINAL
     published = {
-        "PyPI": lambda: pypi_latest(fetch_json),
-        "MCP registry": lambda: registry_latest(fetch_json),
-        "GitHub Release": lambda: release_latest(fetch_json),
+        "PyPI": lambda: pypi_latest(fetch_json, include_prereleases=pre),
+        "MCP registry": lambda: registry_latest(fetch_json, include_prereleases=pre),
+        "GitHub Release": lambda: release_latest(fetch_json, include_prereleases=pre),
     }
     result = check(
         local.group(1),

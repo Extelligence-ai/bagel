@@ -154,3 +154,27 @@ def test_unparseable_or_empty_responses_are_could_not_check() -> None:
         registry_latest(lambda url: {"servers": []}, "io.github.Extelligence-ai/bagel")
     with pytest.raises(LookupFailedError):
         release_latest(lambda url: {"tag_name": "nightly"})
+
+
+def test_prerelease_main_counts_published_prereleases() -> None:
+    # GitHub's Latest pointer, PyPI's info.version and the registry's isLatest all stay on
+    # stable during a beta wave, so a prerelease on main must look at the full lists.
+    pypi = {
+        "info": {"version": "2.5.21"},
+        "releases": {"2.5.21": [{}], "2.6.0b1": [{}], "2.6.0b2": [{"yanked": True}]},
+    }
+    assert pypi_latest(lambda url: pypi) == "2.5.21"
+    assert pypi_latest(lambda url: pypi, include_prereleases=True) == "2.6.0b1"
+    releases = [
+        {"tag_name": "v2.6.0-beta.1"},
+        {"tag_name": "v2.6.0-beta.2", "draft": True},
+        {"tag_name": "v2.5.21"},
+    ]
+    assert release_latest(lambda url: releases, include_prereleases=True) == "2.6.0-beta.1"
+    name = "io.github.Extelligence-ai/bagel"
+    registry = {
+        "servers": [{"server": {"name": name, "version": v}} for v in ("2.5.21", "2.6.0-beta.1")]
+    }
+    assert registry_latest(lambda url: registry, name, include_prereleases=True) == "2.6.0-beta.1"
+    with pytest.raises(LookupFailedError):
+        registry_latest(lambda url: registry, name)  # no isLatest entry
