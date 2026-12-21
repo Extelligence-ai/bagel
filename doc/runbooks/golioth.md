@@ -124,8 +124,12 @@ measurement env (timestamp column: time)
   time: timestamp[ns]
 ```
 
-With a token (Influx Cloud, or Core started with auth), use
-`influxdb://<token>@host:8181/device_data`, or pass `{"token": "..."}` in `args`.
+With a token (Core started with auth), use `influxdb://<token>@host:8181/device_data`,
+or pass `{"token": "..."}` in `args`. Bagel's InfluxDB source connects over plain
+`http://` (a token does not turn on TLS), so it needs an HTTP endpoint it can
+reach directly, such as your self-hosted Core on a private network. An
+HTTPS-only endpoint, including Influx Cloud, works for Golioth's writes in
+step 2 but not for Bagel today.
 
 Example fleet questions, with the SQL Bagel runs. Fields live under the topic
 name; dotted field names need double quotes.
