@@ -54,7 +54,10 @@ def push(context: Path, tag: str) -> str:
     inspected = json.loads(docker("image", "inspect", tag))[0]
     assert not inspected["Config"].get("Volumes"), "an image that declares a VOLUME is refused"
     ref = next(r for r in inspected["RepoDigests"] if r.startswith(tag.rsplit(":", 1)[0] + "@"))
-    docker("image", "rm", "--force", inspected["Id"])  # the executor must pull by digest
+    # The executor must pull by digest: drop this test's own references only, never the image
+    # id, so other tags of the same content on a shared daemon survive.
+    docker("image", "rm", tag)
+    subprocess.run(["docker", "image", "rm", ref], check=False, capture_output=True)  # noqa: S603, S607
     return ref
 
 

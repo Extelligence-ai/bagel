@@ -8,10 +8,10 @@
 
 It does one run per process. The simulator is whatever ``BAGEL_NAV_LAUNCH`` names, started
 as ``<launch> --params=FILE --world=W --route=R --seed=S --time-limit=T --goal-tolerance=G
---out=RECORDING [--<perturbation>=V ...]`` (one word per option, since a route may start
-with a minus sign). It exits 0 with the recording written, and may
-print one JSON line with ``sim_seconds`` and ``wall_seconds`` (how long the run took on
-each clock; their ratio is the simulator's real-time factor).
+--out=RECORDING [--<perturbation>=V ...]`` (one token each, since a value may start with ``-``).
+It exits 0 with the recording written, and may print one JSON line with ``sim_seconds`` and
+``wall_seconds`` (how long the run took on each clock; their ratio is the simulator's
+real-time factor).
 
 An override must name exactly one scalar in the baseline (the same resolver the host uses,
 ``yamlpath.py`` copied next to this file) and keep that scalar's type, so a typo or a unit
@@ -113,12 +113,18 @@ class Run:
             return {"state": self.state, "detail": self.detail, "result": self.result}
 
     def start(self, request: dict) -> None:
-        """Check the request, patch the baseline and launch the simulator."""
-        overrides, command = self._prepare(request)
+        """Check the request, take the one run, patch the baseline and launch the simulator."""
+        _check(request)
         with self.lock:
             if self.state != "idle":
                 raise RefusedError("this shim has already run once")
-            self.state = "starting"
+            self.state = "starting"  # taken before anything is written: a second request stops here
+        try:
+            overrides, command = self._prepare(request)
+        except RefusedError:
+            with self.lock:
+                self.state = "idle"
+            raise
         threading.Thread(target=self._launch, args=(command, overrides), daemon=True).start()
 
     def _prepare(self, request: dict) -> tuple[dict, list[str]]:
@@ -137,7 +143,7 @@ class Run:
             ("goal-tolerance", request["goal_tolerance"]),
             ("out", self.recording),
         ):
-            command.append(f"--{flag}={value}")  # one word: a route may start with "-"
+            command.append(f"--{flag}={value}")  # one token: a value may start with "-"
         for name, value in sorted(perturbations.items()):
             command.append(f"--{name.replace('_', '-')}={value}")
         return overrides, command

@@ -22,6 +22,7 @@ Standard library, PyYAML, ``mcap`` and ``mcap-ros2-support``.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import random
@@ -36,6 +37,7 @@ DT = 0.05
 DELAY_TICKS = 8  # a command reaches the wheels this many ticks late
 ACCELERATE = 0.8  # m/s^2
 DECELERATE = 1.5
+MIN_LEG_M = 1e-6  # shorter than this is no leg
 STRAIGHT = 1e-9  # curvature below this needs no slowing
 ARRIVE_SHARE = 0.5  # the controller calls it arrived well inside the tolerance
 SETTLE_S = 0.5  # standing still between arriving and the goal's terminal status
@@ -244,6 +246,7 @@ class Robot:
         self.ticks = 0
         self.last_correction = 0.0
         self.goal_id: list[int] | None = None
+        self.driving = False  # the goal's plan and feedback are published only while it runs
         self.plan: list[Pose] = []
 
     @property
@@ -318,7 +321,7 @@ class Robot:
         write(t, "/tf", "tf", {"transforms": [_transform(now, ("map", "odom"), self.map_odom)]})
         write(t, "/ground_truth/odom", "odom", _odometry(now, "map", self.truth, v, w))
         write(t, "/cmd_vel", "twist", _twist(v_cmd, w_cmd))
-        if self.goal_id is not None and self.ticks % 20 == 0:
+        if self.driving and self.ticks % 20 == 0:
             self.publish_plan()
             feedback = {"goal_id": {"uuid": self.goal_id}, "feedback": {"number_of_recoveries": 0}}
             write(t, "/navigate_to_pose/_action/feedback", "feedback", feedback)
@@ -403,8 +406,9 @@ def simulate(  # noqa: PLR0913 -- the inputs of one run
         leg_start = route[index]
         robot.goal_id = [index + 1] * 16
         robot.plan = _leg_plan(leg_start, goal)
+        robot.publish_plan()  # the plan first: a goal's plan is the latest when it starts
         robot.status(EXECUTING)
-        robot.publish_plan()
+        robot.driving = True
         arrived = False
         while robot.t < time_limit:
             believed = robot.believed
@@ -415,6 +419,7 @@ def simulate(  # noqa: PLR0913 -- the inputs of one run
                 arrived = True
                 break
             robot.step(*_pursue(believed, leg_start, goal, settings, robot.velocity))
+        robot.driving = False
         for _ in range(round(SETTLE_S / DT)):
             robot.step(0.0, 0.0)
         robot.status(SUCCEEDED if arrived else CANCELED)
@@ -441,9 +446,9 @@ def record(  # noqa: PLR0913 -- the inputs of one run
     poses = parse_route(route)
     if time_limit <= 0 or goal_tolerance <= 0:
         raise RouteError("time_limit and goal_tolerance must be positive")
-    for pose in poses[1:]:
-        if math.hypot(pose[0] - poses[0][0], pose[1] - poses[0][1]) < 1e-6:  # noqa: PLR2004
-            raise RouteError("a goal must differ from the start")
+    for before, after in itertools.pairwise(poses):
+        if math.hypot(after[0] - before[0], after[1] - before[1]) < MIN_LEG_M:
+            raise RouteError("each goal must differ from the pose before it")
     with open(out_file, "wb") as stream:
         recorder = Recorder(stream)
         summary = simulate(

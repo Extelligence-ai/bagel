@@ -98,3 +98,13 @@ def test_the_command_line_prints_one_json_summary(tmp_path: Path) -> None:
     summary = json.loads(done.stdout.splitlines()[-1])
     assert summary["goals"] == 2
     assert summary["sim_seconds"] > 0
+
+
+def test_a_route_that_returns_to_its_start_runs(tmp_path: Path) -> None:
+    got = toy.flat_scores(toy.run(tmp_path, route="0,0,0;3,0,0;0,0,3.14"))
+    assert got["goals_reached_fraction"] == 1.0
+
+
+def test_a_zero_length_leg_between_goals_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(toy.toy_sim.RouteError, match="differ"):
+        toy.run(tmp_path, route="0,0,0;2,0,0;2,0,1")
