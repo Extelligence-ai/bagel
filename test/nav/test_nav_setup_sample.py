@@ -182,6 +182,51 @@ def test_a_full_setup_builds_pushes_pins_and_makes_a_holdout_set(
     command = prepared.tune_command()
     for flag in ("--profile", "--driver-image", "--sut-image", "--catalogue", "--holdout"):
         assert flag in command
+    # tune runs as root, whose home holds no store: the command names the store it was made in.
+    assert command.startswith(f"BAGEL_NAV_HOLDOUT_DIR={tmp_path / 'store'} ")
+
+
+def test_the_tune_command_names_the_default_holdout_store_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BAGEL_NAV_HOLDOUT_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    prepared = setup_sample.setup(
+        "toy", tmp_path / "sample", docker=FakeDocker(None), registry_up=lambda _: True
+    )
+    store = tmp_path / "home" / ".bagel-eval" / "nav-holdout"
+    assert (store / prepared.holdout_set).is_dir()
+    assert prepared.tune_command().startswith(f"BAGEL_NAV_HOLDOUT_DIR={store} ")
+
+
+@pytest.mark.parametrize(
+    "registry",
+    ["registry.example.com:5000", "10.0.0.5:5017", "localhost.evil.com:5017", "0.0.0.0:5017"],
+)
+def test_setup_refuses_a_registry_off_this_host(tmp_path: Path, registry: str) -> None:
+    docker = FakeDocker(None)
+    with pytest.raises(ValueError, match="loopback"):
+        setup_sample.setup(
+            "tb3", tmp_path, registry=registry, docker=docker, registry_up=lambda _: True
+        )
+    assert docker.calls == []
+    assert not (tmp_path / "build").exists()
+
+
+@pytest.mark.parametrize("registry", ["127.0.0.1:5017", "localhost:5017", "[::1]:5017"])
+def test_setup_accepts_a_loopback_registry(tmp_path: Path, registry: str) -> None:
+    prepared = setup_sample.setup("toy", tmp_path, registry=registry, dry_run=True)
+    assert prepared.registry == registry
+
+
+def test_the_command_line_refuses_a_remote_registry(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    code = nav_cli.main(
+        ["setup-sample", "--toy", "--dir", str(tmp_path), "--registry", "ghcr.io", "--dry-run"]
+    )
+    assert code != 0
+    assert "loopback" in capsys.readouterr().err
 
 
 def test_setup_refuses_an_unknown_sample(tmp_path: Path) -> None:

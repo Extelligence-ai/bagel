@@ -23,11 +23,13 @@ registry. It needs a source checkout: the Dockerfiles are not part of the instal
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import json
 import shlex
 import shutil
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -154,6 +156,20 @@ def _docker(*args: str) -> str:
     return done.stdout
 
 
+def check_registry(registry: str) -> None:
+    """Refuse a registry that is not on this host: the sample images are never pushed off it."""
+    host = urllib.parse.urlsplit(f"//{registry}").hostname or ""
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise ValueError(
+            f"registry {registry!r} is not a loopback address (127.0.0.1, localhost or [::1]): "
+            "setup-sample pushes the sample images only to a registry on this host"
+        )
+
+
 def _registry_answers(registry: str) -> bool:
     try:
         with urllib.request.urlopen(f"http://{registry}/v2/", timeout=3):
@@ -174,6 +190,7 @@ class Prepared:
     commands: list[list[str]]
     images: dict[str, str] | None = None
     holdout_set: str | None = None
+    holdout_store: Path | None = None  # where the held-out set was written
     operator_simulator: bool = False
 
     def commands_text(self) -> str:
@@ -184,8 +201,16 @@ class Prepared:
         """Return the ``tune`` command line for this folder."""
         d = self.directory
         images = self.images or {"driver": "<driver@sha256>", "sut": "<simulator@sha256>"}
+        from bagel_mcp.nav import holdout
+
         held = ["--holdout", self.holdout_set] if self.holdout_set else ["--no-holdout"]
-        return shlex.join(
+        # tune runs as root, whose home has no store: name the one the set was written to.
+        store = (
+            f"{holdout.STORE_ENV}={shlex.quote(str(self.holdout_store))} "
+            if self.holdout_set and self.holdout_store
+            else ""
+        )
+        return store + shlex.join(
             [
                 "python", "-m", "bagel_mcp.nav", "tune",
                 "--study", str(d / "study"),
@@ -318,6 +343,7 @@ def setup(  # noqa: PLR0913 -- the command line's options
     """Prepare ``directory`` for a study over ``sample``; see the module docstring."""
     if sample not in SAMPLES:
         raise ValueError(f"unknown sample {sample!r}; one of {', '.join(SAMPLES)}")
+    check_registry(registry)
     spec = SAMPLES[sample]
     docker = docker or _docker
     directory = Path(directory).resolve()
@@ -352,7 +378,10 @@ def setup(  # noqa: PLR0913 -- the command line's options
     if spec.map_in_image:
         free_map = _map_from_image(docker, sut, spec.map_in_image, directory / "map")
     if holdout_count:
+        from bagel_mcp.nav import holdout
+
         prepared.holdout_set = _holdout(spec, directory, free_map, holdout_count)["set"]
+        prepared.holdout_store = holdout.store_root().resolve()
     record = {"sample": sample, "images": prepared.images, "holdout_set": prepared.holdout_set}
     (directory / "sample.json").write_text(json.dumps(record, indent=2) + "\n", "utf-8")
     return prepared
