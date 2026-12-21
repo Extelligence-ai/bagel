@@ -178,6 +178,8 @@ def test_the_result_is_quantized_aggregate_only(store: Path) -> None:
     assert set(result) == {
         "objective_baseline",
         "objective_best",
+        "baseline_status",
+        "best_status",
         "improved",
         "scenarios",
         "repeats",
@@ -303,6 +305,95 @@ def test_a_scored_baseline_that_breaks_a_requirement_is_beaten_by_a_feasible_can
         return None
 
     assert run(commitment, "st_1", fakes.FormulaRunner(formula, outcome=short))["improved"] is True
+
+
+def _misses_its_goal(label: str) -> object:
+    """Outcome: ``label`` finishes every trial without reaching a goal (no time to goal)."""
+
+    def outcome(i: int, candidate: object, params: dict) -> TrialResult | None:
+        if candidate.candidate_id == label:
+            return TrialResult("ok", scores={"goals_reached_fraction": 0.0}, exit_class="ok")
+        return None
+
+    return outcome
+
+
+def test_a_baseline_with_no_value_because_it_misses_its_goal_is_beaten(store: Path) -> None:
+    # The goal was not reached, so there is no time to goal and no objective value, but the
+    # miss is a recorded violation of a requirement: a feasible, scored candidate beats it.
+    result = run(new(), "st_1", fakes.FormulaRunner(formula, outcome=_misses_its_goal("c0000")))
+    assert result["improved"] is True
+    assert result["objective_baseline"] is None
+    assert result["baseline_status"] == "missed a requirement"
+    assert result["best_status"] == "met every requirement"
+
+
+def test_a_baseline_that_missed_a_goal_is_not_beaten_by_a_candidate_that_did_too(
+    store: Path,
+) -> None:
+    both = lambda i, c, p: TrialResult(  # noqa: E731
+        "ok", scores={"goals_reached_fraction": 0.0}, exit_class="ok"
+    )
+    result = run(new(), "st_1", fakes.FormulaRunner(formula, outcome=both))
+    assert result["improved"] is False
+    assert result["best_status"] == "missed a requirement"
+
+
+def test_a_candidate_that_crashes_does_not_beat_a_baseline_that_missed_its_goal(
+    store: Path,
+) -> None:
+    def outcome(i: int, candidate: object, params: dict) -> TrialResult | None:
+        if candidate.candidate_id == "c0000":
+            return TrialResult("ok", scores={"goals_reached_fraction": 0.0}, exit_class="ok")
+        return TrialResult("crashed", exit_class="sut_exited")
+
+    result = run(new(), "st_1", fakes.FormulaRunner(formula, outcome=outcome))
+    assert result["improved"] is False
+    assert result["best_status"] == "could not be scored"
+
+
+def test_a_candidate_that_is_infeasible_on_some_held_out_trial_does_not_beat_a_failing_baseline(
+    store: Path,
+) -> None:
+    def outcome(i: int, candidate: object, params: dict) -> TrialResult | None:
+        if candidate.candidate_id == "c0000":
+            return TrialResult("ok", scores={"goals_reached_fraction": 0.0}, exit_class="ok")
+        if i % 5 == 3:  # one candidate trial misses its goal
+            return TrialResult("ok", scores={"goals_reached_fraction": 0.0}, exit_class="ok")
+        return None
+
+    result = run(new(), "st_1", fakes.FormulaRunner(formula, outcome=outcome))
+    assert result["improved"] is False
+
+
+def test_a_baseline_with_one_crashed_trial_stays_unbeatable_even_if_others_missed(
+    store: Path,
+) -> None:
+    # A crash is flakiness, not a recorded violation: mixing it with a goal miss does not
+    # make the baseline beatable.
+    def outcome(i: int, candidate: object, params: dict) -> TrialResult | None:
+        if candidate.candidate_id != "c0000":
+            return None
+        if i == 0:
+            return TrialResult("crashed", exit_class="sut_exited")
+        return TrialResult("ok", scores={"goals_reached_fraction": 0.0}, exit_class="ok")
+
+    result = run(new(), "st_1", fakes.FormulaRunner(formula, outcome=outcome))
+    assert result["improved"] is False
+    assert result["baseline_status"] == "could not be scored"
+
+
+def test_a_baseline_with_a_missing_score_and_no_violation_is_still_never_beaten(
+    store: Path,
+) -> None:
+    def outcome(i: int, candidate: object, params: dict) -> TrialResult | None:
+        if candidate.candidate_id == "c0000":  # reached, but the time score is absent
+            return TrialResult("ok", scores={"goals_reached_fraction": 1.0}, exit_class="ok")
+        return None
+
+    result = run(new(), "st_1", fakes.FormulaRunner(formula, outcome=outcome))
+    assert result["improved"] is False
+    assert result["baseline_status"] == "could not be scored"
 
 
 def test_a_torn_log_line_is_dropped_so_the_set_stays_usable(store: Path) -> None:

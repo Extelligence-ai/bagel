@@ -343,6 +343,24 @@ def test_a_gain_inside_the_holdout_noise_is_kept_not_accepted(
     assert "speed" in report  # the best dev candidate is still listed, with its numbers
 
 
+def test_the_report_says_in_words_when_the_baseline_had_no_value_on_held_out_routes(
+    tmp_path: Path, params_file: Path, store: Path
+) -> None:
+    def outcome(i: int, candidate: object, params: dict) -> TrialResult | None:
+        if candidate.candidate_id == "c0000":
+            return TrialResult("ok", scores={"goals_reached_fraction": 0.0}, exit_class="ok")
+        return None
+
+    runner = fakes.FormulaRunner(formula, outcome=outcome)
+    study, _ = make_study(tmp_path, params_file, holdout_runner=runner, commitment=holdout_set())
+    result = study.run()
+    report = (tmp_path / "study" / "report.md").read_text()
+    assert "None" not in report
+    assert result.accepted is True
+    assert "the baseline missed a requirement" in result.decision
+    assert "baseline missed a requirement" in report
+
+
 def test_without_a_holdout_nothing_is_ever_accepted(tmp_path: Path, params_file: Path) -> None:
     outcome = make_study(tmp_path, params_file)[0].run()
     assert outcome.accepted is False
