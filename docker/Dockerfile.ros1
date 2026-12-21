@@ -14,10 +14,14 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ########################################################
 
 # Remove old ROS package repository lists to prevent conflicts or signature errors
-# and remove the expired GPG key used to authenticate ROS package repositories
+# and remove the expired GPG key used to authenticate ROS package repositories.
+# ros1-snapshots.list is the base image's source for snapshots.ros.org, which
+# answers 403 for every path since 2026-12-18; packages.ros.org (added below)
+# still serves the same final Noetic builds.
 RUN rm -f \
     /etc/apt/sources.list.d/ros-latest.list \
     /etc/apt/sources.list.d/ros1-latest.list \
+    /etc/apt/sources.list.d/ros1-snapshots.list \
     /usr/share/keyrings/ros1-latest-archive-keyring.gpg \
     /usr/share/keyrings/ros-archive-keyring.gpg
 
@@ -28,6 +32,13 @@ RUN GPG_KEY=F42ED6FBAB17C654; \
     else \
     echo "GPG Key ${GPG_KEY} not found, skipping deletion."; \
     fi
+
+# Add the ROS package repository and its GPG key (curl and lsb_release ship
+# in the base image) before the first apt-get, which installs ROS packages
+ARG GPG_FILE=/usr/share/keyrings/ros-archive-keyring.gpg
+RUN curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key -o ${GPG_FILE} && \
+    echo "deb [signed-by=${GPG_FILE}] http://packages.ros.org/ros/ubuntu $(lsb_release -sc) main" \
+    > /etc/apt/sources.list.d/ros-latest.list
 
 # Install tools needed to add new ROS package repositories and GPG keys
 #
@@ -51,12 +62,6 @@ RUN apt-get -o Acquire::Retries=5 update && \
     "ros-${ROS_DISTRO}-rosbridge-suite" && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
-
-# Update ROS package repository lists and add the new GPG key
-ARG GPG_FILE=/usr/share/keyrings/ros-archive-keyring.gpg
-RUN curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key -o ${GPG_FILE} && \
-    echo "deb [signed-by=${GPG_FILE}] http://packages.ros.org/ros/ubuntu $(lsb_release -sc) main" \
-    > /etc/apt/sources.list.d/ros-latest.list
 
 # Source ROS for all users
 RUN echo "source /opt/ros/noetic/setup.bash" >> /etc/bash.bashrc
