@@ -1,0 +1,22 @@
+{
+  "baseline": {
+    "goals_reached_fraction": 1.0,
+    "time_to_goal_s": 8.2,
+    "path_dev_mean_m": 0.0964,
+    "path_dev_p95_m": 0.3399,
+    "path_length_ratio": 1.0516,
+    "loc_jump_count": 0.0,
+    "loc_error_rmse_m": 0.0404,
+    "loc_error_max_m": 0.081
+  },
+  "lookahead_0.6": {
+    "goals_reached_fraction": 1.0,
+    "time_to_goal_s": 9.2,
+    "path_dev_mean_m": 0.0794,
+    "path_dev_p95_m": 0.2163,
+    "path_length_ratio": 1.0837,
+    "loc_jump_count": 0.0,
+    "loc_error_rmse_m": 0.0387,
+    "loc_error_max_m": 0.0801
+  }
+}
