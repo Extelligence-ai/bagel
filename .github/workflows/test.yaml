@@ -338,6 +338,17 @@ jobs:
             BAGEL_REQUIRE_NO_SKIPS=1 \
             "$PWD/.venv/bin/python" -m pytest test/sink/publish/trials/test_trial_isolation_engine.py \
             -v -s -p no:cacheprovider
+      - name: Navigation tuning study over the toy simulator under runsc
+        # Builds the driver and toy simulator images, pushes them to the disposable
+        # registry, and runs a six-candidate study through the real isolation.
+        run: |
+          sudo --preserve-env=PATH env \
+            BAGEL_TEST_TRIAL_ENGINE=1 \
+            BAGEL_TEST_REGISTRY=localhost:5017 \
+            BAGEL_TEST_SCRATCH=/mnt/bagel-trial-scratch \
+            BAGEL_REQUIRE_NO_SKIPS=1 \
+            "$PWD/.venv/bin/python" -m pytest test/nav/test_nav_toy_engine.py \
+            -v -s -p no:cacheprovider
 
   coverage-gate:
     needs: [docker, host-tests]

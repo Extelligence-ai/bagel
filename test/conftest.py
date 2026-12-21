@@ -69,6 +69,8 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
                 "test_hostile_sut_resource_limits[tmpfs-ok]",
             )
         ),
+        # The same job runs a tuning study over the toy simulator's images under runsc.
+        "test/nav/test_nav_toy_engine.py::test_a_toy_study_finds_the_known_best_lookahead_under_runsc",
     }
     unexpected = [
         report.nodeid
