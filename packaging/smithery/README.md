@@ -26,11 +26,13 @@ publishing. The port must be an integer in 1–65535; the host is always loopbac
 
 ## Publish deliberately
 
-The existing 0.1.1 release was tested against local Bagel on October 6, 2026;
-initialization and all 26 tool schemas were verified. This directory preserves
-that release's source and tools catalog. The publishing configuration schema
+The published 0.1.1 release was tested against local Bagel on October 6, 2026,
+and its catalog does not match the tools Bagel serves today. Version 0.1.2 in this
+directory refreshes `tools.json` and the manifest's `tools` to the server's
+current 25 tools; `test/test_smithery_catalog.py` fails whenever they drift
+again. 0.1.2 is not published yet. The publishing configuration schema
 also enforces the bridge's integer port range before startup. Do not republish
-the existing release unnecessarily.
+a release unnecessarily.
 
 For a future release, update the bundle version, refresh `tools.json` from
 the tested server's `tools/list` response, and regenerate `manifest.json`'s

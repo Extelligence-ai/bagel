@@ -58,11 +58,16 @@ control loop.
 Bagel is on PyPI as [`bagel-mcp`](https://pypi.org/project/bagel-mcp/). No Docker
 and no ROS install needed for recorded data.
 
-**Claude Code**, one line (needs [uv](https://docs.astral.sh/uv/getting-started/installation/)):
+**Claude Code** (needs [uv](https://docs.astral.sh/uv/getting-started/installation/)):
 
 ```bash
+uvx --from "bagel-mcp[ros]" bagel-mcp --help
 claude mcp add bagel -- uvx --from "bagel-mcp[ros]" bagel-mcp --transport stdio
 ```
+
+The first line downloads and caches Bagel once (about 1 GB, 30 seconds or
+more). Without it, the first launch can outlast Claude Code's 30-second MCP
+connection timeout and the server shows as failed until the next session.
 
 **pip**, into any Python 3.10 to 3.12 environment:
 
@@ -71,7 +76,8 @@ pip install "bagel-mcp[ros]"
 ```
 
 Then point your MCP client at the `bagel-mcp` command it installed (setup for
-Claude Desktop, Cursor and Codex is in the [Quickstart](#%EF%B8%8F-quickstart)).
+Claude Desktop, Cursor and Codex is in the [Quickstart](#%EF%B8%8F-quickstart);
+Claude Desktop has [its own runbook](./doc/runbooks/setup/claude_desktop.md)).
 Open your agent and ask:
 
 > Summarize the bag "~/logs/run_42.mcap".
@@ -340,6 +346,7 @@ Model picks, expectations, and troubleshooting: [Local LLMs guide](./doc/runbook
 Bagel works with any MCP-enabled LLM. Setup runbooks for tested alternatives:
 
 - [Claude Code](./doc/runbooks/setup/claude_code.md) (detailed guide)
+- [Claude Desktop](./doc/runbooks/setup/claude_desktop.md)
 - [Gemini CLI](./doc/runbooks/setup/gemini_cli.md)
 - [Codex](./doc/runbooks/setup/codex.md)
 - [Cursor](./doc/runbooks/setup/cursor.md)
@@ -365,7 +372,10 @@ In Claude Code, install the four Bagel skills from the marketplace:
 /plugin install bagel@bagel
 ```
 
-The skills use Bagel tools already available in the session. See the
+The plugin carries the skills only, not the Bagel server, so connect the
+server to Claude Code as well: one command, in the
+[Claude Code runbook](./doc/runbooks/setup/claude_code.md). Without it, the
+skills say the Bagel tools aren't available and stop. See the
 [plugin README](./plugin/README.md) for what each skill does and the tools it
 uses.
 

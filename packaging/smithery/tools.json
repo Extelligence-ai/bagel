@@ -2,7 +2,7 @@
   {
     "name": "describe_data_source",
     "title": "Describe a data source",
-    "description": "Summarize a data source without returning its messages. Includes: a brief summary, basic metadata (start time, message count, config parameters), and a list of available topics. Excludes: detailed topic definitions or actual messages.",
+    "description": "Inspect a robotics, drone, or IoT log first: returns source metadata, available topics, and instructions for summarizing them. Use describe_topic next for field schemas before SQL. Does not return message rows or detect anomalies. Paths are resolved on the Bagel server; runtime and schema support depend on the selected service.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -56,7 +56,7 @@
   {
     "name": "describe_topic",
     "title": "Describe a topic in a data source",
-    "description": "Generate a structured summary of a topic without returning its messages. Includes: short summary, DuckDB schema, original IDL definition, and guidelines for SQL queries. Excludes: actual topic data.",
+    "description": "Inspect one known topic before writing SQL or event predicates. Returns its DuckDB schema, original message definition, and query instructions, without message rows. Discover topic names with describe_data_source. Confirm units from the definition or user; do not infer units from field names.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -115,7 +115,7 @@
   {
     "name": "query_messages",
     "title": "Query topic messages with SQL",
-    "description": "Run a DuckDB SQL query on messages from a single topic in a data source. Returns the query results as structured dictionaries. Use this tool to answer user questions about message data, including filtering, aggregation, and downsampling.",
+    "description": "Answer quantitative questions with read-only DuckDB SQL over one topic: filtering, aggregates, downsampling, and event evidence. Call describe_data_source and describe_topic first; use the returned schema and show the SQL to the user. Returns rows as dictionaries; array cells over 1024 elements (nested lists counted together) and binary blobs come back as a summary (length, dtype, head, truncated). Use read_loggings for textual diagnostics. Time bounds are inclusive source timestamps in seconds, not offsets from the first message.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -203,7 +203,7 @@
   {
     "name": "read_loggings",
     "title": "Read logging messages from a data source",
-    "description": "Extract INFO, WARN, and ERROR messages from a data source. Supports optional time filtering. Use for debugging or diagnostics.",
+    "description": "Read textual INFO/WARN/ERROR diagnostics from a recorded source, optionally within inclusive source-time bounds in seconds. Returns logging records, or an empty list when no logging topics exist. Use query_messages for numerical signals, statistics, and threshold detection; empty diagnostics do not prove a healthy log.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -281,7 +281,7 @@
   {
     "name": "list_live_topics",
     "title": "List available live topics",
-    "description": "Use this tool to inspect a live data stream and list the topics that can be subscribed to. Helpful before starting a subscription.",
+    "description": "Discover topic names from a live broker or ROS bridge before subscribing. Supported type_ values: mqtt, ros1.bridge, ros2.bridge. Requires a reachable service; specify host and port when defaults do not fit. Returns topic names without starting a persistent recording. Use describe_data_source for an existing recorded log.",
     "inputSchema": {
       "properties": {
         "type_": {
@@ -358,7 +358,7 @@
   {
     "name": "subscribe_live_topics",
     "title": "Subscribe to live topic messages",
-    "description": "Use this tool to connect to a live data stream and subscribe to one or more topics. Messages are written to a local sink directory, which can be used later as input for other tools (via the `path` argument in SourceFactory). Optionally attach a pipeline config to create a STANDING pipeline that runs on incoming messages -- e.g. an on_event cadence that captures and uploads a window around every anomaly.",
+    "description": "Start a background subscription to mqtt, ros1.bridge, or ros2.bridge and persist messages locally; returns the sink directory for subsequent analysis. Use list_live_topics first. An optional pipeline runs continuously on incoming messages and may write or upload artifacts. overwrite=True clears existing topic buffers. Stop it with unsubscribe_live_topics. Not for inspecting an existing file.",
     "inputSchema": {
       "properties": {
         "type_": {
@@ -463,9 +463,77 @@
     }
   },
   {
+    "name": "unsubscribe_live_topics",
+    "title": "Stop live topic subscriptions",
+    "description": "Stop topics started by subscribe_live_topics on a running mqtt, ros1.bridge, or ros2.bridge subscription (same type_, host and port). Omit topics to stop all of them. A standing pipeline finishes its queued runs and its end-of-stream run first, which may write or upload artifacts. Recorded messages stay in the returned sink directory for analysis. Once nothing is subscribed the connection is closed. Never opens a connection: errors if there is no running subscription there.",
+    "inputSchema": {
+      "properties": {
+        "type_": {
+          "title": "Type",
+          "type": "string"
+        },
+        "topics": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Topics"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host"
+        },
+        "port": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Port"
+        }
+      },
+      "required": [
+        "type_"
+      ],
+      "title": "unsubscribe_live_topicsArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "unsubscribe_live_topicsDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
     "name": "run_poml_capability",
     "title": "Run a capability defined in a POML file",
-    "description": "Use this tool to run a predefined capability described in a `.poml` file. Discover available capabilities and their paths with `list_agent_capabilities`. The file specifies task instructions and output formats. Optional context values can be injected to customize its behavior. Capabilities may be POML (parameterizable via context) or markdown (static).",
+    "description": "Load reusable agent instructions from a POML or Markdown file; returns a prompt for the calling agent to follow. Discover paths with list_agent_capabilities. POML accepts template context; Markdown rejects nonempty context. Loading the prompt does not itself analyze data, execute a pipeline, or write reduction artifacts. Use run_pipeline for an approved executable pipeline config.",
     "inputSchema": {
       "properties": {
         "poml_path": {
@@ -593,9 +661,40 @@
     }
   },
   {
+    "name": "delete_capability",
+    "title": "Delete a user capability",
+    "description": "Delete a capability previously saved with `save_agent_capability`, by the exact, full `name` `list_agent_capabilities` reports (`user/`-prefixed) -- a bare slug is rejected, since a user capability's name can shadow a builtin of the same stem. Only user-saved capabilities can be deleted -- builtins shipped with Bagel refuse with a clear message. An unknown name raises rather than silently no-op-ing, listing the user capabilities that do exist.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "delete_capabilityArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "delete_capabilityDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "list_pipeline_capabilities",
     "title": "List pipeline capabilities",
-    "description": "List the tasks and gates available to compose a data pipeline, including each one's module path, kind (task or gate), constructor parameters, and a short summary. Use this before authoring a pipeline so the correct `module` and `args` are chosen instead of guessed.",
+    "description": "Discover available task and gate modules before authoring pipeline YAML. Returns module paths, constructor parameters, summaries, and availability. These are executable building blocks, not saved workflows: use list_pipelines for saved configs and list_agent_capabilities for reusable agent instructions.",
     "inputSchema": {
       "properties": {
         "include_unavailable": {
@@ -634,7 +733,7 @@
   {
     "name": "preview_pipeline",
     "title": "Preview an event-driven data reduction",
-    "description": "Dry-run an event-windowed reduction WITHOUT writing any files. Detects the rising-edge events where a SQL predicate becomes true on a topic, builds pre/post windows around them, merges overlaps, and reports how much data would be kept. Use this to audit a reduce/snippet pipeline before running it.",
+    "description": "Preview an event-window reduction without writing artifacts. Inspect source and topic schemas first, then provide a SQL boolean predicate and nonnegative pre/post seconds. Detects false-to-true transitions, debounces nearby events, merges overlapping windows, and returns event timestamps, intervals, total seconds, and kept seconds/fraction. Report these results and obtain user confirmation before executing the reduction with run_pipeline or run_pipeline_batch. Does not predict output byte size. For tactile sensors (GelSight Mini, DIGIT; beta), pass `tactile` instead of event_topic/predicate/pre_seconds: the arguments of the bagel_mcp.pipeline.tasks.reduce.tactile task (`sensors` plus options). It reports, per sensor, frames kept and dropped, contact/slip/release event counts, idle fraction and whether a stored calibration would be reused or a new one created, plus the detected events and kept seconds. Taxel sensors (beta; XELA uSkin, Contactile PapillArray) use the same `tactile` argument with the bagel_mcp.pipeline.tasks.reduce.tactile_taxels arguments and get the same report. The tactile dry run runs the full detection, so it takes about as long as the run's analysis.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -642,24 +741,48 @@
           "type": "string"
         },
         "event_topic": {
-          "title": "Event Topic",
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Topic"
         },
         "predicate": {
-          "title": "Predicate",
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Predicate"
         },
         "pre_seconds": {
-          "title": "Pre Seconds",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pre Seconds"
         },
         "post_seconds": {
-          "default": 0,
+          "default": 0.0,
           "title": "Post Seconds",
           "type": "number"
         },
         "debounce_seconds": {
-          "default": 0,
+          "default": 0.0,
           "title": "Debounce Seconds",
           "type": "number"
         },
@@ -675,13 +798,23 @@
           ],
           "default": null,
           "title": "Args"
+        },
+        "tactile": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tactile"
         }
       },
       "required": [
-        "path",
-        "event_topic",
-        "predicate",
-        "pre_seconds"
+        "path"
       ],
       "title": "preview_pipelineArguments",
       "type": "object"
@@ -699,9 +832,135 @@
     }
   },
   {
+    "name": "preview_anomalies",
+    "title": "Preview what the anomaly gate would flag (beta)",
+    "description": "Dry-run the on-robot anomaly screen over a recorded log without calling any decision model or writing artifacts. Learns a rolling baseline the way the `bagel_mcp.pipeline.gates.anomaly` gate does, then reports every window the screen would flag (mean shift, extreme sample, topic dropout) with the signal, value and z-score, flag counts per signal, and plain-language advice (signals that drift by design, warm-up longer than the log). Inspect topics first and pass `signals` as rates and errors (accelerations, angular rates, currents), never positions or orientations. Use it to choose signals and thresholds before saving an anomaly pipeline. It models screen mode with the decision model confirming every flag, `every: N seconds` cadences, and a gate that sees every fire (list the anomaly gate first).",
+    "inputSchema": {
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "window_seconds": {
+          "title": "Window Seconds",
+          "type": "number"
+        },
+        "topics": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Topics"
+        },
+        "signals": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Signals"
+        },
+        "max_signals": {
+          "default": 64,
+          "title": "Max Signals",
+          "type": "integer"
+        },
+        "z_threshold": {
+          "default": 3.0,
+          "title": "Z Threshold",
+          "type": "number"
+        },
+        "dropout_seconds": {
+          "default": 2.0,
+          "title": "Dropout Seconds",
+          "type": "number"
+        },
+        "baseline_window_minutes": {
+          "default": 30.0,
+          "title": "Baseline Window Minutes",
+          "type": "number"
+        },
+        "warmup_minutes": {
+          "default": 5.0,
+          "title": "Warmup Minutes",
+          "type": "number"
+        },
+        "cadence_topic": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cadence Topic"
+        },
+        "cadence_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cadence Seconds"
+        },
+        "args": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Args"
+        }
+      },
+      "required": [
+        "path",
+        "window_seconds"
+      ],
+      "title": "preview_anomaliesArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "preview_anomaliesDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "save_pipeline",
     "title": "Save a pipeline to a YAML file",
-    "description": "Persist a pipeline configuration to a YAML file so it can be reused, edited, or run later with `run.py`. Returns the path to the written file.",
+    "description": "Persist a pipeline configuration to a YAML file so it can be reused, edited, or run later with `bagel-run`. Returns the path to the written file.",
     "inputSchema": {
       "properties": {
         "config": {
@@ -714,9 +973,16 @@
           "type": "string"
         },
         "directory": {
-          "default": "pipelines",
-          "title": "Directory",
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Directory"
         }
       },
       "required": [
@@ -747,9 +1013,104 @@
     }
   },
   {
+    "name": "list_pipelines",
+    "title": "List saved pipelines",
+    "description": "List the pipeline YAML files saved by `save_pipeline` in the trusted pipelines directory (`settings.PIPELINES_DIRECTORY`): each entry's `name`, `path`, and a one-line `summary` (task count, site/asset, and cadence). Use this to discover what has already been saved before reusing, editing, or deleting it -- instead of guessing file names.",
+    "inputSchema": {
+      "properties": {},
+      "title": "list_pipelinesArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "items": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "title": "Result",
+          "type": "array"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "list_pipelinesOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_pipeline",
+    "title": "Read a saved pipeline",
+    "description": "Return the full configuration of one pipeline saved by `save_pipeline`, by the `name` `list_pipelines` reports, so it can be inspected, edited and saved again or passed to run_pipeline. Confined to the trusted pipelines directory (`settings.PIPELINES_DIRECTORY`); a name resolving outside it is refused.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "get_pipelineArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "get_pipelineDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "delete_pipeline",
+    "title": "Delete a saved pipeline",
+    "description": "Delete exactly one pipeline YAML file previously written by `save_pipeline`, by the same `name` `list_pipelines` reports. Confined to the trusted pipelines directory (`settings.PIPELINES_DIRECTORY`) -- there is no `directory` argument, so this can never be pointed at an arbitrary path -- and a name that would resolve outside it is refused before anything is touched. Deleting an unknown name raises rather than silently no-op-ing, listing the names that do exist -- so a second delete of the same name also raises.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "delete_pipelineArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "delete_pipelineDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "run_pipeline",
     "title": "Run a pipeline",
-    "description": "Build and run a pipeline from a configuration and return the artifact paths it produced. Prefer running `preview_pipeline` first for event-driven reductions so the effect is audited before anything is written.",
+    "description": "Execute one pipeline config against its single config.path after configuration and input validation. For event reductions, first call preview_pipeline, report events and kept seconds, and obtain user confirmation. Returns pipeline status, run counts, and artifact paths; inspect status for failures. Tasks may write files or contact external services. Use save_pipeline to store without executing, or run_pipeline_batch for multiple sources.",
     "inputSchema": {
       "properties": {
         "config": {
@@ -779,7 +1140,7 @@
   {
     "name": "run_pipeline_batch",
     "title": "Run a pipeline across many data sources (batch)",
-    "description": "Run one pipeline configuration against many data sources -- explicit paths or glob patterns like 'logs/*'. Each source is processed independently; a failure on one source is reported but does not stop the batch. Returns per-source results and a summary. For an event reduction, preview a representative source first.",
+    "description": "Execute one pipeline config for multiple explicit source paths or globs, overriding config.path for each source. Each source runs independently; returns per-source statuses/errors and totals. For event reductions, preview each source to be reduced and obtain confirmation of the batch scope before executing. Tasks may write files or contact external services. Use run_pipeline for a single source. A glob matching nothing is treated as a literal path.",
     "inputSchema": {
       "properties": {
         "config": {
@@ -817,7 +1178,7 @@
   {
     "name": "export_for_plotjuggler",
     "title": "Export an event window for PlotJuggler",
-    "description": "Export a time window of topic data as a PlotJuggler session: a flattened CSV (one scalar column per signal) plus a layout file with the curves pre-added and the window pre-framed. Opening the returned command shows the event already plotted and zoomed. Use after preview_pipeline to hand an event to a human for visual inspection.",
+    "description": "Write a selected time window as flattened scalar CSV plus a PlotJuggler XML layout; returns paths, plotted curves, and an opening command. Choose this for scalar plotting in PlotJuggler, not native bag preservation. Inspect topic schemas and use inclusive source timestamps in seconds. Automatically selects up to eight numeric curves unless signals are specified. Requires the separate viewer to open; does not launch it.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -897,7 +1258,7 @@
   {
     "name": "export_for_rerun",
     "title": "Export an event window for the Rerun viewer",
-    "description": "Export a time window of topic data as a Rerun recording (.rrd): every scalar signal becomes a Rerun time series, so `rerun <file>` opens the event in the Rerun viewer. Use after preview_pipeline to hand an event to a human for visual inspection. Needs the optional rerun-sdk dependency (uv sync --group viz).",
+    "description": "Write a selected time window as scalar time series in a Rerun .rrd recording; returns its path, signals, and an opening command. Choose this when the user requests Rerun. Needs the Rerun viewer on the host (the SDK ships in every image). Inspect topic schemas and use source timestamps in seconds. This exporter does not produce camera or 3D scene replay and does not launch the viewer.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -977,7 +1338,7 @@
   {
     "name": "export_for_lichtblick",
     "title": "Export an event window for Lichtblick / Foxglove",
-    "description": "Export a time window of topic data as a Lichtblick session: an MCAP file with JSON-encoded channels plus a layout with the plot series and time/value ranges pre-set. Works in Lichtblick (open source) and Foxglove, which share the layout format. Use after preview_pipeline to hand an event to a human.",
+    "description": "Write a selected time window as JSON-encoded MCAP plus a plot layout for Lichtblick or Foxglove; returns paths, curves, and opening instructions. Choose this for those viewers, not byte-preserving native ROS/CDR export. Inspect topic schemas and use source timestamps in seconds. Automatically selects up to eight numeric plot curves unless signals are specified. Requires a separate viewer; does not launch it.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -1057,7 +1418,7 @@
   {
     "name": "export_for_lerobot",
     "title": "Export event windows as a LeRobot training dataset (beta)",
-    "description": "Export time windows as a LeRobotDataset v3.0 for robot-learning training: each window becomes an episode, resampled to a uniform fps, with the given signals composing feature vectors like observation.state and action. Use after preview_pipeline to turn detected events into a curated dataset. Beta: load-tests clean with the lerobot package; awaiting validation by real training runs.",
+    "description": "Write selected event windows as a LeRobotDataset v3.0: one episode per window, scalar signals grouped into feature vectors and resampled to a uniform fps using last observation carried forward. Returns the dataset directory, episode/frame counts, and loading instructions. Choose this for robot-learning dataset preparation, not interactive viewing or model training. Beta: load compatibility tested; actual training-run validation remains outstanding.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -1170,236 +1531,6 @@
       "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": false,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "enroll_fleet_identity",
-    "title": "Enroll this robot with a fleet broker",
-    "description": "Use this tool to enroll this robot with a fleet broker using a one-time enrollment token issued out of band. The token is single-use and is never stored on disk or logged: it is sent once, in the enrollment request body, and forgotten. If the server responds 200 but this process crashes before finishing, the token has already been consumed server-side -- the operator must re-issue a fresh token and retry (mirrors the enrollment runbook).",
-    "inputSchema": {
-      "properties": {
-        "token": {
-          "title": "Token",
-          "type": "string"
-        },
-        "enroll_url": {
-          "title": "Enroll Url",
-          "type": "string"
-        }
-      },
-      "required": [
-        "token",
-        "enroll_url"
-      ],
-      "title": "enroll_fleet_identityArguments",
-      "type": "object"
-    },
-    "outputSchema": {
-      "additionalProperties": true,
-      "title": "enroll_fleet_identityDictOutput",
-      "type": "object"
-    },
-    "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": false,
-      "idempotentHint": false,
-      "openWorldHint": true
-    }
-  },
-  {
-    "name": "stream_live_topics",
-    "title": "Start or update live streaming rules",
-    "description": "Use this tool to add or replace channel and event rules that stream data to a fleet broker in real time, then (re)start streaming with the merged rule set. A channel rule projects fields (or a `lat`/`lon` geo pair) off a topic at a capped rate; an event rule fires a named predicate with optional pre/post capture windows. A matching `topic`/`name` REPLACES the existing rule; anything new is appended.",
-    "inputSchema": {
-      "properties": {
-        "channels": {
-          "anyOf": [
-            {
-              "items": {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Channels"
-        },
-        "events": {
-          "anyOf": [
-            {
-              "items": {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Events"
-        }
-      },
-      "title": "stream_live_topicsArguments",
-      "type": "object"
-    },
-    "outputSchema": {
-      "additionalProperties": true,
-      "title": "stream_live_topicsDictOutput",
-      "type": "object"
-    },
-    "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": false,
-      "idempotentHint": false,
-      "openWorldHint": true
-    }
-  },
-  {
-    "name": "stop_live_streams",
-    "title": "Stop live streaming rules",
-    "description": "Use this tool to remove channel and event rules by name from the live streaming service, then restart with what remains (or leave a running service alone when nothing matched).",
-    "inputSchema": {
-      "properties": {
-        "channels": {
-          "anyOf": [
-            {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Channels"
-        },
-        "events": {
-          "anyOf": [
-            {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Events"
-        }
-      },
-      "title": "stop_live_streamsArguments",
-      "type": "object"
-    },
-    "outputSchema": {
-      "additionalProperties": true,
-      "title": "stop_live_streamsDictOutput",
-      "type": "object"
-    },
-    "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": false,
-      "idempotentHint": true,
-      "openWorldHint": true
-    }
-  },
-  {
-    "name": "pause_fleet_streaming",
-    "title": "Pause fleet streaming",
-    "description": "Use this tool to take the live streaming connection to a fleet broker offline while keeping this robot's identity and streaming rules intact, so `resume_fleet_streaming` can bring it back exactly as it was.",
-    "inputSchema": {
-      "properties": {
-        "discard": {
-          "default": false,
-          "title": "Discard",
-          "type": "boolean"
-        }
-      },
-      "title": "pause_fleet_streamingArguments",
-      "type": "object"
-    },
-    "outputSchema": {
-      "additionalProperties": true,
-      "title": "pause_fleet_streamingDictOutput",
-      "type": "object"
-    },
-    "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": false,
-      "idempotentHint": true,
-      "openWorldHint": true
-    }
-  },
-  {
-    "name": "resume_fleet_streaming",
-    "title": "Resume fleet streaming",
-    "description": "Use this tool to bring a paused streaming connection to a fleet broker back online, mirroring `pause_fleet_streaming`.",
-    "inputSchema": {
-      "properties": {},
-      "title": "resume_fleet_streamingArguments",
-      "type": "object"
-    },
-    "outputSchema": {
-      "additionalProperties": true,
-      "title": "resume_fleet_streamingDictOutput",
-      "type": "object"
-    },
-    "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": false,
-      "idempotentHint": true,
-      "openWorldHint": true
-    }
-  },
-  {
-    "name": "describe_stream_status",
-    "title": "Describe fleet streaming status",
-    "description": "Use this tool to check this robot's fleet-streaming state: whether the fleet dependencies are installed, enabled, whether this robot is enrolled, and what the live streaming service is currently doing. This is the local source of truth -- it works and answers sanely in every state, including when a fleet broker itself is unreachable.",
-    "inputSchema": {
-      "properties": {},
-      "title": "describe_stream_statusArguments",
-      "type": "object"
-    },
-    "outputSchema": {
-      "additionalProperties": true,
-      "title": "describe_stream_statusDictOutput",
-      "type": "object"
-    },
-    "annotations": {
-      "readOnlyHint": true,
-      "destructiveHint": false,
-      "idempotentHint": true,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "unenroll_fleet_identity",
-    "title": "Unenroll this robot from its fleet broker",
-    "description": "Use this tool to permanently remove this robot's fleet identity and streaming rules, stopping any live streaming service first. The robot returns to local-only operation; re-enrolling later requires a fresh enrollment token.",
-    "inputSchema": {
-      "properties": {},
-      "title": "unenroll_fleet_identityArguments",
-      "type": "object"
-    },
-    "outputSchema": {
-      "additionalProperties": true,
-      "title": "unenroll_fleet_identityDictOutput",
-      "type": "object"
-    },
-    "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
-      "idempotentHint": true,
       "openWorldHint": false
     }
   }

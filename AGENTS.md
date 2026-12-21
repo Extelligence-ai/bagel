@@ -9,12 +9,15 @@ Two paths. The data decides:
 - **No Docker (pip / uvx)** for recorded data: ROS 1 `.bag` and ROS 2 `.db3` /
   `.mcap` bags (the `ros` extra, pure Python), flight logs (PX4, ArduPilot,
   Betaflight), CAN / MDF4, CSV / JSON / Parquet, and ROS text logs. Needs [uv](https://docs.astral.sh/uv/) on PATH; the MCP client
-  launches the server over stdio, so nothing runs in the background. Claude
-  Code: `claude mcp add bagel -- uvx bagel-mcp --transport stdio`. Other
-  clients: `{"command": "uvx", "args": ["bagel-mcp", "--transport", "stdio"]}`.
-  Add format extras with `uvx --from "bagel-mcp[ros,px4]" bagel-mcp
-  --transport stdio` (`ros`, `px4`, `ardupilot`, `betaflight`, `automotive`,
-  `iot`, `viz`, `upload`, `cloudini`, `tactile`; MCAP and CSV need none). Live rosbridge
+  launches the server over stdio, so nothing runs in the background. First
+  cache it once with `uvx --from "bagel-mcp[ros]" bagel-mcp --help` (about
+  1 GB; a cold first launch outlasts Claude Code's 30-second MCP connect
+  timeout). Claude Code: `claude mcp add bagel -- uvx --from "bagel-mcp[ros]"
+  bagel-mcp --transport stdio`. Other clients: `{"command": "uvx", "args":
+  ["--from", "bagel-mcp[ros]", "bagel-mcp", "--transport", "stdio"]}`.
+  Add more format extras the same way, e.g. `bagel-mcp[ros,px4]` (`ros`, `px4`,
+  `ardupilot`, `betaflight`, `automotive`, `iot`, `viz`, `upload`, `cloudini`,
+  `tactile`; MCAP and CSV need none). Live rosbridge
   or a fleet/edge deployment needs the Docker path; without the `ros` extra a
   `.db3` or `.bag` file gets an error naming the extra and the image.
 - **Docker** for everything else, and for every ROS distro-specific setup:
