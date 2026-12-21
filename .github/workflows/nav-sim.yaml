@@ -1,0 +1,125 @@
+name: nav-sim
+
+# The TurtleBot3 + Nav2 + Gazebo navigation sample, through the real trial isolation on
+# both architectures (driver under gVisor runsc, simulator under runc: fallback F1):
+# the sample's acceptance table (baseline reaches its goal, real-time factor, lidar rate,
+# same-seed repeatability) and a three-candidate tuning study. Nightly and on demand only: it is not a pull request check (the image
+# build alone takes minutes, the study tens of them).
+#
+# Images are built here and pushed only to a disposable registry on the runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      example:
+        description: >-
+          Run the example study in examples/nav_tuning/<folder> (for instance timid_start)
+          instead of the acceptance checks and the three-candidate study
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nav-sim-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tb3:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            runsc_sha512: ea82bb66ce61a80adb6edaa61e2f2b1cd6339c504a55dd6663555010ed7f96c6234ac787bd9ecdb29ed4058e806e829fa45f14093466913dafc44d56055a5acb
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            runsc_sha512: 5e7d6206bce4164c9109d37dfb0b169d1c59cc256910de42799a868c3f9ba5560ef5c05c0de3fad4f0856f906463588ff25c9bce3b25e0d3f20874521dffe767
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.8.0"
+          python-version: "3.12"
+      - run: uv sync --locked --extra fleet
+      - name: Install pinned gVisor runsc (systrap platform)
+        env:
+          RUNSC_URL: https://storage.googleapis.com/gvisor/releases/release/20251215/${{ matrix.arch }}/runsc
+          RUNSC_SHA512: ${{ matrix.runsc_sha512 }}
+        run: |
+          curl -fsSL -o runsc "$RUNSC_URL"
+          echo "$RUNSC_SHA512  runsc" | sha512sum -c -
+          sudo install -m 0755 runsc /usr/local/bin/runsc
+          sudo /usr/local/bin/runsc install -- --platform=systrap
+          sudo systemctl restart docker
+          runsc --version
+          nproc
+          free -g
+      - name: Loop-mounted fixed-size ext4 scratch
+        # No larger than the sample profile's scratch_max_bytes (2 GiB): the runner refuses
+        # a scratch bigger than the profile allows.
+        run: |
+          sudo truncate -s 2G /var/lib/bagel-trial-scratch.img
+          sudo mkfs.ext4 -q -F /var/lib/bagel-trial-scratch.img
+          sudo mkdir -p /mnt/bagel-trial-scratch
+          sudo mount -o loop /var/lib/bagel-trial-scratch.img /mnt/bagel-trial-scratch
+      - name: Disposable registry
+        run: docker run -d --name trial-registry -p 127.0.0.1:5017:5000 registry:2
+      - name: Acceptance checks and a three-candidate study
+        if: inputs.example == ''
+        run: |
+          sudo --preserve-env=PATH env \
+            BAGEL_TEST_NAV_TB3=1 \
+            BAGEL_TEST_REGISTRY=127.0.0.1:5017 \
+            BAGEL_TEST_SCRATCH=/mnt/bagel-trial-scratch \
+            BAGEL_NAV_SIM_OUT="$PWD/nav-sim-out" \
+            BAGEL_NAV_HOLDOUT_DIR="$RUNNER_TEMP/nav-holdout" \
+            BAGEL_REQUIRE_NO_SKIPS=1 \
+            "$PWD/.venv/bin/python" -m pytest test/nav/test_nav_tb3_engine.py \
+            -v -s -p no:cacheprovider
+      - name: Example study
+        if: inputs.example != ''
+        env:
+          EXAMPLE: ${{ inputs.example }}
+        run: |
+          sudo --preserve-env=PATH env \
+            BAGEL_TEST_NAV_TB3=1 \
+            BAGEL_NAV_EXAMPLE="$EXAMPLE" \
+            BAGEL_TEST_REGISTRY=127.0.0.1:5017 \
+            BAGEL_TEST_SCRATCH=/mnt/bagel-trial-scratch \
+            BAGEL_NAV_SIM_OUT="$PWD/nav-sim-out" \
+            BAGEL_NAV_HOLDOUT_DIR="$RUNNER_TEMP/nav-holdout" \
+            BAGEL_REQUIRE_NO_SKIPS=1 \
+            "$PWD/.venv/bin/python" -m pytest test/nav/test_nav_tb3_example_study.py \
+            -v -s -p no:cacheprovider
+      - name: Summary
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" nav-sim-out 2>/dev/null || true
+          if [ -f nav-sim-out/checks.json ]; then
+            python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          c = json.load(open("nav-sim-out/checks.json"))
+          print(f"### TurtleBot3 sample on {c['architecture']}")
+          print(f"- runtime: {c['runtime']}; lidar: {c['lidar']}; repeats: {c['repeats']}")
+          for r in c["runs"]:
+              print(f"- run {r['repeat']}: RTF {r['real_time_factor']:.2f}, /scan "
+                    f"{r['scan_hz_sim']:.2f} Hz (sim), objective {r['objective']:.3f}")
+          print(f"- same-seed spread: {c['repeat_spread']:.1%}")
+          EOF
+          fi
+          if [ -f nav-sim-out/report.md ]; then cat nav-sim-out/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+          for f in nav-sim-out/example/*/report.md; do [ -f "$f" ] && cat "$f" >> "$GITHUB_STEP_SUMMARY"; done; true
+      - name: Upload the checks, the report and the ledger
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nav-sim-${{ matrix.arch }}
+          path: nav-sim-out/
+          if-no-files-found: warn

@@ -34,6 +34,7 @@ from bagel_mcp.source.mcap import McapBag
 
 SIM_CLOCK_BELOW_S = 1e8  # header stamps under three years since zero are a simulated clock
 CLOCKS_AGREE_WITHIN_S = 1.0
+BT_BATCH_S = 60.0  # a behaviour tree log batch is not published longer than this after its events
 POSE_SPACING_S = 0.019  # keep at most about 50 poses a second
 MAX_CHUNK_BYTES = 256 * 1024 * 1024
 MAX_PLAN_POINTS = 1000
@@ -185,12 +186,70 @@ def namespace_hint(available: dict[str, str], namespace: str) -> str | None:
 # -- sources ------------------------------------------------------------------------
 
 
+_SEPARATOR = "\n" + "=" * 80 + "\nMSG: "
+_UUID = "unique_identifier_msgs/UUID\nuint8[16] uuid"
+_GOAL_STATUS = (
+    "GoalStatus[] status_list" + _SEPARATOR + "action_msgs/GoalStatus\nGoalInfo goal_info\n"
+    "int8 status" + _SEPARATOR + "action_msgs/GoalInfo\nunique_identifier_msgs/UUID goal_id\n"
+    "builtin_interfaces/Time stamp" + _SEPARATOR + _UUID
+)
+_NAV_FEEDBACK = (
+    "geometry_msgs/PoseStamped current_pose\nbuiltin_interfaces/Duration navigation_time\n"
+    "builtin_interfaces/Duration estimated_time_remaining\nint16 number_of_recoveries\n"
+    "float32 distance_remaining"
+)
+_STAMPED_POSE = (
+    _SEPARATOR
+    + "geometry_msgs/PoseStamped\nstd_msgs/Header header\ngeometry_msgs/Pose pose"
+    + _SEPARATOR
+    + "std_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id"
+    + _SEPARATOR
+    + "geometry_msgs/Pose\ngeometry_msgs/Point position\n"
+    "geometry_msgs/Quaternion orientation" + _SEPARATOR + "geometry_msgs/Point\nfloat64 x\n"
+    "float64 y\nfloat64 z" + _SEPARATOR + "geometry_msgs/Quaternion\nfloat64 x\nfloat64 y\n"
+    "float64 z\nfloat64 w"
+)
+# Definitions for the action topics the scores read, used only when a recording carries
+# them with an empty schema (ROS 2 Jazzy's recorder does this for hidden action topics).
+# The feedback layouts are Nav2's from Humble on.
+_KNOWN_SCHEMAS = {
+    "action_msgs/GoalStatusArray": _GOAL_STATUS,
+    "nav2_msgs/NavigateToPoseFeedbackMessage": "unique_identifier_msgs/UUID goal_id\n"
+    "NavigateToPoseFeedback feedback"
+    + _SEPARATOR
+    + _UUID
+    + _SEPARATOR
+    + "nav2_msgs/NavigateToPoseFeedback\n"
+    + _NAV_FEEDBACK
+    + _STAMPED_POSE,
+    "nav2_msgs/NavigateThroughPosesFeedbackMessage": "unique_identifier_msgs/UUID goal_id\n"
+    "NavigateThroughPosesFeedback feedback"
+    + _SEPARATOR
+    + _UUID
+    + _SEPARATOR
+    + "nav2_msgs/NavigateThroughPosesFeedback\n"
+    + _NAV_FEEDBACK
+    + "\nint16 number_of_poses_remaining"
+    + _STAMPED_POSE,
+}
+
+
 def _decoder(schema: Schema | None, channel: Channel) -> Callable[[bytes], object]:
     """Return a decoder, working around type names the ROS 2 parser rejects.
 
     Action feedback types (``NavigateToPose_FeedbackMessage``) have an underscore the
     MCAP ROS 2 schema parser refuses; renaming them leaves the byte layout unchanged.
+    An action topic recorded with no definition at all gets the one the scores know.
     """
+    if schema is not None and not schema.data and channel.message_encoding == "cdr":
+        name = _short_type(schema.name).replace("_Feedback", "Feedback")
+        if name in _KNOWN_SCHEMAS:
+            return decoder_for(
+                dataclasses.replace(
+                    schema, name=name, encoding="ros2msg", data=_KNOWN_SCHEMAS[name].encode()
+                ),
+                channel,
+            )
     if schema is not None and schema.encoding == "ros2msg" and "_Feedback" in schema.name:
         schema = dataclasses.replace(
             schema,
@@ -571,8 +630,10 @@ def _collision(message: object) -> Rows:
 
 
 def _rosout(message: object) -> Rows:
+    # ROS 2 stamps log lines from the system clock even under sim time, so the stamp is
+    # on no clock the recording shares: the recorder's log time places the line instead.
     if "collision_monitor" in message.name:
-        yield "rosout", _seconds(message.stamp), (str(message.msg),)
+        yield "rosout", None, (str(message.msg),)
 
 
 def _scan(message: object) -> Rows:
@@ -585,11 +646,15 @@ def _scan(message: object) -> Rows:
 
 
 def _behavior_tree(message: object) -> Rows:
+    published = _seconds(message.timestamp)
     for change in message.event_log:
         payload = (str(change.node_name), str(change.previous_status), str(change.current_status))
-        # Each transition has its own time; a batch may be published well after them.
+        # Each transition has its own time; a batch may be published well after them. Nav2
+        # stamps transitions from the system clock and the message from the node's clock,
+        # so under sim time a transition's stamp is on no clock the recording shares.
         stamp = _seconds(change.timestamp)
-        yield "bt_log", stamp if stamp else _seconds(message.timestamp), payload
+        same_clock = stamp and (not published or abs(stamp - published) <= BT_BATCH_S)
+        yield "bt_log", stamp if same_clock else published or None, payload
 
 
 EXTRACTORS: dict[str, Callable[[object], Rows]] = {

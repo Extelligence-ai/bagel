@@ -9,7 +9,9 @@
 It does one run per process. The simulator is whatever ``BAGEL_NAV_LAUNCH`` names, started
 as ``<launch> --params=FILE --world=W --route=R --seed=S --time-limit=T --goal-tolerance=G
 --out=RECORDING [--<perturbation>=V ...]`` (one token each, since a value may start with ``-``).
-It exits 0 with the recording written, and may print one JSON line with ``sim_seconds``.
+It exits 0 with the recording written, and may print one JSON line with ``sim_seconds`` and
+``wall_seconds`` (how long the run took on each clock; their ratio is the simulator's
+real-time factor).
 
 An override must name exactly one scalar in the baseline (the same resolver the host uses,
 ``yamlpath.py`` copied next to this file) and keep that scalar's type, so a typo or a unit
@@ -182,14 +184,16 @@ class Run:
     def _summary(tail: str) -> dict:
         lines = [line for line in tail.splitlines() if line.startswith("{")]
         try:
-            seconds = json.loads(lines[-1]).get("sim_seconds") if lines else None
-        except (ValueError, AttributeError):
-            seconds = None
-        return {
-            "baseline_sha256": _sha256(BASELINE),
-            "sim_seconds": seconds if isinstance(seconds, int | float) else None,
-            "shim_version": VERSION,
+            said = json.loads(lines[-1]) if lines else {}
+        except ValueError:
+            said = {}
+        said = said if isinstance(said, dict) else {}
+        times = {
+            name: value if isinstance(value, int | float) and not isinstance(value, bool) else None
+            for name in ("sim_seconds", "wall_seconds")
+            for value in [said.get(name)]
         }
+        return {"baseline_sha256": _sha256(BASELINE), **times, "shim_version": VERSION}
 
     def _finish(self, state: str, detail: str, result: dict | None) -> None:
         with self.lock:

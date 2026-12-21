@@ -4,11 +4,13 @@ python -m bagel_mcp.nav score <recording> [--config c.yaml]
 python -m bagel_mcp.nav tune --study DIR --space space.yaml ...
 python -m bagel_mcp.nav show DIR
 python -m bagel_mcp.nav holdout new --world W --count N --dev scenarios.dev.yaml ...
+python -m bagel_mcp.nav setup-sample [--tb3|--toy] --dir DIR [--dry-run]
 """
 
 import argparse
 import json
 import pathlib
+import subprocess
 import sys
 from collections.abc import Callable
 
@@ -112,7 +114,37 @@ def _parser() -> argparse.ArgumentParser:
     where.add_argument("--bounds", help="X0,Y0,X1,Y1 box to sample (write --bounds=-5,-5,5,5)")
     where.add_argument("--map", type=pathlib.Path, help="Nav2 map.yaml: sample its free cells")
     new.add_argument("--clearance", type=float, default=0.3, help="metres kept off walls (0.3)")
+
+    _add_setup_sample(commands)
     return parser
+
+
+def _add_setup_sample(commands: argparse._SubParsersAction) -> None:
+    sample = commands.add_parser(
+        "setup-sample",
+        help="build a simulator sample's images locally and write a ready study folder",
+        description="Stage, build and push the sample's driver and simulator images to a local"
+        " registry (never a public one), write the runner profile and the study files, and make"
+        " a held-out set. Prints the root steps it does not take. Needs a source checkout.",
+    )
+    which = sample.add_mutually_exclusive_group()
+    which.add_argument("--tb3", dest="sample", action="store_const", const="tb3",
+                       help="TurtleBot3 + Nav2 + Gazebo (the default)")  # fmt: skip
+    which.add_argument("--toy", dest="sample", action="store_const", const="toy",
+                       help="the toy simulator: seconds a trial, to try the loop")  # fmt: skip
+    sample.set_defaults(sample="tb3")
+    sample.add_argument("--dir", type=pathlib.Path, required=True, help="folder to write")
+    sample.add_argument(
+        "--registry", default="127.0.0.1:5017", help="local registry (127.0.0.1:5017)"
+    )
+    sample.add_argument("--scratch", default="/mnt/bagel-trial-scratch",
+                        help="loop-mounted ext4 scratch for trial outputs")  # fmt: skip
+    sample.add_argument("--holdout-count", type=int, default=4, help="held-out routes (4; 0: none)")
+    sample.add_argument("--study", type=pathlib.Path, metavar="FOLDER",
+                        help="study files to use instead of the sample's: space.yaml,"
+                        " objective.yaml, the scenarios file and the baseline params its"
+                        " space names; the simulator image carries that baseline")  # fmt: skip
+    sample.add_argument("--dry-run", action="store_true", help="write files, build nothing")
 
 
 def _nav_config(args: argparse.Namespace) -> NavConfig:
@@ -200,24 +232,52 @@ def _holdout_new(args: argparse.Namespace) -> int:
     return 0
 
 
+def _score(args: argparse.Namespace) -> int:
+    settings = yaml.safe_load(args.config.read_text("utf-8")) if args.config else None
+    report = score(args.recording, NavConfig.model_validate(settings or {}))
+    sys.stderr.write(_hint(report) + "\n")
+    sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    return 0
+
+
+def _show(args: argparse.Namespace) -> int:
+    from bagel_mcp.nav import study
+
+    sys.stdout.write(study.show(args.study))
+    return 0
+
+
+def _setup_sample(args: argparse.Namespace) -> int:
+    from bagel_mcp.nav import setup_sample
+
+    prepared = setup_sample.setup(
+        args.sample,
+        args.dir,
+        registry=args.registry,
+        scratch=args.scratch,
+        dry_run=args.dry_run,
+        holdout_count=args.holdout_count,
+        study=args.study,
+    )
+    if args.dry_run:
+        sys.stdout.write("dry run: nothing built. It would run:\n" + prepared.commands_text())
+    else:
+        sys.stdout.write(f"images: {json.dumps(prepared.images)}\n")
+    sys.stdout.write(f"wrote {prepared.directory}\n" + prepared.next_steps())
+    return 0
+
+
 def main(argv: list[str] | None = None, *, make_factory: Callable | None = None) -> int:
     """Run the command line; return the exit status."""
     args = _parser().parse_args(argv)
     try:
         if args.command == "score":
-            settings = yaml.safe_load(args.config.read_text("utf-8")) if args.config else None
-            report = score(args.recording, NavConfig.model_validate(settings or {}))
-            sys.stderr.write(_hint(report) + "\n")
-            sys.stdout.write(json.dumps(report, indent=2) + "\n")
-            return 0
+            return _score(args)
         if args.command == "tune":
             return _tune(args, make_factory or _default_factory)
-        if args.command == "show":
-            from bagel_mcp.nav import study
-
-            sys.stdout.write(study.show(args.study))
-            return 0
-        return _holdout_new(args)
+        return {"show": _show, "setup-sample": _setup_sample, "holdout": _holdout_new}[
+            args.command
+        ](args)
     except KeyboardInterrupt:
         sys.stderr.write("interrupted; run the same command to resume\n")
         return EXIT_INTERRUPTED
@@ -227,6 +287,7 @@ def main(argv: list[str] | None = None, *, make_factory: Callable | None = None)
         OSError,
         ValueError,
         RuntimeError,
+        subprocess.CalledProcessError,
         yaml.YAMLError,
         pydantic.ValidationError,
     ) as error:

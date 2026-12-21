@@ -1,0 +1,13 @@
+# A small study for the TurtleBot3 sample: the controller's top speed on a grid of three.
+# Every knob the sample offers is in docker/nav-sim/tb3/knobs.yaml; add more here, with a
+# range inside the catalogue's.
+schema: bagel.nav.space.v1
+params_file: ../../docker/nav-sim/tb3/config/nav2_params.yaml
+knobs:
+  max_vel_x:
+    paths:
+      - controller_server.ros__parameters.FollowPath.max_vel_x
+      - controller_server.ros__parameters.FollowPath.max_speed_xy
+    type: float
+    range: [0.18, 0.34]
+    step: 0.08

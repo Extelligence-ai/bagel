@@ -48,6 +48,14 @@ Two paths. The data decides:
   label. Calibrate with `preview_anomalies` first (rates and errors as `signals`,
   never positions or orientations); the `compose/anomaly_pipeline` capability walks
   the steps. Needs `TYPESAFE_API_KEY`; see `doc/runbooks/anomaly_detection.md`.
+- Navigation (Nav2 and similar): `score_navigation` scores a recording (goals reached, time,
+  path deviation, freezes, localisation error); each score says `ok`, `degraded` or
+  `unavailable`, never zero for a score it could not compute. Tuning a robot's params
+  against a simulator is `python -m bagel_mcp.nav` (`score`, `setup-sample`, `tune`, `show`,
+  `holdout new`); it needs Docker, gVisor and root for two steps that `setup-sample` prints
+  and does not run. To draft an objective from plain English use the `compose/nav_objective`
+  capability. Report a study's decision sentence as it is: "kept" means no reliable
+  improvement. See `doc/runbooks/navigation_tuning.md`.
 
 ## Develop on Bagel
 
@@ -71,6 +79,12 @@ Two paths. The data decides:
   `docker compose run --rm <service> uv run pytest ./test`.
 - Every test file must be reachable by CI: `test/test_ci_reachability.py`
   fails the build otherwise (add new paths to `host-tests` or a Dockerfile).
+- Navigation commands (`python -m bagel_mcp.nav ...`) and the simulator images live in
+  `bagel_mcp/nav` and `docker/nav-sim`. Tests under `test/nav` run on the host; the ones that
+  build the images (`test_nav_toy_engine.py`, `test_nav_tb3_engine.py`) are opt-in and run in
+  CI (`trial-isolation`, and the nightly `nav-sim` workflow, which can also run one example
+  study on request). Command blocks in the runbook marked `sh offline` are run by
+  `test/nav/test_nav_runbook.py`.
 - Lint: `uv run ruff check` and `uv run ruff format` before committing.
 - Boundary rule: Bagel never names a specific fleet product; say "fleet
   broker" / "fleet service". `scripts/check_boundary.sh` enforces it in CI.

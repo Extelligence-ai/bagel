@@ -559,6 +559,26 @@ section of the notes. The taxel thresholds are provisional, and no taxel reducti
 numbers exist yet: the benchmark above covers the camera sensors, and one on real
 taxel recordings is pending.
 
+### Navigation scoring and tuning
+
+Bagel scores how well a robot navigated from a recording: goals reached, time to goal, path
+deviation, freezes and recoveries, collision-monitor stops, localisation drift and error
+against ground truth. Each score says `ok`, `degraded` or `unavailable`; one that cannot be
+computed is never reported as zero. Ask *"how did the robot navigate in ./run.mcap?"* or run
+`python -m bagel_mcp.nav score run.mcap`.
+
+It can also tune a Nav2 parameter file against simulated routes. You say what good means
+("never gets stuck, gets there quickly"; the `compose/nav_objective` capability turns that
+into files and stops for your OK), name the values a search may move, and `python -m
+bagel_mcp.nav tune` tries them in a simulator, one sandboxed trial per candidate and route.
+It reports a change as accepted only if it also wins on routes the search never saw and
+beats the baseline's own run-to-run spread; otherwise it says "kept". The sample is a
+TurtleBot3 in Gazebo and needs Linux, Docker, gVisor and a source checkout (the toy
+simulator needs the same, and runs a trial in seconds). It runs on a simulator you build
+yourself: no image is published. See the
+[navigation tuning runbook](./doc/runbooks/navigation_tuning.md) for what it needs, what it
+found on its example, and what has not been run.
+
 ### ✅ Supported Data Formats
 
 | Industry     | Formats                        |
@@ -703,6 +723,7 @@ before starting the container so the mount is owned by you, not root.
 - [Anomaly detection with Jev](./doc/runbooks/anomaly_detection.md) *(beta)* · learn normal on
   the robot, ask Jev to label what isn't, upload only those slices with a JSON label;
   `preview_anomalies` dry-runs the screen first
+- [Navigation scoring and tuning](./doc/runbooks/navigation_tuning.md) · score a Nav2 run from a recording; tune its params in a simulator and keep a change only if it holds up on held-out routes
 - [Live ROS2 robots over rosbridge](./doc/tutorials/live_ros2_bridge.md) · a step-by-step tutorial
 - [ROS text logs](./doc/runbooks/ros_text_logs.md) · inspect `~/.ros/log` errors and warnings without opening a bag
 - [MQTT](./doc/runbooks/iot_mqtt.md) · live IoT topics, Sparkplug B, edge recording
