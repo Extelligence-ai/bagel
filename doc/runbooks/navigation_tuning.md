@@ -292,8 +292,16 @@ Held out (4 scenarios x 3 repeats, rounded to 0.05): baseline 1.9, best 1.2.
   in; comments are lost) and `best.diff` (exactly the values that changed) written. Nothing
   is written outside the study folder. `python -m bagel_mcp.nav show <study>` prints the
   table again from `attempts.jsonl`, the ledger with one line per trial.
-- Held-out numbers are rounded to 0.05 and counted, never routes: the study folder holds
-  no coordinates of the held-out routes.
+- What a study receives from the held-out set is only: `objective_baseline` and
+  `objective_best` (rounded to 0.05, or none), `baseline_status` and `best_status` (each
+  `met every requirement`, `missed a requirement` or `could not be scored`), `improved`, and
+  the counts of routes and repeats. Never a route, a score per route or a recording; the study
+  folder holds no coordinates of the held-out routes.
+- **Every trial ends `driver_error`?** Read the trial's `result.json` (under
+  `<study>/runner/executor/executions/<id>/artifacts/`): its `detail` is the driver's own
+  account of why (a catalogue mismatch, a simulator that never became ready, a refused
+  override). `attempts.jsonl` shows the same `exit_class` for every line when the cause is
+  the setup and not a candidate.
 
 ## 6. The held-out set
 
