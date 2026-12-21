@@ -42,6 +42,39 @@ SENSITIVE_QUERY_PARAMS = frozenset(
 )
 
 
+def _redact_userinfo(segment: str, *, require_colon: bool) -> str:
+    r"""Mask a ``user:pass@host`` (or, unless `require_colon`, ``token@host``) segment.
+
+    Anchored on the LAST ``@`` -- mirroring the netloc branch's ``rpartition`` --
+    so a password that itself contains ``@`` doesn't leave its tail unredacted.
+    A segment starting with a backslash is the rest of a Windows drive path
+    (``C:`` then ``\dir@x``), not a credential; a backslash inside a password is still masked.
+    """
+    userinfo, at_sign, host_part = segment.rpartition("@")
+    if not at_sign or segment.startswith("\\") or (require_colon and ":" not in userinfo):
+        return segment
+    return f"{REDACTED}@{host_part}"
+
+
+def _redact_path_userinfo(path: str, *, has_scheme: bool) -> str:
+    """Mask userinfo in a mistyped DSN that `urlsplit` left in ``.path``.
+
+    Covers a missing ``//`` after the scheme (``postgres:u:p@h/db``), one slash
+    instead of two (``postgresql:/u:p@h/db``), and a missing colon after the
+    scheme (``mqtt//u:p@h``). Ordinary file paths containing ``@`` (no
+    ``user:`` before it in the same segment) are left alone.
+    """
+    stripped = path.lstrip("/")
+    lead = path[: len(path) - len(stripped)]
+    head, sep, tail = stripped.partition("/")
+    if has_scheme and not lead:
+        # `scheme:user:pass@host/db`, or `scheme:token@host/db` (bare token).
+        return _redact_userinfo(head, require_colon=False) + sep + tail
+    # Everything else must look like `user:pass@` to count as a credential.
+    segments = [_redact_userinfo(seg, require_colon=True) for seg in path.split("/")]
+    return "/".join(segments)
+
+
 def redact_url(value: str) -> str:
     """Return a display-safe version of a URL/DSN with credentials removed.
 
@@ -74,17 +107,8 @@ def redact_url(value: str) -> str:
         netloc = f"{REDACTED}@{host_part}" if host_part else REDACTED
 
     path = parts.path
-    if parts.scheme and not parts.netloc:
-        # A scheme with no netloc means `urlsplit` couldn't find a `//` authority --
-        # likely a malformed DSN (missing slashes) whose userinfo landed in `.path`.
-        # Split off the actual path/db (after the first `/`) before looking for
-        # userinfo, then anchor on the LAST `@` in what's left -- mirroring the
-        # netloc branch's `rpartition("@")` above -- so a password that itself
-        # contains a literal `@` doesn't leave its tail unredacted.
-        head, sep, tail = path.partition("/")
-        userinfo, at_sign, host_part = head.rpartition("@")
-        if at_sign:
-            path = f"{REDACTED}@{host_part}{sep}{tail}"
+    if not parts.netloc:
+        path = _redact_path_userinfo(path, has_scheme=bool(parts.scheme))
 
     query = parts.query
     if query:

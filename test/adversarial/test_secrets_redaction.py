@@ -8,6 +8,7 @@ leak point with a secret-bearing input through its VALIDATION/parse-error path
 came back, while useful diagnostics (host, database name) are preserved.
 """
 
+import pathlib
 import traceback
 
 import pytest
@@ -292,3 +293,84 @@ def test_resolve_malformed_dsn_with_bare_token_does_not_leak_credentials() -> No
         data_source.resolve("influxdb:MY-SECRET-TOKEN-abc123@influx.local:8181/fleet")
 
     assert "MY-SECRET-TOKEN-abc123" not in str(excinfo.value)
+
+
+# -- mistyped DSNs the first redaction pass missed ------------------------------------
+
+MISTYPED_DSNS = [
+    ("postgresql:/user:secret@db/x", "db/x"),  # one slash
+    ("influxdb:/u:p@h", "h"),  # one slash, short credentials
+    ("mqtt//user:secret@broker", "broker"),  # missing colon after the scheme
+]
+
+
+@pytest.mark.parametrize(("dsn", "host"), MISTYPED_DSNS)
+def test_redact_url_masks_mistyped_dsn_shapes(dsn: str, host: str) -> None:
+    safe = redact_url(dsn)
+    for secret in ("secret", "user:", "u:p"):
+        assert secret not in safe
+    assert "***@" in safe
+    assert host in safe
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/data/me@host/run.bag",
+        "./logs/a@b.csv",
+        "/data/run:1/me@host",
+    ],
+)
+def test_redact_url_leaves_ordinary_paths_with_at_signs_alone(path: str) -> None:
+    assert redact_url(path) == path
+
+
+@pytest.mark.parametrize("path", ["C:/Users/me@corp/run.mcap", "C:\\Users\\me@corp\\run.mcap"])
+def test_redact_url_does_not_mask_windows_paths_with_at_signs(path: str) -> None:
+    # (urlsplit lower-cases the drive letter; that predates this change.)
+    safe = redact_url(path)
+    assert "***" not in safe
+    assert "me@corp" in safe
+
+
+def test_redact_url_masks_backslash_in_mistyped_dsn_password() -> None:
+    safe = redact_url("postgres:alice:sec\\ret@host/db")
+    assert "sec" not in safe
+    assert safe == "postgres:***@host/db"
+    assert "ret" not in redact_url("mqtt//user:sec\\ret@broker")
+
+
+@pytest.mark.parametrize(("dsn", "host"), MISTYPED_DSNS)
+def test_missing_path_message_hides_mistyped_dsn_and_omits_resolved_path(
+    dsn: str, host: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="path not found") as excinfo:
+        data_source.resolve(dsn)
+
+    message = str(excinfo.value)
+    assert "secret" not in message
+    assert "u:p" not in message
+    assert str(tmp_path.resolve()) not in message
+    assert "resolved to" not in message
+    assert host in message
+
+
+@pytest.mark.parametrize(("dsn", "host"), MISTYPED_DSNS)
+def test_unresolvable_fallback_hides_mistyped_dsn(
+    dsn: str, host: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A file really exists at the mistyped DSN's path, so the older
+    # "Cannot resolve data source type" fallback is the message raised.
+    monkeypatch.chdir(tmp_path)
+    target = pathlib.Path(dsn)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(bytes(range(128, 256)))
+
+    with pytest.raises(ValueError, match="Cannot resolve data source type") as excinfo:
+        data_source.resolve(dsn)
+
+    message = str(excinfo.value)
+    assert "secret" not in message
+    assert "u:p" not in message
+    assert "***@" in message
