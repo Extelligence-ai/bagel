@@ -11,6 +11,7 @@ Standard library only.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -48,7 +49,7 @@ def _call(base: str, path: str, body: dict | None = None) -> dict:
     except urllib.error.HTTPError as error:
         reason = error.read(512).decode("utf-8", "replace")
         raise TrialError(f"{path}: HTTP {error.code}: {reason}") from None
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         raise TrialError(f"{path}: {type(error).__name__}: {error}") from None
 
 
@@ -114,7 +115,8 @@ def fetch_recording(base: str, destination: str) -> str:
     size = 0
     try:
         with urllib.request.urlopen(base + "/recording", timeout=REQUEST_S) as response:  # noqa: S310
-            if int(response.headers.get("Content-Length", "0")) > MAX_RECORDING:
+            declared = int(response.headers.get("Content-Length", "-1"))
+            if declared > MAX_RECORDING:
                 raise TrialError(f"the recording is over {MAX_RECORDING} bytes")
             with open(destination, "wb") as stream:
                 while chunk := response.read(CHUNK):
@@ -123,8 +125,10 @@ def fetch_recording(base: str, destination: str) -> str:
                         raise TrialError(f"the recording is over {MAX_RECORDING} bytes")
                     digest.update(chunk)
                     stream.write(chunk)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         raise TrialError(f"/recording: {type(error).__name__}: {error}") from None
+    if declared >= 0 and size != declared:
+        raise TrialError(f"the recording stopped at {size} of {declared} bytes")
     if size == 0:
         raise TrialError("the recording is empty")
     return digest.hexdigest()
