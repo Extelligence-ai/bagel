@@ -201,10 +201,8 @@ def check(
     grace_days: float = DEFAULT_GRACE_DAYS,
 ) -> Result:
     """``history`` is newest first; ``published`` maps a surface to its lookup."""
-    bumped_at = history[0][1] if history else now
-    in_grace = now - bumped_at <= timedelta(days=grace_days)
     result = Result(0, local)
-    behind = unknown = 0
+    behind = overdue = unknown = 0
     for surface, lookup in published.items():
         try:
             have = lookup()
@@ -215,16 +213,22 @@ def check(
         if parse_version(have) >= parse_version(local):
             result.lines.append(f"ok: {surface} is at {have}")
             continue
-        count = sum(1 for v, _ in history if parse_version(v) > parse_version(have)) or 1
+        # Grace runs from the oldest bump this surface is missing, not the newest: with a
+        # bump every few days the newest one is always fresh and drift would never fail.
+        missing = [(v, when) for v, when in history if parse_version(v) > parse_version(have)]
+        count = len(missing) or 1
+        since = min((when for _, when in missing), default=history[0][1] if history else now)
+        in_grace = now - since <= timedelta(days=grace_days)
         noun = "version" if count == 1 else "versions"
         behind += 1
+        overdue += not in_grace
         level = "WARNING" if in_grace else "DRIFT"
         result.lines.append(
             f"{level}: {surface} is at {have} but main is at {local}: {count} {noun} behind "
-            f"(main bumped {bumped_at.date()}, grace period {grace_days:g} days). "
+            f"(unpublished since {since.date()}, grace period {grace_days:g} days). "
             f"Fix: {FIXES[surface].format(v=local)}"
         )
-    if behind and not in_grace:
+    if overdue:
         result.exit_code = 1
     elif unknown:
         result.exit_code = 2

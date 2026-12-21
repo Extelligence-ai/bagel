@@ -47,14 +47,17 @@ jobs:
           cd "${RUNNER_TEMP}"
           "${RUNNER_TEMP}/check/bin/python" -c "import bagel_mcp.server"
           "${RUNNER_TEMP}/check/bin/bagel-mcp" --help
-      - name: Check the ros extra installs and describes the sample bag over MCP
+      - name: Check the ros extra installs and the sample bags describe over MCP
         run: |
           uv venv --python 3.12 "${RUNNER_TEMP}/check-ros"
           uv pip install --python "${RUNNER_TEMP}/check-ros/bin/python" \
             "bagel-mcp[ros] @ file://${PWD}/$(ls dist/bagel_mcp-*.whl)"
-          SAMPLE="${PWD}/data/sample/ros2/mcap"
+          SAMPLES=("${PWD}/data/sample/ros2/mcap" "${PWD}/data/sample/ros1/sample.bag")
           cd "${RUNNER_TEMP}"
-          "${RUNNER_TEMP}/check-ros/bin/python" - "${SAMPLE}" <<'PY'
+          # The ros extra is what provides these; without it the import fails.
+          "${RUNNER_TEMP}/check-ros/bin/python" -c "import lz4, rosbags"
+          # ROS 1 .bag files are read through rosbags, so this call fails without the extra.
+          "${RUNNER_TEMP}/check-ros/bin/python" - "${SAMPLES[@]}" <<'PY'
           import asyncio
           import shutil
           import sys
@@ -63,7 +66,7 @@ jobs:
           from mcp.client.stdio import stdio_client
 
 
-          async def main(sample: str) -> None:
+          async def main(samples: list[str]) -> None:
               params = StdioServerParameters(
                   command=shutil.which("bagel-mcp", path=sys.exec_prefix + "/bin"),
                   args=["--transport", "stdio"],
@@ -71,13 +74,15 @@ jobs:
               async with stdio_client(params) as (read, write):
                   async with ClientSession(read, write) as session:
                       await session.initialize()
-                      result = await session.call_tool("describe_data_source", {"path": sample})
-                      text = "".join(getattr(c, "text", "") for c in result.content)
-                      assert not result.isError, text
-                      print(text[:400])
+                      for sample in samples:
+                          result = await session.call_tool("describe_data_source", {"path": sample})
+                          text = "".join(getattr(c, "text", "") for c in result.content)
+                          assert not result.isError, f"{sample}: {text}"
+                          assert "bagel-mcp[ros]" not in text, f"{sample}: {text}"
+                          print(f"described {sample}: {len(text)} chars")
 
 
-          asyncio.run(main(sys.argv[1]))
+          asyncio.run(main(sys.argv[1:]))
           PY
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

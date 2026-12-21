@@ -208,3 +208,48 @@ def test_endless_registry_paging_is_could_not_check() -> None:
     loop = {"servers": [], "metadata": {"nextCursor": "again"}}
     with pytest.raises(LookupFailedError):
         registry_latest(lambda url: loop)
+
+
+STEADY = [  # one bump a few days apart: the newest is only 1 day old
+    ("2.5.25", NOW - timedelta(days=1)),
+    ("2.5.24", NOW - timedelta(days=3)),
+    ("2.5.23", NOW - timedelta(days=5)),
+    ("2.5.22", NOW - timedelta(days=12)),
+]
+
+
+def test_steady_drift_fails_even_though_the_newest_bump_is_fresh() -> None:
+    # Grace runs from the oldest unpublished bump (12 days ago), not the newest (1 day ago).
+    result = check("2.5.25", STEADY, published(pypi="2.5.21"), now=NOW, grace_days=3)
+    assert result.exit_code == 1
+    text = render(result)
+    assert "4 versions behind" in text
+    assert "2026-12-09" in text  # the oldest unpublished bump, 12 days before NOW
+
+
+def test_grace_is_measured_per_target() -> None:
+    # PyPI is only missing the newest bump (1 day old): warning. The registry is missing
+    # the 12-day-old one: drift.
+    result = check(
+        "2.5.25",
+        STEADY,
+        published(pypi="2.5.24", registry="2.5.21", release="2.5.25"),
+        now=NOW,
+        grace_days=3,
+    )
+    assert result.exit_code == 1
+    lines = result.lines
+    assert lines[0].startswith("WARNING: PyPI")
+    assert lines[1].startswith("DRIFT: MCP registry")
+
+
+def test_published_version_missing_from_history_still_counts_from_oldest_newer_bump() -> None:
+    # 2.5.21 was never recorded as a bump in history (e.g. squashed or older than the log).
+    result = check("2.5.25", STEADY, published(pypi="2.5.21"), now=NOW, grace_days=3)
+    assert result.exit_code == 1
+    # Published 2.5.6, history holds only newer bumps: oldest newer one is 12 days old.
+    result = check("2.5.25", STEADY, published(pypi="2.5.6"), now=NOW, grace_days=3)
+    assert result.exit_code == 1
+    # Published newer than anything in history is not drift at all.
+    ahead = published(pypi="2.5.30", registry="2.5.30", release="2.5.30")
+    assert check("2.5.25", STEADY, ahead, now=NOW, grace_days=3).exit_code == 0
