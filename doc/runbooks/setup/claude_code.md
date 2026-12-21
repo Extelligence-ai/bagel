@@ -94,8 +94,12 @@ The Bagel plugin adds four skills that teach Claude Bagel's workflows: log
 triage, pipeline authoring, live sinks and visualization export.
 
 ```
-/plugin install bagel --marketplace Extelligence-ai/bagel
+/plugin marketplace add Extelligence-ai/bagel
+/plugin install bagel@bagel
 ```
+
+On Claude Code v2.1.275 or later, `/plugin install bagel --marketplace
+Extelligence-ai/bagel` does both in one step.
 
 The plugin carries the skills only, not the server. Connect the server with
 one of the commands above first; without it, the skills report that the Bagel

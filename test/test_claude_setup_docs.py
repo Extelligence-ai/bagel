@@ -73,3 +73,13 @@ def test_readme_claude_plugin_section_points_to_server_setup() -> None:
 def test_readme_install_warns_about_the_cold_first_launch() -> None:
     section = _readme_section("## 📦 Install")
     assert WARM in section
+
+
+PLUGIN_INSTALL = "/plugin marketplace add Extelligence-ai/bagel\n/plugin install bagel@bagel\n"
+
+
+def test_plugin_install_steps_match_in_readme_and_runbook() -> None:
+    # The two-step form works on every Claude Code version; the one-step
+    # `--marketplace` flag needs v2.1.275 or later in a session.
+    assert PLUGIN_INSTALL in README.read_text()
+    assert PLUGIN_INSTALL in CLAUDE_CODE.read_text()
