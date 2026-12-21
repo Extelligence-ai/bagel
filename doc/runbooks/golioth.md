@@ -30,6 +30,13 @@ is for history and analysis across the fleet. They complement each other.
   Pipeline, so Bagel does not see them.
 - You run InfluxDB 3, and Golioth's cloud must be able to reach it (a public
   HTTPS URL). Golioth bills Pipeline traffic; see their pricing.
+- Bagel reads InfluxDB over plain `http` today, so Influx Cloud and other
+  HTTPS-only hosts do not work with Bagel.
+- The setup that satisfies both sides: self-hosted InfluxDB 3 **Core** listening
+  on `http` at a private address (for example `:8181`), with a TLS reverse proxy
+  or tunnel (Caddy, nginx, Cloudflare Tunnel) in front of it that gives Golioth
+  its public HTTPS URL. Golioth writes through the proxy; Bagel connects to the
+  private `http` address directly.
 - Retention, and InfluxDB 3 **Core**'s roughly 72 hour query window, are
   yours to manage (see the [InfluxDB notes](./iot_influxdb.md#notes-and-limits-v1)).
 
@@ -57,7 +64,7 @@ steps:
       type: influxdb
       version: v1
       parameters:
-        url: https://influx.example.com:8181   # your InfluxDB 3, reachable from Golioth
+        url: https://influx.example.com            # the public HTTPS proxy/tunnel URL in front of InfluxDB
         token: $INFLUXDB_TOKEN
         bucket: device_data                    # becomes the database in the Bagel URL
         measurement: env                       # becomes the Bagel topic
@@ -125,11 +132,11 @@ measurement env (timestamp column: time)
 ```
 
 With a token (Core started with auth), use `influxdb://<token>@host:8181/device_data`,
-or pass `{"token": "..."}` in `args`. Bagel's InfluxDB source connects over plain
-`http://` (a token does not turn on TLS), so it needs an HTTP endpoint it can
-reach directly, such as your self-hosted Core on a private network. An
-HTTPS-only endpoint, including Influx Cloud, works for Golioth's writes in
-step 2 but not for Bagel today.
+or pass `{"token": "..."}` in `args`. Use the private `http` address of Core
+here, not the public proxy URL from step 2 (for example
+`influxdb://<token>@10.0.0.5:8181/device_data`). Bagel connects over plain `http`
+and a token does not turn on TLS, so `influxdb://<token>@host` sends the token in
+clear text: keep that hop on localhost or a private network.
 
 Example fleet questions, with the SQL Bagel runs. Fields live under the topic
 name; dotted field names need double quotes.
