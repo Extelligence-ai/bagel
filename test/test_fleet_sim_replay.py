@@ -177,3 +177,33 @@ def test_fleet_replay_code_and_down(fake_docker: tuple[pathlib.Path, dict]) -> N
     assert second.endswith(
         "-p tb3replay-002 -f " + str(FLEET_SIM / "compose.replay.yaml") + " down"
     )
+
+
+def test_the_replay_holds_every_topic_its_bagel_subscribes_to() -> None:
+    manifest = yaml.safe_load((FLEET_SIM / "bagel" / "startup.replay.yaml").read_text())
+    (entry,) = manifest["subscriptions"]
+    assert set(entry["topics"]) == {replay_robot.SOURCE_TOPIC, *replay_robot.HELD_TOPICS}
+
+
+def test_hold_topics_creates_one_idle_publisher_per_topic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modules = {
+        module: types.SimpleNamespace(**{name: f"{module}/{name}"})
+        for module, name in replay_robot.HELD_TOPICS.values()
+    }
+    monkeypatch.setattr("importlib.import_module", modules.__getitem__)
+    created = []
+
+    class Node:
+        def create_publisher(self, message: str, topic: str, depth: int) -> tuple:
+            created.append((message, topic))
+            return (message, topic)
+
+    held = replay_robot.hold_topics(Node())
+    assert held == created
+    assert created == [
+        ("nav_msgs.msg/Odometry", "/odom"),
+        ("geometry_msgs.msg/PoseWithCovarianceStamped", "/amcl_pose"),
+        ("nav2_msgs.msg/CollisionMonitorState", "/collision_monitor_state"),
+    ]

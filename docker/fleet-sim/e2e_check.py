@@ -304,10 +304,15 @@ def check_replay() -> None:
     need(hostname == robot, f"Bagel hostname {hostname!r}")
     build = compose("exec", "-T", "bagel", "printenv", "BAGEL_BUILD_ID").stdout.strip()
     need(build == "fleet-sim-replay", f"BAGEL_BUILD_ID {build!r}")
-    topics, description = asyncio.run(
-        _replay_bagel(os.environ["FLEET_SIM_MCP_PORT"], own["source_recording"])
-    )
-    for topic in ("/fleet_sim/source", "/fleet_sim/recorded/source", "/scan"):
+    wanted = ("/fleet_sim/source", "/fleet_sim/recorded/source", "/scan")
+    for _ in range(5):  # the player restarts between files; its topics come back
+        topics, description = asyncio.run(
+            _replay_bagel(os.environ["FLEET_SIM_MCP_PORT"], own["source_recording"])
+        )
+        if all(topic in topics for topic in wanted):
+            break
+        time.sleep(2)
+    for topic in wanted:
         need(topic in topics, f"Bagel does not see {topic} live")
     need("/scan" in description, "Bagel does not describe the replayed file")
     (OUT / "replay.json").write_text(json.dumps({"source": own, "recorded": recorded}, indent=2))

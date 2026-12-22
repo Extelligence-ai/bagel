@@ -21,6 +21,10 @@ Every other topic is played as recorded: message bodies, including the stamps in
 A goal that appears in several loops is told apart by (``source_recording``, ``loop``,
 ``goal_id``).
 
+Between files and loops the player is restarted, so its topics briefly have no
+publisher; the replay holds an idle publisher on each topic its Bagel subscribes to
+(``HELD_TOPICS``), so Bagel finds them whenever it starts.
+
 It starts rosbridge on port 9090 and marks the container ready (``/tmp/nav/ready``) once
 rosbridge listens and the first file plays. It exits non-zero when a player or rosbridge
 fails and 0 on SIGTERM.
@@ -52,6 +56,15 @@ SOURCE_SCHEMA = "bagel.fleet_sim.source.v1"
 # subscribers (rosbridge for Bagel) match them and nothing at the start of a file is lost.
 PLAY_DELAY_S = 1.0
 PREFIX = "replay-"
+# Topics the replay's Bagel subscribes to (bagel/startup.replay.yaml) besides its own
+# source label, with their types. The replay holds a publisher on each for its whole run
+# (it never publishes on them) so they stay discoverable between player processes: Bagel
+# lists the bridge's topics once, when it starts, and does not retry.
+HELD_TOPICS = {
+    "/odom": ("nav_msgs.msg", "Odometry"),
+    "/amcl_pose": ("geometry_msgs.msg", "PoseWithCovarianceStamped"),
+    "/collision_monitor_state": ("nav2_msgs.msg", "CollisionMonitorState"),
+}
 
 
 def settings(env: dict[str, str] | None = None) -> SimpleNamespace:
@@ -142,6 +155,17 @@ def _spawn(command: list[str], log_name: str) -> subprocess.Popen:
         )
 
 
+def hold_topics(node: object) -> list[object]:
+    """Create a publisher on every ``HELD_TOPICS`` entry; return them."""
+    import importlib
+
+    held = []
+    for topic, (module, name) in HELD_TOPICS.items():
+        message = getattr(importlib.import_module(module), name)
+        held.append(node.create_publisher(message, topic, 10))
+    return held
+
+
 def run(config: SimpleNamespace) -> None:
     """Serve rosbridge and replay the recordings until stopped."""
     import json
@@ -157,6 +181,7 @@ def run(config: SimpleNamespace) -> None:
     node = rclpy.create_node("bagel_fleet_sim_replay")
     node.set_parameters([Parameter("use_sim_time", Parameter.Type.BOOL, True)])
     publisher = node.create_publisher(String, SOURCE_TOPIC, 10)
+    hold_topics(node)  # the node keeps them for its whole life
     state = {"recording": "", "loop": 0}
 
     def tick() -> None:
