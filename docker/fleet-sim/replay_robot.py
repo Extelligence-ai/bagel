@@ -48,6 +48,9 @@ REMAPS = {
     NAV_EVENT_TOPIC: "/fleet_sim/recorded/nav_event",
 }
 SOURCE_SCHEMA = "bagel.fleet_sim.source.v1"
+# The player creates its publishers, then waits this long before the first message, so
+# subscribers (rosbridge for Bagel) match them and nothing at the start of a file is lost.
+PLAY_DELAY_S = 1.0
 PREFIX = "replay-"
 
 
@@ -103,7 +106,7 @@ def play_command(path: pathlib.Path, rate: float) -> list[str]:
     remaps = [f"{source}:={target}" for source, target in REMAPS.items()]
     return [
         "ros2", "bag", "play", str(path), "-s", "mcap", "--rate", str(rate),
-        "--disable-keyboard-controls", "--remap", *remaps,
+        "--delay", str(PLAY_DELAY_S), "--disable-keyboard-controls", "--remap", *remaps,
     ]  # fmt: skip
 
 

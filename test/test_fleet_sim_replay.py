@@ -79,6 +79,7 @@ def test_recorded_robot_topics_are_moved_aside() -> None:
     command = replay_robot.play_command(pathlib.Path("/replay/a.mcap"), 2.0)
     assert command[:4] == ["ros2", "bag", "play", "/replay/a.mcap"]
     assert command[command.index("--rate") + 1] == "2.0"
+    assert float(command[command.index("--delay") + 1]) >= 1.0  # subscribers match first
     remaps = command[command.index("--remap") + 1 :]
     assert remaps == [
         "/fleet_sim/source:=/fleet_sim/recorded/source",
