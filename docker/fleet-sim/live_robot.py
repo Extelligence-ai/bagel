@@ -111,26 +111,49 @@ def session_dir(root: pathlib.Path, robot: str, now: datetime.datetime) -> pathl
     return root / f"{robot}-{now.astimezone(datetime.timezone.utc):%Y%m%dT%H%M%SZ}"
 
 
-def prune(root: pathlib.Path, max_bytes: int) -> list[pathlib.Path]:
+def _recording_order(path: pathlib.Path) -> tuple[str, int, str]:
+    """Sort key: the session folder (named by its UTC start), then the segment index."""
+    match = _SEGMENT.match(path.name)
+    index = int(match["index"]) if match and match["stem"] == path.parent.name else -1
+    return (path.parent.name, index, path.name)
+
+
+def open_segment(session: pathlib.Path | None) -> pathlib.Path | None:
+    """Return the session's highest-index segment: the one the recorder is writing."""
+    if session is None or not session.is_dir():
+        return None
+    found = [p for p in session.glob("*.mcap") if _recording_order(p)[1] >= 0]
+    return max(found, key=_recording_order, default=None)
+
+
+def prune(
+    root: pathlib.Path, max_bytes: int, active: pathlib.Path | None = None
+) -> list[pathlib.Path]:
     """Delete the oldest MCAP segments until the rest fit in ``max_bytes``.
 
-    The newest segment (the one being written) is never deleted, so it alone may exceed
-    the cap. Folders left with no segment are removed. Returns the deleted files.
+    Oldest means first in recording order (session folder, then segment index), never
+    by modification time, which a wall-clock step could reorder. The segment being
+    written (the highest index in the ``active`` session; without one, the last segment
+    of all) is never deleted, so it alone may exceed the cap. Folders left with no
+    segment are removed. Returns the deleted files.
     """
     segments = []
     for path in root.glob("*/*.mcap"):
         try:
-            info = path.stat()
+            segments.append((_recording_order(path), path, path.stat().st_size))
         except FileNotFoundError:
             continue
-        segments.append((info.st_mtime_ns, str(path), info.st_size))
     segments.sort()
+    protected = open_segment(active) if active is not None else None
+    if protected is None and active is None and segments:
+        protected = segments[-1][1]
     total = sum(size for _, _, size in segments)
     deleted = []
-    for _, name, size in segments[:-1]:
+    for _, path, size in segments:
         if total <= max_bytes:
             break
-        path = pathlib.Path(name)
+        if path == protected:
+            continue
         path.unlink(missing_ok=True)
         deleted.append(path)
         total -= size
@@ -400,7 +423,7 @@ class LiveRobot:
         while not stop.wait(HOUSEKEEPING_S):
             try:
                 pad_segments(self.session, closed=False)
-                for path in prune(self.config.record_dir, self.config.max_bytes):
+                for path in prune(self.config.record_dir, self.config.max_bytes, self.session):
                     _log(f"deleted {path.name} (over the recording cap)")
             except OSError as error:
                 _log(f"housekeeping failed: {type(error).__name__}: {error}")

@@ -317,3 +317,31 @@ def test_watchdog_tells_a_stalled_simulation_from_a_slow_one() -> None:
     assert not dog.stalled(101, 59.5)  # slow, but moving: the clock restarts
     assert not dog.stalled(101, 119.0)
     assert dog.stalled(101, 120.0)
+
+
+def test_prune_follows_recording_order_not_modification_times(tmp_path: pathlib.Path) -> None:
+    # A wall-clock step backwards: the open segment looks older than the closed ones.
+    session = tmp_path / "sim-tb3-001-20261222T090000Z"
+    older = tmp_path / "sim-tb3-001-20261222T080000Z"
+    first = _segment(older / f"{older.name}_00000.mcap", 100, age=1)
+    closed = _segment(session / f"{session.name}_00000.mcap", 100, age=2)
+    writing = _segment(session / f"{session.name}_1.mcap", 100, age=500)
+
+    deleted = live_robot.prune(tmp_path, 100, active=session)
+
+    assert deleted == [first, closed]
+    assert writing.exists()
+    assert live_robot.open_segment(session) == writing
+
+
+def test_prune_protects_the_active_segment_even_when_it_sorts_first(
+    tmp_path: pathlib.Path,
+) -> None:
+    session = tmp_path / "a-session"
+    later = tmp_path / "z-session"
+    writing = _segment(session / f"{session.name}_3.mcap", 100, age=0)
+    other = _segment(later / f"{later.name}_00000.mcap", 100, age=0)
+
+    assert live_robot.prune(tmp_path, 0, active=session) == [other]
+    assert writing.exists()
+    assert live_robot.open_segment(tmp_path / "missing") is None
