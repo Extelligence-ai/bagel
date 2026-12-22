@@ -1,0 +1,89 @@
+# One replay robot: plays recorded MCAP (a file or a folder of segments, for example a
+# live robot's recording folder) through rosbridge, with real Bagel as a fleet robot of
+# its own, labelled replay everywhere (see replay_robot.py and the README). Start replays
+# with docker/fleet-sim/fleet.sh replay, which gives each its own project
+# (tb3replay-NNN), name (replay-tb3-NNN) and port; by hand:
+#   FLEET_SIM_ROBOT=replay-tb3-01 FLEET_SIM_REPLAY_SOURCE=/abs/path/to/recordings \
+#     FLEET_ENROLL_URL=https://... \
+#     docker compose -p tb3replay-01 -f docker/fleet-sim/compose.replay.yaml up -d
+# Same images as compose.yaml (build them there or with fleet.sh build).
+x-bagel-image: &bagel-image
+  image: ${FLEET_SIM_BAGEL_IMAGE:-bagel-fleet-sim-bagel:local}
+  platform: ${FLEET_SIM_PLATFORM:-linux/amd64}
+
+services:
+  replay:
+    image: ${FLEET_SIM_IMAGE:-bagel-fleet-sim-tb3:local}
+    platform: ${FLEET_SIM_PLATFORM:-linux/amd64}
+    hostname: replay
+    command: ["/opt/bagel-nav/replay_robot.sh"]
+    environment:
+      FLEET_SIM_ROBOT: ${FLEET_SIM_ROBOT:?set FLEET_SIM_ROBOT, e.g. replay-tb3-01}
+      FLEET_SIM_REPLAY_RATE: ${FLEET_SIM_REPLAY_RATE:-1.0}
+      # A single file is mounted as /replay; fleet.sh passes its host name for the label.
+      FLEET_SIM_REPLAY_NAME: ${FLEET_SIM_REPLAY_NAME:-}
+    volumes:
+      - type: bind
+        source: ${FLEET_SIM_REPLAY_SOURCE:?set FLEET_SIM_REPLAY_SOURCE to an MCAP file or folder}
+        target: /replay
+        read_only: true
+    shm_size: 512m
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/nav/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    restart: unless-stopped
+    stop_grace_period: 20s
+
+  volume-init:
+    <<: *bagel-image
+    user: "0"
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        chown 1000:1000 /state /cache && chmod 0700 /state
+        && install -d -o 1000 -g 1000 -m 0700 /state/identity
+    volumes:
+      - state:/state
+      - cache:/cache
+    restart: "no"
+
+  bagel:
+    <<: *bagel-image
+    # The robot's name, which pairing reports as the hostname: always replay-...
+    hostname: ${FLEET_SIM_ROBOT:?set FLEET_SIM_ROBOT, e.g. replay-tb3-01}
+    environment:
+      CONTAINER_MODE: "true"
+      MCP_SERVER_HOST: 0.0.0.0
+      MCP_SERVER_PORT: "8000"
+      FLEET_ENABLED: "1"
+      # As compose.yaml: on unless the environment says FLEET_PAIRING_DEVICE_ENABLED=false.
+      FLEET_PAIRING_DEVICE_ENABLED: ${FLEET_PAIRING_DEVICE_ENABLED:-true}
+      FLEET_ENROLL_URL: ${FLEET_ENROLL_URL:-}
+      FLEET_IDENTITY_DIRECTORY: /home/ubuntu/.bagel/identity
+      STARTUP_PIPELINES_FILE: /home/ubuntu/fleet-sim/startup.yaml
+      # Pairing discovery carries this as build_id, next to the replay-... hostname.
+      BAGEL_BUILD_ID: fleet-sim-replay
+    volumes:
+      - state:/home/ubuntu/.bagel
+      - cache:/home/ubuntu/.cache/bagel
+      - type: bind
+        source: ${FLEET_SIM_REPLAY_SOURCE:?set FLEET_SIM_REPLAY_SOURCE to an MCAP file or folder}
+        target: /home/ubuntu/data/replay
+        read_only: true
+      - ./bagel/startup.replay.yaml:/home/ubuntu/fleet-sim/startup.yaml:ro
+    ports:
+      - "127.0.0.1:${FLEET_SIM_MCP_PORT:-8500}:8000"
+    depends_on:
+      replay:
+        condition: service_healthy
+      volume-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 25s
+
+volumes:
+  state:
+  cache:

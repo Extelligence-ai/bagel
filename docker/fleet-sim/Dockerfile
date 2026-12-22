@@ -1,6 +1,7 @@
 # One simulated fleet robot's ROS side: the TurtleBot3 sample's Gazebo Harmonic world,
 # robot and Nav2 stack (docker/nav-sim/tb3), driven around a patrol without end, recorded
-# into rotated MCAP segments, with rosbridge for the robot's Bagel. Build from the
+# into rotated MCAP segments, with rosbridge for the robot's Bagel. The same image runs a
+# replay robot (replay_robot.sh, docker/fleet-sim/compose.replay.yaml). Build from the
 # repository root (docker/fleet-sim/compose.yaml does):
 #   docker build -f docker/fleet-sim/Dockerfile -t bagel-fleet-sim-tb3 .
 # Same base and packages as docker/nav-sim/tb3/Dockerfile, plus rosbridge.
@@ -38,10 +39,13 @@ COPY docker/nav-sim/tb3/run_sample.py \
      docker/nav-sim/tb3/config/recorder_qos.yaml \
      /opt/bagel-nav/
 COPY docker/nav-sim/tb3/launch/sample.launch.py /opt/bagel-nav/launch/
-COPY docker/fleet-sim/live_robot.py docker/fleet-sim/live_robot.sh /opt/bagel-nav/
-RUN chmod -R a+rX /opt/bagel-nav && chmod a+x /opt/bagel-nav/live_robot.sh \
+COPY docker/fleet-sim/live_robot.py docker/fleet-sim/live_robot.sh \
+     docker/fleet-sim/replay_robot.py docker/fleet-sim/replay_robot.sh /opt/bagel-nav/
+RUN chmod -R a+rX /opt/bagel-nav \
+    && chmod a+x /opt/bagel-nav/live_robot.sh /opt/bagel-nav/replay_robot.sh \
     && mkdir -p /recordings
-# Healthy once Nav2 is active, AMCL has a pose, the recorder runs and rosbridge listens.
+# Live: healthy once Nav2 is active, AMCL has a pose, the recorder runs and rosbridge
+# listens. Replay: once rosbridge listens and the first file plays.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=600s --retries=3 \
     CMD test -f /tmp/nav/ready
 ENTRYPOINT []

@@ -4,7 +4,8 @@ name: fleet-sim
 # TurtleBot3 simulator image and the ros2-jazzy Bagel image from this tree, bring the
 # robot up with docker compose, and check that MCAP segments appear and rotate under the
 # cap, that the identity volume survives down and up, and that Bagel reads the
-# recordings over its MCP endpoint. No enroll URL is set: nothing contacts a fleet
+# recordings over its MCP endpoint; then replay one of its segments as a replay robot and
+# check that it is labelled replay everywhere. No enroll URL is set: nothing contacts a fleet
 # service, and pairing itself is covered by the unit tests.
 
 on:

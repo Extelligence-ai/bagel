@@ -67,6 +67,38 @@ plus two of the robot's own, both `std_msgs/msg/String` holding one JSON object:
   (the action goal UUID, 32 hex), `robot`, `session`, `waypoint`, `goal` [x, y, yaw],
   `sim_ns` and `utc_ns`; terminal events add `sim_started_ns`.
 
+## Replay robots
+
+A replay robot plays recorded MCAP (one file, or a folder such as a live robot's
+recording folder, in name order) through rosbridge in a loop, with real Bagel as a fleet
+robot of its own (`compose.replay.yaml`, `replay_robot.py`). It records nothing.
+
+```bash
+docker/fleet-sim/fleet.sh replay 2 /path/to/sim-tb3-001-20261222T090507Z   # replays 1-2
+docker/fleet-sim/fleet.sh replay-code 1
+docker/fleet-sim/fleet.sh replay-down 2
+```
+
+Replay robot N is project `tb3replay-NNN` with its MCP endpoint on `127.0.0.1:8500+N`. It
+is labelled replay everywhere it speaks:
+
+- its name is `replay-tb3-NNN` (`replay_robot.py` refuses a name without the `replay-`
+  prefix), which its Bagel reports as the hostname when it pairs, with
+  `BAGEL_BUILD_ID=fleet-sim-replay` as the build id;
+- it publishes its own `/fleet_sim/source` with `mode` "replay", `source_recording` (the
+  file being played, relative to the replay folder, or a single file's own name, which
+  `fleet.sh` passes as `FLEET_SIM_REPLAY_NAME`), `loop` (from 1) and paired `utc_ns`
+  and `sim_ns` (the replayed clock), once a wall second;
+- the recorded `/fleet_sim/source` and `/fleet_sim/nav_event` are remapped to
+  `/fleet_sim/recorded/source` and `/fleet_sim/recorded/nav_event`, so the live robot's
+  labels never appear on the replay's own topics;
+- its Bagel streams `/fleet_sim/source` (the `data` field, every 5 s) next to `/odom`, and
+  its event is named `replay_collision_stop` (`bagel/startup.replay.yaml`).
+
+Everything else is played as recorded: message bodies, including the stamps inside
+`/rosout` and the recorded `/clock`, are the original ones. The same goal appears in every
+loop; (`source_recording`, `loop`, `goal_id`) tells them apart.
+
 ## Limits
 
 - Bagel subscribes to rosbridge once, at boot; compose starts it only when the simulator is
@@ -82,4 +114,8 @@ robot's messages, the compose wiring, the startup manifest and `fleet.sh`.
 `e2e_live.sh`, run by the `fleet-sim` workflow on amd64, builds both images, runs one
 robot (project `tb3fleet-e2e`, no enroll URL), and checks that segments rotate under a
 small cap, that the identity volume survives `down` and `up`, and that Bagel reads the
-recordings and decodes the robot's messages over MCP.
+recordings and decodes the robot's messages over MCP. It then replays one closed segment
+(project `tb3replay-e2e`) and checks the replay's labels: its own and the recorded source
+topic, its Bagel's hostname and build id, the topics Bagel sees through rosbridge, and
+that Bagel describes the replayed file. `test/test_fleet_sim_replay.py` covers the replay's
+naming rule, file order, remaps, compose wiring, manifest and `fleet.sh replay`.
