@@ -95,7 +95,11 @@ def test_replay_compose_labels_and_isolates_the_robot() -> None:
     assert replay["volumes"][0]["read_only"] is True
     env = bagel["environment"]
     assert env["BAGEL_BUILD_ID"] == "fleet-sim-replay"
-    assert env["FLEET_PAIRING_DEVICE_ENABLED"] == "true"
+    live = yaml.safe_load((FLEET_SIM / "compose.yaml").read_text())["services"]["bagel"]
+    assert env["FLEET_PAIRING_DEVICE_ENABLED"] == "${FLEET_PAIRING_DEVICE_ENABLED:-true}"
+    assert (
+        env["FLEET_PAIRING_DEVICE_ENABLED"] == live["environment"]["FLEET_PAIRING_DEVICE_ENABLED"]
+    )
     assert env["FLEET_IDENTITY_DIRECTORY"] == "/home/ubuntu/.bagel/identity"
     assert bagel["hostname"].startswith("${FLEET_SIM_ROBOT:?")
     assert "./bagel/startup.replay.yaml:/home/ubuntu/fleet-sim/startup.yaml:ro" in bagel["volumes"]
