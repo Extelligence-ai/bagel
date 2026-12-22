@@ -57,6 +57,13 @@ def test_recordings_play_in_recording_order(tmp_path: pathlib.Path) -> None:
     single = tmp_path / "a" / "a_00000.mcap"
     assert replay_robot.recordings(single) == [single]
     assert replay_robot.label(single, single) == "a_00000.mcap"
+    # Compose mounts a single file as /replay; the host name passed in keeps the label.
+    mounted = pathlib.Path("/replay")
+    assert replay_robot.label(mounted, mounted, "robot-a_00003.mcap") == "robot-a_00003.mcap"
+    named = replay_robot.settings(
+        {"FLEET_SIM_ROBOT": "replay-tb3-001", "FLEET_SIM_REPLAY_NAME": "../x/robot-a.mcap"}
+    )
+    assert named.name == "robot-a.mcap"
     with pytest.raises(ValueError):
         replay_robot.recordings(tmp_path / "empty")
 
@@ -93,6 +100,7 @@ def test_replay_compose_labels_and_isolates_the_robot() -> None:
     replay, bagel = services["replay"], services["bagel"]
     assert replay["command"] == ["/opt/bagel-nav/replay_robot.sh"]
     assert replay["volumes"][0]["read_only"] is True
+    assert replay["environment"]["FLEET_SIM_REPLAY_NAME"] == "${FLEET_SIM_REPLAY_NAME:-}"
     env = bagel["environment"]
     assert env["BAGEL_BUILD_ID"] == "fleet-sim-replay"
     live = yaml.safe_load((FLEET_SIM / "compose.yaml").read_text())["services"]["bagel"]
@@ -159,6 +167,20 @@ def test_fleet_replay_names_each_replay_robot(
         f"replay-tb3-004 8504 {real} compose -p tb3replay-004 -f {compose} up -d --no-build",
         f"replay-tb3-005 8505 {real} compose -p tb3replay-005 -f {compose} up -d --no-build",
     ]
+
+
+def test_fleet_replay_passes_a_single_file_name(
+    fake_docker: tuple[pathlib.Path, dict], tmp_path: pathlib.Path
+) -> None:
+    log, env = fake_docker
+    (tmp_path / "docker").write_text(f'#!/bin/sh\necho "[$FLEET_SIM_REPLAY_NAME]" >> {log}\n')
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    single = folder / "sim-tb3-001-x_00003.mcap"
+    single.write_bytes(b"m")
+    assert _fleet(env, "replay", "1", str(single)).returncode == 0
+    assert _fleet(env, "replay", "1", str(folder)).returncode == 0
+    assert log.read_text().splitlines() == ["[sim-tb3-001-x_00003.mcap]", "[]"]
 
 
 def test_fleet_replay_needs_a_source(fake_docker: tuple[pathlib.Path, dict]) -> None:

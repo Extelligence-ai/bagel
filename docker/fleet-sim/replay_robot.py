@@ -13,7 +13,8 @@ So that a replay can never pass for a live robot:
   own topics never carry the live robot's labels;
 * it publishes its own ``/fleet_sim/source`` (``bagel.fleet_sim.source.v1``) once a wall
   second with ``mode`` "replay", its ``robot`` name, ``session`` null,
-  ``source_recording`` (the file being played, relative to the replay folder), ``loop``,
+  ``source_recording`` (the file being played, relative to the replay folder; for a
+  single mounted file, ``FLEET_SIM_REPLAY_NAME``, its name on the host), ``loop``,
   and ``utc_ns`` with ``sim_ns`` (the replayed clock) read together.
 
 Every other topic is played as recorded: message bodies, including the stamps inside
@@ -79,6 +80,8 @@ def settings(env: dict[str, str] | None = None) -> SimpleNamespace:
     return SimpleNamespace(
         robot=robot,
         root=pathlib.Path(env.get("FLEET_SIM_REPLAY_DIR", "/replay")),
+        # A single file is mounted as /replay itself; this keeps its original name.
+        name=pathlib.PurePosixPath(env.get("FLEET_SIM_REPLAY_NAME", "").strip()).name,
         rate=rate,
     )
 
@@ -93,9 +96,9 @@ def recordings(root: pathlib.Path) -> list[pathlib.Path]:
     return files
 
 
-def label(root: pathlib.Path, path: pathlib.Path) -> str:
-    """Name a played file: its path under the replay folder, or its name."""
-    return path.name if path == root else str(path.relative_to(root))
+def label(root: pathlib.Path, path: pathlib.Path, name: str = "") -> str:
+    """Name a played file: its path under the replay folder, else ``name`` or its own."""
+    return (name or path.name) if path == root else str(path.relative_to(root))
 
 
 def source_message(
@@ -211,7 +214,7 @@ def run(config: SimpleNamespace) -> None:
         while True:
             state["loop"] += 1
             for path in files:
-                state["recording"] = label(config.root, path)
+                state["recording"] = label(config.root, path, config.name)
                 _log(f"loop {state['loop']}: playing {state['recording']}")
                 player = _spawn(play_command(path, config.rate), "player.log")
                 pathlib.Path(READY).touch()

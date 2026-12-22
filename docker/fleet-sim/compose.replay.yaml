@@ -20,6 +20,8 @@ services:
     environment:
       FLEET_SIM_ROBOT: ${FLEET_SIM_ROBOT:?set FLEET_SIM_ROBOT, e.g. replay-tb3-01}
       FLEET_SIM_REPLAY_RATE: ${FLEET_SIM_REPLAY_RATE:-1.0}
+      # A single file is mounted as /replay; fleet.sh passes its host name for the label.
+      FLEET_SIM_REPLAY_NAME: ${FLEET_SIM_REPLAY_NAME:-}
     volumes:
       - type: bind
         source: ${FLEET_SIM_REPLAY_SOURCE:?set FLEET_SIM_REPLAY_SOURCE to an MCAP file or folder}

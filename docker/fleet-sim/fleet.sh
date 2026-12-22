@@ -62,8 +62,10 @@ robot_compose() {  # robot_compose N compose-args...
 replay_compose() {  # replay_compose N SOURCE compose-args...
   local n="$1" source="$2"; shift 2
   local id; id="$(printf '%03d' "$n")"
+  local name=""; if [[ -f "$source" ]]; then name="$(basename "$source")"; fi
   FLEET_SIM_ROBOT="replay-tb3-$id" \
   FLEET_SIM_REPLAY_SOURCE="$source" \
+  FLEET_SIM_REPLAY_NAME="$name" \
   FLEET_SIM_MCP_PORT="$(( REPLAY_MCP_BASE + n ))" \
     docker compose -p "$REPLAY_PREFIX-$id" -f "$REPLAY_FILE" "$@"
 }

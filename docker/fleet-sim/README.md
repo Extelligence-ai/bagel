@@ -86,7 +86,8 @@ is labelled replay everywhere it speaks:
   prefix), which its Bagel reports as the hostname when it pairs, with
   `BAGEL_BUILD_ID=fleet-sim-replay` as the build id;
 - it publishes its own `/fleet_sim/source` with `mode` "replay", `source_recording` (the
-  file being played, relative to the replay folder), `loop` (from 1) and paired `utc_ns`
+  file being played, relative to the replay folder, or a single file's own name, which
+  `fleet.sh` passes as `FLEET_SIM_REPLAY_NAME`), `loop` (from 1) and paired `utc_ns`
   and `sim_ns` (the replayed clock), once a wall second;
 - the recorded `/fleet_sim/source` and `/fleet_sim/nav_event` are remapped to
   `/fleet_sim/recorded/source` and `/fleet_sim/recorded/nav_event`, so the live robot's
