@@ -25,6 +25,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 
 COMPOSE = ["docker", "compose", "-f", "docker/fleet-sim/compose.yaml"]
 OUT = pathlib.Path(os.environ.get("FLEET_SIM_E2E_OUT", "fleet-sim-out"))
@@ -79,7 +80,12 @@ def check_recordings() -> None:
     need("over the recording cap" in logs, "no segment was ever deleted")
     closed = closed_segments()
     need(closed, "no closed segment with a zero-padded name")
-    unpadded = [p for _, p in found if not PADDED.search(p)]
+    # Housekeeping renames a closed segment within 5 s of the split: allow that much.
+    for _ in range(3):
+        unpadded = [p for _, p in segments() if not PADDED.search(p)]
+        if len(unpadded) <= 1:
+            break
+        time.sleep(6)
     need(len(unpadded) <= 1, f"more than the open segment unpadded: {unpadded}")
     local = OUT / pathlib.Path(closed[-1]).name
     compose("cp", f"sim:{closed[-1]}", str(local))
