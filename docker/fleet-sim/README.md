@@ -30,7 +30,8 @@ pairing starts per minute per address, and each simulator's startup is CPU-heavy
 
 ## Pairing and identity
 
-Bagel runs device-code pairing (method A): `FLEET_PAIRING_DEVICE_ENABLED=true`,
+Bagel runs device-code pairing (method A): `FLEET_PAIRING_DEVICE_ENABLED` (default `true`;
+set it to `false` in the environment to hold pairing off),
 `FLEET_ENROLL_URL` from the environment, `FLEET_IDENTITY_DIRECTORY=/home/ubuntu/.bagel/identity`.
 The code is shown by `python -m bagel_mcp.sink.publish.pairing_device --show`
 (`fleet.sh code N` runs it in the robot's Bagel container); it is also logged as a WARNING

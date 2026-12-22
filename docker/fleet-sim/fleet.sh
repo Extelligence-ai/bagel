@@ -16,7 +16,8 @@
 # 127.0.0.1:$((FLEET_SIM_MCP_BASE + N)) (base 8100). Its identity lives in the volume
 # tb3fleet-NNN_state; `docker compose -p tb3fleet-NNN -f docker/fleet-sim/compose.yaml
 # down -v` forgets it (the robot must then pair again).
-# FLEET_ENROLL_URL, FLEET_SIM_PLATFORM, FLEET_SIM_RECORD_MAX_BYTES and FLEET_SIM_SEGMENT_S
+# FLEET_ENROLL_URL, FLEET_PAIRING_DEVICE_ENABLED, FLEET_SIM_PLATFORM,
+# FLEET_SIM_RECORD_MAX_BYTES and FLEET_SIM_SEGMENT_S
 # pass through to every robot.
 set -euo pipefail
 
@@ -27,7 +28,7 @@ STAGGER_S="${FLEET_SIM_STAGGER_S:-20}"
 MCP_BASE="${FLEET_SIM_MCP_BASE:-8100}"
 
 usage() {
-  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit 1
 }
 

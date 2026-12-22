@@ -94,7 +94,7 @@ def test_bagel_pairs_with_its_own_persistent_identity() -> None:
     services = _compose()["services"]
     bagel = services["bagel"]
     env = bagel["environment"]
-    assert env["FLEET_PAIRING_DEVICE_ENABLED"] == "true"
+    assert env["FLEET_PAIRING_DEVICE_ENABLED"] == "${FLEET_PAIRING_DEVICE_ENABLED:-true}"
     assert env["FLEET_ENROLL_URL"] == "${FLEET_ENROLL_URL:-}"
     assert "FLEET_ENROLL_TOKEN" not in env
     # The identity directory sits on the per-project state volume.

@@ -68,7 +68,8 @@ services:
       # Device-code pairing (method A): the robot asks FLEET_ENROLL_URL for a code and
       # shows it with `python -m bagel_mcp.sink.publish.pairing_device --show`
       # (fleet.sh code N). Without FLEET_ENROLL_URL the worker logs a warning and waits.
-      FLEET_PAIRING_DEVICE_ENABLED: "true"
+      # On unless the environment says otherwise (FLEET_PAIRING_DEVICE_ENABLED=false).
+      FLEET_PAIRING_DEVICE_ENABLED: ${FLEET_PAIRING_DEVICE_ENABLED:-true}
       FLEET_ENROLL_URL: ${FLEET_ENROLL_URL:-}
       FLEET_IDENTITY_DIRECTORY: /home/ubuntu/.bagel/identity
       STARTUP_PIPELINES_FILE: /home/ubuntu/fleet-sim/startup.yaml
