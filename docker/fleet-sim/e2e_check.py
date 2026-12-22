@@ -1,6 +1,6 @@
 """Check a running live robot (compose project from e2e_live.sh) end to end.
 
-    python docker/fleet-sim/e2e_check.py recordings|bagel|identity-before|identity-after
+    python docker/fleet-sim/e2e_check.py recordings|bagel|identity-before|identity-after|replay
 
 ``recordings``: closed segments have zero-padded names, the recorder cap held (the total
 is at most the cap plus one segment, and segments were deleted), and the robot's own
@@ -11,6 +11,12 @@ decodes ``/fleet_sim/source`` and ``/fleet_sim/nav_event`` from the recordings.
 ``identity-before`` / ``identity-after``: a marker written into the identity directory
 before ``down`` is still there after ``up``, and the directory stays Bagel's, 0700; the
 pairing show command runs (no enroll URL is configured, so it reports no status, exit 3).
+
+``replay`` (with FLEET_SIM_COMPOSE_FILE=docker/fleet-sim/compose.replay.yaml): the replay's
+own ``/fleet_sim/source`` says replay, names the played file and counts loops; the recorded
+one arrives as ``/fleet_sim/recorded/source`` and still says live; the replay's Bagel has the
+replay-... hostname and the replay build id, sees those topics through rosbridge, and
+describes the replayed file.
 
 Environment: FLEET_SIM_E2E_OUT (output folder), FLEET_SIM_MCP_PORT,
 FLEET_SIM_RECORD_MAX_BYTES, COMPOSE_PROJECT_NAME and FLEET_SIM_ROBOT as e2e_live.sh sets.
@@ -27,7 +33,12 @@ import subprocess
 import sys
 import time
 
-COMPOSE = ["docker", "compose", "-f", "docker/fleet-sim/compose.yaml"]
+COMPOSE = [
+    "docker",
+    "compose",
+    "-f",
+    os.environ.get("FLEET_SIM_COMPOSE_FILE", "docker/fleet-sim/compose.yaml"),
+]
 OUT = pathlib.Path(os.environ.get("FLEET_SIM_E2E_OUT", "fleet-sim-out"))
 PADDED = re.compile(r"_[0-9]{5}\.mcap$")
 IDENTITY = "/home/ubuntu/.bagel/identity"
@@ -247,6 +258,62 @@ def check_identity(phase: str) -> None:
     say(f"identity ok ({phase})")
 
 
+def _echo_once(topic: str) -> dict:
+    """Return the JSON in one ``std_msgs/msg/String`` message on ``topic`` (replay container)."""
+    import yaml
+
+    shell = (
+        "source /opt/ros/jazzy/setup.bash && "
+        f"timeout 30 ros2 topic echo --once --full-length {topic} std_msgs/msg/String"
+    )
+    echoed = compose("exec", "-T", "replay", "bash", "-c", shell, check=False)
+    need(echoed.returncode == 0, f"no message on {topic}: {echoed.stderr[-300:]}")
+    return json.loads(yaml.safe_load(echoed.stdout.split("---")[0])["data"])
+
+
+async def _replay_bagel(port: str, played: str) -> tuple[object, object]:
+    from mcp import ClientSession
+    from mcp.client.sse import sse_client
+
+    async with sse_client(f"http://127.0.0.1:{port}/sse") as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            results = []
+            for tool, arguments in (
+                ("list_live_topics", {"type_": "ros2.bridge", "host": "replay", "port": 9090}),
+                ("describe_data_source", {"path": f"/home/ubuntu/data/replay/{played}"}),
+            ):
+                result = await session.call_tool(tool, arguments)
+                need(not result.isError, f"{tool}: {result.content}")
+                results.append(json.dumps([c.text for c in result.content]))
+            return results[0], results[1]
+
+
+def check_replay() -> None:
+    """Check that a replay robot says replay everywhere it speaks."""
+    robot = os.environ["FLEET_SIM_ROBOT"]
+    own = _echo_once("/fleet_sim/source")
+    need(own["mode"] == "replay", f"replay source mode {own['mode']!r}")
+    need(own["robot"] == robot, f"replay source robot {own['robot']!r}")
+    need(own["source_recording"].endswith(".mcap"), f"source_recording {own!r}")
+    need(own["loop"] >= 2, f"loop {own['loop']!r}")  # noqa: PLR2004
+    need(own["utc_ns"] > 0, "no UTC anchor")
+    recorded = _echo_once("/fleet_sim/recorded/source")
+    need(recorded["mode"] == "live", f"recorded source mode {recorded['mode']!r}")
+    hostname = compose("exec", "-T", "bagel", "hostname").stdout.strip()
+    need(hostname == robot, f"Bagel hostname {hostname!r}")
+    build = compose("exec", "-T", "bagel", "printenv", "BAGEL_BUILD_ID").stdout.strip()
+    need(build == "fleet-sim-replay", f"BAGEL_BUILD_ID {build!r}")
+    topics, description = asyncio.run(
+        _replay_bagel(os.environ["FLEET_SIM_MCP_PORT"], own["source_recording"])
+    )
+    for topic in ("/fleet_sim/source", "/fleet_sim/recorded/source", "/scan"):
+        need(topic in topics, f"Bagel does not see {topic} live")
+    need("/scan" in description, "Bagel does not describe the replayed file")
+    (OUT / "replay.json").write_text(json.dumps({"source": own, "recorded": recorded}, indent=2))
+    say(f"replay ok: {robot}, loop {own['loop']}, playing {own['source_recording']}")
+
+
 def main() -> int:
     """Run one check."""
     OUT.mkdir(parents=True, exist_ok=True)
@@ -256,6 +323,7 @@ def main() -> int:
         "bagel": check_bagel,
         "identity-before": lambda: check_identity("before"),
         "identity-after": lambda: check_identity("after"),
+        "replay": check_replay,
     }
     if what not in checks:
         sys.stderr.write(__doc__)

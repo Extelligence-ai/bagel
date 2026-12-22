@@ -1,0 +1,33 @@
+# Startup manifest for a replay robot's Bagel (STARTUP_PIPELINES_FILE). As the live one,
+# plus /fleet_sim/source streamed as a channel, so the fleet service receives the replay's
+# label ("mode": "replay", the file and the loop) with the data, and an event name that
+# says replay.
+subscriptions:
+  - sink: ros2.bridge
+    host: replay
+    port: 9090
+    topics:
+      - /odom
+      - /amcl_pose
+      - /collision_monitor_state
+      - /fleet_sim/source
+streams:
+  flush_interval_s: 1.0
+  channels:
+    - topic: /fleet_sim/source
+      fields:
+        - data
+      rate_hz: 0.2
+    - topic: /odom
+      fields:
+        - twist.twist.linear.x
+        - twist.twist.angular.z
+        - pose.pose.position.x
+        - pose.pose.position.y
+      rate_hz: 1
+  events:
+    # nav2 collision monitor: action_type 1 is STOP.
+    - name: replay_collision_stop
+      topic: /collision_monitor_state
+      predicate: "\"/collision_monitor_state\"['action_type'] = 1"
+      debounce_seconds: 30
