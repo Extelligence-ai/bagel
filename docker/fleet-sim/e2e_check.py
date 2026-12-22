@@ -112,6 +112,44 @@ def check_recordings() -> None:
     say(f"recordings ok: {len(found)} segments, {total} B (cap {cap} B), checked {local.name}")
 
 
+SQL = {
+    topic: f'SELECT "{topic}".data AS data FROM "{topic}"'  # noqa: S608 - constant topics
+    for topic in ("/fleet_sim/source", "/fleet_sim/nav_event")
+}
+
+
+class _Segments:
+    """MCP reads of closed segments that the recording cap may prune mid-check."""
+
+    def __init__(self, session: object) -> None:
+        self.session = session
+
+    async def call(self, tool: str, segment: str | None = None, **arguments: object) -> object:
+        """Call a tool; None if it read ``segment`` and housekeeping pruned that file."""
+        if segment is not None:
+            arguments["path"] = segment.replace("/recordings", CONTAINER_RECORDINGS, 1)
+        result = await self.session.call_tool(tool, arguments)
+        if result.isError and segment and segment not in {p for _, p in segments()}:
+            return None
+        need(not result.isError, f"{tool}: {result.content}")
+        if result.structuredContent is not None:
+            return result.structuredContent.get("result", result.structuredContent)
+        return [json.loads(c.text) for c in result.content]
+
+    async def messages(self, segment: str, topic: str, required: tuple = ()) -> list | None:
+        """Return decoded ``topic`` messages; None if pruned or ``topic`` is absent."""
+        description = await self.call("describe_data_source", segment)
+        if description is None:
+            return None
+        description = json.dumps(description)
+        for listed in required:
+            need(listed in description, f"Bagel does not list {listed}")
+        if topic not in description:
+            return None
+        rows = await self.call("query_messages", segment, topic=topic, sql_statement=SQL[topic])
+        return None if rows is None else [json.loads(row["data"]) for row in rows]
+
+
 async def _bagel() -> dict:
     from mcp import ClientSession
     from mcp.client.sse import sse_client
@@ -122,27 +160,16 @@ async def _bagel() -> dict:
     async with sse_client(f"http://127.0.0.1:{port}/sse") as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-
-            async def call(tool: str, **arguments: object) -> object:
-                result = await session.call_tool(tool, arguments)
-                need(not result.isError, f"{tool}: {result.content}")
-                if result.structuredContent is not None:
-                    return result.structuredContent.get("result", result.structuredContent)
-                return [json.loads(c.text) for c in result.content]
-
+            reader = _Segments(session)
             report = {"segments": len(closed), "nav_events": [], "by_segment": {}}
-            path = closed[-1].replace("/recordings", CONTAINER_RECORDINGS, 1)
-            description = json.dumps(await call("describe_data_source", path=path))
-            for topic in ("/scan", "/fleet_sim/source"):
-                need(topic in description, f"Bagel does not list {topic}")
-            rows = await call(
-                "query_messages",
-                path=path,
-                topic="/fleet_sim/source",
-                sql_statement='SELECT "/fleet_sim/source".data AS data FROM "/fleet_sim/source"',
-            )
-            sources = [json.loads(row["data"]) for row in rows]
-            need(sources, "no /fleet_sim/source messages")
+            # The cap keeps pruning while this runs: skip segments deleted after the listing.
+            sources = None
+            required = ("/scan", "/fleet_sim/source")
+            for segment in reversed(closed):
+                sources = await reader.messages(segment, "/fleet_sim/source", required)
+                if sources is not None:
+                    break
+            need(sources, "no /fleet_sim/source messages in any closed segment")
             need(
                 {s["mode"] for s in sources} == {"live"},
                 "check failed: {s['mode'] for s in sources} == {'live'}",
@@ -157,22 +184,12 @@ async def _bagel() -> dict:
             )
             report["source_messages"] = len(sources)
             for segment in closed:
-                path = segment.replace("/recordings", CONTAINER_RECORDINGS, 1)
-                description = json.dumps(await call("describe_data_source", path=path))
-                if "/fleet_sim/nav_event" not in description:
+                found = await reader.messages(segment, "/fleet_sim/nav_event")
+                if found is None:
                     continue
-                rows = await call(
-                    "query_messages",
-                    path=path,
-                    topic="/fleet_sim/nav_event",
-                    sql_statement=(
-                        'SELECT "/fleet_sim/nav_event".data AS data FROM "/fleet_sim/nav_event"'
-                    ),
-                )
-                found = [json.loads(row["data"]) for row in rows]
                 report["nav_events"].extend(found)
                 report["by_segment"][pathlib.Path(segment).name] = found
-            report["stream_status"] = await call("describe_stream_status")
+            report["stream_status"] = await reader.call("describe_stream_status")
             return report
 
 
