@@ -89,6 +89,6 @@ rc up -d
 wait_for rc bagel "Startup subscription active" "the replay's Bagel subscribed to its rosbridge"
 wait_for rc replay "loop 2:" "the replay started its second loop"
 FLEET_SIM_COMPOSE_FILE=docker/fleet-sim/compose.replay.yaml COMPOSE_PROJECT_NAME=tb3replay-e2e \
-  FLEET_SIM_ROBOT=replay-tb3-e2e FLEET_SIM_MCP_PORT=8599 \
+  FLEET_SIM_ROBOT=replay-tb3-e2e FLEET_SIM_MCP_PORT=8599 FLEET_SIM_REPLAY_SOURCE="$REPLAY_SOURCE" \
   "$PYTHON" docker/fleet-sim/e2e_check.py replay
 echo "replay robot end-to-end: ok"
