@@ -272,3 +272,48 @@ def test_nav_events_carry_the_goal_and_a_known_result() -> None:
         live_robot.nav_event("terminal", config, "s", "g", 1, (0, 0), result="lost")
     with pytest.raises(ValueError):
         live_robot.nav_event("started", config, "s", "g", 1, (0, 0))
+
+
+def test_the_recorder_must_hold_the_robots_own_topics_before_the_first_goal() -> None:
+    assert {"/fleet_sim/source", "/fleet_sim/nav_event"} <= set(live_robot.REQUIRED_SUBSCRIPTIONS)
+    log = "\n".join(
+        f"[INFO] [rosbag2_recorder]: Subscribed to topic '{t}'" for t in ("/clock", "/tf", "/scan")
+    )
+    assert live_robot.missing_subscriptions(log, live_robot.REQUIRED_SUBSCRIPTIONS) == [
+        "/fleet_sim/source",
+        "/fleet_sim/nav_event",
+    ]
+    log += "\nSubscribed to topic '/fleet_sim/source'\nSubscribed to topic '/fleet_sim/nav_event'"
+    assert live_robot.missing_subscriptions(log, live_robot.REQUIRED_SUBSCRIPTIONS) == []
+
+
+class _Publisher:
+    def __init__(self, matched_after: int) -> None:
+        self.calls, self.matched_after = 0, matched_after
+
+    def get_subscription_count(self) -> int:
+        self.calls += 1
+        return int(self.calls > self.matched_after)
+
+
+def test_wait_matched_spins_until_every_publisher_has_a_subscriber() -> None:
+    spins = []
+    publishers = {"/a": _Publisher(0), "/b": _Publisher(3)}
+    live_robot.wait_matched(publishers, lambda: spins.append(1), deadline=10, clock=lambda: 0)
+    assert len(spins) == 3
+
+
+def test_wait_matched_gives_up_at_the_deadline() -> None:
+    times = iter(range(100))
+    with pytest.raises(RuntimeError, match="/never"):
+        live_robot.wait_matched(
+            {"/never": _Publisher(10**6)}, lambda: None, deadline=5, clock=lambda: next(times)
+        )
+
+
+def test_watchdog_tells_a_stalled_simulation_from_a_slow_one() -> None:
+    dog = live_robot.Watchdog(sim_ns=100, wall=0.0, limit=60.0)
+    assert not dog.stalled(100, 59.0)
+    assert not dog.stalled(101, 59.5)  # slow, but moving: the clock restarts
+    assert not dog.stalled(101, 119.0)
+    assert dog.stalled(101, 120.0)

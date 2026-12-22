@@ -124,7 +124,7 @@ async def _bagel() -> dict:
                     return result.structuredContent.get("result", result.structuredContent)
                 return [json.loads(c.text) for c in result.content]
 
-            report = {"segments": len(closed), "nav_events": []}
+            report = {"segments": len(closed), "nav_events": [], "by_segment": {}}
             path = closed[-1].replace("/recordings", CONTAINER_RECORDINGS, 1)
             description = json.dumps(await call("describe_data_source", path=path))
             for topic in ("/scan", "/fleet_sim/source"):
@@ -163,7 +163,9 @@ async def _bagel() -> dict:
                         'SELECT "/fleet_sim/nav_event".data AS data FROM "/fleet_sim/nav_event"'
                     ),
                 )
-                report["nav_events"].extend(json.loads(row["data"]) for row in rows)
+                found = [json.loads(row["data"]) for row in rows]
+                report["nav_events"].extend(found)
+                report["by_segment"][pathlib.Path(segment).name] = found
             report["stream_status"] = await call("describe_stream_status")
             return report
 
@@ -183,6 +185,15 @@ def check_bagel() -> None:
             re.fullmatch(r"[0-9a-f]{32}", event["goal_id"]),
             "check failed: re.fullmatch(r'[0-9a-f]{32}', event['goal_id'])",
         )
+    # The newest session's first segment opens with its first goal's accepted event:
+    # the recorder held the robot's topics before the first goal was sent.
+    newest = sorted(n for n in report["by_segment"] if n.endswith("_00000.mcap"))
+    need(newest, "no first segment of a session among the closed segments")
+    first = sorted(report["by_segment"][newest[-1]], key=lambda e: e["sim_ns"])
+    need(
+        first and first[0]["event"] == "accepted",
+        f"{newest[-1]} does not open with an accepted goal: {first[:1]}",
+    )
     ids = [e["goal_id"] for e in terminal]
     need(len(ids) == len(set(ids)), "a goal has two terminal events")
     (OUT / "bagel.json").write_text(json.dumps(report, indent=2, sort_keys=True, default=str))

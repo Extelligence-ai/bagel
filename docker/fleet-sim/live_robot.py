@@ -5,12 +5,16 @@ The container's command (``live_robot.sh``). In order:
 1. launch Gazebo (headless), the robot, the bridge and Nav2 with the sample's baseline
    params (``sample.launch.py`` and ``Trial`` from ``run_sample.py``), the robot spawned at
    a waypoint chosen by the seed, and wait until Nav2 is active and AMCL has a pose;
-2. start ``ros2 bag record`` on sim time into ``FLEET_SIM_RECORD_DIR/<robot>-<UTC start>/``,
-   split into MCAP segments of ``FLEET_SIM_SEGMENT_S`` seconds;
+2. create the robot's own publishers, then start ``ros2 bag record`` on sim time into
+   ``FLEET_SIM_RECORD_DIR/<robot>-<UTC start>/``, split into MCAP segments of
+   ``FLEET_SIM_SEGMENT_S`` seconds, and wait until it has subscribed to the simulator's
+   topics and to the robot's own, matched with its publishers, so the first goal's
+   events are recorded;
 3. start rosbridge on port 9090 (with rosapi, which Bagel's ``ros2.bridge`` sink needs) and
    mark the container ready (``/tmp/nav/ready``, read by the healthcheck);
 4. patrol: send a NavigateToPose goal to another waypoint and cancel it after
-   ``GOAL_LIMIT_SIM_S`` sim seconds, while a housekeeping thread gives closed segments
+   ``GOAL_LIMIT_SIM_S`` sim seconds (exiting if a process stops or sim time stalls for
+   ``STALL_WALL_S`` wall seconds), while a housekeeping thread gives closed segments
    zero-padded names and deletes the oldest whenever the recordings exceed
    ``FLEET_SIM_RECORD_MAX_BYTES`` (checked every ``HOUSEKEEPING_S`` seconds).
 
@@ -60,6 +64,9 @@ WORK = os.environ.get("BAGEL_NAV_WORK", "/tmp/nav")  # noqa: S108 -- the contain
 READY = os.path.join(WORK, "ready")
 ROSBRIDGE_PORT = 9090
 GOAL_LIMIT_SIM_S = 120.0
+# A goal whose sim clock has not moved for this long (wall seconds) means the simulator
+# stalled: the robot exits so the restart policy recovers it.
+STALL_WALL_S = 60.0
 HOUSEKEEPING_S = 5.0
 STARTUP_WALL_S = 60.0
 SOURCE_TOPIC = "/fleet_sim/source"
@@ -67,6 +74,8 @@ NAV_EVENT_TOPIC = "/fleet_sim/nav_event"
 SOURCE_SCHEMA = "bagel.fleet_sim.source.v1"
 NAV_EVENT_SCHEMA = "bagel.fleet_sim.nav_event.v1"
 PAD = 5
+# The recorder must hold these before the first goal, so no event of it is missed.
+REQUIRED_SUBSCRIPTIONS = ("/clock", "/tf", "/scan", SOURCE_TOPIC, NAV_EVENT_TOPIC)
 _SEGMENT = re.compile(r"^(?P<stem>.+)_(?P<index>[0-9]+)\.mcap$")
 # Free poses (x, y, yaw) in the sandbox map, from the nav tuning scenarios.
 WAYPOINTS = (
@@ -208,6 +217,42 @@ def nav_event(  # noqa: PLR0913 -- one flat event
     }
 
 
+def missing_subscriptions(recorder_log: str, topics: tuple[str, ...]) -> list[str]:
+    """Return the topics the recorder's log does not yet report as subscribed."""
+    return [t for t in topics if f"Subscribed to topic '{t}'" not in recorder_log]
+
+
+def wait_matched(
+    publishers: dict[str, object],
+    spin: object,
+    deadline: float,
+    clock: object = time.monotonic,
+) -> None:
+    """Spin until every publisher has a matched subscription, or raise at ``deadline``."""
+    while True:
+        unmatched = [name for name, p in publishers.items() if p.get_subscription_count() < 1]
+        if not unmatched:
+            return
+        if clock() > deadline:
+            raise RuntimeError(f"no subscriber matched {', '.join(unmatched)}")
+        spin()
+
+
+class Watchdog:
+    """Tell a stalled simulation from a slow one while a goal runs."""
+
+    def __init__(self, sim_ns: int, wall: float, limit: float = STALL_WALL_S) -> None:
+        """Start watching at this sim time and wall time."""
+        self.sim_ns, self.wall, self.limit = sim_ns, wall, limit
+
+    def stalled(self, sim_ns: int, wall: float) -> bool:
+        """Return whether sim time has not advanced for ``limit`` wall seconds."""
+        if sim_ns > self.sim_ns:
+            self.sim_ns, self.wall = sim_ns, wall
+            return False
+        return wall - self.wall > self.limit
+
+
 def next_waypoint(rng: random.Random, current: int) -> int:
     """Any waypoint but the current one."""
     return rng.choice([i for i in range(len(WAYPOINTS)) if i != current])
@@ -216,6 +261,12 @@ def next_waypoint(rng: random.Random, current: int) -> int:
 def _log(message: str) -> None:
     sys.stdout.write(f"[live_robot] {message}\n")
     sys.stdout.flush()
+
+
+def _spin(node: object, seconds: float) -> None:
+    import rclpy
+
+    rclpy.spin_once(node, timeout_sec=seconds)
 
 
 def _listening(port: int) -> bool:
@@ -255,8 +306,12 @@ class LiveRobot:
                 command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
             )
 
-    def record(self) -> None:
-        """Start the recorder in a new session folder and wait until it has subscribed."""
+    def record(self, navigator: object) -> None:
+        """Start the recorder in a new session folder and wait until it has subscribed.
+
+        The robot's own publishers exist already (``publishers``), so the recorder finds
+        them at once; the wait covers them as well as the simulator's topics.
+        """
         self.config.record_dir.mkdir(parents=True, exist_ok=True)
         self.session = session_dir(
             self.config.record_dir, self.config.robot, datetime.datetime.now(datetime.timezone.utc)
@@ -273,11 +328,19 @@ class LiveRobot:
         deadline = time.monotonic() + STARTUP_WALL_S
         while True:
             text = self.run_sample._tail(log_path, 1 << 16)
-            if all(f"Subscribed to topic '{t}'" in text for t in ("/clock", "/tf", "/scan")):
+            missing = missing_subscriptions(text, REQUIRED_SUBSCRIPTIONS)
+            if not missing:
                 break
             if self.recorder.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError("the recorder did not start: " + text[-600:])
-            time.sleep(0.2)
+                raise RuntimeError(f"the recorder did not subscribe to {missing}: {text[-600:]}")
+            _spin(navigator, 0.2)
+        # The log line means the recorder created its subscription; wait for DDS to match
+        # it with ours too, so the first message published is the first one recorded.
+        wait_matched(
+            {SOURCE_TOPIC: self.source, NAV_EVENT_TOPIC: self.events},
+            lambda: _spin(navigator, 0.1),
+            time.monotonic() + STARTUP_WALL_S,
+        )
         _log(f"recording into {self.session}")
 
     def serve(self) -> None:
@@ -294,14 +357,19 @@ class LiveRobot:
             time.sleep(0.5)
         _log(f"rosbridge listening on {ROSBRIDGE_PORT}")
 
+    def publishers(self, navigator: object) -> None:
+        """Create the robot's own publishers, before the recorder starts."""
+        from std_msgs.msg import String
+
+        self.source = navigator.create_publisher(String, SOURCE_TOPIC, 10)
+        self.events = navigator.create_publisher(String, NAV_EVENT_TOPIC, 10)
+
     def announce(self, navigator: object) -> None:
         """Publish ``/fleet_sim/source`` once a sim second from now on."""
         import json
 
         from std_msgs.msg import String
 
-        self.source = navigator.create_publisher(String, SOURCE_TOPIC, 10)
-        self.events = navigator.create_publisher(String, NAV_EVENT_TOPIC, 10)
         clock = navigator.get_clock()
 
         def tick() -> None:
@@ -377,9 +445,14 @@ class LiveRobot:
                 continue
             self.emit(navigator, "accepted", goal_id, goal)
             deadline = started / 1e9 + GOAL_LIMIT_SIM_S
+            watchdog = Watchdog(started, time.monotonic())
             while not navigator.isTaskComplete():
                 rclpy.spin_once(navigator, timeout_sec=0.05)
-                if clock.now().nanoseconds / 1e9 > deadline:
+                self.check()
+                now = clock.now().nanoseconds
+                if watchdog.stalled(now, time.monotonic()):
+                    raise RuntimeError(f"sim time stalled for {STALL_WALL_S:g} s during a goal")
+                if now / 1e9 > deadline:
                     navigator.cancelTask()
             result = results.get(navigator.getResult(), "aborted")
             self.emit(navigator, "terminal", goal_id, goal, result=result, sim_started_ns=started)
@@ -413,7 +486,8 @@ def run(config: SimpleNamespace) -> None:
         _log(f"{config.robot}: starting at waypoint {robot.at} (seed {config.seed})")
         robot.trial.launch()
         robot.trial.ready(navigator)
-        robot.record()
+        robot.publishers(navigator)
+        robot.record(navigator)
         threading.Thread(target=robot.housekeeping, args=(stop,), daemon=True).start()
         robot.announce(navigator)
         robot.serve()
