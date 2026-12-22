@@ -1,0 +1,68 @@
+name: fleet-sim
+
+# One live simulated fleet robot (docker/fleet-sim) end to end on amd64: build the
+# TurtleBot3 simulator image and the ros2-jazzy Bagel image from this tree, bring the
+# robot up with docker compose, and check that MCAP segments appear and rotate under the
+# cap, that the identity volume survives down and up, and that Bagel reads the
+# recordings over its MCP endpoint. No enroll URL is set: nothing contacts a fleet
+# service, and pairing itself is covered by the unit tests.
+
+on:
+  pull_request:
+    paths:
+      - docker/fleet-sim/**
+      - docker/nav-sim/tb3/**
+      - docker/Dockerfile.ros2
+      - .github/workflows/fleet-sim.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-sim-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-robot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Free disk space for the two ROS images
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+          nproc
+          free -g
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.8.0"
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: Live robot end to end
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          FLEET_SIM_E2E_OUT: ${{ github.workspace }}/fleet-sim-out
+        run: docker/fleet-sim/e2e_live.sh
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f fleet-sim-out/channels.json ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          channels = json.load(open("fleet-sim-out/channels.json"))
+          print("### Channels of one closed segment")
+          print("| topic | schema | schema bytes | messages |")
+          print("|---|---|---|---|")
+          for topic, c in sorted(channels.items()):
+              print(f"| {topic} | {c['schema']} | {c['schema_bytes']} | {c['messages']} |")
+          PY
+          fi
+      - name: Upload logs and reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fleet-sim-live
+          path: fleet-sim-out/
+          if-no-files-found: warn
