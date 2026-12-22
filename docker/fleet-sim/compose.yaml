@@ -1,0 +1,98 @@
+# One simulated fleet robot: the TurtleBot3 simulator with rosbridge (sim) and real Bagel
+# (bagel), with the robot's own identity, state and recordings in volumes named after the
+# compose project. Start robots with docker/fleet-sim/fleet.sh, which gives each its own
+# project (tb3fleet-NN), name, seed and port; by hand:
+#   FLEET_SIM_ROBOT=sim-tb3-01 FLEET_ENROLL_URL=https://... \
+#     docker compose -p tb3fleet-01 -f docker/fleet-sim/compose.yaml up -d
+# Images are built for linux/amd64 by default (the ros2-jazzy Bagel image is published
+# for amd64 only); FLEET_SIM_PLATFORM=linux/arm64 builds both natively on an arm64 host.
+x-bagel-image: &bagel-image
+  image: ${FLEET_SIM_BAGEL_IMAGE:-bagel-fleet-sim-bagel:local}
+  platform: ${FLEET_SIM_PLATFORM:-linux/amd64}
+  build:
+    context: ../..
+    dockerfile: docker/Dockerfile.ros2
+    args:
+      ROS_DISTRO: jazzy
+      UV_VERSION: 0.8.0
+      DEV_MODE: "false"
+      BAGEL_FLEET: "true"
+      MCP_SERVER_PORT: "8000"
+      JUPYTER_HOST: 0.0.0.0
+      JUPYTER_PORT: "8888"
+
+services:
+  sim:
+    image: ${FLEET_SIM_IMAGE:-bagel-fleet-sim-tb3:local}
+    platform: ${FLEET_SIM_PLATFORM:-linux/amd64}
+    build:
+      context: ../..
+      dockerfile: docker/fleet-sim/Dockerfile
+    hostname: sim
+    environment:
+      FLEET_SIM_ROBOT: ${FLEET_SIM_ROBOT:?set FLEET_SIM_ROBOT, e.g. sim-tb3-01}
+      FLEET_SIM_SEED: ${FLEET_SIM_SEED:-}
+      FLEET_SIM_RECORD_MAX_BYTES: ${FLEET_SIM_RECORD_MAX_BYTES:-4294967296}
+      FLEET_SIM_SEGMENT_S: ${FLEET_SIM_SEGMENT_S:-300}
+    volumes:
+      - recordings:/recordings
+    # Fast DDS shared memory and Gazebo's rendering need more than Docker's 64 MB default.
+    shm_size: 512m
+    restart: unless-stopped
+    # The recorder closes the open segment on SIGINT; give it time.
+    stop_grace_period: 45s
+
+  # Makes the volumes Bagel writes owned by its user (uid 1000), once.
+  volume-init:
+    <<: *bagel-image
+    user: "0"
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        chown 1000:1000 /state /cache && chmod 0700 /state
+        && install -d -o 1000 -g 1000 -m 0700 /state/identity
+    volumes:
+      - state:/state
+      - cache:/cache
+    restart: "no"
+
+  bagel:
+    <<: *bagel-image
+    # The robot's name: Bagel reports it as the hostname when it pairs.
+    hostname: ${FLEET_SIM_ROBOT:?set FLEET_SIM_ROBOT, e.g. sim-tb3-01}
+    environment:
+      CONTAINER_MODE: "true"
+      MCP_SERVER_HOST: 0.0.0.0
+      MCP_SERVER_PORT: "8000"
+      FLEET_ENABLED: "1"
+      # Device-code pairing (method A): the robot asks FLEET_ENROLL_URL for a code and
+      # shows it with `python -m bagel_mcp.sink.publish.pairing_device --show`
+      # (fleet.sh code N). Without FLEET_ENROLL_URL the worker logs a warning and waits.
+      # On unless the environment says otherwise (FLEET_PAIRING_DEVICE_ENABLED=false).
+      FLEET_PAIRING_DEVICE_ENABLED: ${FLEET_PAIRING_DEVICE_ENABLED:-true}
+      FLEET_ENROLL_URL: ${FLEET_ENROLL_URL:-}
+      FLEET_IDENTITY_DIRECTORY: /home/ubuntu/.bagel/identity
+      STARTUP_PIPELINES_FILE: /home/ubuntu/fleet-sim/startup.yaml
+    volumes:
+      # Identity, delivery and capture state: survives down/up and image rebuilds.
+      - state:/home/ubuntu/.bagel
+      # Fleet spool and artifacts (~/.cache/bagel/publish*).
+      - cache:/home/ubuntu/.cache/bagel
+      # The simulator's MCAP segments, for Bagel's tools; read-only.
+      - recordings:/home/ubuntu/data/recordings:ro
+      - ./bagel/startup.yaml:/home/ubuntu/fleet-sim/startup.yaml:ro
+    ports:
+      # Localhost only: the MCP endpoint is unauthenticated (SECURITY.md).
+      - "127.0.0.1:${FLEET_SIM_MCP_PORT:-8100}:8000"
+    depends_on:
+      sim:
+        condition: service_healthy
+      volume-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 25s
+
+volumes:
+  state:
+  cache:
+  recordings:

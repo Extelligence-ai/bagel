@@ -1,0 +1,29 @@
+# Startup manifest for a simulated fleet robot's Bagel (STARTUP_PIPELINES_FILE).
+# Bagel subscribes to the robot's own rosbridge at boot; the compose file starts it only
+# once the simulator is healthy, so the bridge is already up. The streams below start
+# once the robot is paired (device pairing reloads them); until then the boot report
+# carries a fleet entry saying there is no identity yet.
+subscriptions:
+  - sink: ros2.bridge
+    host: sim
+    port: 9090
+    topics:
+      - /odom
+      - /amcl_pose
+      - /collision_monitor_state
+streams:
+  flush_interval_s: 1.0
+  channels:
+    - topic: /odom
+      fields:
+        - twist.twist.linear.x
+        - twist.twist.angular.z
+        - pose.pose.position.x
+        - pose.pose.position.y
+      rate_hz: 1
+  events:
+    # nav2 collision monitor: action_type 1 is STOP.
+    - name: collision_stop
+      topic: /collision_monitor_state
+      predicate: "\"/collision_monitor_state\"['action_type'] = 1"
+      debounce_seconds: 30
