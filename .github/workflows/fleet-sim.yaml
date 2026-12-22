@@ -59,10 +59,13 @@ jobs:
               print(f"| {topic} | {c['schema']} | {c['schema_bytes']} | {c['messages']} |")
           PY
           fi
+      # Logs and reports only: recordings (*.mcap) are not uploaded.
       - name: Upload logs and reports
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: fleet-sim-live
-          path: fleet-sim-out/
+          path: |
+            fleet-sim-out/
+            !fleet-sim-out/**/*.mcap
           if-no-files-found: warn
