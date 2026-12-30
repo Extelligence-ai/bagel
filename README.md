@@ -743,7 +743,7 @@ before starting the container so the mount is owned by you, not root.
 - [Cloudini](./doc/runbooks/cloudini.md) · decode cloudini-compressed pointclouds, or compress a bag's PointCloud2 topics into CompressedPointCloud2
 - [Slack](./doc/runbooks/pipelines.md) · pipelines post to your ops channel when they fire: "🚨 hard brake on {asset}"
 - [LeRobot](./doc/runbooks/lerobot.md) *(beta)* · detected events become training episodes: a LeRobotDataset v3.0
-- [Lox](https://github.com/Extelligence-ai/lox-security) · "who could command this robot?": ask about the findings and release checks recorded by Lox, a separate robot security tool, through its `lox-bagel` add-on
+- [Lox](https://github.com/Extelligence-ai/lox-security) *(beta)* · "who could command this robot?": ask about the findings and release checks recorded by Lox, a separate robot security tool, through its `lox-bagel` add-on
 
 ## 🚧 Limitations
 
