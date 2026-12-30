@@ -1,0 +1,8 @@
+# Reach every goal; then be quick and stay on the plan.
+schema: bagel.nav.objective.v1
+require:
+  goals_reached_fraction: {min: 1.0}
+minimize:
+  time_to_goal_s: {weight: 1.0, scale: 10}
+  path_dev_p95_m: {weight: 1.0, scale: 0.2}
+aggregate: {scenarios: mean, repeats: worst}

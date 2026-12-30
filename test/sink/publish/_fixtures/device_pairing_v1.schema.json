@@ -1,0 +1,167 @@
+{
+  "start": {
+    "$defs": {
+      "DeviceDiscovery": {
+        "additionalProperties": false,
+        "properties": {
+          "controller_id": {
+            "pattern": "^ctl_[a-f0-9]{32}$",
+            "title": "Controller Id",
+            "type": "string"
+          },
+          "hostname": {
+            "maxLength": 200,
+            "title": "Hostname",
+            "type": "string"
+          },
+          "platform": {
+            "maxLength": 200,
+            "title": "Platform",
+            "type": "string"
+          },
+          "architecture": {
+            "maxLength": 100,
+            "title": "Architecture",
+            "type": "string"
+          },
+          "bagel_version": {
+            "maxLength": 100,
+            "title": "Bagel Version",
+            "type": "string"
+          },
+          "build_id": {
+            "maxLength": 200,
+            "title": "Build Id",
+            "type": "string"
+          },
+          "vcs_ref": {
+            "maxLength": 100,
+            "title": "Vcs Ref",
+            "type": "string"
+          },
+          "container": {
+            "title": "Container",
+            "type": "boolean"
+          },
+          "hardware_manufacturer": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hardware Manufacturer"
+          },
+          "hardware_serial": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hardware Serial"
+          }
+        },
+        "required": [
+          "controller_id",
+          "hostname",
+          "platform",
+          "architecture",
+          "bagel_version",
+          "build_id",
+          "vcs_ref",
+          "container",
+          "hardware_manufacturer",
+          "hardware_serial"
+        ],
+        "title": "DeviceDiscovery",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "protocol_version": {
+        "maximum": 1,
+        "minimum": 1,
+        "title": "Protocol Version",
+        "type": "integer"
+      },
+      "request_id": {
+        "pattern": "^[a-f0-9]{32}$",
+        "title": "Request Id",
+        "type": "string"
+      },
+      "csr_pem": {
+        "maxLength": 4096,
+        "minLength": 100,
+        "title": "Csr Pem",
+        "type": "string"
+      },
+      "discovery": {
+        "$ref": "#/$defs/DeviceDiscovery"
+      },
+      "proof": {
+        "maxLength": 512,
+        "minLength": 1,
+        "title": "Proof",
+        "type": "string"
+      }
+    },
+    "required": [
+      "protocol_version",
+      "request_id",
+      "csr_pem",
+      "discovery",
+      "proof"
+    ],
+    "title": "Start",
+    "type": "object"
+  },
+  "poll": {
+    "additionalProperties": false,
+    "properties": {
+      "protocol_version": {
+        "maximum": 1,
+        "minimum": 1,
+        "title": "Protocol Version",
+        "type": "integer"
+      },
+      "pairing_id": {
+        "pattern": "^dpair_[a-f0-9]{32}$",
+        "title": "Pairing Id",
+        "type": "string"
+      },
+      "device_code": {
+        "pattern": "^[A-Za-z0-9_-]{43}$",
+        "title": "Device Code",
+        "type": "string"
+      },
+      "public_key_sha256": {
+        "pattern": "^[a-f0-9]{64}$",
+        "title": "Public Key Sha256",
+        "type": "string"
+      },
+      "proof": {
+        "maxLength": 512,
+        "minLength": 1,
+        "title": "Proof",
+        "type": "string"
+      }
+    },
+    "required": [
+      "protocol_version",
+      "pairing_id",
+      "device_code",
+      "public_key_sha256",
+      "proof"
+    ],
+    "title": "Poll",
+    "type": "object"
+  }
+}

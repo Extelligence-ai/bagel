@@ -1,0 +1,9 @@
+# The toy sample's search space: the lookahead alone, on a grid of six.
+schema: bagel.nav.space.v1
+params_file: baseline.yaml
+knobs:
+  lookahead:
+    path: controller.lookahead
+    type: float
+    range: [0.2, 2.2]
+    step: 0.4

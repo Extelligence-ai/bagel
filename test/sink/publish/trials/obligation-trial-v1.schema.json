@@ -1,0 +1,251 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "fleet.obligation.trial.v1",
+  "title": "fleet.obligation.trial.v1",
+  "description": "One finite trial a robot is asked to run. Authoritative validator: fleet/obligation_trial.py; vectors: fleet/tests/fixtures/obligation_trial_v1.json. Rules not expressible here, enforced by the validator: when envelope is not null, every params entry must have an envelope rule and lie inside it; range min <= max; integer fields must be written without a fraction (2, never 2.0); every number in params and envelope is either an integer within +-(2^53-1) or a non-integral number whose shortest form has no exponent (1e-4 <= |x| < 1e16), so canonical JSON is identical in every language; strings exclude C0/C1 controls, lone surrogates and characters outside the Basic Multilingual Plane; expires_at is a real calendar date and time. approval_digest = \"sha256:\" + SHA-256 hex of the canonical JSON of {\"schema\": \"fleet.approval.trial.v1\", \"tenant_id\": <robot tenant, ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$>, \"approved\": {\"envelope\": envelope} or {\"params\": params} when envelope is null, and the obligation's installation_id, origin, runtime_class, isolation_profile_digest, capture_compatible, driver_image, software_image, param_schema_digest and limits}; per-attempt fields are not bound (fleet/obligation_trial.py approval_digest). The approval digest proves the fields match the approved binding, not who approved them; authenticity comes from mTLS delivery.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "target_id",
+    "attempt",
+    "installation_id",
+    "credential_generation",
+    "revision",
+    "origin",
+    "runtime_class",
+    "isolation_profile_digest",
+    "capture_compatible",
+    "driver_image",
+    "software_image",
+    "param_schema_digest",
+    "params",
+    "envelope",
+    "limits",
+    "offline_grace_seconds",
+    "expires_at",
+    "approval_digest",
+    "cancel"
+  ],
+  "$defs": {
+    "sha256ref": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "image": {
+      "type": "string",
+      "maxLength": 327,
+      "pattern": "^(?=.{1,255}@)(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*@sha256:[0-9a-f]{64}$",
+      "description": "OCI reference pinned by digest; no empty path components"
+    },
+    "scalar": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "^[ -~\u00a0-\ud7ff\ue000-\uffff]*$"
+        }
+      ]
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    }
+  },
+  "properties": {
+    "schema": {
+      "const": "fleet.obligation.trial.v1"
+    },
+    "target_id": {
+      "type": "string",
+      "pattern": "^trl_[0-9a-f]{32}$"
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "installation_id": {
+      "type": "string",
+      "pattern": "^ins_[0-9a-f]{32}$"
+    },
+    "credential_generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "origin": {
+      "enum": [
+        "sim"
+      ]
+    },
+    "runtime_class": {
+      "enum": [
+        "candidate",
+        "operator"
+      ],
+      "description": "candidate -> runsc, operator -> runc"
+    },
+    "isolation_profile_digest": {
+      "$ref": "#/$defs/sha256ref"
+    },
+    "capture_compatible": {
+      "type": "boolean",
+      "description": "required, no default"
+    },
+    "driver_image": {
+      "$ref": "#/$defs/image"
+    },
+    "software_image": {
+      "$ref": "#/$defs/image"
+    },
+    "param_schema_digest": {
+      "$ref": "#/$defs/sha256ref"
+    },
+    "params": {
+      "type": "object",
+      "maxProperties": 64,
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/scalar"
+      }
+    },
+    "envelope": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 64,
+          "propertyNames": {
+            "$ref": "#/$defs/name"
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "min",
+                  "max"
+                ],
+                "properties": {
+                  "min": {
+                    "type": "number"
+                  },
+                  "max": {
+                    "type": "number"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "enum"
+                ],
+                "properties": {
+                  "enum": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {
+                      "$ref": "#/$defs/scalar"
+                    },
+                    "uniqueItems": true
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "wall_seconds",
+        "memory_bytes",
+        "cpus",
+        "pids",
+        "tmpfs_bytes",
+        "output_files",
+        "output_file_bytes",
+        "output_total_bytes"
+      ],
+      "properties": {
+        "wall_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 1048576,
+          "maximum": 1099511627776
+        },
+        "cpus": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "pids": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "tmpfs_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 17179869184
+        },
+        "output_files": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "output_file_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1099511627776
+        },
+        "output_total_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1099511627776
+        }
+      }
+    },
+    "offline_grace_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3600
+    },
+    "expires_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+    },
+    "approval_digest": {
+      "$ref": "#/$defs/sha256ref"
+    },
+    "cancel": {
+      "type": "boolean"
+    }
+  }
+}

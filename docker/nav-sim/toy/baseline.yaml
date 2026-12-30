@@ -1,0 +1,10 @@
+# The toy robot's parameters. The knobs in knobs.yaml move some of these.
+controller:
+  max_vel_x: 0.8
+  max_vel_theta: 1.5
+  lookahead: 1.4
+localizer:
+  correction_gain: 0.3
+  period_s: 0.5
+robot:
+  odom_drift: 0.02

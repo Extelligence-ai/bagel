@@ -43,6 +43,11 @@ Every number comes from a bagel query, never from your own estimate.
    times you found; it previews, gets the user's OK, then runs and reports
    output paths.
 
+## Navigation robots
+
+For Nav2, AMCL or RTAB-Map robots, read references/navigation.md first: the
+`score_navigation` tool, the topics that matter, and symptom-to-cause tables.
+
 ## Report
 
 Findings first (what happened and when), then any evidence artifact paths,

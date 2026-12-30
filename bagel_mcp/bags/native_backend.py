@@ -204,8 +204,10 @@ class Reader:
     def definition(self, topic: str) -> str:
         """ROS 1: the recorded connection's full text; ROS 2: the locally installed interface."""
         if self._ros_version == 1:
-            _, message, _ = next(self._bag.read_messages([topic]))
-            return message._full_text
+            # The connection record carries the definition: no message needs deserializing.
+            connection = next(iter(self._bag._get_connections([topic])))
+            text = connection.header["message_definition"]
+            return text.decode() if isinstance(text, bytes) else text
         return locally_installed_ros2msg(self.info.topic(topic).type_name)
 
     # -- messages -----------------------------------------------------------------
