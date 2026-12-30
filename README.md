@@ -625,6 +625,8 @@ You can ask Bagel almost anything. For example:
 
 > Did anything change on this robot since last week?
 
+> Did an unapproved program show up on this robot's motion topics, and what did the robot do around then? *(needs [Lox](https://github.com/Extelligence-ai/lox-security))*
+
 Time to put Bagel to the test: can it catch a drone doing barrel rolls? Spoiler: 🎉 It totally can.
 
 <p align="center">
@@ -741,6 +743,7 @@ before starting the container so the mount is owned by you, not root.
 - [Cloudini](./doc/runbooks/cloudini.md) · decode cloudini-compressed pointclouds, or compress a bag's PointCloud2 topics into CompressedPointCloud2
 - [Slack](./doc/runbooks/pipelines.md) · pipelines post to your ops channel when they fire: "🚨 hard brake on {asset}"
 - [LeRobot](./doc/runbooks/lerobot.md) *(beta)* · detected events become training episodes: a LeRobotDataset v3.0
+- [Lox](https://github.com/Extelligence-ai/lox-security) · "who could command this robot?": ask about the findings and release checks recorded by Lox, a separate robot security tool, through its `lox-bagel` add-on
 
 ## 🚧 Limitations
 
