@@ -1,0 +1,35 @@
+name: plugin-directory
+
+# Fails a PR on anything the Claude plugin directory's automatic checks would refuse
+# in plugin/, so a refusal shows up here with every file and line at once instead of
+# a few files at a time in the developer portal. scripts/directory_check.py is a copy
+# of the same file in arunvenkatadri/rungstone; keep the two identical.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "plugin/**"
+      - "scripts/directory_check.py"
+      - ".github/workflows/plugin-directory.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "plugin/**"
+      - "scripts/directory_check.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-directory-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  directory-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Directory check (what the plugin directory's automatic checks refuse)
+        run: python3 scripts/directory_check.py plugin --github plugin/
