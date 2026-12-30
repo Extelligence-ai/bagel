@@ -168,3 +168,27 @@ def test_package_is_marked_desktop_only(package: dict[str, bytes]) -> None:
     # mobile. OpenAI's desktop-only docs put this flag at the top level of a
     # legacy .codex-plugin/plugin.json.
     assert _manifest(package)["requires_local_executor"] is True
+
+
+def test_listing_has_every_url_the_portal_reads_from_the_zip(package: dict[str, bytes]) -> None:
+    # The portal refused 0.3.6 with "Support URL is required". It reads these
+    # from the zip's `interface` object; they can't be typed into the form.
+    interface = _manifest(package)["interface"]
+    assert interface["supportURL"] == "https://github.com/Extelligence-ai/bagel/issues"
+    for key in ("websiteURL", "supportURL", "privacyPolicyURL", "termsOfServiceURL"):
+        assert interface.get(key, "").startswith("https://"), key
+
+
+def test_listing_has_the_other_required_fields_and_icons(package: dict[str, bytes]) -> None:
+    manifest = _manifest(package)
+    interface = manifest["interface"]
+    for key in ("name", "version", "description"):
+        assert manifest.get(key), key
+    assert manifest["author"]["name"]
+    for key in ("displayName", "shortDescription", "longDescription", "developerName", "category"):
+        assert interface.get(key), key
+    assert len(interface["displayName"]) <= 30
+    assert len(interface["longDescription"]) <= 4000
+    assert isinstance(interface["capabilities"], list)
+    for key in ("logo", "composerIcon"):
+        assert interface[key].removeprefix("./") in package, key
